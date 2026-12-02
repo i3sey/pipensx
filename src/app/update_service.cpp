@@ -30,9 +30,9 @@ namespace pipensx {
 namespace {
 
 constexpr const char* kLatestReleaseUrl =
-    "https://gitlab.com/api/v4/projects/88330126/releases/permalink/latest";
+    "https://api.github.com/repos/i3sey/pipensx/releases/latest";
 constexpr const char* kReleaseAssetPrefix =
-    "https://gitlab.com/";
+    "https://github.com/i3sey/pipensx/releases/download/";
 constexpr size_t kMetadataLimit = 512 * 1024;
 constexpr size_t kChecksumLimit = 1024;
 constexpr size_t kNroLimit = 64 * 1024 * 1024;
@@ -137,7 +137,7 @@ bool fetchText(const std::string& url, size_t limit, std::string& body,
     HttpBuffer buffer;
     buffer.limit = limit;
     curl_slist* headers = curl_slist_append(nullptr,
-        "Accept: application/json");
+        "Accept: application/vnd.github+json");
     curl_easy_setopt(curl, CURLOPT_HTTPHEADER, headers);
     curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, writeString);
     curl_easy_setopt(curl, CURLOPT_WRITEDATA, &buffer);

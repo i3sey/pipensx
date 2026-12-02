@@ -917,12 +917,12 @@ phoneUpdate.onclick = event => busy(event.currentTarget, async () => {
   try {
     await post("/api/auth/check");
     $("update-status").textContent = t("web.loading");
-    const release = JSON.parse(await (await phoneFetch("https://gitlab.com/api/v4/projects/88330126/releases/permalink/latest", 1024 * 1024)).text());
-    const links = release.assets?.links || [];
+    const release = JSON.parse(await (await phoneFetch("https://api.github.com/repos/i3sey/pipensx/releases/latest", 1024 * 1024)).text());
+    const links = Array.isArray(release.assets) ? release.assets : (release.assets?.links || []);
     const asset = name => {
       const entry = links.find(item => item.name === name);
-      const url = entry?.direct_asset_url || entry?.url || "";
-      if (!url.startsWith("https://gitlab.com/") && !url.startsWith("https://github.com/i3sey/pipensx/releases/download/"))
+      const url = entry?.browser_download_url || entry?.direct_asset_url || entry?.url || "";
+      if (!url.startsWith("https://github.com/i3sey/pipensx/releases/download/") && !url.startsWith("https://gitlab.com/"))
         throw new Error(t("web.phoneFailed"));
       return url;
     };

@@ -382,13 +382,13 @@ const server = http.createServer((request, response) => {
   const phoneNro = Buffer.alloc(0x90);
   phoneNro.write("NRO0", 0x10);
   phoneNro.writeUInt32LE(0x80, 0x18);
-  await page.route("https://gitlab.com/api/v4/projects/88330126/releases/permalink/latest", route => route.fulfill({ json: {
-    tag_name: "vtest-2", assets: { links: [
-      { name: "pipensx.nro", url: "https://gitlab.com/phone-test/pipensx.nro" },
-      { name: "pipensx.nro.sha256", url: "https://gitlab.com/phone-test/pipensx.nro.sha256" }
-    ] }
+  await page.route("https://api.github.com/repos/i3sey/pipensx/releases/latest", route => route.fulfill({ json: {
+    tag_name: "vtest-2", assets: [
+      { name: "pipensx.nro", browser_download_url: "https://github.com/i3sey/pipensx/releases/download/vtest-2/pipensx.nro" },
+      { name: "pipensx.nro.sha256", browser_download_url: "https://github.com/i3sey/pipensx/releases/download/vtest-2/pipensx.nro.sha256" }
+    ]
   } }));
-  await page.route("https://gitlab.com/phone-test/*", route => route.fulfill({ body:
+  await page.route("https://github.com/i3sey/pipensx/releases/download/vtest-2/*", route => route.fulfill({ body:
     route.request().url().endsWith(".sha256") ? require("node:crypto").createHash("sha256").update(phoneNro).digest("hex") : phoneNro
   }));
   const uploadsBeforePhone = calls.filter(call => call.name === "/api/update/upload").length;
