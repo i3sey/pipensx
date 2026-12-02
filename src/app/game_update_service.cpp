@@ -1,5 +1,6 @@
 #include "game_update_service.hpp"
 #include "catalog_service.hpp"
+#include "ultranx_client.hpp"
 #include <algorithm>
 #include <cctype>
 
@@ -135,6 +136,11 @@ GameUpdateResult GameUpdateService::compute(
         source_->collectLatestVersions(titleId, candidates);
     if (catalog_)
         collectCatalogUpdateVersions(catalog_->entries(), titleId, candidates);
+    if (ultraNxIndex_) {
+        std::string unxVer = ultraNxIndex_->updateVersionDecimal(titleId);
+        if (!unxVer.empty())
+            candidates.push_back(std::move(unxVer));
+    }
     if (candidates.empty()) {
         // No entry at all for this title: no update source (req #7).
         result.state = GameUpdateState::SourceUnknown;

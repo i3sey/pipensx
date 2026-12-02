@@ -107,6 +107,7 @@ const char* pendingProviderKey(DebridProviderKind kind) {
         case DebridProviderKind::TorrServer: return "torrserver";
         case DebridProviderKind::RealDebrid: return "realdebrid";
         case DebridProviderKind::AllDebrid: return "alldebrid";
+        case DebridProviderKind::UltraNx: return "ultranx";
     }
     return "torbox";
 }

@@ -104,6 +104,7 @@ MANAGER_TEST_OBJS = \
 		$(BUILD_DIR)/src/app/torbox_provider.o $(BUILD_DIR)/src/app/pending_debrid.o $(BUILD_DIR)/src/app/torrserver_provider.o \
 		$(BUILD_DIR)/src/app/realdebrid_client.o $(BUILD_DIR)/src/app/realdebrid_provider.o \
 		$(BUILD_DIR)/src/app/alldebrid_client.o $(BUILD_DIR)/src/app/alldebrid_provider.o \
+		$(BUILD_DIR)/src/app/ultranx_client.o $(BUILD_DIR)/src/app/ultranx_provider.o \
 		$(BUILD_DIR)/src/install/package_stream.o $(BUILD_DIR)/src/install/install_journal.o \
 		$(BUILD_DIR)/src/install/system_cleanup.o \
 		$(BUILD_DIR)/src/install/install_backend_pc.o \
@@ -169,6 +170,14 @@ $(BUILD_DIR)/src/app/alldebrid_client.o: src/app/alldebrid_client.cpp
 	$(CXX) $(CXXFLAGS) -c -o $@ $<
 
 $(BUILD_DIR)/src/app/alldebrid_provider.o: src/app/alldebrid_provider.cpp
+	@mkdir -p $(dir $@)
+	$(CXX) $(CXXFLAGS) -c -o $@ $<
+
+$(BUILD_DIR)/src/app/ultranx_client.o: src/app/ultranx_client.cpp src/app/ultranx_client.hpp
+	@mkdir -p $(dir $@)
+	$(CXX) $(CXXFLAGS) -c -o $@ $<
+
+$(BUILD_DIR)/src/app/ultranx_provider.o: src/app/ultranx_provider.cpp src/app/ultranx_provider.hpp
 	@mkdir -p $(dir $@)
 	$(CXX) $(CXXFLAGS) -c -o $@ $<
 
@@ -384,6 +393,7 @@ $(BUILD_DIR)/tests/test_web_server: tests/test_web_server.cpp \
 		$(BUILD_DIR)/src/app/torbox_provider.o $(BUILD_DIR)/src/app/pending_debrid.o $(BUILD_DIR)/src/app/torrserver_provider.o \
 		$(BUILD_DIR)/src/app/realdebrid_client.o $(BUILD_DIR)/src/app/realdebrid_provider.o \
 		$(BUILD_DIR)/src/app/alldebrid_client.o $(BUILD_DIR)/src/app/alldebrid_provider.o \
+		$(BUILD_DIR)/src/app/ultranx_client.o $(BUILD_DIR)/src/app/ultranx_provider.o \
 		$(BUILD_DIR)/src/install/package_stream.o $(BUILD_DIR)/src/install/install_journal.o \
 		$(BUILD_DIR)/src/install/system_cleanup.o \
 		$(BUILD_DIR)/src/install/install_backend_pc.o \
@@ -493,6 +503,7 @@ $(BUILD_DIR)/tests/test_nro_relocation: tests/test_nro_relocation.c \
 
 $(BUILD_DIR)/tests/test_game_update_service: tests/test_game_update_service.cpp \
 		src/app/game_update_service.cpp src/app/update_service.cpp \
+		$(BUILD_DIR)/src/app/ultranx_client.o \
 		$(BUILD_DIR)/src/app/update_transaction.o src/core/sha256.c $(BUILD_DIR)/src/core/util.o
 	@mkdir -p $(dir $@)
 	$(CXX) $(CXXFLAGS) -Isrc -o $@ $^ $(LDFLAGS)
@@ -575,6 +586,7 @@ $(BUILD_DIR)/tests/test_batch_install: tests/test_batch_install.cpp \
 		$(BUILD_DIR)/src/app/torrserver_provider.o \
 		$(BUILD_DIR)/src/app/realdebrid_client.o $(BUILD_DIR)/src/app/realdebrid_provider.o \
 		$(BUILD_DIR)/src/app/alldebrid_client.o $(BUILD_DIR)/src/app/alldebrid_provider.o \
+		$(BUILD_DIR)/src/app/ultranx_client.o $(BUILD_DIR)/src/app/ultranx_provider.o \
 		$(BUILD_DIR)/src/install/package_stream.o $(BUILD_DIR)/src/install/install_journal.o \
 		$(BUILD_DIR)/src/install/system_cleanup.o \
 		$(BUILD_DIR)/src/install/install_backend_pc.o \
@@ -707,6 +719,11 @@ $(BUILD_DIR)/tests/test_alldebrid_provider: tests/test_alldebrid_provider.cpp \
 	@mkdir -p $(dir $@)
 	$(CXX) $(CXXFLAGS) -Isrc -o $@ $^ $(LDFLAGS)
 
+$(BUILD_DIR)/tests/test_ultranx_client: tests/test_ultranx_client.cpp \
+		$(BUILD_DIR)/src/app/ultranx_provider.o $(BUILD_DIR)/src/app/ultranx_client.o $(BUILD_DIR)/src/core/util.o
+	@mkdir -p $(dir $@)
+	$(CXX) $(CXXFLAGS) -Isrc -o $@ $^ $(LDFLAGS)
+
 $(BUILD_DIR)/tests/test_torrent_metainfo_fetch: tests/test_torrent_metainfo_fetch.cpp \
 		$(BUILD_DIR)/src/app/torrent_metainfo_fetch.o \
 		$(BUILD_DIR)/src/app/pending_debrid.o \
@@ -738,6 +755,7 @@ $(BUILD_DIR)/tests/test_debrid_transfer: tests/test_debrid_transfer.cpp \
 		$(BUILD_DIR)/src/app/torrserver_provider.o \
 		$(BUILD_DIR)/src/app/realdebrid_client.o $(BUILD_DIR)/src/app/realdebrid_provider.o \
 		$(BUILD_DIR)/src/app/alldebrid_client.o $(BUILD_DIR)/src/app/alldebrid_provider.o \
+		$(BUILD_DIR)/src/app/ultranx_client.o $(BUILD_DIR)/src/app/ultranx_provider.o \
 		$(BUILD_DIR)/src/install/package_stream.o $(BUILD_DIR)/src/install/install_journal.o \
 		$(BUILD_DIR)/src/install/install_backend_pc.o \
 		$(BUILD_DIR)/src/core/bencode.o $(BUILD_DIR)/src/core/util.o \
@@ -766,6 +784,7 @@ $(BUILD_DIR)/tests/test_switch_deploy: tests/test_switch_deploy.cpp \
 		$(BUILD_DIR)/src/app/torbox_provider.o $(BUILD_DIR)/src/app/pending_debrid.o $(BUILD_DIR)/src/app/torrserver_provider.o \
 		$(BUILD_DIR)/src/app/realdebrid_client.o $(BUILD_DIR)/src/app/realdebrid_provider.o \
 		$(BUILD_DIR)/src/app/alldebrid_client.o $(BUILD_DIR)/src/app/alldebrid_provider.o \
+		$(BUILD_DIR)/src/app/ultranx_client.o $(BUILD_DIR)/src/app/ultranx_provider.o \
 		$(BUILD_DIR)/src/install/package_stream.o $(BUILD_DIR)/src/install/install_journal.o \
 		$(BUILD_DIR)/src/install/system_cleanup.o \
 		$(BUILD_DIR)/src/install/install_backend_pc.o \
@@ -910,6 +929,7 @@ $(BUILD_DIR)/tools/webserver: tools/web_server_main.cpp \
 		$(BUILD_DIR)/src/app/torbox_provider.o $(BUILD_DIR)/src/app/pending_debrid.o $(BUILD_DIR)/src/app/torrserver_provider.o \
 		$(BUILD_DIR)/src/app/realdebrid_client.o $(BUILD_DIR)/src/app/realdebrid_provider.o \
 		$(BUILD_DIR)/src/app/alldebrid_client.o $(BUILD_DIR)/src/app/alldebrid_provider.o \
+		$(BUILD_DIR)/src/app/ultranx_client.o $(BUILD_DIR)/src/app/ultranx_provider.o \
 		$(BUILD_DIR)/src/install/package_stream.o $(BUILD_DIR)/src/install/install_journal.o \
 		$(BUILD_DIR)/src/install/system_cleanup.o \
 		$(BUILD_DIR)/src/install/install_backend_pc.o \

@@ -42,6 +42,9 @@ inline void applyCompanionSettingsRuntime(const AppSettingsData& values,
     manager.setTorrserverUrl(values.torrserverUrl);
     manager.setRealdebridApiKey(values.realdebridApiKey);
     manager.setAlldebridApiKey(values.alldebridApiKey);
+    manager.setUltraNxCredentials(values.ultraNxUsername,
+                                  values.ultraNxPassword,
+                                  values.ultraNxAccessToken);
     manager.setActiveDebridProvider(values.debridProvider);
     manager.setKeepUncachedDebrid(values.keepUncachedDebrid);
     applyProxySetting(values.proxyUrl);

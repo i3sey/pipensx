@@ -573,7 +573,8 @@ bool sleepSlices(const std::function<bool()>& shouldStop, int totalMs) {
 bool sequentialHttp(const DebridProvider& provider) {
     const char* name = provider.name();
     return std::strcmp(name, "realdebrid") == 0 ||
-           std::strcmp(name, "torrserver") == 0;
+           std::strcmp(name, "torrserver") == 0 ||
+           std::strcmp(name, "notUltraNX") == 0;
 }
 
 int pollWaitMs(const DebridProvider& provider) {
@@ -784,13 +785,14 @@ RangeFetcher curlRangeFetcher() {
         state.sink = &sink;
         state.cancelled = &cancelled;
         state.curl = curl;
-        state.ranged = endExclusive != 0;
+        const bool boundedRange = endExclusive != 0;
+        state.ranged = boundedRange || offset > 0;
         // One cached connection per worker bounds scarce Switch sockets,
         // even when consecutive file URLs point to different CDN hosts.
         curl_easy_setopt(curl, CURLOPT_MAXCONNECTS, 1L);
         curl_easy_setopt(curl, CURLOPT_URL, url.c_str());
         curl_easy_setopt(curl, CURLOPT_USERAGENT, PIPENSX_USER_AGENT);
-        if (state.ranged) {
+        if (boundedRange) {
             char range[80];
             std::snprintf(range, sizeof(range), "%llu-%llu",
                           (unsigned long long)offset,
@@ -801,9 +803,10 @@ RangeFetcher curlRangeFetcher() {
                              static_cast<curl_off_t>(offset));
         }
         curl_easy_setopt(curl, CURLOPT_FOLLOWLOCATION, 1L);
+        curl_easy_setopt(curl, CURLOPT_MAXREDIRS, 10L);
         curlPinScheme(curl, url);
         curl_easy_setopt(curl, CURLOPT_NOSIGNAL, 1L);
-        curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT, 10L);
+        curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT, 20L);
         curl_easy_setopt(curl, CURLOPT_LOW_SPEED_LIMIT, 1L);
         curl_easy_setopt(curl, CURLOPT_LOW_SPEED_TIME, 60L);
         curlApplyTrustedSsl(curl);
@@ -836,7 +839,8 @@ RangeFetcher curlRangeFetcher() {
             dns * 1000, connect * 1000, tls * 1000, firstByte * 1000,
             total * 1000, (unsigned long long)state.sinkUs, newConnections,
             total > 0 ? state.received / total : 0, state.sinkRefused ? 1 : 0);
-        if (state.rangeIgnored || (httpStatus == 200 && state.ranged)) {
+        if (state.rangeIgnored || (httpStatus == 200 && state.ranged) ||
+            (state.ranged && rc == CURLE_RANGE_ERROR)) {
             error = kDebridRangeNotSupported;
             return false;
         }
@@ -1262,12 +1266,26 @@ bool transientFetchError(const std::string& error) {
                               "couldn't connect", "could not connect",
                               "couldn't resolve", "could not resolve",
                               "connection lost", "connection reset",
-                              "recv failure", "send failure", "partial file",
-                              "transferred a partial", "server returned nothing",
+                              "connection was reset",
+                              "recv failure", "send failure",
+                              "failure when receiving data",
+                              "failure when sending network data",
+                              "empty reply from server",
+                              "partial file", "transferred a partial",
+                              "server returned nothing",
                               "stream was interrupted", "http 429", "http 500",
                               "http 502", "http 503", "http 504"})
         if (folded.find(phrase) != std::string::npos) return true;
     return false;
+}
+
+bool expiredUrlFetchError(const std::string& error) {
+    std::string folded = error;
+    for (char& ch : folded)
+        if (ch >= 'A' && ch <= 'Z') ch += 'a' - 'A';
+    return folded.find("http 403") != std::string::npos ||
+           folded.find("http 404") != std::string::npos ||
+           folded.find("http 410") != std::string::npos;
 }
 
 // One TCP stream from offset to EOF. Real-Debrid's CDN returns 206 but the
@@ -1988,9 +2006,10 @@ install::PackageCallbacks makeCallbacks(RunContext& ctx,
     return callbacks;
 }
 
-Step attemptStreamInstall(RunContext& ctx, const DebridFile& file,
-                          const std::string& url,
-                          const std::string& displayName) {
+Step attemptStreamInstall(
+    RunContext& ctx, const DebridFile& file, const std::string& url,
+    const std::string& displayName,
+    const std::function<bool(std::string&, std::string&)>& resolveUrl = {}) {
     ctx.packageDownloadedBytes = 0;
     ctx.packageDownloadSpeed = 0;
     ctx.packageDownloadSpeedAtMs = 0;
@@ -2109,10 +2128,18 @@ Step attemptStreamInstall(RunContext& ctx, const DebridFile& file,
     std::string fetchError;
     bool fetchOk = false;
     const uint64_t producerOffset = fetchOffset;
+    const bool isUltraNx = std::strcmp(ctx.provider.name(), "notUltraNX") == 0;
     std::thread producer([&] {
         uint64_t rateStartedMs = now_ms();
         uint64_t rateBytes = 0;
+        uint64_t nextOffset = producerOffset;
+        bool queueRejected = false;
         auto sink = [&](const uint8_t* data, size_t n) -> bool {
+            if (!queue.push(data, n)) {
+                queueRejected = true;
+                return false;
+            }
+            nextOffset += n;
             ctx.packageDownloadedBytes.fetch_add(n);
             rateBytes += n;
             const uint64_t nowMs = now_ms();
@@ -2122,14 +2149,76 @@ Step attemptStreamInstall(RunContext& ctx, const DebridFile& file,
                 rateBytes = 0;
                 rateStartedMs = nowMs;
             }
-            return queue.push(data, n);
+            return true;
         };
-        fetchOk = sequentialHttp(ctx.provider)
-            ? fetchSequential(ctx.fetcher, url, producerOffset, sink,
-                              *ctx.shouldStop, fetchError)
-            : fetchOrdered(ctx.fetcher, url, producerOffset, file.bytes,
-                           maximumBuffered / 2, sink, *ctx.shouldStop,
-                           fetchError);
+        if (sequentialHttp(ctx.provider)) {
+            std::string currentUrl = url;
+            const bool allowInStreamResume =
+                !ctx.localSource && (isUltraNx || compressed);
+            int totalResumes = 0;
+            int consecutiveNoProgress = 0;
+            constexpr int kMaxTotalResumes = 20;
+            constexpr int kMaxNoProgressResumes = 4;
+            while (true) {
+                const uint64_t beforeOffset = nextOffset;
+                fetchError.clear();
+                fetchOk = fetchSequential(ctx.fetcher, currentUrl, nextOffset,
+                                          sink, *ctx.shouldStop, fetchError);
+                if (fetchOk || ctx.stop() || queueRejected ||
+                    !allowInStreamResume || nextOffset >= file.bytes) {
+                    break;
+                }
+                if (fetchError == kDebridRangeNotSupported) {
+                    break;
+                }
+                const bool expired = resolveUrl && expiredUrlFetchError(fetchError);
+                const bool retryable = transientFetchError(fetchError) || expired;
+                if (!retryable) {
+                    break;
+                }
+                if (nextOffset > beforeOffset) {
+                    consecutiveNoProgress = 0;
+                } else {
+                    ++consecutiveNoProgress;
+                }
+                if (totalResumes >= kMaxTotalResumes ||
+                    consecutiveNoProgress > kMaxNoProgressResumes) {
+                    break;
+                }
+                ++totalResumes;
+                ctx.packageDownloadSpeed = 0;
+                ctx.packageDownloadSpeedAtMs = 0;
+                log_msg("[debrid] stream fetch interrupted at %llu/%llu (%s); "
+                        "resuming in-place (retry %d)\n",
+                        static_cast<unsigned long long>(nextOffset),
+                        static_cast<unsigned long long>(file.bytes),
+                        fetchError.c_str(), totalResumes);
+                const int delayMs = std::min<int>(5000, 1000 * (consecutiveNoProgress + 1));
+                const auto until = Clock::now() + std::chrono::milliseconds(delayMs);
+                while (Clock::now() < until) {
+                    if (ctx.stop())
+                        break;
+                    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+                }
+                if (ctx.stop())
+                    break;
+                if (resolveUrl &&
+                    (expired || consecutiveNoProgress > 0 || isUltraNx)) {
+                    std::string freshUrl;
+                    std::string resolveErr;
+                    if (resolveUrl(freshUrl, resolveErr) && !freshUrl.empty() &&
+                        linkAllowed(ctx.provider, freshUrl)) {
+                        currentUrl = std::move(freshUrl);
+                    }
+                }
+                rateStartedMs = now_ms();
+                rateBytes = 0;
+            }
+        } else {
+            fetchOk = fetchOrdered(ctx.fetcher, url, producerOffset, file.bytes,
+                                   maximumBuffered / 2, sink, *ctx.shouldStop,
+                                   fetchError);
+        }
         // The installer can keep draining the buffer after HTTP has finished.
         ctx.packageDownloadSpeed = 0;
         ctx.packageDownloadSpeedAtMs = 0;
@@ -2391,26 +2480,64 @@ Step streamInstallPackage(RunContext& ctx, size_t kthSelected,
         ctx.error = cached.error;
         return installed;
     }
-    for (int attempt = 0; attempt < 2; ++attempt) {
+    const bool isUltraNx = std::strcmp(ctx.provider.name(), "notUltraNX") == 0;
+    const int maxResolveAttempts = isUltraNx ? 5 : 2;
+    for (int attempt = 0; attempt < maxResolveAttempts; ++attempt) {
+        if (ctx.stop())
+            return Step::Stopped;
         DebridInfo info;
         info.links = ctx.selectedLinks;
         std::string url;
-        url = ctx.resolvedSourceUrl;
+        url = (attempt == 0) ? ctx.resolvedSourceUrl : std::string();
         if (url.empty() && !ctx.provider.resolveDownloadUrl(ctx.debridId, info,
                                              kthSelected, file, url,
-                                             ctx.error))
+                                             ctx.error)) {
+            if (isUltraNx && attempt + 1 < maxResolveAttempts &&
+                transientFetchError(ctx.error)) {
+                log_msg("[debrid] URL resolve attempt %d failed (%s); retrying\n",
+                        attempt + 1, ctx.error.c_str());
+                ctx.error.clear();
+                const auto until = Clock::now() + std::chrono::milliseconds(1500 * (attempt + 1));
+                while (Clock::now() < until) {
+                    if (ctx.stop())
+                        return Step::Stopped;
+                    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+                }
+                continue;
+            }
             return Step::Failed;
+        }
         if (!linkAllowed(ctx.provider, url)) {
             ctx.error = "Debrid service returned a plaintext download link.";
             return Step::Failed;
         }
-        Step s = attemptStreamInstall(ctx, file, url, file.path);
+        auto resolveFresh = [&ctx, kthSelected, &file](std::string& outUrl,
+                                                       std::string& outErr) {
+            DebridInfo refreshInfo;
+            refreshInfo.links = ctx.selectedLinks;
+            return ctx.provider.resolveDownloadUrl(
+                ctx.debridId, refreshInfo, kthSelected, file, outUrl, outErr);
+        };
+        Step s = attemptStreamInstall(ctx, file, url, file.path, resolveFresh);
         if (s == Step::Ok)
             return Step::Ok;
         if (s == Step::Stopped)
             return Step::Stopped;
-        if (attempt == 0) {
+        const bool transient = transientFetchError(ctx.error);
+        const int maxAttempts = (isUltraNx && transient) ? 5 : 2;
+        if (attempt + 1 < maxAttempts) {
+            log_msg("[debrid] stream install attempt %d failed (%s); retrying with fresh URL\n",
+                    attempt + 1, ctx.error.c_str());
             ctx.error.clear();
+            if (isUltraNx && transient) {
+                const auto delayMs = std::min<int>(6000, 1500 * (attempt + 1));
+                const auto until = Clock::now() + std::chrono::milliseconds(delayMs);
+                while (Clock::now() < until) {
+                    if (ctx.stop())
+                        return Step::Stopped;
+                    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+                }
+            }
             continue;
         }
         return Step::Failed;

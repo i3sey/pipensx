@@ -62,6 +62,8 @@ struct GridCardInfo {
     bool selectable = false;
     // On the wishlist (ZR on the grid, or the game page button).
     bool favorite = false;
+    bool installed = false;
+    bool ultraNx = false;
 };
 
 inline bool sameGridCardInfo(const GridCardInfo& left,
@@ -76,8 +78,39 @@ inline bool sameGridCardInfo(const GridCardInfo& left,
            left.selectionMode == right.selectionMode &&
            left.selected == right.selected &&
            left.selectable == right.selectable &&
-           left.favorite == right.favorite;
+           left.favorite == right.favorite &&
+           left.installed == right.installed &&
+           left.ultraNx == right.ultraNx;
 }
+
+class InstalledBadgeChip : public brls::View {
+public:
+    InstalledBadgeChip() {
+        setFocusable(false);
+        setWidth(28.0f);
+        setHeight(28.0f);
+    }
+
+    void draw(NVGcontext* vg, float x, float y, float width, float height,
+              brls::Style, brls::FrameContext*) override {
+        nvgSave(vg);
+        nvgBeginPath(vg);
+        nvgRoundedRect(vg, x, y, width, height, theme::kRadiusSmall);
+        nvgFillColor(vg, a(theme::overlay()));
+        nvgFill(vg);
+
+        nvgBeginPath(vg);
+        nvgMoveTo(vg, x + width * 0.27f, y + height * 0.52f);
+        nvgLineTo(vg, x + width * 0.44f, y + height * 0.69f);
+        nvgLineTo(vg, x + width * 0.74f, y + height * 0.33f);
+        nvgStrokeWidth(vg, 2.4f);
+        nvgLineCap(vg, NVG_ROUND);
+        nvgLineJoin(vg, NVG_ROUND);
+        nvgStrokeColor(vg, a(theme::success()));
+        nvgStroke(vg);
+        nvgRestore(vg);
+    }
+};
 
 class TwoLineTitle : public brls::View {
 public:
@@ -234,6 +267,31 @@ public:
         favoriteBox_->setVisibility(brls::Visibility::GONE);
         cover_->addView(favoriteBox_);
 
+        installedChip_ = new InstalledBadgeChip();
+        installedChip_->setPositionType(brls::PositionType::ABSOLUTE);
+        installedChip_->setPositionTop(theme::kSpacingUnit);
+        installedChip_->setPositionRight(theme::kSpacingUnit);
+        installedChip_->setVisibility(brls::Visibility::GONE);
+        cover_->addView(installedChip_);
+
+        ultraNxChip_ = new brls::Box(brls::Axis::ROW);
+        ultraNxChip_->setPositionType(brls::PositionType::ABSOLUTE);
+        ultraNxChip_->setPositionBottom(theme::kSpacingUnit);
+        ultraNxChip_->setPositionLeft(theme::kSpacingUnit);
+        ultraNxChip_->setCornerRadius(theme::kRadiusSmall);
+        ultraNxChip_->setBackgroundColor(theme::overlay());
+        ultraNxChip_->setPadding(3, 8, 3, 8);
+        ultraNxChip_->setAlignItems(brls::AlignItems::CENTER);
+        auto* unxLabel = new brls::Label();
+        unxLabel->setFontSize(13.0f);
+        unxLabel->setSingleLine(true);
+        unxLabel->setAutoAnimate(false);
+        unxLabel->setTextColor(theme::textPrimary());
+        unxLabel->setText(tr("pipensx/ultranx/badge"));
+        ultraNxChip_->addView(unxLabel);
+        ultraNxChip_->setVisibility(brls::Visibility::GONE);
+        cover_->addView(ultraNxChip_);
+
         diffChips_ = new brls::Box(brls::Axis::ROW);
         diffChips_->setPositionType(brls::PositionType::ABSOLUTE);
         diffChips_->setPositionBottom(0);
@@ -340,6 +398,17 @@ public:
             info.favorite ? brls::Visibility::VISIBLE : brls::Visibility::GONE;
         if (favoriteBox_->getVisibility() != favoriteVisibility)
             favoriteBox_->setVisibility(favoriteVisibility);
+        const brls::Visibility installedVisibility =
+            info.installed ? brls::Visibility::VISIBLE : brls::Visibility::GONE;
+        if (installedChip_->getVisibility() != installedVisibility)
+            installedChip_->setVisibility(installedVisibility);
+        favoriteBox_->setPositionRight(info.installed ? 42.0f : theme::kSpacingUnit);
+        const brls::Visibility ultraNxVisibility =
+            info.ultraNx ? brls::Visibility::VISIBLE : brls::Visibility::GONE;
+        if (ultraNxChip_->getVisibility() != ultraNxVisibility)
+            ultraNxChip_->setVisibility(ultraNxVisibility);
+        ultraNxChip_->setPositionBottom(
+            info.diffChips.empty() ? theme::kSpacingUnit : 32.0f);
         const std::string mark =
             !info.selectable ? "-" : info.selected ? "x" : " ";
         if (mark_->getFullText() != mark)
@@ -358,9 +427,7 @@ public:
             painted_.iconPreserveAspect != info.iconPreserveAspect) {
             iconPreserveAspect_ = info.iconPreserveAspect;
             applyZoom(false);
-            image_->setScalingType(info.iconPreserveAspect
-                ? brls::ImageScalingType::FILL
-                : brls::ImageScalingType::FIT);
+            image_->setScalingType(brls::ImageScalingType::FIT);
         }
         if (currentIconUrl_ != info.iconUrl ||
             (!info.iconUrl.empty() &&
@@ -451,6 +518,8 @@ private:
     brls::Label* mark_;
     brls::Box* favoriteBox_;
     brls::Label* favorite_;
+    InstalledBadgeChip* installedChip_;
+    brls::Box* ultraNxChip_;
     TwoLineTitle* name_;
     brls::Label* sub_;
     brls::Label* peers_;

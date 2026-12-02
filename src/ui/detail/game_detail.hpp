@@ -46,6 +46,7 @@
 #include "ui/detail/screenshot_viewer.hpp"
 #include "ui/detail/torrent_selection.hpp"
 #include "ui/debrid_ui.hpp"
+#include "ui/ultranx_ui.hpp"
 #include "ui/downloads/details_activity.hpp"
 #include "ui/pending_debrid_view.hpp"
 #include "ui/theme.hpp"
@@ -123,11 +124,13 @@ public:
                         bool portInstall = false,
                         AutorunService* autorun = nullptr,
                         PortUninstallService* portUninstall = nullptr,
-                        bool allowUninstall = false)
+                        bool allowUninstall = false,
+                        UltraNxIndexService* ultraNxIndex = nullptr)
         : entry_(std::move(entry)), lastFailure_(std::move(lastFailure)),
           manager_(manager), metadata_(metadata), installed_(installed),
           settings_(settings), favorites_(favorites),
           deploy_(deploy), autorun_(autorun), portUninstall_(portUninstall),
+          ultraNxIndex_(ultraNxIndex),
           onFailure_(std::move(onFailure)), onChange_(std::move(onChange)),
           onClose_(std::move(onClose)),
           alive_(std::make_shared<std::atomic<bool>>(true)),
@@ -150,7 +153,7 @@ public:
         // F3: eShop-style two-column page. Left column is fixed (cover +
         // install button + size/status); the right column scrolls on its own.
         auto* content = new brls::Box(brls::Axis::ROW);
-        content->setPadding(24, 40, 24, 40);
+        content->setPadding(20, 40, 20, 40);
         buildLeftColumn(content);
         buildRightColumn(content);
         scheduleSizeMeterRefresh();
@@ -258,8 +261,8 @@ public:
 
 private:
     static constexpr float kLeftColumnWidth = 260.0f;
-    // Leave room for a two-line storage header and a separate status area.
-    static constexpr float kCoverHeight = 210.0f;
+    // Leave room for primary + action row + storage meter + status.
+    static constexpr float kCoverHeight = 236.0f;
 
     // Left column: cover, full-width Install / Select files, size, status (F3).
     //
@@ -311,9 +314,9 @@ private:
         primary_ = new InstallButton();
         primary_->setStyle(&brls::BUTTONSTYLE_PRIMARY);
         primary_->setFontSize(theme::kFontBody);
-        primary_->setHeight(64);
+        primary_->setHeight(56);
         primary_->setShrink(0);
-        primary_->setMarginTop(16);
+        primary_->setMarginTop(12);
         primary_->setText(tr("pipensx/common/install"));
         primary_->registerClickAction([this](brls::View*) {
             onPrimary();
@@ -321,20 +324,19 @@ private:
         });
         left->addView(primary_);
 
-
         // File selection and the wishlist toggle share one row: a fourth full-width
         // button does not fit the column budget, and a square star needs no
         // translation (Russian "В избранном" would not fit it anyway).
         auto* actions = new brls::Box(brls::Axis::ROW);
-        actions->setMarginTop(12);
-        actions->setHeight(56);
+        actions->setMarginTop(8);
+        actions->setHeight(48);
         actions->setShrink(0);
 
         secondary_ = new brls::Button();
         secondary_->setStyle(&brls::BUTTONSTYLE_DEFAULT);
         secondary_->setFontSize(theme::kFontSmall);
         secondary_->setGrow(1);
-        secondary_->setHeight(56);
+        secondary_->setHeight(48);
         secondary_->setPadding(0, 8, 0, 8);
         secondary_->setText(tr("pipensx/torrent/frame_title"));
         secondary_->registerClickAction([this](brls::View*) {
@@ -346,7 +348,7 @@ private:
         uninstallBtn_ = new brls::Button();
         uninstallBtn_->setStyle(&brls::BUTTONSTYLE_DEFAULT);
         uninstallBtn_->setFontSize(theme::kFontSmall);
-        uninstallBtn_->setHeight(56);
+        uninstallBtn_->setHeight(48);
         uninstallBtn_->setPadding(0, 10, 0, 10);
         uninstallBtn_->setMarginLeft(6);
         uninstallBtn_->setShrink(0);
@@ -365,7 +367,8 @@ private:
             favorite_->setStyle(&brls::BUTTONSTYLE_DEFAULT);
             favorite_->setFontSize(theme::kFontHeading);
             favorite_->setWidth(52);
-            favorite_->setHeight(56);
+            favorite_->setHeight(48);
+            favorite_->setPadding(0, 0, 0, 0);
             favorite_->setMarginLeft(6);
             favorite_->setText("★");
             favorite_->registerClickAction([this](brls::View*) {
@@ -381,7 +384,7 @@ private:
         sizeMeter_->setHeader(storageMeterHeader(
             settings_ ? installTargetFor(settings_->get().installLocation)
                       : manager_->installTarget()));
-        sizeMeter_->setMarginTop(16);
+        sizeMeter_->setMarginTop(12);
         sizeMeter_->setShrink(0);
         left->addView(sizeMeter_);
 
@@ -408,7 +411,7 @@ private:
     // title already lives in the AppletFrame header, so do not repeat it here.
     void buildRightColumn(brls::Box* content) {
         auto* right = new brls::Box(brls::Axis::COLUMN);
-        right->setPadding(0, 32, 24, 0);
+        right->setPadding(0, 32, 36, 0);
 
         buildFactsTable(right);
 
@@ -417,19 +420,26 @@ private:
             auto* shots = new brls::Label();
             shots->setFontSize(theme::kFontSmall);
             shots->setMarginTop(24);
-            shots->setMarginBottom(8);
+            shots->setMarginBottom(4);
             shots->setTextColor(theme::textSecondary());
             shots->setText(tr("pipensx/detail/screenshots"));
             right->addView(shots);
 
             auto* rail = new brls::Box(brls::Axis::ROW);
-            rail->setHeight(180);
+            // Reserve room for the outer focus ring stroke (up to 5px in the
+            // default theme) so HScrollingFrame's scissor does not clip the
+            // top, left, or right edges of the highlight.
+            rail->setPadding(6, 6, 6, 6);
+            rail->setHeight(182);
             for (size_t i = 0; i < screenshots.size(); ++i) {
                 auto* image = new AsyncRgbaImage();
                 image->setWidth(300);
                 image->setHeight(170);
-                image->setMarginRight(12);
+                if (i + 1 < screenshots.size())
+                    image->setMarginRight(12);
                 image->setCornerRadius(theme::kRadiusSmall);
+                image->setHighlightCornerRadius(theme::kRadiusSmall);
+                image->setBackgroundColor(theme::surface());
                 image->setFocusable(true);
                 image->setScalingType(brls::ImageScalingType::FIT);
                 image->setClipsToBounds(false);  // no letterbox edge bands
@@ -452,7 +462,9 @@ private:
                                 presentation_.title));
                         return true;
                     });
-                loadImageInto(image, metadata_, screenshots[i]);
+                loadImageInto(image, metadata_, screenshots[i],
+                              GameMetadataService::kImageDimCard,
+                              GameMetadataService::ImagePriority::Current);
                 rail->addView(image);
             }
             auto* gallery = new brls::HScrollingFrame();
@@ -538,26 +550,45 @@ private:
     void buildFactsTable(brls::Box* right) {
         right->addView(new ReleaseChips(entry_, entry_.size,
                                        presentation_.imageFormat));
+        if (installed_ && installed_->contains(titleId_) &&
+            hasModsForTitle() && !titleId_.empty()) {
+            auto* modsBanner = new brls::Box(brls::Axis::ROW);
+            modsBanner->setMarginTop(10);
+            modsBanner->setPadding(10, 14, 10, 14);
+            modsBanner->setCornerRadius(theme::kRadiusSmall);
+            modsBanner->setBackgroundColor(theme::surface());
+            auto* modsText = new brls::Label();
+            modsText->setFontSize(theme::kFontCaption);
+            modsText->setSingleLine(false);
+            modsText->setTextColor(theme::warning());
+            modsText->setText(
+                tr("pipensx/detail/update_mods_warning", titleId_));
+            modsBanner->addView(modsText);
+            right->addView(modsBanner);
+        }
         auto* table = new brls::Box(brls::Axis::COLUMN);
         table->setMarginTop(8);
-        addFactRow(table, tr("pipensx/detail/release_download_size"),
-                   entry_.size ? formatBytes(entry_.size)
-                               : tr("pipensx/common/unknown"));
-        addFactRow(table, tr("pipensx/detail/install_size"),
-                   tr("pipensx/storage/choose_files_size"));
-        addFactRow(table, tr("pipensx/detail/fact_install_state"),
-                   installed_ && installed_->contains(titleId_)
-                       ? tr("pipensx/detail/install_state_installed")
-                       : tr("pipensx/detail/install_state_not_installed"));
-        addFactRow(table, tr("pipensx/detail/fact_installed_version"),
-                   installedVersionLabel());
-        addFactRow(table, tr("pipensx/detail/fact_available_version"),
-                   formatTitleVersion(latestVersionForEntry()));
+        bool estApprox = false;
+        const uint64_t estBytes = estimatedInstallBytes(estApprox);
+        if (estBytes > 0) {
+            addFactRow(table, tr("pipensx/detail/install_size"),
+                       (estApprox ? "≈ " : "") + formatBytes(estBytes));
+        }
+        const bool isInstalled = installed_ && installed_->contains(titleId_);
+        if (isInstalled) {
+            addFactRow(table, tr("pipensx/detail/fact_install_state"),
+                       tr("pipensx/detail/install_state_installed"));
+            addFactRow(table, tr("pipensx/detail/fact_installed_version"),
+                       installedVersionLabel());
+            if (titleVersionIsNewer(latestVersionForEntry(),
+                                    installedVersionForTitle())) {
+                addFactRow(table, tr("pipensx/detail/fact_available_version"),
+                           formatTitleVersion(latestVersionForEntry()));
+            }
+        }
         // B6: mods live outside ncm — name the folder so a stale mod stops
         // being a guess when an update breaks the launch.
         addFactRow(table, tr("pipensx/detail/fact_mods"), modsFact());
-        addFactRow(table, tr("pipensx/detail/fact_developer"),
-                   presentation_.developer);
         addFactRow(table, tr("pipensx/detail/fact_publisher"),
                    presentation_.publisher);
         addFactRow(table, tr("pipensx/detail/fact_release"),
@@ -566,32 +597,25 @@ private:
             char score[24];
             std::snprintf(score, sizeof(score), "%g / 100", *entry_.metacritic);
             addFactRow(table, "Metacritic", score);
-            addFactRow(table, tr("pipensx/detail/fact_score_source"),
-                       tr("pipensx/detail/score_source"));
         }
         addFactRow(table, tr("pipensx/detail/fact_genre"), presentation_.genre);
-        addFactRow(table, tr("pipensx/detail/fact_players"), playersFact_);
-        addFactRow(table, tr("pipensx/detail/fact_multiplayer"),
-                   presentation_.multiplayer);
-        addFactRow(table, tr("pipensx/detail/fact_languages"),
-                   languagesFact());
-        if (preferCatalogNativeText()) {
+        if (!playersFact_.empty()) {
+            addFactRow(table, tr("pipensx/detail/fact_players"), playersFact_);
+        } else {
+            addFactRow(table, tr("pipensx/detail/fact_multiplayer"),
+                       presentation_.multiplayer);
+        }
+        const std::string langs = languagesFact();
+        if (!langs.empty()) {
+            addFactRow(table, tr("pipensx/detail/fact_languages"), langs);
+        } else if (preferCatalogNativeText()) {
             addFactRow(table, tr("pipensx/detail/fact_interface_lang"),
                        entry_.interfaceLang);
             addFactRow(table, tr("pipensx/detail/fact_voice_lang"),
                        entry_.voiceLang);
         }
-        addFactRow(table, tr("pipensx/detail/fact_performance"),
-                   presentation_.performance);
-        if (catalogLower(presentation_.imageFormat) !=
-            catalogLower(packageFact()))
-            addFactRow(table, tr("pipensx/detail/fact_package"),
-                       packageFact());
         addFactRow(table, tr("pipensx/detail/fact_version"),
                    presentation_.version);
-        addFactRow(table, tr("pipensx/detail/fact_title_id"), titleId_);
-        addFactRow(table, tr("pipensx/detail/fact_topic"),
-                   presentation_.topicUrl);
         addFactRow(table, tr("pipensx/detail/fact_dlc"), dlcFact());
         if (entry_.isAutorun() && entry_.autorun) {
             const auto& ar = *entry_.autorun;
@@ -702,11 +726,47 @@ private:
         }
     }
 
+    uint64_t estimatedInstallBytes(bool& approximate) const {
+        approximate = false;
+        if (entry_.size == 0)
+            return 0;
+        const std::string fmt = catalogLower(presentation_.imageFormat);
+        const std::string pkg = catalogLower(presentation_.packageType);
+        const bool isNsz = fmt.find("nsz") != std::string::npos ||
+                           pkg.find("nsz") != std::string::npos ||
+                           fmt.find("xcz") != std::string::npos ||
+                           pkg.find("xcz") != std::string::npos;
+        if (isNsz) {
+            approximate = true;
+            // Parse explicit compression ratio like "~33%" from imageFormat if present.
+            size_t pctPos = fmt.find('%');
+            if (pctPos != std::string::npos && pctPos > 0) {
+                size_t start = pctPos;
+                while (start > 0 &&
+                       std::isdigit(static_cast<unsigned char>(fmt[start - 1]))) {
+                    --start;
+                }
+                if (start < pctPos) {
+                    const int ratio = std::atoi(fmt.substr(start, pctPos - start).c_str());
+                    if (ratio > 0 && ratio < 90) {
+                        return static_cast<uint64_t>(
+                            static_cast<double>(entry_.size) /
+                            (1.0 - static_cast<double>(ratio) / 100.0));
+                    }
+                }
+            }
+            return entry_.size + entry_.size / 2;
+        }
+        return entry_.size;
+    }
+
     // Find the managed task for this game, if any.
     const DownloadTask* currentTask() {
         cache_.clear();
         const std::string hash = catalogLower(entry_.infoHash);
         auto task = manager_->snapshotUi(hash);
+        if (!task && !titleId_.empty())
+            task = manager_->snapshotUi(ultraNxTaskId(titleId_));
         if (!task)
             return nullptr;
         cache_.push_back(std::move(*task));
@@ -743,8 +803,12 @@ private:
             }
             case DownloadStatus::Installing:
             case DownloadStatus::Committing: {
+                const float pctFrac =
+                    task.mode == TransferMode::StreamInstall
+                        ? streamInstallProgressOf(task)
+                        : installProgressOf(task);
                 return tr("pipensx/detail/status_installing",
-                          percentOf(installProgressOf(task)));
+                          percentOf(pctFrac));
             }
             case DownloadStatus::Paused: {
                 int pct = percentOf(progressOf(task));
@@ -831,8 +895,16 @@ private:
                     storageMeterTarget_ = target;
                     storageMeterTargetValid_ = true;
                     if (storage.available) {
-                        sizeMeter_->setGamePending(
-                            storage.totalBytes, storage.freeBytes);
+                        bool approx = false;
+                        const uint64_t estBytes = estimatedInstallBytes(approx);
+                        if (estBytes > 0) {
+                            sizeMeter_->setGameEstimate(
+                                storage.totalBytes, storage.freeBytes,
+                                estBytes, approx);
+                        } else {
+                            sizeMeter_->setGamePending(
+                                storage.totalBytes, storage.freeBytes);
+                        }
                     } else {
                         sizeMeter_->setUnavailable();
                     }
@@ -1015,15 +1087,6 @@ private:
                 setTextIfChanged(statusLabel_,
                                  tr("pipensx/installed/archived_detail_hint"));
             else if (isInstalled) {
-                // B6: an installed title with LayeredFS mods keeps a
-                // standing warning — the update may have been what broke
-                // the launch, and the fix is the mods folder, not a
-                // reinstall.
-                if (hasModsForTitle() && !titleId_.empty())
-                    setTextIfChanged(
-                        statusLabel_,
-                        tr("pipensx/detail/update_mods_warning", titleId_));
-                else {
                 const std::string latestXyz =
                     formatTitleVersion(latestVersionForEntry());
                 if (!latestXyz.empty() &&
@@ -1035,7 +1098,6 @@ private:
                 else
                     setTextIfChanged(statusLabel_,
                                      tr("pipensx/detail/installed_hint"));
-                }
             } else
                 setTextIfChanged(statusLabel_, "");
         }
@@ -1136,7 +1198,7 @@ private:
             return;
         }
         // One-tap install: resolve, then queue silently (picker only on Select files).
-        startInstall(false);
+        chooseSourceAndStart(false);
     }
 
     void onSecondary() {
@@ -1150,7 +1212,78 @@ private:
         if (task && (deploying || task->status == DownloadStatus::Committing))
             return;
         // Select files: always open the per-file picker after resolve.
-        startInstall(true);
+        chooseSourceAndStart(true);
+    }
+
+    bool ultraNxAvailable() const {
+        return settings_ && settings_->get().ultraNxEnabled && ultraNxIndex_ &&
+               !titleId_.empty() && ultraNxIndex_->hasTitle(titleId_);
+    }
+
+    void launchUltraNx(bool forcePicker) {
+        if (!ultraNxIndex_)
+            return;
+        auto found = ultraNxIndex_->find(titleId_);
+        if (!found)
+            return;
+        auto onQueued = [this, alive = alive_] {
+            if (!alive->load())
+                return;
+            refreshButtons();
+            if (onChange_)
+                onChange_();
+        };
+        if (forcePicker) {
+            if (!settings_ || !settings_->get().ultraNxEnabled) {
+                brls::Application::notify(tr("pipensx/ultranx/sign_in_required"));
+                return;
+            }
+            const AppSettingsData vals = settings_->get();
+            if (vals.ultraNxAccessToken.empty() &&
+                (vals.ultraNxUsername.empty() || vals.ultraNxPassword.empty())) {
+                brls::Application::notify(tr("pipensx/ultranx/sign_in_required"));
+                return;
+            }
+            brls::Application::pushActivity(new UltraNxFilePickerActivity(
+                titleId_, presentation_.title, *found, manager_,
+                std::move(onQueued)));
+        } else {
+            enqueueUltraNxDefaultInstall(
+                titleId_, presentation_.title, *found, manager_, settings_,
+                std::move(onQueued));
+        }
+    }
+
+    void chooseSourceAndStart(bool forcePicker) {
+        if (!ultraNxAvailable() || entry_.isAutorun()) {
+            startInstall(forcePicker);
+            return;
+        }
+        const auto vals = settings_->get();
+        if (vals.catalogUltraNxOnly ||
+            vals.ultraNxPreference == UltraNxSourcePreference::PreferUltraNx) {
+            launchUltraNx(forcePicker);
+            return;
+        }
+        if (vals.ultraNxPreference == UltraNxSourcePreference::PreferTorrent) {
+            startInstall(forcePicker);
+            return;
+        }
+        auto alive = alive_;
+        auto* dialog =
+            new brls::Dialog(tr("pipensx/ultranx/choose_source_question"));
+        dialog->addButton(tr("pipensx/ultranx/badge"),
+                          [this, alive, forcePicker] {
+            if (alive->load())
+                launchUltraNx(forcePicker);
+        });
+        dialog->addButton(tr("pipensx/ultranx/source_torrent"),
+                          [this, alive, forcePicker] {
+            if (alive->load())
+                startInstall(forcePicker);
+        });
+        dialog->addButton(tr("pipensx/common/cancel"), [] {});
+        dialog->open();
     }
 
     // One-tap: resolve the magnet inline, then import immediately (no second
@@ -2252,6 +2385,7 @@ private:
     SwitchDeployService* deploy_ = nullptr;
     AutorunService* autorun_ = nullptr;
     PortUninstallService* portUninstall_ = nullptr;
+    UltraNxIndexService* ultraNxIndex_ = nullptr;
     std::string titleId_;
     std::string playersFact_;
     std::string operationMessage_;

@@ -39,10 +39,12 @@ public:
                  WebServer* webServer = nullptr,
                  std::function<void()> onMetadataRefreshed = {},
                  std::function<void(bool)> onShowHomeTab = {},
-                 std::string ipAddress = {})
+                 std::string ipAddress = {},
+                 UltraNxIndexService* ultraNxIndex = nullptr)
         : brls::Box(brls::Axis::ROW), settings_(settings), manager_(manager),
           catalog_(catalog), metadata_(metadata), installed_(installed),
           updater_(updater), webServer_(webServer),
+          ultraNxIndex_(ultraNxIndex),
           onMetadataRefreshed_(std::move(onMetadataRefreshed)),
           onShowHomeTab_(std::move(onShowHomeTab)),
           ipAddress_(std::move(ipAddress)),
@@ -113,7 +115,8 @@ private:
                 break;
             case SettingsSection::Source:
                 created = source_ = new SourcePanel(
-                    settings_, manager_, [this] { openDownloadSource(); });
+                    settings_, manager_, [this] { openDownloadSource(); },
+                    ultraNxIndex_);
                 break;
             case SettingsSection::Network:
                 created = new NetworkPanel(settings_, manager_, webServer_,
@@ -202,8 +205,36 @@ private:
                 if (!alive->load())
                     return;
                 applyValues();
-                if (!torrenting &&
-                    activeDebridKey(settings_->get()).empty())
+                const auto vals = settings_->get();
+                const bool needUltraNxLogin =
+                    vals.ultraNxEnabled && vals.ultraNxAccessToken.empty() &&
+                    ultraNxIndex_ != nullptr;
+                const bool needDebridLink =
+                    !torrenting &&
+                    provider != DebridProviderKind::UltraNx &&
+                    activeDebridKey(vals).empty();
+                if (vals.ultraNxEnabled && ultraNxIndex_ &&
+                    ultraNxIndex_->count() == 0) {
+                    std::string loadErr;
+                    if (!ultraNxIndex_->load(loadErr) && !needUltraNxLogin) {
+                        refreshUltraNxIndexAsync(
+                            settings_, ultraNxIndex_, alive_,
+                            [this, alive](bool, const std::string&) {
+                                if (alive->load())
+                                    applyValues();
+                            });
+                    }
+                }
+                if (needUltraNxLogin) {
+                    brls::Application::pushActivity(
+                        new UltraNxAccountActivity(
+                            settings_, manager_, ultraNxIndex_,
+                            [this, alive] {
+                                if (alive->load())
+                                    applyValues();
+                            }));
+                }
+                if (needDebridLink)
                     DebridLinkView::push(settings_, manager_, provider);
             },
             /*lockBack=*/false);
@@ -216,6 +247,7 @@ private:
     InstalledTitleService* installed_ = nullptr;
     UpdateService* updater_ = nullptr;
     WebServer* webServer_ = nullptr;
+    UltraNxIndexService* ultraNxIndex_ = nullptr;
     std::function<void()> onMetadataRefreshed_;
     std::function<void(bool)> onShowHomeTab_;
     std::string ipAddress_;

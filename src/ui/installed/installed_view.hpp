@@ -52,7 +52,7 @@ public:
 
         mark_ = new brls::Box();
         mark_->setWidth(4);
-        mark_->setHeight(64);
+        mark_->setHeight(48);
         mark_->setCornerRadius(2);
         mark_->setBackgroundColor(theme::textPrimary());
         mark_->setMarginRight(12);
@@ -412,18 +412,23 @@ public:
                   PortUninstallService* portUninstall = nullptr,
                   bool portsOnly = false,
                   ArchiveService* archive = nullptr,
-                  RestoreStartedCallback onRestoreStarted = {})
+                  RestoreStartedCallback onRestoreStarted = {},
+                  UltraNxIndexService* ultraNxIndex = nullptr)
         : brls::Box(brls::Axis::COLUMN), installed_(installed),
           manager_(manager), metadata_(metadata), settings_(settings),
           catalog_(catalog), updates_(updates), favorites_(favorites),
           deploy_(deploy), portUninstall_(portUninstall), archive_(archive),
+          ultraNxIndex_(ultraNxIndex),
           onRestoreStarted_(std::move(onRestoreStarted)),
           checkOnEntry_(checkOnEntry), portsOnly_(portsOnly),
           alive_(std::make_shared<std::atomic<bool>>(true)) {
         auto* toolbar = new brls::Box(brls::Axis::ROW);
-        toolbar->setPadding(16, 32, 12, 32);
+        toolbar->setPadding(12, 32, 12, 32);
         toolbar->setAlignItems(brls::AlignItems::CENTER);
         status_ = new brls::Label();
+        status_->setSingleLine(true);
+        status_->setVerticalAlign(brls::VerticalAlign::CENTER);
+        status_->setMarginBottom(0);
         status_->setFontSize(theme::kFontSmall);
         status_->setTextColor(theme::textSecondary());
         status_->setGrow(1);
@@ -432,6 +437,7 @@ public:
         auto* refreshButton = new brls::Button();
         refreshButton->setText(tr("pipensx/installed/refresh_action"));
         refreshButton->setFontSize(theme::kFontSmall);
+        refreshButton->setHeight(40);
         refreshButton->setMarginLeft(16);
         refreshButton->registerClickAction([this](brls::View*) {
             refresh();
@@ -441,6 +447,7 @@ public:
         updatesButton_ = new brls::Button();
         updatesButton_->setText(tr("pipensx/updates/update_all"));
         updatesButton_->setFontSize(theme::kFontSmall);
+        updatesButton_->setHeight(40);
         updatesButton_->setMarginLeft(16);
         updatesButton_->setVisibility(brls::Visibility::GONE);
         updatesButton_->registerClickAction([this](brls::View*) {
@@ -452,10 +459,10 @@ public:
 
         auto* body = new brls::Box(brls::Axis::ROW);
         body->setGrow(1);
-        body->setPadding(0, 32, 12, 32);
+        body->setPadding(0, 32, 16, 32);
         recycler_ = new SmoothRecyclerFrame();
         recycler_->setGrow(1);
-        recycler_->setPadding(4, 24, 20, 4);
+        recycler_->setPadding(4, 24, 28, 4);
         recycler_->estimatedRowHeight = 92;
         recycler_->registerCell("Installed", [] { return new InstalledCell(); });
         recycler_->registerCell("Skeleton", [] { return new SkeletonListRowCell(); });
@@ -861,7 +868,8 @@ private:
                         reload();
                 });
             },
-            nullptr, favorites_, deploy_, autoInstall, portsOnly_, nullptr, portUninstall_, true));
+            nullptr, favorites_, deploy_, autoInstall, portsOnly_, nullptr,
+            portUninstall_, true, ultraNxIndex_));
     }
 
     void openInCatalog(const std::string& titleId,
@@ -898,6 +906,79 @@ private:
         if (needReview)
             brls::Application::notify(
                 tr("pipensx/installed/update_preflight_mods", titleId));
+        if (!needReview && settings_ && settings_->get().ultraNxEnabled &&
+            ultraNxIndex_) {
+            if (auto unx = ultraNxIndex_->find(titleId);
+                unx && unx->hasUpdate && !unx->updateVersionDecimal().empty()) {
+                std::string titleName = titleId;
+                if (installed_) {
+                    for (const InstalledTitle& candidate : installed_->titles()) {
+                        if (candidate.titleId == titleId && !candidate.name.empty()) {
+                            titleName = candidate.name;
+                            break;
+                        }
+                    }
+                }
+                auto enqueueUnxUpdate = [this, titleId, titleName,
+                                         game = *unx]() {
+                    const std::vector<DebridFile> files =
+                        buildUltraNxFiles(game, titleName);
+                    std::vector<uint8_t> actions(
+                        files.size(), static_cast<uint8_t>(FileAction::Skip));
+                    bool foundUpdateFile = false;
+                    for (size_t i = 0; i < files.size(); ++i) {
+                        if (files[i].id == "update") {
+                            actions[i] =
+                                static_cast<uint8_t>(FileAction::Install);
+                            foundUpdateFile = true;
+                            break;
+                        }
+                    }
+                    if (!foundUpdateFile) {
+                        brls::Application::notify(
+                            tr("pipensx/ultranx/no_files"));
+                        return;
+                    }
+                    std::string err;
+                    if (!enqueueUltraNxDownload(manager_, titleId, titleName,
+                                                game, actions,
+                                                TransferMode::StreamInstall,
+                                                err)) {
+                        brls::Application::notify(err);
+                        return;
+                    }
+                    brls::Application::notify(
+                        tr("pipensx/ultranx/queued", titleName));
+                    reload();
+                };
+                const CatalogEntry* catalogBundle =
+                    catalogEntryForTitle(titleId, foundVersion);
+                const auto vals = settings_->get();
+                if (!catalogBundle || vals.catalogUltraNxOnly ||
+                    vals.ultraNxPreference ==
+                        UltraNxSourcePreference::PreferUltraNx) {
+                    enqueueUnxUpdate();
+                    return;
+                }
+                std::vector<std::string> choices = {
+                    tr("pipensx/ultranx/update_via_ultranx",
+                       unx->updateVersion, formatBytes(unx->updateSize)),
+                    tr("pipensx/ultranx/update_via_catalog"),
+                };
+                auto* dropdown = new brls::Dropdown(
+                    tr("pipensx/ultranx/update_source_title"), choices,
+                    [](int) {}, 0,
+                    [this, titleId, foundVersion, enqueueUnxUpdate](int idx) {
+                        if (idx == 0)
+                            enqueueUnxUpdate();
+                        else if (idx == 1)
+                            openCatalogPage(titleId, /*autoInstall=*/true,
+                                            foundVersion);
+                    });
+                brls::Application::pushActivity(new brls::Activity(dropdown));
+                return;
+            }
+        }
         openCatalogPage(titleId, /*autoInstall=*/!needReview, foundVersion);
     }
 
@@ -1524,6 +1605,7 @@ private:
     SwitchDeployService* deploy_ = nullptr;
     PortUninstallService* portUninstall_ = nullptr;
     ArchiveService* archive_ = nullptr;
+    UltraNxIndexService* ultraNxIndex_ = nullptr;
     RestoreStartedCallback onRestoreStarted_;
     bool checkOnEntry_ = true;
     bool portsOnly_ = false;

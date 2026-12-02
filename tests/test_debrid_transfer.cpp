@@ -2872,6 +2872,81 @@ void testTorboxRetainAndResumeFromAccountHash() {
     std::puts("testTorboxRetainAndResumeFromAccountHash ok");
 }
 
+void testSolidNszInStreamResumeOnRecvError() {
+    const std::string root = "/tmp/pipensx-solid-nsz-instream-resume";
+    system(("rm -rf " + root).c_str());
+    mkdir(root.c_str(), 0755);
+    std::vector<uint8_t> nca(2 * 1024 * 1024);
+    for (size_t i = 0; i < nca.size(); ++i)
+        nca[i] = static_cast<uint8_t>((i * 31 + (i >> 8)) & 0xff);
+    const auto nsz = makeSolidNsz(nca);
+    const size_t splitOffset = nsz.size() / 2;
+    assert(splitOffset > 0 && splitOffset < nsz.size());
+
+    std::vector<uint64_t> offsets;
+    RangeFetcher fetcher = [&](const std::string&, uint64_t offset, uint64_t end,
+                               const std::function<bool(const uint8_t*, size_t)>& sink,
+                               const std::function<bool()>&, std::string& error) {
+        assert(end == 0 && offset < nsz.size());
+        offsets.push_back(offset);
+        if (offsets.size() == 1) {
+            if (!sink(nsz.data(), splitOffset))
+                return false;
+            error = "Failure when receiving data from the peer from "
+                    "downloader.disk.yandex.ru (HTTP 200, " +
+                    std::to_string(splitOffset) + " bytes)";
+            return false;
+        }
+        return sink(nsz.data() + offset, nsz.size() - static_cast<size_t>(offset));
+    };
+    RdTransport transport = [&](const RdHttpRequest& request,
+                                RdHttpResponse& response, std::string&) {
+        response.status = 200;
+        if (request.url.find("/torrents/info/") != std::string::npos)
+            response.body =
+                "{\"id\":\"solid1\",\"filename\":\"Celeste\","
+                "\"status\":\"downloaded\",\"progress\":100,\"files\":[{"
+                "\"id\":1,\"path\":\"celeste.nsz\",\"selected\":1,\"bytes\":" +
+                std::to_string(nsz.size()) +
+                "}],\"links\":[\"https://rd.to/celeste\"]}";
+        else
+            response.body = "{\"download\":\"https://cdn.example/celeste.nsz\"}";
+        return true;
+    };
+    DebridTaskSpec spec;
+    spec.taskId = "11223344556677889900aabbccddeeff00112233";
+    spec.debridId = "solid1";
+    spec.dataPath = root;
+    spec.workingRoot = root;
+    spec.mode = TransferMode::StreamInstall;
+    spec.cacheCompressedPackages = false;
+
+    uint64_t maxCompleted = 0;
+    bool regressed = false;
+    std::string id, error;
+    RealdebridProvider provider("key", transport);
+    DebridTransfer transfer(provider, fetcher);
+    const auto result = transfer.run(
+        spec, [] { return false; },
+        [&](const DebridProgress& p) {
+            if (p.completedBytes < maxCompleted)
+                regressed = true;
+            if (p.completedBytes > maxCompleted)
+                maxCompleted = p.completedBytes;
+        },
+        id, error);
+    assert(result == DebridRunResult::Finished);
+    assert(!regressed);
+    assert(offsets.size() == 2);
+    assert(offsets[0] == 0);
+    assert(offsets[1] == splitOffset);
+    const std::string output = root + "/install-sim/" + spec.taskId +
+                              "-celeste.nsz/00112233445566778899aabbccddeeff.nca";
+    std::ifstream in(output, std::ios::binary);
+    const std::vector<uint8_t> got((std::istreambuf_iterator<char>(in)), {});
+    assert(got == nca);
+}
+
 } // namespace
 
 int main() {
@@ -2950,6 +3025,7 @@ int main() {
     testSplitResumeTmpCrashRecovery();
     testSplitDownloadOffsetBehaviors();
     testTorboxRetainAndResumeFromAccountHash();
+    testSolidNszInStreamResumeOnRecvError();
     std::printf("test_debrid_transfer ok\n");
     curl_global_cleanup();
     return 0;

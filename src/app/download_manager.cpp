@@ -9,6 +9,7 @@
 #include "torrserver_provider.hpp"
 #include "realdebrid_provider.hpp"
 #include "alldebrid_provider.hpp"
+#include "ultranx_provider.hpp"
 #include "debrid_transfer.hpp"
 #include "package_coordinator.hpp"
 #include "nx_file_types.hpp"
@@ -1407,6 +1408,18 @@ void DownloadManager::setAlldebridApiKey(const std::string& key) {
     flushDeferredPendingCleanups(DebridProviderKind::AllDebrid, key);
 }
 
+void DownloadManager::setUltraNxCredentials(
+    const std::string& username, const std::string& password,
+    const std::string& accessToken,
+    std::function<void(const std::string&)> onTokenUpdated) {
+    UltraNxCredentials creds{username, password, accessToken};
+    const std::string encoded = encodeUltraNxCredential(creds);
+    std::unique_lock<std::mutex> lock(mutex_);
+    ultraNxCredential_ = encoded;
+    if (onTokenUpdated)
+        ultraNxTokenCallback_ = std::move(onTokenUpdated);
+}
+
 std::string DownloadManager::apiKeyFor(DebridProviderKind provider) const {
     if (provider == DebridProviderKind::TorrServer)
         return torrserverUrl_;
@@ -1414,6 +1427,8 @@ std::string DownloadManager::apiKeyFor(DebridProviderKind provider) const {
         return realdebridApiKey_;
     if (provider == DebridProviderKind::AllDebrid)
         return alldebridApiKey_;
+    if (provider == DebridProviderKind::UltraNx)
+        return ultraNxCredential_;
     return torboxApiKey_;
 }
 
@@ -1425,6 +1440,8 @@ std::unique_ptr<DebridProvider> DownloadManager::makeProvider(
         return std::make_unique<RealdebridProvider>(key);
     if (provider == DebridProviderKind::AllDebrid)
         return std::make_unique<AlldebridProvider>(key);
+    if (provider == DebridProviderKind::UltraNx)
+        return std::make_unique<UltraNxProvider>(key);
     return std::make_unique<TorboxProvider>(key);
 }
 
@@ -2113,6 +2130,8 @@ std::string DownloadManager::serializeStateLocked() const {
                 ? "realdebrid"
                 : task.debridProvider == DebridProviderKind::AllDebrid
                 ? "alldebrid"
+                : task.debridProvider == DebridProviderKind::UltraNx
+                ? "ultranx"
                 : "torbox");
         state << "13:recovery-byte" << bint(task.recoveryBytePoint ? 1 : 0);
         state << "13:recovery-unit" << bint(task.recoveryUnitBytes);
@@ -2421,6 +2440,8 @@ void DownloadManager::load() {
                         ? DebridProviderKind::RealDebrid
                         : provider == "alldebrid"
                         ? DebridProviderKind::AllDebrid
+                        : provider == "ultranx"
+                        ? DebridProviderKind::UltraNx
                         : DebridProviderKind::TorBox;
             if (dictionaryString(item, "debrid-id", debridId))
                 task.debridId = debridId;
@@ -2881,6 +2902,8 @@ void DownloadManager::runDebridTask(const ClaimedTask& claim) {
                     ? "Real-Debrid key missing — link your account in Settings."
                     : claim.debridProvider == DebridProviderKind::AllDebrid
                     ? "AllDebrid key missing — link your account in Settings."
+                    : claim.debridProvider == DebridProviderKind::UltraNx
+                    ? "notUltraNX account not linked — sign in under Settings -> Source."
                     : "TorBox key missing — link your account in Settings.";
             persistState(lock);
         }
@@ -3025,7 +3048,30 @@ void DownloadManager::runDebridTask(const ClaimedTask& claim) {
         }
     };
 
-    auto provider = makeProvider(claim.debridProvider, apiKey);
+    std::unique_ptr<DebridProvider> provider;
+    if (claim.debridProvider == DebridProviderKind::UltraNx) {
+        std::function<void(const std::string&)> onToken;
+        {
+            std::unique_lock<std::mutex> lock(mutex_);
+            onToken = ultraNxTokenCallback_;
+        }
+        provider = std::make_unique<UltraNxProvider>(
+            apiKey, UltraNxTransport{},
+            [this, onToken](const std::string& newToken) {
+                {
+                    std::unique_lock<std::mutex> lock(mutex_);
+                    UltraNxCredentials c;
+                    if (decodeUltraNxCredential(ultraNxCredential_, c)) {
+                        c.accessToken = newToken;
+                        ultraNxCredential_ = encodeUltraNxCredential(c);
+                    }
+                }
+                if (onToken)
+                    onToken(newToken);
+            });
+    } else {
+        provider = makeProvider(claim.debridProvider, apiKey);
+    }
     DebridTransfer transfer(*provider);
     std::string createdId;
     std::string runError;

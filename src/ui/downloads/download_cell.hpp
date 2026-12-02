@@ -283,6 +283,43 @@ public:
             ? catalog->findByInfoHash(task.id) : nullptr;
         std::string iconUrl = entry ? resolveCatalogRow(*entry, metadata).iconUrl
             : metadata ? metadata->iconUrl : std::string{};
+        if (iconUrl.empty()) {
+            std::string tid;
+            if (task.source == TaskSource::Debrid &&
+                task.debridProvider == DebridProviderKind::UltraNx) {
+                tid = GameMetadataService::extractTitleId(task.debridId);
+                if (tid.empty() && task.id.size() == 40 &&
+                    task.id.rfind("000000000000000000000001", 0) == 0) {
+                    tid = GameMetadataService::extractTitleId(task.id.substr(24));
+                }
+            }
+            if (tid.empty() && !task.currentPackage.empty())
+                tid = GameMetadataService::extractTitleId(task.currentPackage);
+            if (tid.empty())
+                tid = GameMetadataService::extractTitleId(task.name);
+            if (!tid.empty()) {
+                if (catalog) {
+                    if (const CatalogEntry* byTid =
+                            catalog->findPosterByTitleId(tid))
+                        iconUrl = byTid->posterUrl;
+                }
+                if (iconUrl.empty() && service) {
+                    if (const GameMetadata* byTid =
+                            service->findArtworkByTitleId(tid))
+                        iconUrl = byTid->iconUrl;
+                }
+            }
+            if (iconUrl.empty() && catalog) {
+                if (const CatalogEntry* byName =
+                        catalog->findPosterByTitle(task.name))
+                    iconUrl = byName->posterUrl;
+            }
+            if (iconUrl.empty() && service) {
+                if (const GameMetadata* byName =
+                        service->findArtworkByName(task.name))
+                    iconUrl = byName->iconUrl;
+            }
+        }
         if (iconUrl.empty() && !appRoot.empty())
             iconUrl = deployedPortIconPath(appRoot, task.id);
         setArtworkUrl(image_, service, iconUrl, currentIconUrl_, imageState_,

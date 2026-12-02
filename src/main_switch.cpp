@@ -8,6 +8,7 @@
 #include "app/game_metadata_service.hpp"
 #include "app/game_update_install.hpp"
 #include "app/game_update_service.hpp"
+#include "app/ultranx_client.hpp"
 #include "app/installed_title_service.hpp"
 #include "app/magnet_resolver.hpp"
 #include "app/nro_relocation.h"
@@ -209,13 +210,14 @@ public:
                  PortUninstallService* portUninstall,
                  AutorunService* autorun = nullptr,
                  ArchiveService* archive = nullptr,
-                 InstalledView::RestoreStartedCallback onRestoreStarted = {})
+                 InstalledView::RestoreStartedCallback onRestoreStarted = {},
+                 pipensx::UltraNxIndexService* ultraNxIndex = nullptr)
         : manager_(manager), catalog_(catalog), metadata_(metadata),
           installed_(installed), settings_(settings), updater_(updater),
           favorites_(favorites), webServer_(webServer),
           deploy_(deploy), gameUpdates_(gameUpdates),
           portUninstall_(portUninstall), autorun_(autorun),
-          archive_(archive),
+          archive_(archive), ultraNxIndex_(ultraNxIndex),
           onRestoreStarted_(std::move(onRestoreStarted)) {
         auto* tabs = new pipensx::ui::MainFrame();
         using pipensx::ui::NavIconType;
@@ -234,7 +236,8 @@ public:
         });
         tabs->addNavTab(tr("pipensx/nav/games"), NavIconType::Catalog,
                         [this, manager, catalog, metadata, installed,
-                         settings, favorites, deploy, portUninstall, tabs] {
+                         settings, favorites, deploy, portUninstall,
+                         ultraNxIndex = ultraNxIndex_, tabs] {
             return new CatalogView(manager, catalog, metadata, installed,
                                    settings,
                                    [tabs] {
@@ -242,7 +245,7 @@ public:
                                    },
                                    favorites, deploy, CatalogSection::Games, {},
                                    [this] { refreshUpdateBadge(); },
-                                   nullptr, portUninstall);
+                                   nullptr, portUninstall, ultraNxIndex);
         });
         tabs->addNavTab(tr("pipensx/nav/ports"), NavIconType::Ports,
                         [this, manager, catalog, metadata, installed,
@@ -292,10 +295,19 @@ public:
                          gameUpdates, tabs, favorites, deploy,
                          portUninstall = portUninstall_,
                          archive = archive_,
+                         ultraNxIndex = ultraNxIndex_,
                          onRestoreStarted = onRestoreStarted_] {
             return new MyGamesView([=](size_t section) -> brls::View* {
                 if (section == 2)
-                    return new HomebrewView(manager->rootPath(), "sdmc:", settings, metadata, true);
+                    return new HomebrewView(
+                        manager->rootPath(), "sdmc:", settings, metadata, true,
+                        [tabs] {
+                            tabs->focusTab(NavIconType::Settings);
+                            if (auto* sv = dynamic_cast<SettingsView*>(
+                                    tabs->tabView(NavIconType::Settings))) {
+                                sv->selectSection(SettingsSection::System);
+                            }
+                        });
                 if (section == 3)
                     return retroLibraryView(
                         std::make_shared<pipensx::RetroRomStore>(manager->rootPath(), "sdmc:"),
@@ -305,7 +317,8 @@ public:
                                                settings, catalog, gameUpdates,
                                                true, favorites, deploy,
                                                portUninstall, section == 1,
-                                               archive, onRestoreStarted);
+                                               archive, onRestoreStarted,
+                                               ultraNxIndex);
                 view->setOnUpdateCount([tabs](size_t count) {
                     tabs->setUpdateCountBadge(count);
                 });
@@ -314,13 +327,14 @@ public:
         }, true);
         tabs->addNavTab(tr("pipensx/nav/settings"), NavIconType::Settings,
                         [this, settings, manager, catalog, metadata,
-                         installed, updater, webServer, tabs] {
+                         installed, updater, webServer,
+                         ultraNxIndex = ultraNxIndex_, tabs] {
             return new SettingsView(settings, manager, catalog, metadata,
                                     installed, updater, webServer,
                                     [this] { refreshUpdateBadge(); },
                                     [tabs](bool show) {
                 tabs->setNavTabVisible(NavIconType::Home, show);
-            });
+            }, {}, ultraNxIndex);
         });
         tabs->addNavTab(tr("pipensx/nav/help"), NavIconType::Help,
                         [manager, catalog, metadata, installed] {
@@ -499,20 +513,40 @@ public:
                 return true;
             }, /*hidden=*/true);
         // Live on every screen, hint hidden on the shell so the bar stays
-        // Y Search + ZR Favourites.
+        // Y Search + ZR Favourites. Single press opens Web QR; triple press
+        // opens Bug Report QR codes (BUG-007).
         registerAction(tr("pipensx/app/web_qr"), brls::BUTTON_BACK,
             [this](brls::View*) {
-                const pipensx::AppSettingsData& values = settings_->get();
-                const std::string url = pipensx::ui::webCompanionUrl(
-                    webServer_, values.webServerEnabled);
-                if (url.empty()) {
-                    brls::Application::notify(
-                        tr(values.webServerEnabled
-                               ? "pipensx/settings/web_address_none"
-                               : "pipensx/web/off"));
+                const uint64_t now = now_ms();
+                if (now >= lastMinusPressMs_ && (now - lastMinusPressMs_) <= 450) {
+                    ++minusPressCount_;
+                } else {
+                    minusPressCount_ = 1;
+                }
+                lastMinusPressMs_ = now;
+                const uint64_t seq = ++minusPressSeq_;
+                if (minusPressCount_ >= 3) {
+                    minusPressCount_ = 0;
+                    brls::Application::pushActivity(new BugReportActivity(
+                        manager_, catalog_, metadata_, installed_));
                     return true;
                 }
-                pipensx::ui::showWebQrDialog(url, values.webServerPin);
+                brls::delay(450, [this, seq] {
+                    if (minusPressSeq_ != seq)
+                        return;
+                    minusPressCount_ = 0;
+                    const pipensx::AppSettingsData& values = settings_->get();
+                    const std::string url = pipensx::ui::webCompanionUrl(
+                        webServer_, values.webServerEnabled);
+                    if (url.empty()) {
+                        brls::Application::notify(
+                            tr(values.webServerEnabled
+                                   ? "pipensx/settings/web_address_none"
+                                   : "pipensx/web/off"));
+                        return;
+                    }
+                    pipensx::ui::showWebQrDialog(url, values.webServerPin);
+                });
                 return true;
             }, /*hidden=*/true);
     }
@@ -531,10 +565,14 @@ private:
     PortUninstallService* portUninstall_ = nullptr;
     AutorunService* autorun_ = nullptr;
     ArchiveService* archive_ = nullptr;
+    pipensx::UltraNxIndexService* ultraNxIndex_ = nullptr;
     InstalledView::RestoreStartedCallback onRestoreStarted_;
     pipensx::ui::MainFrame* tabs_ = nullptr;
     brls::AppletFrame* frame_;
     bool installedRefreshInFlight_ = false;
+    uint64_t lastMinusPressMs_ = 0;
+    uint64_t minusPressSeq_ = 0;
+    int minusPressCount_ = 0;
 };
 
 }  // namespace
@@ -874,6 +912,24 @@ int main(int argc, char** argv) {
         manager.setTorrserverUrl(settings.get().torrserverUrl);
         manager.setRealdebridApiKey(settings.get().realdebridApiKey);
         manager.setAlldebridApiKey(settings.get().alldebridApiKey);
+        manager.setUltraNxCredentials(
+            settings.get().ultraNxUsername, settings.get().ultraNxPassword,
+            settings.get().ultraNxAccessToken,
+            [&settings](const std::string& newToken) {
+                brls::sync([&settings, newToken] {
+                    pipensx::AppSettingsData v = settings.get();
+                    if (v.ultraNxAccessToken == newToken)
+                        return;
+                    v.ultraNxAccessToken = newToken;
+                    std::string err;
+                    settings.update(v, err);
+                });
+            });
+        pipensx::UltraNxIndexService ultraNxIndex("sdmc:/switch/pipensx");
+        if (settings.get().ultraNxEnabled) {
+            std::string unxErr;
+            ultraNxIndex.load(unxErr);
+        }
         manager.setActiveDebridProvider(settings.get().debridProvider);
         manager.setKeepUncachedDebrid(settings.get().keepUncachedDebrid);
         manager.setTorrentingEnabled(settings.get().torrentingEnabled);
@@ -969,9 +1025,9 @@ int main(int argc, char** argv) {
                 }
                 return ok;
             },
-            [&settings, &manager, &webServer](const std::string& body,
-                                              std::string& error,
-                                              std::string& json) {
+            [&settings, &manager, &webServer, &ultraNxIndex](
+                const std::string& body, std::string& error,
+                std::string& json) {
                 bool ok = false;
                 if (!runOnUiThread([&] {
                         pipensx::AppSettingsData next = settings.get();
@@ -982,6 +1038,15 @@ int main(int argc, char** argv) {
                             return;
                         pipensx::applyCompanionSettingsRuntime(settings.get(),
                                                                manager);
+                        if (!settings.get().ultraNxEnabled) {
+                            ultraNxIndex.clear();
+                        } else if (ultraNxIndex.count() == 0) {
+                            std::string loadErr;
+                            if (!ultraNxIndex.load(loadErr)) {
+                                pipensx::ui::refreshUltraNxIndexAsync(
+                                    &settings, &ultraNxIndex);
+                            }
+                        }
                         webServer.setStreamSelection(
                             settings.get().streamSelection);
                         json = pipensx::companionSettingsJson(settings.get());
@@ -1130,6 +1195,7 @@ int main(int argc, char** argv) {
         GameUpdateService gameUpdates(&metadata,
                                       "sdmc:/switch/pipensx/game-updates.json");
         gameUpdates.setCatalog(&catalog);
+        gameUpdates.setUltraNxIndex(&ultraNxIndex);
         std::string gameUpdatesError;
         if (!gameUpdates.load(gameUpdatesError))
             diagnostic_error("game_updates", "load", "error=%s",
@@ -1364,7 +1430,7 @@ int main(int argc, char** argv) {
                                     &favorites, &webServer,
                                     &deploy, &gameUpdates,
                                     &portUninstall, &autorun, &archive,
-                                    startUiArchiveRestore);
+                                    startUiArchiveRestore, &ultraNxIndex);
 
         startupStage("push MainActivity");
         brls::Application::pushActivity(activity);
@@ -1409,12 +1475,25 @@ int main(int argc, char** argv) {
             startupStage("first-run method choice");
             pipensx::ui::showFirstRunChoice(
                 &settings, &manager,
-                [&settings, &manager](
+                [&settings, &manager, &ultraNxIndex](
                     pipensx::DebridProviderKind provider, bool torrenting) {
                     pipensx::ui::showCatalogDisclaimer(
-                        &settings, [&settings, &manager, provider,
-                                    torrenting] {
-                            if (!torrenting)
+                        &settings, [&settings, &manager, &ultraNxIndex,
+                                    provider, torrenting] {
+                            const auto vals = settings.get();
+                            const bool needUltraNxLogin =
+                                vals.ultraNxEnabled &&
+                                vals.ultraNxAccessToken.empty();
+                            const bool needDebridLink =
+                                !torrenting &&
+                                provider != pipensx::DebridProviderKind::UltraNx;
+                            if (needUltraNxLogin) {
+                                brls::Application::pushActivity(
+                                    new pipensx::ui::UltraNxAccountActivity(
+                                        &settings, &manager, &ultraNxIndex,
+                                        {}));
+                            }
+                            if (needDebridLink)
                                 pipensx::ui::DebridLinkView::push(
                                     &settings, &manager, provider);
                         });
@@ -1780,6 +1859,7 @@ int main(int argc, char** argv) {
                         lastTaskStatus[task.id] = task.status;
                     }
                     if (task.status == pipensx::DownloadStatus::Completed) {
+                        lastDeployOfferPollMs = 0;
                         if (pipensx::isRetroDownloadTask(manager.rootPath(), task.id)) {
                             pipensx::ui::autoPrepareCompletedRetroTask(&manager, &metadata, task.id);
                         } else if (task.mode == pipensx::TransferMode::DownloadOnly &&
@@ -1859,9 +1939,16 @@ int main(int argc, char** argv) {
                     } else if (offer->autoStart) {
                         deploy.clearAutoCopy(offerId);
                         deploy.dismissDeployOffer(offerId);
-                        brls::Application::notify(
-                            tr("pipensx/port_install/copy_skipped") +
-                            (inspection.detail.empty() ? std::string() : " " + inspection.detail));
+                        if (pipensx::switchDeployOffersCopy(inspection.problem)) {
+                            brls::Application::pushActivity(
+                                new pipensx::ui::SwitchDeployPreviewActivity(
+                                    std::move(inspection), &deploy),
+                                brls::TransitionAnimation::NONE);
+                        } else {
+                            brls::Application::notify(
+                                tr("pipensx/port_install/copy_skipped") +
+                                (inspection.detail.empty() ? std::string() : " " + inspection.detail));
+                        }
                     } else {
                     deployOfferDialogOpen = true;
                     const auto task = manager.snapshotUi(offerId);

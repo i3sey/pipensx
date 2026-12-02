@@ -67,6 +67,12 @@ inline bool isSupportedScreenOnMinutes(uint64_t minutes) {
     return false;
 }
 
+enum class UltraNxSourcePreference : uint8_t {
+    Ask = 0,
+    PreferUltraNx = 1,
+    PreferTorrent = 2,
+};
+
 struct AppSettingsData {
     // UI language: "auto" follows the console's system language, otherwise a
     // borealis locale directory name. Read before Application::init() to set
@@ -142,6 +148,14 @@ struct AppSettingsData {
     std::string alldebridApiKey;
     DebridProviderKind debridProvider = DebridProviderKind::TorBox;
     bool keepUncachedDebrid = false;
+    // Opt-in direct HTTP game source (api.ultranx.ru). Disabled by default so
+    // users without an account make zero requests and see no extra UI badges.
+    bool ultraNxEnabled = false;
+    bool catalogUltraNxOnly = false;
+    UltraNxSourcePreference ultraNxPreference = UltraNxSourcePreference::Ask;
+    std::string ultraNxUsername;
+    std::string ultraNxPassword;
+    std::string ultraNxAccessToken;
     bool firstRunCompleted = false;
     // Outbound proxy for HTTPS calls the app makes (catalog, artwork,
     // updates, hosted debrid). Empty = direct. Peer traffic does NOT go

@@ -35,6 +35,8 @@ inline const std::string& debridKeyFor(const AppSettingsData& values,
         return values.realdebridApiKey;
     if (kind == DebridProviderKind::AllDebrid)
         return values.alldebridApiKey;
+    if (kind == DebridProviderKind::UltraNx)
+        return values.ultraNxAccessToken;
     return values.torboxApiKey;
 }
 
@@ -60,6 +62,8 @@ inline const char* debridProviderName(DebridProviderKind kind) {
         return "Real-Debrid";
     if (kind == DebridProviderKind::AllDebrid)
         return "AllDebrid";
+    if (kind == DebridProviderKind::UltraNx)
+        return "notUltraNX";
     return "TorBox";
 }
 
@@ -444,6 +448,15 @@ inline bool ensureDebridLinked(AppSettings* settings,
 
 inline bool debridModeActive(const AppSettings* settings) {
     return settings && !settings->get().torrentingEnabled;
+}
+
+inline bool cloudDebridModeActive(const AppSettings* settings) {
+    if (!debridModeActive(settings))
+        return false;
+    const DebridProviderKind kind = settings->get().debridProvider;
+    return kind == DebridProviderKind::TorBox ||
+           kind == DebridProviderKind::RealDebrid ||
+           kind == DebridProviderKind::AllDebrid;
 }
 
 }  // namespace pipensx::ui

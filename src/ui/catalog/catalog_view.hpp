@@ -112,6 +112,10 @@ private:
             : (entry ? entry->title : std::string());
         std::string badge =
             row < result_->badges.size() ? result_->badges[row] : std::string();
+        if (badge == tr("pipensx/catalog/badge_installed") ||
+            badge == tr("pipensx/ultranx/badge")) {
+            badge.clear();
+        }
         if (badge.empty() && entry && manager_ && settings_ &&
             debridModeActive(settings_) && !entry->infoHash.empty()) {
             if (auto pending = manager_->pendingDebrid().find(
@@ -146,6 +150,10 @@ private:
         info.selected = row < result_->selected.size() && result_->selected[row] != 0;
         info.selectable = row < result_->selectable.size() && result_->selectable[row] != 0;
         info.favorite = row < result_->favorite.size() && result_->favorite[row] != 0;
+        info.installed = row < result_->installed.size() && result_->installed[row] != 0;
+        info.ultraNx = settings_ && settings_->get().ultraNxEnabled &&
+                       !settings_->get().catalogUltraNxOnly &&
+                       row < result_->ultraNx.size() && result_->ultraNx[row] != 0;
         return info;
     }
 
@@ -191,11 +199,12 @@ public:
                 std::function<void()> openGames = {},
                 std::function<void()> onSourcesRefreshed = {},
                 AutorunService* autorun = nullptr,
-                PortUninstallService* portUninstall = nullptr)
+                PortUninstallService* portUninstall = nullptr,
+                UltraNxIndexService* ultraNxIndex = nullptr)
         : brls::Box(brls::Axis::COLUMN), manager_(manager), catalog_(catalog),
           metadata_(metadata), installed_(installed), settings_(settings),
           favorites_(favorites), deploy_(deploy), autorun_(autorun),
-          portUninstall_(portUninstall),
+          portUninstall_(portUninstall), ultraNxIndex_(ultraNxIndex),
           openDownloads_(std::move(openDownloads)),
           openGames_(std::move(openGames)),
           onSourcesRefreshed_(std::move(onSourcesRefreshed)), section_(section),
@@ -232,9 +241,9 @@ public:
         split->setWidth(1);
         split->setHeight(22);
         split->setFocusable(false);
-        split->setBackgroundColor(theme::track());
-        split->setMarginLeft(8);
-        split->setMarginRight(8);
+        split->setBackgroundColor(theme::meterBorder());
+        split->setMarginLeft(10);
+        split->setMarginRight(10);
         split->setShrink(0.0f);
         header_->addView(split);
         auto* filters = new brls::Box(brls::Axis::ROW);
@@ -259,13 +268,19 @@ public:
                                   [this] { openPlayerFilterMenu(); });
         filterGenres_ = makeChip(tr("pipensx/catalog/filter_genres"),
                                  [this] { openFilterSheet(); });
+        filterUltraNx_ = makeChip(tr("pipensx/ultranx/filter_chip"), [this] {
+            ultraNxOnly_ = !ultraNxOnly_;
+            rebuildEntries();
+        });
         filters->addView(filterFavorites_);
         filters->addView(filterFits_);
         filters->addView(filterPlayers_);
         filters->addView(filterGenres_);
+        filters->addView(filterUltraNx_);
         header_->addView(filters);
         if (!favorites_)
             filterFavorites_->setVisibility(brls::Visibility::GONE);
+        updateUltraNxChipVisibility();
         updatePlayerChipVisibility();
         auto* headerSpacer = new brls::Box();
         headerSpacer->setGrow(1.0f);
@@ -365,6 +380,10 @@ public:
             });
         }
         observedSettingsGeneration_ = settings_ ? settings_->generation() : 0;
+        observedUltraNxEnabled_ =
+            settings_ ? settings_->get().ultraNxEnabled : false;
+        observedCatalogUltraNxOnly_ =
+            settings_ ? settings_->get().catalogUltraNxOnly : false;
         observedPendingDebridGeneration_ =
             manager_ ? manager_->pendingDebrid().generation() : 0;
         timer_.setCallback([this] { refreshLiveState(); });
@@ -384,6 +403,7 @@ public:
             deferredPreserveViewport_ = false;
             applyBrowseResult(std::move(ready), preserve);
         }
+        syncSettingsAndUltraNx();
     }
 
     void willDisappear(bool resetState) override {
@@ -489,7 +509,7 @@ public:
             std::move(onFailure), std::move(onChange), std::move(onClose),
             favorites_, deploy_, false,
             section_ == CatalogSection::Ports,
-            autorun_, portUninstall_));
+            autorun_, portUninstall_, false, ultraNxIndex_));
     }
 
 private:
@@ -600,6 +620,32 @@ private:
         job.request.collection = collection_;
         job.request.favoritesOnly = favoritesOnly_ && favorites_;
         job.request.fitsOnly = fitsOnly_;
+        const bool settingsUltraNxEnabled =
+            settings_ && settings_->get().ultraNxEnabled;
+        const bool settingsUltraNxOnly =
+            settings_ && settings_->get().catalogUltraNxOnly;
+        observedUltraNxEnabled_ = settingsUltraNxEnabled;
+        observedCatalogUltraNxOnly_ = settingsUltraNxOnly;
+        if (settingsUltraNxEnabled && ultraNxIndex_ &&
+            ultraNxIndex_->count() == 0 && section_ == CatalogSection::Games) {
+            std::string loadErr;
+            ultraNxIndex_->load(loadErr);
+        }
+        const bool unxActive = settingsUltraNxEnabled &&
+                               ultraNxIndex_ && ultraNxIndex_->count() > 0 &&
+                               section_ == CatalogSection::Games;
+        job.request.ultraNxOnly =
+            (section_ == CatalogSection::Games && settingsUltraNxOnly) ||
+            (unxActive && ultraNxOnly_);
+        if (unxActive) {
+            job.request.ultraNxTitleIds = ultraNxIndex_->titleIds();
+            job.request.ultraNxBadge = settingsUltraNxOnly
+                ? std::string() : tr("pipensx/ultranx/badge");
+            observedUltraNxGeneration_ = ultraNxIndex_->generation();
+        } else {
+            observedUltraNxGeneration_ =
+                ultraNxIndex_ ? ultraNxIndex_->generation() : 0;
+        }
         job.request.playerFilter = playerFilter_;
         job.request.genreFilters = genreFilters_;
         job.request.selectedHashes = selectedHashes_;
@@ -849,6 +895,9 @@ private:
         styleChip(filterPlayers_, playerFilter_ != PlayerFilter::Any);
         filterGenres_->setText(genreFilterLabel());
         styleChip(filterGenres_, !genreFilters_.empty() || !collection_.empty());
+        updateUltraNxChipVisibility();
+        if (filterUltraNx_)
+            styleChip(filterUltraNx_, ultraNxOnly_);
         count_->setText(countText_);
         updateFreshnessLabel();
     }
@@ -907,18 +956,32 @@ private:
 
     bool filtersDirty() const {
         return !query_.empty() || favoritesOnly_ || fitsOnly_ ||
-               playerFilter_ != PlayerFilter::Any || !genreFilters_.empty() ||
-               !collection_.empty();
+               ultraNxOnly_ || playerFilter_ != PlayerFilter::Any ||
+               !genreFilters_.empty() || !collection_.empty();
     }
 
     void resetFilters() {
         query_.clear();
         favoritesOnly_ = false;
         fitsOnly_ = false;
+        ultraNxOnly_ = false;
         playerFilter_ = PlayerFilter::Any;
         genreFilters_.clear();
         collection_.clear();
         rebuildEntries();
+    }
+
+    void updateUltraNxChipVisibility() {
+        if (!filterUltraNx_)
+            return;
+        const bool show = section_ == CatalogSection::Games && settings_ &&
+                          settings_->get().ultraNxEnabled &&
+                          !settings_->get().catalogUltraNxOnly &&
+                          ultraNxIndex_ && ultraNxIndex_->count() > 0;
+        if (!show)
+            ultraNxOnly_ = false;
+        filterUltraNx_->setVisibility(show ? brls::Visibility::VISIBLE
+                                           : brls::Visibility::GONE);
     }
 
     void openSortSheet() {
@@ -1442,19 +1505,10 @@ private:
             rebuildEntries(true);
             return;
         }
+        if (syncSettingsAndUltraNx())
+            return;
         syncFavoriteChanges();
         syncPendingDebridChanges();
-        if (settings_ && settings_->generation() !=
-                             observedSettingsGeneration_) {
-            observedSettingsGeneration_ = settings_->generation();
-            // Settings do not participate in catalogue ordering. Storage
-            // refresh below handles the only filter input they can affect.
-            updateHeader();
-            if (dataSource_ && recycler_) {
-                for (auto* cell : visibleCells<brls::RecyclerCell>(recycler_))
-                    dataSource_->repaintCell(cell);
-            }
-        }
         const auto tasks = manager_->snapshotUi();
         std::unordered_map<std::string, DownloadStatus> nextTasks;
         nextTasks.reserve(tasks.size());
@@ -1915,6 +1969,7 @@ private:
     SwitchDeployService* deploy_;
     AutorunService* autorun_ = nullptr;
     PortUninstallService* portUninstall_ = nullptr;
+    UltraNxIndexService* ultraNxIndex_ = nullptr;
     std::function<void()> openDownloads_;
     std::function<void()> openGames_;
     std::function<void()> onSourcesRefreshed_;
@@ -1936,6 +1991,7 @@ private:
     brls::Button* filterFits_ = nullptr;
     brls::Button* filterPlayers_ = nullptr;
     brls::Button* filterGenres_ = nullptr;
+    brls::Button* filterUltraNx_ = nullptr;
     brls::Label* count_ = nullptr;
     brls::Box* genreSheet_ = nullptr;
     brls::RecyclerFrame* genreRecycler_ = nullptr;
@@ -1977,6 +2033,8 @@ private:
     // always comes back to the full catalog.
     bool favoritesOnly_ = false;
     bool fitsOnly_ = false;
+    bool ultraNxOnly_ = false;
+    uint64_t observedUltraNxGeneration_ = 0;
     PlayerFilter playerFilter_ = PlayerFilter::Any;
     std::unordered_set<std::string> genreFilters_;
     void syncPendingDebridChanges() {
@@ -1990,8 +2048,44 @@ private:
             dataSource_->repaintCell(cell);
     }
 
+    bool syncSettingsAndUltraNx() {
+        bool needRebuild = false;
+        bool needRepaint = false;
+        if (ultraNxIndex_ &&
+            ultraNxIndex_->generation() != observedUltraNxGeneration_) {
+            needRebuild = true;
+            needRepaint = true;
+        }
+        if (settings_ &&
+            settings_->generation() != observedSettingsGeneration_) {
+            observedSettingsGeneration_ = settings_->generation();
+            const AppSettingsData vals = settings_->get();
+            if (vals.ultraNxEnabled != observedUltraNxEnabled_ ||
+                vals.catalogUltraNxOnly != observedCatalogUltraNxOnly_) {
+                observedUltraNxEnabled_ = vals.ultraNxEnabled;
+                observedCatalogUltraNxOnly_ = vals.catalogUltraNxOnly;
+                needRebuild = true;
+            }
+            needRepaint = true;
+        }
+        if (needRepaint) {
+            updateHeader();
+            if (dataSource_ && recycler_) {
+                for (auto* cell : visibleCells<brls::RecyclerCell>(recycler_))
+                    dataSource_->repaintCell(cell);
+            }
+        }
+        if (needRebuild) {
+            rebuildEntries(true);
+            return true;
+        }
+        return false;
+    }
+
     brls::RepeatingTimer timer_;
     uint64_t observedSettingsGeneration_ = 0;
+    bool observedUltraNxEnabled_ = false;
+    bool observedCatalogUltraNxOnly_ = false;
     uint64_t observedPendingDebridGeneration_ = 0;
     std::shared_ptr<const std::vector<CatalogEntry>> observedCatalog_;
     uint64_t observedMetadataGeneration_ = 0;

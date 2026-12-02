@@ -32,6 +32,7 @@
 #include "ui/common/ui_helpers.hpp"
 #include "ui/common/web_qr.hpp"
 #include "ui/debrid_ui.hpp"
+#include "ui/ultranx_ui.hpp"
 #include "ui/i18n.hpp"
 #include "ui/pending_debrid_view.hpp"
 #include "ui/settings/settings_cells.hpp"
@@ -262,7 +263,8 @@ public:
         setHeight(36.0f);
         setAlignSelf(brls::AlignSelf::CENTER);
         setFocusable(false);
-        setMarginRight(18.0f);  // total left inset 22, matching the rail pad
+        setMarginLeft(6.0f);
+        setMarginRight(12.0f);
     }
 
     void setActive(bool active) {
@@ -360,7 +362,7 @@ public:
         setWidth(kWidth);
         setAlignSelf(brls::AlignSelf::STRETCH);
         setBackgroundColor(theme::sidebar());
-        setPadding(26, 0, 20, 0);
+        setPadding(26, 12, 20, 12);
 
         auto* head = new brls::Label();
         head->setText(tr("pipensx/nav/settings"));
@@ -368,7 +370,7 @@ public:
         head->setFontSize(theme::kFontCaption);
         head->setTextColor(theme::textTertiary());
         head->setMarginBottom(10);
-        head->setMarginLeft(24);
+        head->setMarginLeft(12);
         addView(head);
 
         for (size_t i = 0; i < kSettingsSectionCount; ++i) {
@@ -414,7 +416,7 @@ public:
     SettingsPanel() : brls::Box(brls::Axis::COLUMN) {
         setGrow(1);
         content_ = new theme::SettingsContent();
-        content_->setPadding(24, 34, 24, 34);
+        content_->setPadding(16, 34, 40, 34);
         scroll_ = new brls::ScrollingFrame();
         scroll_->setGrow(1);
         scroll_->setContentView(content_);
@@ -788,9 +790,12 @@ private:
 class SourcePanel : public SettingsPanel {
 public:
     SourcePanel(AppSettings* settings, DownloadManager* manager,
-                std::function<void()> onChangeSource)
+                std::function<void()> onChangeSource,
+                UltraNxIndexService* ultraNxIndex = nullptr)
         : settings_(settings), manager_(manager),
-          onChangeSource_(std::move(onChangeSource)) {
+          onChangeSource_(std::move(onChangeSource)),
+          ultraNxIndex_(ultraNxIndex),
+          alive_(std::make_shared<std::atomic<bool>>(true)) {
         addSection(content_, tr("pipensx/settings/section_debrid"));
         // The source picker lives in the first-run chooser; Settings only
         // links to it so the two never drift apart (or duplicate each other).
@@ -819,16 +824,8 @@ public:
                     manager_->setKeepUncachedDebrid(enabled);
             });
         content_->addView(keepUncached_);
-        addNote(content_, tr("pipensx/settings/keep_uncached_debrid_hint"));
-
-        pendingCaches_ = actionCell(
-            tr("pipensx/settings/pending_debrid_title"), "", [this] {
-                PendingDebridView::push(settings_, manager_, [this] {
-                    refreshDetail();
-                });
-            });
-        pendingCaches_->setId("settings-pending-debrid");
-        content_->addView(pendingCaches_);
+        keepUncachedHint_ =
+            addNote(content_, tr("pipensx/settings/keep_uncached_debrid_hint"));
 
         addSection(content_, tr("pipensx/settings/source_current"));
         statusValue_ = addStatusRow(content_,
@@ -838,16 +835,128 @@ public:
         torrentingValue_ =
             addStatusRow(content_,
                          tr("pipensx/settings/source_torrenting"));
+
+        if (ultraNxIndex_) {
+            auto* spacer = new brls::Box();
+            spacer->setHeight(12);
+            spacer->setFocusable(false);
+            content_->addView(spacer);
+            addSection(content_, tr("pipensx/ultranx/section_title"));
+            ultraNxToggle_ = new brls::BooleanCell();
+            ultraNxToggle_->setId("settings-ultranx-enabled");
+            ultraNxToggle_->init(
+                tr("pipensx/ultranx/enable_toggle"),
+                settings_->get().ultraNxEnabled,
+                [this](bool enabled) {
+                    auto values = settings_->get();
+                    const bool previous = values.ultraNxEnabled;
+                    values.ultraNxEnabled = enabled;
+                    if (!persistSettings(settings_, values, "ultranx_enabled")) {
+                        ultraNxToggle_->setOn(previous, false);
+                        return;
+                    }
+                    if (!enabled) {
+                        ultraNxIndex_->clear();
+                    } else if (values.ultraNxAccessToken.empty()) {
+                        brls::Application::pushActivity(
+                            new UltraNxAccountActivity(
+                                settings_, manager_, ultraNxIndex_,
+                                [this] { applyValues(); }));
+                    } else if (ultraNxIndex_->count() == 0) {
+                        std::string loadErr;
+                        if (!ultraNxIndex_->load(loadErr)) {
+                            refreshUltraNxIndexAsync(
+                                settings_, ultraNxIndex_, alive_,
+                                [this](bool, const std::string&) {
+                                    refreshDetail();
+                                });
+                        }
+                    }
+                    refreshDetail();
+                });
+            content_->addView(ultraNxToggle_);
+
+            ultraNxAccount_ = actionCell(
+                tr("pipensx/ultranx/account_cell"), "", [this] {
+                    brls::Application::pushActivity(new UltraNxAccountActivity(
+                        settings_, manager_, ultraNxIndex_,
+                        [this] { applyValues(); }));
+                });
+            ultraNxAccount_->setId("settings-ultranx-account");
+            content_->addView(ultraNxAccount_);
+
+            ultraNxIndexCell_ = actionCell(
+                tr("pipensx/ultranx/index_cell"), "", [this] {
+                    if (ultraNxRefreshing_)
+                        return;
+                    ultraNxRefreshing_ = true;
+                    ultraNxIndexCell_->setDetailText(
+                        tr("pipensx/ultranx/index_refreshing"));
+                    refreshUltraNxIndexAsync(
+                        settings_, ultraNxIndex_, alive_,
+                        [this](bool ok, const std::string& err) {
+                            ultraNxRefreshing_ = false;
+                            if (ok) {
+                                brls::Application::notify(
+                                    tr("pipensx/ultranx/index_updated"));
+                            } else if (!err.empty()) {
+                                brls::Application::notify(err);
+                            }
+                            refreshDetail();
+                        });
+                });
+            ultraNxIndexCell_->setId("settings-ultranx-index");
+            content_->addView(ultraNxIndexCell_);
+
+            ultraNxPref_ = new brls::SelectorCell();
+            ultraNxPref_->setId("settings-ultranx-pref");
+            ultraNxPref_->init(
+                tr("pipensx/ultranx/pref_title"),
+                {tr("pipensx/ultranx/pref_ask"),
+                 tr("pipensx/ultranx/pref_ultranx"),
+                 tr("pipensx/ultranx/pref_torrent")},
+                static_cast<int>(settings_->get().ultraNxPreference),
+                [](int) {},
+                [this](int selected) {
+                    if (selected < 0 || selected > 2)
+                        return;
+                    auto values = settings_->get();
+                    const auto previous = values.ultraNxPreference;
+                    values.ultraNxPreference =
+                        static_cast<UltraNxSourcePreference>(selected);
+                    if (!persistSettings(settings_, values,
+                                         "ultranx_preference")) {
+                        ultraNxPref_->setSelection(static_cast<int>(previous),
+                                                   true);
+                    }
+                });
+            content_->addView(ultraNxPref_);
+            addNote(content_, tr("pipensx/ultranx/source_hint"));
+            auto* bottomPad = new brls::Box();
+            bottomPad->setHeight(32);
+            bottomPad->setFocusable(false);
+            content_->addView(bottomPad);
+        }
         refreshDetail();
     }
 
+    ~SourcePanel() override {
+        if (alive_)
+            alive_->store(false);
+    }
+
     void onShown() override {
-        refreshDetail();
+        applyValues();
     }
 
     void applyValues() override {
         if (keepUncached_ && settings_)
             keepUncached_->setOn(settings_->get().keepUncachedDebrid, false);
+        if (ultraNxToggle_ && settings_)
+            ultraNxToggle_->setOn(settings_->get().ultraNxEnabled, false);
+        if (ultraNxPref_ && settings_)
+            ultraNxPref_->setSelection(
+                static_cast<int>(settings_->get().ultraNxPreference), true);
         refreshDetail();
     }
 
@@ -864,14 +973,17 @@ public:
                     ? tr("pipensx/settings/debrid_not_linked", provider)
                     : tr("pipensx/settings/debrid_linked", provider));
         }
-        if (pendingCaches_) {
-            const size_t pendingCount =
-                manager_ ? manager_->pendingDebrid().size() : 0;
-            pendingCaches_->setDetailText(
-                pendingCount == 0
-                    ? tr("pipensx/settings/pending_debrid_none")
-                    : tr("pipensx/settings/pending_debrid_count", pendingCount));
+        const bool showCloudDebrid = cloudDebridModeActive(settings_);
+        const brls::Visibility debridVis =
+            showCloudDebrid ? brls::Visibility::VISIBLE : brls::Visibility::GONE;
+        if (keepUncached_) {
+            if (!showCloudDebrid &&
+                viewContains(keepUncached_, brls::Application::getCurrentFocus()))
+                brls::Application::giveFocus(downloadSource_);
+            keepUncached_->setVisibility(debridVis);
         }
+        if (keepUncachedHint_)
+            keepUncachedHint_->setVisibility(debridVis);
         const bool configured = values.torrentingEnabled ||
                                 !activeDebridKey(values).empty();
         statusValue_->setText(configured
@@ -883,6 +995,19 @@ public:
         torrentingValue_->setText(values.torrentingEnabled
             ? tr("pipensx/settings/on")
             : tr("pipensx/settings/off"));
+        if (ultraNxAccount_) {
+            ultraNxAccount_->setDetailText(
+                !values.ultraNxAccessToken.empty() &&
+                        !values.ultraNxUsername.empty()
+                    ? values.ultraNxUsername
+                    : tr("pipensx/ultranx/not_signed_in"));
+        }
+        if (ultraNxIndexCell_ && !ultraNxRefreshing_) {
+            const size_t cnt = ultraNxIndex_ ? ultraNxIndex_->count() : 0;
+            ultraNxIndexCell_->setDetailText(
+                cnt > 0 ? tr("pipensx/ultranx/index_count", cnt)
+                        : tr("pipensx/ultranx/index_empty"));
+        }
     }
 
 private:
@@ -890,7 +1015,8 @@ private:
         if (values.torrentingEnabled)
             return tr("pipensx/first_run/direct");
         return std::string(debridProviderName(values.debridProvider)) + " · " +
-               (values.debridProvider == DebridProviderKind::TorrServer
+               ((values.debridProvider == DebridProviderKind::TorrServer ||
+                 values.debridProvider == DebridProviderKind::UltraNx)
                     ? tr("pipensx/first_run/chip_free")
                     : tr("pipensx/first_run/chip_paid"));
     }
@@ -901,7 +1027,9 @@ private:
         auto* row = new brls::Box(brls::Axis::ROW);
         row->setFocusable(false);
         row->setAlignItems(brls::AlignItems::CENTER);
-        row->setMarginBottom(8);
+        row->setPadding(10, 4, 10, 4);
+        row->setLineBottom(1.0f);
+        row->setLineColor(theme::track());
 
         auto* name = new brls::Label();
         name->setSingleLine(true);
@@ -923,9 +1051,16 @@ private:
     AppSettings* settings_;
     DownloadManager* manager_ = nullptr;
     std::function<void()> onChangeSource_;
+    UltraNxIndexService* ultraNxIndex_ = nullptr;
+    std::shared_ptr<std::atomic<bool>> alive_;
+    bool ultraNxRefreshing_ = false;
     brls::DetailCell* downloadSource_ = nullptr;
     brls::BooleanCell* keepUncached_ = nullptr;
-    brls::DetailCell* pendingCaches_ = nullptr;
+    brls::Label* keepUncachedHint_ = nullptr;
+    brls::BooleanCell* ultraNxToggle_ = nullptr;
+    brls::DetailCell* ultraNxAccount_ = nullptr;
+    brls::DetailCell* ultraNxIndexCell_ = nullptr;
+    brls::SelectorCell* ultraNxPref_ = nullptr;
     brls::Label* statusValue_ = nullptr;
     brls::Label* providerValue_ = nullptr;
     brls::Label* torrentingValue_ = nullptr;
@@ -991,7 +1126,7 @@ public:
 
         auto* recheck = new brls::Button();
         recheck->setText(tr("pipensx/settings/recheck"));
-        recheck->setMarginTop(12);
+        recheck->setMarginTop(16);
         recheck->registerClickAction([this](brls::View*) {
             refreshHealth();
             return true;
@@ -1094,7 +1229,9 @@ private:
         auto* row = new brls::Box(brls::Axis::ROW);
         row->setFocusable(false);
         row->setAlignItems(brls::AlignItems::CENTER);
-        row->setMarginBottom(8);
+        row->setPadding(10, 4, 10, 4);
+        row->setLineBottom(1.0f);
+        row->setLineColor(theme::track());
 
         auto* name = new brls::Label();
         name->setSingleLine(true);
@@ -1210,10 +1347,19 @@ private:
 
 class CatalogMirrorCell : public brls::SelectorCell {
 public:
-    CatalogMirrorCell() { title->setMarginLeft(34); }
+    CatalogMirrorCell() = default;
+
+    void updateFlagMargin() {
+        const float margin = getSelection() == 2 ? 34.0f : 0.0f;
+        if (lastFlagMargin_ != margin) {
+            lastFlagMargin_ = margin;
+            title->setMarginLeft(margin);
+        }
+    }
 
     void draw(NVGcontext* vg, float x, float y, float width, float height,
               brls::Style style, brls::FrameContext* ctx) override {
+        updateFlagMargin();
         brls::SelectorCell::draw(vg, x, y, width, height, style, ctx);
         if (getSelection() != 2) return;
         for (int stripe = 0; stripe < 3; ++stripe) {
@@ -1228,6 +1374,9 @@ public:
         nvgStrokeWidth(vg, 1);
         nvgStroke(vg);
     }
+
+private:
+    float lastFlagMargin_ = -1.0f;
 };
 
 class CatalogPanel : public SettingsPanel {
@@ -1251,6 +1400,22 @@ public:
                     refreshCatalog_->setOn(previous, false);
             });
         content_->addView(refreshCatalog_);
+
+        catalogUltraNxOnly_ = new brls::BooleanCell();
+        catalogUltraNxOnly_->setId("settings-catalog-ultranx-only");
+        catalogUltraNxOnly_->init(tr("pipensx/settings/catalog_ultranx_only"),
+            settings_->get().catalogUltraNxOnly,
+            [this](bool enabled) {
+                AppSettingsData values = settings_->get();
+                bool previous = values.catalogUltraNxOnly;
+                values.catalogUltraNxOnly = enabled;
+                if (enabled)
+                    values.ultraNxEnabled = true;
+                if (!persistSettings(settings_, values, "catalog_ultranx_only"))
+                    catalogUltraNxOnly_->setOn(previous, false);
+            });
+        content_->addView(catalogUltraNxOnly_);
+        addNote(content_, tr("pipensx/settings/catalog_ultranx_only_hint"));
 
         catalogPreset_ = new CatalogMirrorCell();
         catalogPreset_->init(tr("pipensx/settings/catalog_source"),
@@ -1295,6 +1460,8 @@ public:
     void applyValues() override {
         const AppSettingsData& values = settings_->get();
         refreshCatalog_->setOn(values.refreshCatalogOnLaunch, false);
+        if (catalogUltraNxOnly_)
+            catalogUltraNxOnly_->setOn(values.catalogUltraNxOnly, false);
         refreshCatalogSourceDetail();
     }
 
@@ -1417,6 +1584,7 @@ private:
     std::shared_ptr<std::atomic<bool>> alive_;
     std::function<void()> onMetadataRefreshed_;
     brls::BooleanCell* refreshCatalog_ = nullptr;
+    brls::BooleanCell* catalogUltraNxOnly_ = nullptr;
     brls::SelectorCell* catalogPreset_ = nullptr;
     brls::DetailCell* catalogSource_ = nullptr;
     bool refreshInFlight_ = false;
@@ -1436,7 +1604,10 @@ public:
 
         addSection(content_, tr("pipensx/storage/breakdown"));
         breakdown_ = new brls::Box(brls::Axis::COLUMN);
-        breakdown_->setMarginBottom(10);
+        breakdown_->setPaddingBottom(12);
+        breakdown_->setMarginBottom(8);
+        breakdown_->setLineBottom(1.0f);
+        breakdown_->setLineColor(theme::track());
         content_->addView(breakdown_);
 
         addSection(content_, tr("pipensx/storage/cleanup"));
@@ -1613,6 +1784,13 @@ private:
             action->setFocusable(!loading);
             if (loading)
                 action->setDetailText(detail);
+        }
+        if (loading && breakdown_ && breakdown_->getChildren().empty()) {
+            auto* placeholder = new brls::Label();
+            placeholder->setFontSize(17);
+            placeholder->setTextColor(theme::textSecondary());
+            placeholder->setText(detail);
+            breakdown_->addView(placeholder);
         }
         if (loading && canFree_)
             canFree_->setVisibility(brls::Visibility::GONE);
@@ -1882,22 +2060,37 @@ private:
     }
 
     void clearOrphanDownloads() {
+        if (refreshInFlight_)
+            return;
+        refreshInFlight_ = true;
+        setLoading(true);
         std::vector<DownloadTask> tasks = manager_->snapshot();
         std::vector<std::string> activeData;
         activeData.reserve(tasks.size());
         for (const DownloadTask& task : tasks)
             activeData.push_back(task.dataPath);
-        std::string error;
-        uint64_t recovered = 0;
-        if (!pipensx::clearOrphanDownloads(manager_->downloadRoot(),
-                                           activeData, error, recovered)) {
-            diagnostic_error("storage", "orphan_downloads", "error=%s",
-                             error.c_str());
-            brls::Application::notify(error);
-            return;
-        }
-        brls::Application::notify(tr("pipensx/storage/cleared"));
-        refresh();
+        const std::string downloadRoot = manager_->downloadRoot();
+        auto alive = alive_;
+        brls::async([this, alive, downloadRoot,
+                     activeData = std::move(activeData)] {
+            std::string error;
+            uint64_t recovered = 0;
+            const bool ok = pipensx::clearOrphanDownloads(
+                downloadRoot, activeData, error, recovered);
+            brls::sync([this, alive, ok, error = std::move(error)] {
+                if (!alive->load())
+                    return;
+                refreshInFlight_ = false;
+                if (!ok) {
+                    diagnostic_error("storage", "orphan_downloads", "error=%s",
+                                     error.c_str());
+                    brls::Application::notify(error);
+                } else {
+                    brls::Application::notify(tr("pipensx/storage/cleared"));
+                }
+                refresh();
+            });
+        });
     }
 
     void clearSystemInstall(const install::SystemCleanupOptions& options,
@@ -2047,7 +2240,7 @@ public:
         path->setText(tr("pipensx/settings/log_path", LogPath));
         path->setFontSize(15);
         path->setTextColor(theme::textTertiary());
-        path->setMarginTop(18);
+        path->setMarginTop(10);
         content_->addView(path);
 
         addSection(content_, tr("pipensx/settings/section_reset"));

@@ -88,7 +88,7 @@ private:
 // Direct mode hides the server, so the diagram collapses to a single hop.
 class ModeDiagram : public brls::Box {
 public:
-    enum class Kind { TorrServer, TorBox, RealDebrid, AllDebrid, Direct };
+    enum class Kind { TorrServer, TorBox, RealDebrid, AllDebrid, Direct, UltraNx };
 
     ModeDiagram() : brls::Box(brls::Axis::ROW) {
         setFocusable(false);
@@ -103,17 +103,20 @@ public:
         swarmHop_ =
             new ModeDiagramArrow(tr("pipensx/first_run/diagram_internet"));
         addView(swarmHop_);
-        makeChip(tr("pipensx/first_run/diagram_swarm"));
+        swarmChip_ = makeChip(tr("pipensx/first_run/diagram_swarm"), &swarmLabel_);
         setKind(Kind::TorrServer);
     }
 
     void setKind(Kind kind) {
         kind_ = kind;
-        const bool direct = kind == Kind::Direct;
-        const brls::Visibility visible = direct ? brls::Visibility::GONE
-                                                : brls::Visibility::VISIBLE;
+        const bool singleHop = kind == Kind::Direct || kind == Kind::UltraNx;
+        const brls::Visibility visible = singleHop ? brls::Visibility::GONE
+                                                   : brls::Visibility::VISIBLE;
         serverChip_->setVisibility(visible);
         serverHop_->setVisibility(visible);
+        swarmLabel_->setText(kind == Kind::UltraNx
+            ? tr("pipensx/ultranx/badge")
+            : tr("pipensx/first_run/diagram_swarm"));
         switch (kind) {
             case Kind::TorrServer:
                 serverLabel_->setText(
@@ -138,6 +141,9 @@ public:
                 break;
             case Kind::Direct:
                 swarmHop_->setCaption(tr("pipensx/first_run/diagram_torrent"));
+                break;
+            case Kind::UltraNx:
+                swarmHop_->setCaption(tr("pipensx/first_run/diagram_internet"));
                 break;
         }
     }
@@ -175,6 +181,8 @@ private:
     Kind kind_ = Kind::TorrServer;
     brls::Box* serverChip_ = nullptr;
     brls::Label* serverLabel_ = nullptr;
+    brls::Box* swarmChip_ = nullptr;
+    brls::Label* swarmLabel_ = nullptr;
     ModeDiagramArrow* serverHop_ = nullptr;
     ModeDiagramArrow* swarmHop_ = nullptr;
 };
@@ -221,6 +229,14 @@ public:
             addView(paragraph);
             paragraphs_[i] = paragraph;
         }
+
+        disclaimer_ = new brls::Label();
+        disclaimer_->setFontSize(theme::kFontCaption);
+        disclaimer_->setTextColor(theme::warning());
+        disclaimer_->setSingleLine(false);
+        disclaimer_->setMarginTop(12);
+        disclaimer_->setVisibility(brls::Visibility::GONE);
+        addView(disclaimer_);
     }
 
     void setMode(ModeDiagram::Kind kind, const std::string& name,
@@ -231,6 +247,12 @@ public:
         paragraphs_[0]->setText(how);
         paragraphs_[1]->setText(peer);
         paragraphs_[2]->setText(setup);
+    }
+
+    void setUltraNxDisclaimer(const std::string& text) {
+        disclaimer_->setText(text);
+        disclaimer_->setVisibility(text.empty() ? brls::Visibility::GONE
+                                                : brls::Visibility::VISIBLE);
     }
 
     std::string renderedState() const {
@@ -282,59 +304,135 @@ private:
     brls::Label* name_ = nullptr;
     ModeDiagram* diagram_ = nullptr;
     brls::Label* paragraphs_[3] = {};
+    brls::Label* disclaimer_ = nullptr;
+};
+
+class ToggleSwitch : public brls::View {
+public:
+    explicit ToggleSwitch(bool on = false) : on_(on), pos_(on ? 1.0f : 0.0f) {
+        setFocusable(false);
+        setShrink(0);
+        setWidth(50);
+        setHeight(28);
+    }
+
+    void setOn(bool on, bool animated = true) {
+        on_ = on;
+        pos_.stop();
+        if (!animated) {
+            pos_.reset(on ? 1.0f : 0.0f);
+            return;
+        }
+        pos_.reset(pos_.getValue());
+        pos_.addStep(on ? 1.0f : 0.0f, 120, brls::EasingFunction::quadraticOut);
+        pos_.start();
+    }
+
+    bool isOn() const { return on_; }
+
+    void draw(NVGcontext* vg, float x, float y, float width, float height,
+              brls::Style /*style*/, brls::FrameContext* /*ctx*/) override {
+        const float t = pos_.getValue();
+        const float radius = height * 0.5f;
+        const float inset = 1.0f;
+
+        nvgSave(vg);
+
+        nvgBeginPath(vg);
+        nvgRoundedRect(vg, x + inset, y + inset, width - inset * 2.0f,
+                       height - inset * 2.0f, radius - inset);
+        nvgFillColor(vg, a(nvgLerpRGBA(theme::meterTrack(), theme::accent(), t)));
+        nvgFill(vg);
+
+        if (t < 0.99f) {
+            NVGcolor border = theme::textTertiary();
+            border.a *= (1.0f - t);
+            nvgStrokeColor(vg, a(border));
+            nvgStrokeWidth(vg, 1.5f);
+            nvgStroke(vg);
+        }
+
+        const float minCx = x + radius;
+        const float maxCx = x + width - radius;
+        const float cx = minCx + (maxCx - minCx) * t;
+        const float cy = y + radius;
+        const float thumbR = radius - 4.0f;
+        nvgBeginPath(vg);
+        nvgCircle(vg, cx, cy, thumbR);
+        nvgFillColor(vg, a(nvgLerpRGBA(theme::textSecondary(), theme::onAccent(), t)));
+        nvgFill(vg);
+
+        nvgRestore(vg);
+    }
+
+private:
+    bool on_ = false;
+    brls::Animatable pos_ = 0.0f;
 };
 
 class FirstRunOption : public brls::Box {
 public:
     FirstRunOption(const std::string& heading, std::function<void()> onChoose,
                    std::function<void()> onFocus, const std::string& hint = {},
-                   const std::string& chip = {}, NVGcolor chipColor = {})
+                   const std::string& chip = {}, NVGcolor chipColor = {},
+                   const std::string& extraChip = {},
+                   NVGcolor extraChipColor = {})
         : brls::Box(brls::Axis::COLUMN), onChoose_(std::move(onChoose)),
           onFocus_(std::move(onFocus)) {
         setFocusable(true);
-        setPadding(16, 24, 16, 24);
-        setMarginBottom(8);
+        setPadding(9, 18, 9, 18);
+        setMarginBottom(5);
         setBackgroundColor(theme::surface());
         setCornerRadius(theme::kRadiusLarge);
         setHighlightCornerRadius(theme::kRadiusLarge);
 
-        auto* titleRow = new brls::Box(brls::Axis::ROW);
-        titleRow->setAlignItems(brls::AlignItems::CENTER);
+        titleRow_ = new brls::Box(brls::Axis::ROW);
+        titleRow_->setAlignItems(brls::AlignItems::CENTER);
 
         auto* title = new brls::Label();
         title->setText(heading);
         title->setFontSize(theme::kFontBody);
         title->setTextColor(theme::textPrimary());
         title->setGrow(1);
-        titleRow->addView(title);
+        titleRow_->addView(title);
 
-        if (!chip.empty()) {
+        auto addChip = [&](const std::string& text, NVGcolor color,
+                           bool fixedWidth, float marginRight) {
             auto* badge = new brls::Box();
             badge->setFocusable(false);
             badge->setShrink(0);
-            badge->setWidth(104);
+            if (fixedWidth)
+                badge->setWidth(104);
+            else
+                badge->setPadding(0, 10, 0, 10);
             badge->setHeight(26);
+            if (marginRight > 0.0f)
+                badge->setMarginRight(marginRight);
             badge->setCornerRadius(theme::kRadiusSmall);
             badge->setBackgroundColor(theme::surface());
-            badge->setBorderColor(chipColor);
+            badge->setBorderColor(color);
             badge->setBorderThickness(1.0f);
             badge->setAlignItems(brls::AlignItems::CENTER);
             badge->setJustifyContent(brls::JustifyContent::CENTER);
             auto* chipLabel = new brls::Label();
-            chipLabel->setText(chip);
+            chipLabel->setText(text);
             chipLabel->setFontSize(theme::kFontCaption);
-            chipLabel->setTextColor(chipColor);
+            chipLabel->setTextColor(color);
             badge->addView(chipLabel);
-            titleRow->addView(badge);
-        }
-        addView(titleRow);
+            titleRow_->addView(badge);
+        };
+        if (!extraChip.empty())
+            addChip(extraChip, extraChipColor, false, chip.empty() ? 0.0f : 6.0f);
+        if (!chip.empty())
+            addChip(chip, chipColor, true, 0.0f);
+        addView(titleRow_);
 
         if (!hint.empty()) {
             auto* caption = new brls::Label();
             caption->setText(hint);
             caption->setFontSize(theme::kFontCaption);
             caption->setTextColor(theme::textTertiary());
-            caption->setMarginTop(4);
+            caption->setMarginTop(3);
             addView(caption);
         }
 
@@ -343,6 +441,20 @@ public:
             return true;
         });
         addGestureRecognizer(new brls::TapGestureRecognizer(this));
+    }
+
+    void enableToggle(bool initialOn) {
+        if (!toggle_ && titleRow_) {
+            toggle_ = new ToggleSwitch(initialOn);
+            titleRow_->addView(toggle_);
+        } else if (toggle_) {
+            toggle_->setOn(initialOn, false);
+        }
+    }
+
+    void setToggle(bool on, bool animated = true) {
+        if (toggle_)
+            toggle_->setOn(on, animated);
     }
 
     void onFocusGained() override {
@@ -354,6 +466,28 @@ public:
 private:
     std::function<void()> onChoose_;
     std::function<void()> onFocus_;
+    brls::Box* titleRow_ = nullptr;
+    ToggleSwitch* toggle_ = nullptr;
+};
+
+class DialogLifetimeBox : public brls::Box {
+public:
+    explicit DialogLifetimeBox(std::shared_ptr<bool> live)
+        : brls::Box(brls::Axis::COLUMN), live_(std::move(live)) {}
+
+    ~DialogLifetimeBox() override {
+        if (live_)
+            *live_ = false;
+    }
+
+    void willDisappear(bool resetState) override {
+        brls::Box::willDisappear(resetState);
+        if (live_)
+            *live_ = false;
+    }
+
+private:
+    std::shared_ptr<bool> live_;
 };
 
 class FirstRunView : public brls::Box {
@@ -365,8 +499,9 @@ public:
     FirstRunView(AppSettings* settings, DownloadManager* manager,
                  OnComplete onComplete, bool lockBack = true)
         : brls::Box(brls::Axis::ROW), settings_(settings), manager_(manager),
-          onComplete_(std::move(onComplete)), lockBack_(lockBack) {
-        setPadding(24, 40, 24, 40);
+          onComplete_(std::move(onComplete)), lockBack_(lockBack),
+          ultraNxEnabled_(settings ? settings->get().ultraNxEnabled : false) {
+        setPadding(16, 40, 16, 40);
 
         auto* left = new brls::Box(brls::Axis::COLUMN);
         left->setWidthPercentage(48);
@@ -378,7 +513,7 @@ public:
         intro->setFontSize(theme::kFontSmall);
         intro->setTextColor(theme::textSecondary());
         intro->setSingleLine(false);
-        intro->setMarginBottom(16);
+        intro->setMarginBottom(10);
         left->addView(intro);
 
         DirectHint hint = classifyDirectHint(consoleTimeZone(), consoleLanguage());
@@ -416,6 +551,23 @@ public:
             [this] { updateSelection(DebridProviderKind::TorBox, true); },
             directHint, tr("pipensx/first_run/chip_free"),
             theme::success()));
+        ultraNxToggle_ = new FirstRunOption(
+            tr("pipensx/first_run/ultranx"),
+            [this] { toggleUltraNx(); },
+            [this] { updateSelection(DebridProviderKind::UltraNx, false); },
+            tr("pipensx/first_run/ultranx_toggle_hint"));
+        ultraNxToggle_->enableToggle(ultraNxEnabled_);
+        left->addView(ultraNxToggle_);
+
+        auto* ultraNxOnly = new FirstRunOption(
+            tr("pipensx/first_run/ultranx_only"),
+            [this] { chooseUltraNx(); },
+            [this] { updateSelection(DebridProviderKind::UltraNx, false); },
+            tr("pipensx/first_run/ultranx_only_hint"),
+            tr("pipensx/first_run/chip_free"), theme::success(),
+            tr("pipensx/first_run/chip_not_all_games"), theme::warning());
+        left->addView(ultraNxOnly);
+
         const bool preferDirect = hint == DirectHint::Recommended;
         left->setDefaultFocusedIndex(preferDirect ? 5 : 1);
 
@@ -424,7 +576,7 @@ public:
         note->setFontSize(theme::kFontCaption);
         note->setTextColor(theme::textTertiary());
         note->setSingleLine(false);
-        note->setMarginTop(8);
+        note->setMarginTop(4);
         left->addView(note);
         addView(left);
 
@@ -447,6 +599,8 @@ public:
         else
             updateSelection(DebridProviderKind::TorrServer, false);
     }
+
+    ~FirstRunView() override { *alive_ = false; }
 
     void willAppear(bool resetState) override {
         brls::Box::willAppear(resetState);
@@ -519,6 +673,12 @@ private:
             how = tr("pipensx/first_run/alldebrid_how");
             peer = tr("pipensx/first_run/alldebrid_peer");
             setup = tr("pipensx/first_run/alldebrid_setup");
+        } else if (provider == DebridProviderKind::UltraNx) {
+            kind = ModeDiagram::Kind::UltraNx;
+            name = tr("pipensx/first_run/ultranx");
+            how = tr("pipensx/first_run/ultranx_how");
+            peer = tr("pipensx/first_run/ultranx_peer");
+            setup = tr("pipensx/first_run/ultranx_setup");
         } else {
             kind = ModeDiagram::Kind::TorBox;
             name = tr("pipensx/first_run/torbox");
@@ -526,13 +686,140 @@ private:
             peer = tr("pipensx/first_run/torbox_peer");
             setup = tr("pipensx/first_run/torbox_setup");
         }
+        selectedKind_ = kind;
         summary_->setMode(kind, name, how, peer, setup);
+        updateUltraNxDisclaimer();
+    }
+
+    void updateUltraNxDisclaimer() {
+        if (!summary_)
+            return;
+        const bool show =
+            ultraNxEnabled_ && selectedKind_ != ModeDiagram::Kind::UltraNx;
+        summary_->setUltraNxDisclaimer(
+            show ? tr("pipensx/first_run/ultranx_disclaimer") : std::string());
+    }
+
+    void toggleUltraNx() {
+        ultraNxEnabled_ = !ultraNxEnabled_;
+        if (ultraNxToggle_)
+            ultraNxToggle_->setToggle(ultraNxEnabled_);
+        updateUltraNxDisclaimer();
+    }
+
+    void chooseUltraNx() {
+        auto live = std::make_shared<bool>(true);
+        auto* box = new DialogLifetimeBox(live);
+        brls::Style style = brls::Application::getStyle();
+        box->setAlignItems(brls::AlignItems::CENTER);
+        box->setJustifyContent(brls::JustifyContent::CENTER);
+        box->setPadding(style["brls/dialog/paddingTopBottom"],
+                        style["brls/dialog/paddingLeftRight"],
+                        style["brls/dialog/paddingTopBottom"],
+                        style["brls/dialog/paddingLeftRight"]);
+
+        auto* body = new brls::Label();
+        body->setText(tr("pipensx/first_run/ultranx_disclaimer"));
+        body->setFontSize(style["brls/dialog/fontSize"]);
+        body->setHorizontalAlign(brls::HorizontalAlign::CENTER);
+        body->setSingleLine(false);
+        box->addView(body);
+
+        auto* warn = new brls::Label();
+        warn->setText(tr("pipensx/first_run/ultranx_disclaimer_mobile"));
+        warn->setFontSize(style["brls/dialog/fontSize"]);
+        warn->setHorizontalAlign(brls::HorizontalAlign::CENTER);
+        warn->setSingleLine(false);
+        warn->setTextColor(theme::warning());
+        warn->setMarginTop(14);
+        box->addView(warn);
+
+        constexpr int kReadSec = 5;
+        auto* dialog = new brls::Dialog(box);
+        dialog->addButton(tr("pipensx/common/cancel"), [live] { *live = false; });
+        dialog->addButton(tr("pipensx/disclaimer/ok_wait", kReadSec), [] {});
+
+        brls::Button* ok = nullptr;
+        std::vector<brls::Button*> visibleButtons;
+        std::function<void(brls::View*)> collectButtons = [&](brls::View* node) {
+            if (auto* button = dynamic_cast<brls::Button*>(node)) {
+                if (button->getVisibility() == brls::Visibility::VISIBLE)
+                    visibleButtons.push_back(button);
+            }
+            if (auto* parent = dynamic_cast<brls::Box*>(node)) {
+                for (brls::View* child : parent->getChildren())
+                    collectButtons(child);
+            }
+        };
+        collectButtons(dialog);
+        if (visibleButtons.size() >= 2)
+            ok = visibleButtons[1];
+        if (ok) {
+            auto ready = std::make_shared<bool>(false);
+            auto remaining = std::make_shared<int>(kReadSec);
+            ok->setState(brls::ButtonState::DISABLED);
+            auto alive = alive_;
+            auto applyChoice = [this, alive] {
+                if (!*alive)
+                    return;
+                AppSettingsData values = settings_->get();
+                values.debridProvider = DebridProviderKind::UltraNx;
+                values.torrentingEnabled = false;
+                values.ultraNxEnabled = true;
+                values.ultraNxPreference = UltraNxSourcePreference::PreferUltraNx;
+                values.catalogUltraNxOnly = true;
+                values.firstRunCompleted = true;
+                std::string error;
+                if (!settings_->update(values, error)) {
+                    brls::Application::notify(error);
+                    return;
+                }
+                if (manager_) {
+                    manager_->setTorrentingEnabled(false);
+                    manager_->setActiveDebridProvider(DebridProviderKind::UltraNx);
+                }
+                OnComplete onComplete = std::move(onComplete_);
+                brls::Application::popActivity(brls::TransitionAnimation::FADE,
+                    [onComplete] {
+                        if (onComplete)
+                            onComplete(DebridProviderKind::UltraNx, false);
+                    });
+            };
+            ok->registerClickAction(
+                [dialog, applyChoice, ready, live](brls::View*) {
+                    if (!*ready || !*live)
+                        return true;
+                    *live = false;
+                    dialog->close(applyChoice);
+                    return true;
+                });
+            auto tick = std::make_shared<std::function<void()>>();
+            std::weak_ptr<std::function<void()>> weakTick = tick;
+            *tick = [ok, remaining, ready, live, weakTick]() {
+                if (!*live)
+                    return;
+                --*remaining;
+                if (*remaining <= 0) {
+                    *ready = true;
+                    ok->setState(brls::ButtonState::ENABLED);
+                    ok->setText(tr("pipensx/common/ok"));
+                    return;
+                }
+                ok->setText(tr("pipensx/disclaimer/ok_wait", *remaining));
+                if (auto next = weakTick.lock())
+                    brls::delay(1000, [next] { (*next)(); });
+            };
+            brls::delay(1000, [tick] { (*tick)(); });
+        }
+        dialog->open();
     }
 
     void choose(DebridProviderKind provider, bool torrenting) {
         AppSettingsData values = settings_->get();
         values.debridProvider = provider;
         values.torrentingEnabled = torrenting;
+        values.ultraNxEnabled = ultraNxEnabled_;
+        values.catalogUltraNxOnly = false;
         values.firstRunCompleted = true;
         std::string error;
         if (!settings_->update(values, error)) {
@@ -552,7 +839,11 @@ private:
     DownloadManager* manager_;
     OnComplete onComplete_;
     ModeSummaryPanel* summary_ = nullptr;
+    FirstRunOption* ultraNxToggle_ = nullptr;
+    std::shared_ptr<bool> alive_ = std::make_shared<bool>(true);
     bool lockBack_ = true;
+    bool ultraNxEnabled_ = false;
+    ModeDiagram::Kind selectedKind_ = ModeDiagram::Kind::TorrServer;
 };
 
 inline void showFirstRunChoice(AppSettings* settings, DownloadManager* manager,
@@ -573,7 +864,8 @@ inline void showCatalogDisclaimer(AppSettings* settings,
         onOk();
         return;
     }
-    auto* box = new brls::Box(brls::Axis::COLUMN);
+    auto live = std::make_shared<bool>(true);
+    auto* box = new DialogLifetimeBox(live);
     brls::Style style = brls::Application::getStyle();
     box->setAlignItems(brls::AlignItems::CENTER);
     box->setJustifyContent(brls::JustifyContent::CENTER);
@@ -638,7 +930,6 @@ inline void showCatalogDisclaimer(AppSettings* settings,
     findOk(dialog);
     if (ok) {
         auto ready = std::make_shared<bool>(false);
-        auto live = std::make_shared<bool>(true);
         auto remaining = std::make_shared<int>(kReadSec);
         ok->setState(brls::ButtonState::DISABLED);
         ok->registerClickAction(
@@ -650,7 +941,8 @@ inline void showCatalogDisclaimer(AppSettings* settings,
                 return true;
             });
         auto tick = std::make_shared<std::function<void()>>();
-        *tick = [ok, remaining, ready, live, tick]() {
+        std::weak_ptr<std::function<void()>> weakTick = tick;
+        *tick = [ok, remaining, ready, live, weakTick]() {
             if (!*live)
                 return;
             --*remaining;
@@ -661,9 +953,10 @@ inline void showCatalogDisclaimer(AppSettings* settings,
                 return;
             }
             ok->setText(tr("pipensx/disclaimer/ok_wait", *remaining));
-            brls::delay(1000, *tick);
+            if (auto next = weakTick.lock())
+                brls::delay(1000, [next] { (*next)(); });
         };
-        brls::delay(1000, *tick);
+        brls::delay(1000, [tick] { (*tick)(); });
     }
     dialog->open();
 }

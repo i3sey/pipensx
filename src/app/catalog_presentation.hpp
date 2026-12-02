@@ -121,6 +121,7 @@ struct CatalogBrowseRequest {
     std::string collection;
     bool favoritesOnly = false;
     bool fitsOnly = false;
+    bool ultraNxOnly = false;
     PlayerFilter playerFilter = PlayerFilter::Any;
     std::unordered_set<std::string> genreFilters;
     // Lower-case info hash -> already localized task status label.
@@ -129,6 +130,8 @@ struct CatalogBrowseRequest {
     std::unordered_set<std::string> selectedHashes;
     std::unordered_set<std::string> installedTitleIds;
     std::string installedBadge;
+    std::unordered_set<std::string> ultraNxTitleIds;
+    std::string ultraNxBadge;
     std::string diffUpdateLabel = "+Update";
     std::string diffTextLabel = "Text";
     std::string diffVoiceLabel = "Voice";
@@ -153,6 +156,8 @@ struct CatalogBrowseResult {
     // without rebuilding/filtering/sorting the catalogue.
     std::vector<std::string> baseBadges;
     std::vector<std::vector<std::string>> diffChips;
+    std::vector<uint8_t> installed;
+    std::vector<uint8_t> ultraNx;
     std::vector<uint8_t> favorite;
     std::vector<uint8_t> selected;
     std::vector<uint8_t> selectable;

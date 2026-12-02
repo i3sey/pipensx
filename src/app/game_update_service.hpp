@@ -12,6 +12,7 @@
 namespace pipensx {
 
 class CatalogService;
+class UltraNxIndexService;
 struct CatalogEntry;
 
 std::string catalogUpdateVersion(const CatalogEntry& entry,
@@ -67,6 +68,7 @@ public:
                                std::string statePath);
 
     void setCatalog(const CatalogService* catalog) { catalog_ = catalog; }
+    void setUltraNxIndex(const UltraNxIndexService* index) { ultraNxIndex_ = index; }
 
     GameUpdateService(const GameUpdateService&) = delete;
     GameUpdateService& operator=(const GameUpdateService&) = delete;
@@ -120,6 +122,7 @@ private:
 
     const IUpdateMetadataSource* source_;
     const CatalogService* catalog_ = nullptr;
+    const UltraNxIndexService* ultraNxIndex_ = nullptr;
     std::string statePath_;
     GameUpdateResults results_;
     std::set<std::string> ignored_;

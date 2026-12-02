@@ -165,9 +165,25 @@ bool parseSettings(const std::string& text, AppSettingsData& values,
         !readString(root, "realdebrid_api_key", values.realdebridApiKey,
                      error) ||
         !readString(root, "alldebrid_api_key", values.alldebridApiKey,
-                     error)) {
+                     error) ||
+        !readBool(root, "ultranx_enabled", values.ultraNxEnabled, error) ||
+        !readBool(root, "catalog_ultranx_only", values.catalogUltraNxOnly, error) ||
+        !readString(root, "ultranx_username", values.ultraNxUsername, error) ||
+        !readString(root, "ultranx_password", values.ultraNxPassword, error) ||
+        !readString(root, "ultranx_access_token", values.ultraNxAccessToken,
+                    error)) {
         return false;
     }
+    std::string ultraNxPref;
+    if (!readString(root, "ultranx_preference", ultraNxPref, error))
+        return false;
+    if (ultraNxPref == "ultranx")
+        values.ultraNxPreference = UltraNxSourcePreference::PreferUltraNx;
+    else if (ultraNxPref == "torrent")
+        values.ultraNxPreference = UltraNxSourcePreference::PreferTorrent;
+    else
+        values.ultraNxPreference = UltraNxSourcePreference::Ask;
+
     // v4 -> v5: transfer blanking is now an explicit Downloads button.
     // Old idle durations must not silently opt users into that persistent mode.
     if (fileVersion < 5) {
@@ -225,6 +241,8 @@ bool parseSettings(const std::string& text, AppSettingsData& values,
             ? DebridProviderKind::RealDebrid
             : provider == "alldebrid"
             ? DebridProviderKind::AllDebrid
+            : provider == "ultranx"
+            ? DebridProviderKind::UltraNx
             : DebridProviderKind::TorBox;
     }
     if (root.contains("first_run_completed")) {
@@ -319,6 +337,17 @@ std::string serializeSettings(const AppSettingsData& values) {
     root["torrserver_url"] = values.torrserverUrl;
     root["realdebrid_api_key"] = values.realdebridApiKey;
     root["alldebrid_api_key"] = values.alldebridApiKey;
+    root["ultranx_enabled"] = values.ultraNxEnabled;
+    root["catalog_ultranx_only"] = values.catalogUltraNxOnly;
+    root["ultranx_preference"] =
+        values.ultraNxPreference == UltraNxSourcePreference::PreferUltraNx
+            ? "ultranx"
+            : values.ultraNxPreference == UltraNxSourcePreference::PreferTorrent
+                  ? "torrent"
+                  : "ask";
+    root["ultranx_username"] = values.ultraNxUsername;
+    root["ultranx_password"] = values.ultraNxPassword;
+    root["ultranx_access_token"] = values.ultraNxAccessToken;
     root["debrid_provider"] =
         values.debridProvider == DebridProviderKind::TorrServer
             ? "torrserver"
@@ -326,6 +355,8 @@ std::string serializeSettings(const AppSettingsData& values) {
             ? "realdebrid"
             : values.debridProvider == DebridProviderKind::AllDebrid
             ? "alldebrid"
+            : values.debridProvider == DebridProviderKind::UltraNx
+            ? "ultranx"
             : "torbox";
     root["first_run_completed"] = values.firstRunCompleted;
     root["proxy_url"] = values.proxyUrl;
@@ -488,6 +519,12 @@ bool AppSettingsData::operator==(const AppSettingsData& other) const {
            alldebridApiKey == other.alldebridApiKey &&
            debridProvider == other.debridProvider &&
            keepUncachedDebrid == other.keepUncachedDebrid &&
+           ultraNxEnabled == other.ultraNxEnabled &&
+           catalogUltraNxOnly == other.catalogUltraNxOnly &&
+           ultraNxPreference == other.ultraNxPreference &&
+           ultraNxUsername == other.ultraNxUsername &&
+           ultraNxPassword == other.ultraNxPassword &&
+           ultraNxAccessToken == other.ultraNxAccessToken &&
            firstRunCompleted == other.firstRunCompleted &&
            proxyUrl == other.proxyUrl;
 }

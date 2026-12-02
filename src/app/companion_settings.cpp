@@ -14,6 +14,7 @@ const std::unordered_set<std::string> kAllowedKeys = {
     "maxActiveDownloads", "streamSelection",   "installLocation",
     "debridProvider",     "torboxApiKey",      "realdebridApiKey",
     "alldebridApiKey",    "torrserverUrl",     "proxyUrl",
+    "ultraNxEnabled",     "ultraNxUsername",   "ultraNxPassword",
     "catalogSourceUrl",
     "catalogFilter",      "refreshCatalogOnLaunch",
     "extendedTelemetry",
@@ -45,6 +46,8 @@ const char* debridProviderJson(DebridProviderKind value) {
             return "realdebrid";
         case DebridProviderKind::AllDebrid:
             return "alldebrid";
+        case DebridProviderKind::UltraNx:
+            return "ultranx";
         case DebridProviderKind::TorBox:
             return "torbox";
     }
@@ -72,6 +75,10 @@ std::string companionSettingsJson(const AppSettingsData& values) {
     j["torboxConfigured"] = !values.torboxApiKey.empty();
     j["realdebridConfigured"] = !values.realdebridApiKey.empty();
     j["alldebridConfigured"] = !values.alldebridApiKey.empty();
+    j["ultraNxEnabled"] = values.ultraNxEnabled;
+    j["ultraNxUsername"] = values.ultraNxUsername;
+    j["ultraNxConfigured"] = !values.ultraNxPassword.empty() ||
+                             !values.ultraNxAccessToken.empty();
     j["torrserverUrl"] = values.torrserverUrl;
     j["proxyUrl"] = values.proxyUrl;
     j["catalogSourceUrl"] = values.catalogSourceUrl;
@@ -100,6 +107,7 @@ bool applyCompanionSettingsPatch(AppSettingsData& values,
         {"torrentingEnabled", &values.torrentingEnabled},
         {"liveSeedingEnabled", &values.liveSeedingEnabled},
         {"keepUncachedDebrid", &values.keepUncachedDebrid},
+        {"ultraNxEnabled", &values.ultraNxEnabled},
         {"showCompletedDownloads", &values.showCompletedDownloads},
         {"blankScreenDuringTransfers", &values.blankScreenDuringTransfers},
         {"sleepAfterDownloads", &values.sleepAfterDownloads},
@@ -226,6 +234,24 @@ bool applyCompanionSettingsPatch(AppSettingsData& values,
             return false;
         }
         values.alldebridApiKey = root["alldebridApiKey"].get<std::string>();
+    }
+    if (root.contains("ultraNxUsername")) {
+        if (!root["ultraNxUsername"].is_string()) {
+            error = "ultraNxUsername must be a string";
+            return false;
+        }
+        const std::string nextUser = root["ultraNxUsername"].get<std::string>();
+        if (nextUser != values.ultraNxUsername)
+            values.ultraNxAccessToken.clear();
+        values.ultraNxUsername = nextUser;
+    }
+    if (root.contains("ultraNxPassword")) {
+        if (!root["ultraNxPassword"].is_string()) {
+            error = "ultraNxPassword must be a string";
+            return false;
+        }
+        values.ultraNxPassword = root["ultraNxPassword"].get<std::string>();
+        values.ultraNxAccessToken.clear();
     }
     if (root.contains("torrserverUrl")) {
         if (!root["torrserverUrl"].is_string()) {

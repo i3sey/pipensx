@@ -427,6 +427,10 @@ public:
     void setTorrserverUrl(const std::string& url);
     void setRealdebridApiKey(const std::string& key);
     void setAlldebridApiKey(const std::string& key);
+    void setUltraNxCredentials(
+        const std::string& username, const std::string& password,
+        const std::string& accessToken,
+        std::function<void(const std::string&)> onTokenUpdated = {});
     std::string torboxApiKey() const;
     void setTorrentingEnabled(bool enabled);
     bool torrentingEnabled() const;
@@ -666,6 +670,8 @@ private:
     std::string torrserverUrl_;
     std::string realdebridApiKey_;
     std::string alldebridApiKey_;
+    std::string ultraNxCredential_;
+    std::function<void(const std::string&)> ultraNxTokenCallback_;
     DebridProviderKind activeDebridProvider_ = DebridProviderKind::TorBox;
     std::atomic<bool> keepUncachedDebrid_{false};
     // Off until someone opts in. The constructor starts the worker before any

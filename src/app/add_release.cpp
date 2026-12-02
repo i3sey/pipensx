@@ -1,6 +1,7 @@
 #include "add_release.hpp"
 
 #include "alldebrid_provider.hpp"
+#include "ultranx_provider.hpp"
 #include "nx_file_types.hpp"
 #include "port_selection.hpp"
 #include "realdebrid_provider.hpp"
@@ -121,6 +122,8 @@ std::unique_ptr<DebridProvider> defaultDebridFactory(
         return std::make_unique<RealdebridProvider>(credential);
     if (kind == DebridProviderKind::AllDebrid)
         return std::make_unique<AlldebridProvider>(credential);
+    if (kind == DebridProviderKind::UltraNx)
+        return std::make_unique<UltraNxProvider>(credential);
     return std::make_unique<TorboxProvider>(credential);
 }
 
@@ -143,12 +146,13 @@ AddCapabilities debridAddCapabilities(DebridProviderKind kind) {
         case DebridProviderKind::TorrServer:
         case DebridProviderKind::RealDebrid:
         case DebridProviderKind::AllDebrid:
+        case DebridProviderKind::UltraNx:
             break;
     }
     AddCapabilities caps;
     caps.catalog = true;
-    caps.arbitraryMagnet = true;
-    caps.torrentFile = true;
+    caps.arbitraryMagnet = (kind != DebridProviderKind::UltraNx);
+    caps.torrentFile = (kind != DebridProviderKind::UltraNx);
     caps.usesSwarm = false;
     return caps;
 }
@@ -161,6 +165,8 @@ const char* addSourceProviderName(DebridProviderKind kind) {
             return "Real-Debrid";
         case DebridProviderKind::AllDebrid:
             return "AllDebrid";
+        case DebridProviderKind::UltraNx:
+            return "notUltraNX";
         case DebridProviderKind::TorBox:
             return "TorBox";
     }

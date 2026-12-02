@@ -690,7 +690,8 @@ const settingsGroups = [
     ["torrentingEnabled", "web.direct", "checkbox"], ["liveSeedingEnabled", "web.seeding", "checkbox"],
     ["debridProvider", "web.provider", "select", [["torbox", "TorBox", true], ["torrserver", "TorrServer", true], ["realdebrid", "Real-Debrid", true], ["alldebrid", "AllDebrid", true]]],
     ["torboxApiKey", "TorBox API key", "password"], ["realdebridApiKey", "Real-Debrid API token", "password"], ["alldebridApiKey", "AllDebrid API key", "password"],
-    ["torrserverUrl", "TorrServer URL", "url"], ["keepUncachedDebrid", "web.keepUncached", "checkbox"]
+    ["torrserverUrl", "TorrServer URL", "url"], ["keepUncachedDebrid", "web.keepUncached", "checkbox"],
+    ["ultraNxEnabled", "notUltraNX", "checkbox"], ["ultraNxUsername", "notUltraNX username", "text"], ["ultraNxPassword", "notUltraNX password", "password"]
   ]],
   ["settings.network", [["proxyUrl", "Proxy URL", "url"]]],
   ["settings.catalog", [["catalogSourceUrl", "settings.catalogUrl", "url"], ["refreshCatalogOnLaunch", "settings.refresh", "checkbox"]]],
@@ -700,7 +701,7 @@ function renderSettings() {
   if (!settings) return;
   $("settings-fields").innerHTML = settingsGroups.map(([group, fields]) => '<section class="form-section"><h2 data-i18n="' + group + '">' + esc(t(group)) +
     '</h2>' + (group === "web.console" ? '<p data-i18n="web.restartSettings">' + esc(t("web.restartSettings")) + "</p>" : "") + '<div class="fields">' + fields.map(([key, label, type, options]) => {
-      const name = key.includes("ApiKey") || key.endsWith("Url") && !translations.en[label] ? label : t(label);
+      const name = key.includes("ApiKey") || key.startsWith("ultraNx") || key.endsWith("Url") && !translations.en[label] ? label : t(label);
       const labelAttr = translations.en[label] ? ' data-i18n="' + label + '"' : "";
       const id = "setting-" + key;
       if (type === "checkbox") return '<label><input id="' + id + '" data-setting="' + key + '" type="checkbox"' + (settings[key] ? " checked" : "") + "><span" + labelAttr + ">" + esc(name) + "</span></label>";
@@ -708,7 +709,7 @@ function renderSettings() {
         options.map(([value, text, literal]) => '<option value="' + esc(value) + '"' + (!literal ? ' data-i18n="' + text + '"' : "") + (String(settings[key]) === String(value) ? " selected" : "") + ">" + esc(literal ? text : t(text)) + "</option>").join("") + "</select>" :
         '<input id="' + id + '" data-setting="' + key + '" type="' + type + '" value="' + (type === "password" ? "" : esc(settings[key])) + '" autocomplete="off">';
       if (type === "password") {
-        const help = settings[key.replace("ApiKey", "Configured")] ? "web.keySaved" : "web.keyEmpty";
+        const help = settings[key.replace(/(?:ApiKey|Password)$/, "Configured")] ? "web.keySaved" : "web.keyEmpty";
         return '<div class="secret-field"><label for="' + id + '"><span>' + esc(name) + "</span>" + control +
           '</label><small data-i18n="' + help + '">' + esc(t(help)) + '</small><label><input id="clear-' + key +
           '" type="checkbox"><span data-i18n="web.clearKey">' + esc(t("web.clearKey")) + "</span></label></div>";

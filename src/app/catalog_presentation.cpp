@@ -869,6 +869,20 @@ bool buildCatalogBrowse(const CatalogBrowseRequest& request,
         if (request.fitsOnly && request.freeSpaceAvailable && entry.size != 0 &&
             entry.size > request.freeBytes)
             continue;
+        if (request.ultraNxOnly) {
+            const std::string tid = upperAscii(
+                !entry.titleId.empty() ? entry.titleId
+                                       : (meta ? meta->titleId : std::string()));
+            const bool matched =
+                (!tid.empty() && request.ultraNxTitleIds.count(tid) != 0) ||
+                std::any_of(entry.titles.begin(), entry.titles.end(),
+                            [&](const CatalogTitle& title) {
+                                return request.ultraNxTitleIds.count(
+                                           upperAscii(title.titleId)) != 0;
+                            });
+            if (!matched)
+                continue;
+        }
         if (!catalogEntryInSection(entry, meta, request.section))
             continue;
         if (!catalogEntryMatchesPlayerFilter(meta, entry, request.playerFilter))
@@ -1035,6 +1049,8 @@ bool buildCatalogBrowse(const CatalogBrowseRequest& request,
     result.iconPreserveAspect.reserve(count);
     result.badges.reserve(count);
     result.baseBadges.reserve(count);
+    result.installed.reserve(count);
+    result.ultraNx.reserve(count);
     result.favorite.reserve(count);
     result.selected.reserve(count);
     result.selectable.reserve(count);
@@ -1054,15 +1070,29 @@ bool buildCatalogBrowse(const CatalogBrowseRequest& request,
         const GameMetadata* meta =
             result.metadata->findByInfoHash(entry.infoHash);
         CatalogRowPresentation presentation = resolveCatalogRow(entry, meta);
-        std::string baseBadge;
-        if ((!presentation.titleId.empty() &&
+        const bool isInstalled =
+            (!presentation.titleId.empty() &&
              request.installedTitleIds.count(upperAscii(presentation.titleId)) != 0) ||
             std::any_of(entry.titles.begin(), entry.titles.end(), [&](const CatalogTitle& title) {
                 return request.installedTitleIds.count(upperAscii(title.titleId)) != 0;
-            }))
+            });
+        const bool inUltraNx =
+            !request.ultraNxTitleIds.empty() &&
+            ((!presentation.titleId.empty() &&
+              request.ultraNxTitleIds.count(
+                  upperAscii(presentation.titleId)) != 0) ||
+             std::any_of(entry.titles.begin(), entry.titles.end(),
+                         [&](const CatalogTitle& title) {
+                             return request.ultraNxTitleIds.count(
+                                        upperAscii(title.titleId)) != 0;
+                         }));
+        std::string baseBadge;
+        if (isInstalled)
             baseBadge = request.installedBadge;
         else if (entry.isAutorun() && entry.autorun) {
             baseBadge = autorunCompatibilityBadge(*entry.autorun);
+        } else if (!request.ultraNxBadge.empty() && inUltraNx) {
+            baseBadge = request.ultraNxBadge;
         }
         std::string badge = selectable ? baseBadge : task->second;
         result.titles.push_back(std::move(presentation.title));
@@ -1071,6 +1101,8 @@ bool buildCatalogBrowse(const CatalogBrowseRequest& request,
             presentation.iconPreserveAspect ? 1 : 0);
         result.badges.push_back(std::move(badge));
         result.baseBadges.push_back(std::move(baseBadge));
+        result.installed.push_back(isInstalled ? 1 : 0);
+        result.ultraNx.push_back(inUltraNx ? 1 : 0);
         result.favorite.push_back(request.favoriteHashes.count(hash) ? 1 : 0);
         result.selected.push_back(
             result.selectedHashes.count(hash) ? 1 : 0);
@@ -1163,9 +1195,27 @@ std::vector<size_t> patchCatalogInstalledBadge(
             std::any_of(entry.titles.begin(), entry.titles.end(), [&](const CatalogTitle& title) {
                 return installedTitleIds.count(upperAscii(title.titleId)) != 0;
             });
-        const std::string next = installed ? badge : std::string();
-        if (result.baseBadges[row] == next)
+        bool installedChanged = false;
+        if (row < result.installed.size()) {
+            const uint8_t nextInst = installed ? 1 : 0;
+            if (result.installed[row] != nextInst) {
+                result.installed[row] = nextInst;
+                installedChanged = true;
+            }
+        }
+        // Only clear an existing installed badge; preserve other base badges
+        // (such as notUltraNX or autorun compatibility).
+        if (!installed && result.baseBadges[row] != badge) {
+            if (installedChanged)
+                changed.push_back(row);
             continue;
+        }
+        const std::string next = installed ? badge : std::string();
+        if (result.baseBadges[row] == next) {
+            if (installedChanged)
+                changed.push_back(row);
+            continue;
+        }
         const std::string oldBase = result.baseBadges[row];
         result.baseBadges[row] = next;
         if (result.selectable[row] != 0 && result.badges[row] == oldBase) {
