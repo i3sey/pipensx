@@ -532,9 +532,9 @@ const std::vector<RetroEmulatorProfile>& retroEmulatorProfiles() {
         add({"vita3k", "Vita3K-nx", "NaGaa95", false, {"psvita"},
              "switch/Vita3K/Vita3K.nro", {"switch/Vita3K.nro", "switch/vita3k/Vita3K.nro"},
              "", "https://github.com/NaGaa95/Vita3K-nx/",
-             makeGhPkg("vita3k", "Vita3K-nx", "NaGaa95", "1.4.1",
-                       "https://github.com/NaGaa95/Vita3K-nx/releases/download/1.4.1/Vita3K.nro",
-                       "Vita3K.nro", "sdmc:/switch/Vita3K/Vita3K.nro", "", false, 90740928, {"psvita"}),
+             makeGhPkg("vita3k", "Vita3K-nx", "NaGaa95", "1.4.3",
+                       "https://github.com/NaGaa95/Vita3K-nx/releases/download/1.4.3/Vita3K.nro",
+                       "Vita3K.nro", "sdmc:/switch/Vita3K/Vita3K.nro", "", false, 81968624, {"psvita"}),
              RetroEmulatorProfile::LaunchMode::PositionalRom, true, "psvita", ".vpk"});
 
         // Sega
@@ -843,7 +843,12 @@ bool prepareVita3kInstallLaunch(const std::string& sdRoot, const std::string& ta
     const std::string payload = targetPath + "\n";
     const bool wrote = fwrite(payload.data(), 1, payload.size(), f) == payload.size();
     const bool closed = fclose(f) == 0;
-    if (!wrote || !closed || rename(tmpFile.c_str(), targetFile.c_str()) != 0) {
+    bool moved = wrote && closed && rename(tmpFile.c_str(), targetFile.c_str()) == 0;
+    if (wrote && closed && !moved) {
+        if (unlink(targetFile.c_str()) == 0 || errno == ENOENT)
+            moved = rename(tmpFile.c_str(), targetFile.c_str()) == 0;
+    }
+    if (!moved) {
         unlink(tmpFile.c_str());
         return fail(error, "Unable to write Vita3K install_target.txt.");
     }
@@ -1150,7 +1155,8 @@ bool RetroEmulatorInstaller::launchArguments(const std::string& emulatorId, cons
             const std::string gameDir = parentDirOf(romPath);
             const std::string titleId = baseNameOf(gameDir);
             if (!titleId.empty()) {
-                arguments = "\"" + formatArg(nroPath) + "\" -g \"" + titleId + "\"";
+                const char* flag = endsWithCi(nroPath, "/.emu/vita3k.nro") ? "-r" : "-g";
+                arguments = "\"" + formatArg(nroPath) + "\" " + flag + " \"" + titleId + "\"";
                 return true;
             }
         }

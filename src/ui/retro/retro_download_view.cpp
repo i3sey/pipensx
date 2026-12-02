@@ -775,16 +775,57 @@ private:
 
     void renderScopePage() {
         title_->setText(tr("pipensx/retro/wizard_scope_title"));
-        makeLabel(content_, tr("pipensx/retro/wizard_scope_desc"), theme::kFontSmall, theme::textSecondary());
-        firstFocus_ = makeButton(content_, consoleFullName(selectedConsole_), [this] {
+        auto* split = new brls::Box(brls::Axis::ROW);
+        split->setMarginTop(8);
+
+        auto* left = new brls::Box(brls::Axis::COLUMN);
+        left->setWidth(480);
+        left->setShrink(0);
+        left->setMarginRight(28);
+        auto* desc = makeLabel(left, tr("pipensx/retro/wizard_scope_desc"), theme::kFontSmall, theme::textSecondary());
+        desc->setMarginBottom(14);
+        auto* primaryBtn = makeButton(left, consoleFullName(selectedConsole_), [this] {
             scopeAll_ = false;
             onNext();
-        });
-        makeButton(content_, tr("pipensx/retro/select_console"), [this] { pickSingleConsole(); });
-        makeButton(content_, tr("pipensx/retro/all_consoles"), [this] {
+        }, 52.0f);
+        primaryBtn->setStyle(&brls::BUTTONSTYLE_PRIMARY);
+        firstFocus_ = primaryBtn;
+        makeButton(left, tr("pipensx/retro/select_console"), [this] { pickSingleConsole(); }, 52.0f);
+        makeButton(left, tr("pipensx/retro/all_consoles"), [this] {
             scopeAll_ = true;
             onNext();
-        });
+        }, 52.0f);
+        split->addView(left);
+
+        auto* info = new brls::Box(brls::Axis::COLUMN);
+        info->setGrow(1);
+        info->setBackgroundColor(theme::panel());
+        info->setBorderColor(theme::track());
+        info->setBorderThickness(1.0f);
+        info->setCornerRadius(theme::kRadiusLarge);
+        info->setPadding(22, 24, 22, 24);
+        auto* badge = makeLabel(info, "[" + consoleShortBadge(selectedConsole_) + "] " + consoleFullName(selectedConsole_),
+                                theme::kFontBody, theme::accent());
+        badge->setMarginBottom(12);
+        const std::string curEmu = draft_.emulatorFor(selectedConsole_);
+        const auto* prof = findRetroEmulatorProfile(curEmu);
+        makeLabel(info,
+                  tr("pipensx/retro/wizard_emulator") + ": " +
+                      (prof ? emulatorLabelWithRuntimeTag(*prof) : emulatorDisplayName(curEmu)),
+                  theme::kFontSmall, theme::textPrimary());
+        makeLabel(info,
+                  tr("pipensx/retro/wizard_rom_dir") + ": " + draft_.romDirFor(selectedConsole_),
+                  theme::kFontSmall, theme::textSecondary());
+        const auto rec = recommendFor(selectedConsole_);
+        if (rec.profile) {
+            auto* recLbl = makeLabel(info,
+                                     tr("pipensx/retro/wizard_recommended") + ": " +
+                                         emulatorLabelWithRuntimeTag(*rec.profile),
+                                     theme::kFontCaption, theme::textTertiary());
+            recLbl->setMarginTop(10);
+        }
+        split->addView(info);
+        content_->addView(split);
     }
 
     void pickSingleConsole() {
@@ -3147,8 +3188,9 @@ public:
         right->addView(chips);
 
         auto* facts = new brls::Box(brls::Axis::COLUMN);
+        facts->setMarginBottom(12);
         detailFactRow(facts, tr("pipensx/retro/console"), consoleFullName(entry_.platform));
-        emuFact_ = detailFactRowValue(facts, tr("pipensx/retro/emulator"));
+        emuFact_ = detailFactRowLabel(facts, tr("pipensx/retro/emulator"));
         detailFactRow(facts, tr("pipensx/retro/rom_path"),
                       "sdmc:/" + entry_.destination +
                           (entry_.imported() ? "" : "/" + entry_.id) + "/" + game_.path);
@@ -3167,7 +3209,7 @@ public:
         }
 
         makeLabel(right, tr("pipensx/retro/launch_policy"), theme::kFontSmall, theme::textSecondary())
-            ->setMarginTop(8);
+            ->setMarginTop(12);
         makeLabel(right, tr("pipensx/retro/home_policy"), theme::kFontSmall, theme::textSecondary());
         status_ = makeLabel(right, "", theme::kFontBody, theme::textPrimary());
 
@@ -3187,28 +3229,6 @@ public:
     }
 
 private:
-    brls::Label* detailFactRowValue(brls::Box* table, const std::string& labelText) {
-        auto* row = new brls::Box(brls::Axis::ROW);
-        row->setPadding(6, 0, 6, 0);
-        row->setShrink(0);
-        auto* name = new brls::Label();
-        name->setText(labelText);
-        name->setFontSize(theme::kFontSmall);
-        name->setTextColor(theme::textSecondary());
-        name->setWidth(180);
-        name->setShrink(0);
-        row->addView(name);
-        auto* val = new brls::Label();
-        val->setFontSize(theme::kFontSmall);
-        val->setTextColor(theme::textPrimary());
-        val->setSingleLine(false);
-        val->setGrow(1);
-        val->setMinWidth(0);
-        row->addView(val);
-        table->addView(row);
-        return val;
-    }
-
     void refreshState() {
         const std::string emuId = resolveEffectiveEmulatorId(settings_, entry_, game_);
         const std::string emuName = emulatorDisplayName(emuId);
@@ -3343,10 +3363,31 @@ private:
         setBusy(true);
         status_->setText(tr("pipensx/retro/home_working"));
         const auto job = job_;
-        brls::async([this, job, create, service = forwarders_, manager = manager_, id = game_.id] {
+        const std::string emuId = resolveEffectiveEmulatorId(settings_, entry_, game_);
+        const std::string detection = settings_.detectionFor(entry_.platform, emuId);
+        brls::async([this, job, create, service = forwarders_, manager = manager_,
+                     store = store_, installer = installer_, id = game_.id,
+                     emuId, detection] {
             std::string error;
             uint64_t titleId = 0;
-            bool ok = manager->beginSystemCleanup(error);
+            bool ok = true;
+            if (create && !emuId.empty() && !isCustomEmulatorPath(emuId) &&
+                detection == emuId) {
+                std::string nroPath, detErr;
+                if (!installer->detect(emuId, nroPath, detErr)) {
+                    const auto pkgs = loadCachedEmulatorPackages(store->appRoot());
+                    const auto pkg = RetroEmulatorInstaller::resolvePackage(emuId, pkgs);
+                    if (RetroEmulatorInstaller::supports(pkg)) {
+                        brls::sync([this, job, name = pkg.name] {
+                            if (job->alive)
+                                status_->setText(tr("pipensx/retro/auto_installing_emu", name));
+                        });
+                        ok = installer->install(pkg, job->cancelled, {}, error);
+                    }
+                }
+            }
+            if (ok)
+                ok = manager->beginSystemCleanup(error);
             if (ok) {
                 struct Release {
                     DownloadManager* manager;
@@ -3380,7 +3421,8 @@ private:
             actions.push_back({false, true});
         }
         if (!entry_.imported()) {
-            options.push_back(tr("pipensx/retro/remove_library_files"));
+            options.push_back(tr(hasHome_ ? "pipensx/retro/remove_library_all"
+                                          : "pipensx/retro/remove_library_files"));
             actions.push_back({true, hasHome_});
         }
         const auto job = job_;
@@ -3491,8 +3533,13 @@ private:
                             if (!prepareVita3kInstallLaunch(
                                     "sdmc:", pendingPup, "sdmc:/switch/pipensx/pipensx.nro",
                                     nro, args, err)) {
-                                finish(localizeRetroError(err));
-                                return;
+                                std::string detErr;
+                                if (installer_->detect("vita3k", nro, detErr)) {
+                                    args = "\"" + nro + "\"";
+                                } else {
+                                    finish(localizeRetroError(err));
+                                    return;
+                                }
                             }
 #ifdef __SWITCH__
                             const Result result = envSetNextLoad(nro.c_str(), args.c_str());
@@ -3658,8 +3705,9 @@ public:
     RetroLibraryCell() {
         setFocusable(true);
         setHeight(92);
-        setPadding(10, 28, 10, 28);
+        setPadding(12, 16, 12, 16);
         setCornerRadius(theme::kRadiusSmall);
+        setHighlightCornerRadius(theme::kRadiusSmall);
         setAlignItems(brls::AlignItems::CENTER);
         setAxis(brls::Axis::ROW);
 
@@ -3708,6 +3756,8 @@ public:
         addView(mid);
 
         homeChip_ = new StatusChip(tr("pipensx/retro/home_badge"));
+        homeChip_->setMarginRight(0);
+        homeChip_->setMarginBottom(0);
         homeChip_->setVisibility(brls::Visibility::GONE);
         addView(homeChip_);
     }
@@ -3858,6 +3908,7 @@ public:
 
         recycler_ = new SmoothRecyclerFrame();
         recycler_->setGrow(1);
+        recycler_->setPadding(6, 28, 16, 28);
         recycler_->estimatedRowHeight = 92.0f;
         recycler_->registerCell("Game", [] { return new RetroLibraryCell(); });
         recycler_->registerCell("Message", [] { return new TextMessageCell(); });
@@ -4331,6 +4382,7 @@ void autoPrepareCompletedRetroTask(DownloadManager* manager, GameMetadataService
             auto installer = std::make_shared<RetroEmulatorInstaller>("sdmc:");
 
             // Ensure selected emulator is installed if missing and supported.
+            std::string emuInstallError;
             if (added && !emuId.empty() && !isCustomEmulatorPath(emuId)) {
                 std::string nroPath, detErr;
                 if (setup.detectionFor(prepared.platform, emuId) == emuId &&
@@ -4340,8 +4392,8 @@ void autoPrepareCompletedRetroTask(DownloadManager* manager, GameMetadataService
                     if (RetroEmulatorInstaller::supports(pkg)) {
                         setRetroAutoPrepareProgress(taskId, true, totalInputBytes, totalInputBytes,
                                                     files.size(), files.size(), true, false);
-                        std::string instErr;
-                        installer->install(pkg, cancelled, {}, instErr);
+                        if (!installer->install(pkg, cancelled, {}, emuInstallError))
+                            emuInstallError = localizeRetroError(emuInstallError);
                     }
                 }
             }
@@ -4388,10 +4440,12 @@ void autoPrepareCompletedRetroTask(DownloadManager* manager, GameMetadataService
                 const bool showDialog = (bios.required && !bios.present) ||
                                         needsInEmuInstall ||
                                         needsVitaInstall ||
+                                        !emuInstallError.empty() ||
                                         (forwarderRequested && !forwarderCreated);
                 brls::sync([title = prepared.title, forwarderRequested, forwarderCreated,
-                            forwarderError, bios, needsInEmuInstall, needsVitaInstall,
-                            vitaInstallTarget, pendingVitaPup, showDialog] {
+                            forwarderError, emuInstallError, bios, needsInEmuInstall,
+                            needsVitaInstall, vitaInstallTarget, pendingVitaPup,
+                            showDialog, installer] {
                     if (!showDialog) {
                         std::string msg = forwarderCreated
                             ? tr("pipensx/retro/notify_installed_home", title)
@@ -4410,8 +4464,10 @@ void autoPrepareCompletedRetroTask(DownloadManager* manager, GameMetadataService
                         ? tr("pipensx/retro/notify_installed_home", title)
                         : tr("pipensx/retro/notify_ready", title);
                     if (forwarderRequested && !forwarderCreated) {
-                        body += "\n\n" + tr("pipensx/retro/auto_home_failed",
-                                            localizeRetroError(forwarderError));
+                        const std::string detail = !emuInstallError.empty()
+                            ? emuInstallError
+                            : localizeRetroError(forwarderError);
+                        body += "\n\n" + tr("pipensx/retro/auto_home_failed", detail);
                     }
                     if (needsVitaInstall) {
                         body += "\n\n" + tr("pipensx/retro/vita_install_prompt");
@@ -4427,13 +4483,19 @@ void autoPrepareCompletedRetroTask(DownloadManager* manager, GameMetadataService
                                 ":\n" + hint;
                     }
                     auto* dialog = new brls::Dialog(body);
-                    auto launchVitaInstaller = [](const std::string& target) {
+                    auto launchVitaInstaller = [installer](const std::string& target) {
                         std::string nro, args, err;
                         if (!prepareVita3kInstallLaunch(
                                 "sdmc:", target, "sdmc:/switch/pipensx/pipensx.nro",
                                 nro, args, err)) {
-                            brls::Application::notify(localizeRetroError(err));
-                            return;
+                            std::string detErr;
+                            if (installer && installer->detect("vita3k", nro, detErr)) {
+                                // First run before .emu/Vita3K.nro is extracted: open Vita3K launcher once.
+                                args = "\"" + nro + "\"";
+                            } else {
+                                brls::Application::notify(localizeRetroError(err));
+                                return;
+                            }
                         }
 #ifdef __SWITCH__
                         if (!envHasNextLoad()) {

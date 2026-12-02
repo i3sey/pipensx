@@ -621,8 +621,8 @@ int main(int argc, char **argv) {
         assert((actions == std::vector<uint8_t>{1}));
         assert(planRetroAutoSelection("gba", false, {"game.7z"}, actions));
         assert((actions == std::vector<uint8_t>{1}));
-        assert(planRetroAutoSelection("gba", false, {"game.gba", "readme.txt", "cover.jpg"}, actions));
-        assert((actions == std::vector<uint8_t>{1, 0, 0}));
+        assert(planRetroAutoSelection("gba", false, {"game.gba", "readme.txt", "cover.jpg", "screen.png"}, actions));
+        assert((actions == std::vector<uint8_t>{1, 0, 0, 0}));
         // Romsets and multi-game compilations fall back to manual selection
         assert(!planRetroAutoSelection("gba", true, {"game.gba"}, actions));
         assert(!planRetroAutoSelection("gba", false, {"a.gba", "b.gba"}, actions));
@@ -639,16 +639,20 @@ int main(int argc, char **argv) {
         assert((actions == std::vector<uint8_t>{1, 1, 0}));
         // Unrelated multi-disc / multi-game ISO set falls back
         assert(!planRetroAutoSelection("ps1", false, {"Crash.chd", "Spyro.chd"}, actions));
-        // Wii U folder dump
+        // Wii U unpacked folder dump keeps game assets (.txt/.png) and only skips OS/torrent metadata
         assert(planRetroAutoSelection("wiiu", false,
-                                      {"Game/code/app.rpx", "Game/content/data.bin", "Game/meta/meta.xml", "notes.txt"},
+                                      {"Game/code/app.rpx", "Game/content/data.bin", "Game/meta/meta.xml",
+                                       "Game/content/credits.txt", "Thumbs.db", ".DS_Store", "Game.torrent"},
                                       actions));
-        assert((actions == std::vector<uint8_t>{1, 1, 1, 0}));
-        // PS Vita folder dump
+        assert((actions == std::vector<uint8_t>{1, 1, 1, 1, 0, 0, 0}));
+        // PS Vita unpacked folder dump keeps every file in sce_pfs/files.db (.png/.txt) and skips OS/torrent metadata
         assert(planRetroAutoSelection("psvita", false,
-                                      {"PCSE00001/eboot.bin", "PCSE00001/sce_sys/param.sfo", "cover.png"},
+                                      {"PCSE00001/eboot.bin", "PCSE00001/sce_sys/param.sfo",
+                                       "PCSE00001/sce_sys/icon0.png", "PCSE00001/sce_sys/pic0.png",
+                                       "PCSE00001/sce_sys/manual/001.png", "PCSE00001/data/license.txt",
+                                       "PCSE00001/Thumbs.db", ".DS_Store", "PCSE00001.torrent"},
                                       actions));
-        assert((actions == std::vector<uint8_t>{1, 1, 0}));
+        assert((actions == std::vector<uint8_t>{1, 1, 1, 1, 1, 1, 0, 0, 0}));
 
         // PS Vita NoNpDrm with app/ + patch/ collapses to 1 game (app/) rather than 2
         RetroRelease vitaRel;

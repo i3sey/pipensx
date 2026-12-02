@@ -2347,6 +2347,155 @@ int main() {
         portManager.shutdown();
     }
 
+    // Conflict overwrite: overwriteConflicts=false fails and preserves existing
+    // files; overwriteConflicts=true enforces space check and replaces both
+    // loose and archive /switch files.
+    {
+        const std::string portRoot = root + "/conflict-overwrite";
+        const std::string portData = portRoot + "/downloads/task";
+        const std::string portTarget = portRoot + "/sd/switch";
+        const std::string portId = "6666666666666666666666666666666666666666";
+        const std::string archive =
+            writeStoredZip({{"switch/ConflictPort/packed.bin", "NEW-PACKED"}});
+        const std::string newData = "NEW-DATA";
+        fs::create_directories(portTarget);
+        writeFile(portData + "/switch/ConflictPort/ConflictPort.nro", nro);
+        writeFile(portData + "/switch/ConflictPort/data.bin", newData);
+        writeFile(portData + "/assets.zip", archive);
+        writeFile(portTarget + "/ConflictPort/data.bin", "OLD-DATA");
+        writeFile(portTarget + "/ConflictPort/packed.bin", "OLD-PACKED");
+        writeCompletedQueue(portRoot, portId, portData,
+                            nro.size() + newData.size() + archive.size(),
+                            "port", "completed", 0, 0,
+                            std::string(3, '\2'));
+
+        TaskFileManifest portManifest;
+        portManifest.taskId = portId;
+        for (const auto& item :
+             std::vector<std::pair<std::string, uint64_t>>{
+                 {"switch/ConflictPort/ConflictPort.nro", nro.size()},
+                 {"switch/ConflictPort/data.bin", newData.size()},
+                 {"assets.zip", archive.size()},
+             }) {
+            TaskFileRecord rec;
+            rec.logicalPath = item.first;
+            rec.localPath = item.first;
+            rec.size = item.second;
+            rec.action = TaskFileAction::Install;
+            portManifest.files.push_back(rec);
+        }
+        assert(saveTaskFileManifest(portRoot, portManifest, error));
+
+        auto readText = [](const std::string& path) {
+            std::ifstream in(path, std::ios::binary);
+            return std::string(std::istreambuf_iterator<char>(in), {});
+        };
+
+        DownloadManager portManager(portRoot, false);
+        {
+            SwitchDeployService pollDeploy(portManager, portRoot, portTarget);
+            pollDeploy.scheduleDeployOfferPoll();
+            pollDeploy.shutdown();
+            const auto offer = pollDeploy.takePendingDeployOffer();
+            assert(offer && offer->autoStart && offer->taskId == portId);
+            assert(offer->inspection.problem == SwitchDeployProblem::Conflict);
+            assert(switchDeployOffersCopy(offer->inspection.problem));
+        }
+
+        SwitchDeployService portDeploy(portManager, portRoot, portTarget);
+        const auto inspection = portDeploy.inspect(portId);
+        assert(inspection.problem == SwitchDeployProblem::Conflict);
+        assert(inspection.plan.conflictFiles == 2);
+
+        // Without overwriteConflicts, PortInstall refuses to start and preserves files.
+        assert(!portDeploy.start(portId, error, true, true, false));
+        assert(readText(portTarget + "/ConflictPort/data.bin") == "OLD-DATA");
+        assert(readText(portTarget + "/ConflictPort/packed.bin") == "OLD-PACKED");
+
+        // With overwriteConflicts=true and insufficient free space, run() fails with NoSpace.
+        StorageSpaceSnapshot tightStorage;
+        tightStorage.available = true;
+        tightStorage.totalBytes = 1024;
+        tightStorage.freeBytes = 1;
+        setStorageSpaceOverride(&tightStorage);
+        assert(portDeploy.start(portId, error, true, true, true));
+        for (int i = 0; i < 500 && portDeploy.snapshot().active(); ++i)
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        assert(portDeploy.snapshot().phase == SwitchDeployPhase::Failed);
+        assert(portDeploy.snapshot().problem == SwitchDeployProblem::NoSpace);
+        assert(readText(portTarget + "/ConflictPort/data.bin") == "OLD-DATA");
+        assert(readText(portTarget + "/ConflictPort/packed.bin") == "OLD-PACKED");
+        setStorageSpaceOverride(nullptr);
+
+        // With overwriteConflicts=true and sufficient space, both files are overwritten.
+        assert(portDeploy.start(portId, error, true, true, true));
+        for (int i = 0; i < 500 && portDeploy.snapshot().active(); ++i)
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        assert(portDeploy.snapshot().phase == SwitchDeployPhase::Completed);
+        assert(portDeploy.snapshot().problem == SwitchDeployProblem::None);
+        assert(readText(portTarget + "/ConflictPort/data.bin") == newData);
+        assert(readText(portTarget + "/ConflictPort/packed.bin") == "NEW-PACKED");
+        assert(portDeploy.receiptState(portId) == SwitchDeployReceiptState::Valid);
+        portDeploy.shutdown();
+        portManager.shutdown();
+    }
+
+    // DownloadOnly conflict fails in worker without overwriteConflicts and succeeds with it.
+    {
+        const std::string dlRoot = root + "/conflict-download-only";
+        const std::string dlData = dlRoot + "/downloads/task";
+        const std::string dlTarget = dlRoot + "/sd/switch";
+        const std::string dlId = "5555555555555555555555555555555555555555";
+        const std::string newData = "NEW-DOWNLOAD-DATA";
+        fs::create_directories(dlTarget);
+        writeFile(dlData + "/switch/DlPort/DlPort.nro", nro);
+        writeFile(dlData + "/switch/DlPort/data.bin", newData);
+        writeFile(dlTarget + "/DlPort/data.bin", "OLD-DOWNLOAD-DATA");
+        writeCompletedQueue(dlRoot, dlId, dlData,
+                            nro.size() + newData.size(),
+                            "download", "completed");
+
+        TaskFileManifest dlManifest;
+        dlManifest.taskId = dlId;
+        for (const auto& item :
+             std::vector<std::pair<std::string, uint64_t>>{
+                 {"switch/DlPort/DlPort.nro", nro.size()},
+                 {"switch/DlPort/data.bin", newData.size()},
+             }) {
+            TaskFileRecord rec;
+            rec.logicalPath = item.first;
+            rec.localPath = item.first;
+            rec.size = item.second;
+            dlManifest.files.push_back(rec);
+        }
+        assert(saveTaskFileManifest(dlRoot, dlManifest, error));
+
+        auto readText = [](const std::string& path) {
+            std::ifstream in(path, std::ios::binary);
+            return std::string(std::istreambuf_iterator<char>(in), {});
+        };
+
+        DownloadManager dlManager(dlRoot, false);
+        SwitchDeployService dlDeploy(dlManager, dlRoot, dlTarget);
+        assert(dlDeploy.inspect(dlId).problem == SwitchDeployProblem::Conflict);
+
+        assert(dlDeploy.start(dlId, error, true, true, false));
+        for (int i = 0; i < 500 && dlDeploy.snapshot().active(); ++i)
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        assert(dlDeploy.snapshot().phase == SwitchDeployPhase::Failed);
+        assert(dlDeploy.snapshot().problem == SwitchDeployProblem::Conflict);
+        assert(readText(dlTarget + "/DlPort/data.bin") == "OLD-DOWNLOAD-DATA");
+
+        assert(dlDeploy.start(dlId, error, true, true, true));
+        for (int i = 0; i < 500 && dlDeploy.snapshot().active(); ++i)
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        assert(dlDeploy.snapshot().phase == SwitchDeployPhase::Completed);
+        assert(dlDeploy.snapshot().problem == SwitchDeployProblem::None);
+        assert(readText(dlTarget + "/DlPort/data.bin") == newData);
+        dlDeploy.shutdown();
+        dlManager.shutdown();
+    }
+
     storage.freeBytes = 1024 * 1024;
     setStorageSpaceOverride(nullptr);
     fs::remove_all(root);

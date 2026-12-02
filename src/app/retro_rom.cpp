@@ -2674,6 +2674,13 @@ bool RetroRomStore::saveSettings(const RetroSettings& in, std::string& error) co
 
 namespace {
 
+bool isUnpackedDumpJunkFile(const std::string& path) {
+    const std::string base = folded(baseNameOf(path));
+    if (base == "thumbs.db" || base == ".ds_store" || base == "desktop.ini")
+        return true;
+    return suffix(path) == ".torrent";
+}
+
 bool isRetroJunkFile(const std::string& path) {
     const std::string base = folded(baseNameOf(path));
     if (base == "thumbs.db" || base == ".ds_store" || base == "desktop.ini")
@@ -2742,7 +2749,7 @@ bool planRetroAutoSelection(const std::string& platform, bool isRomset,
         if (hasEboot && hasParamSfo) {
             actionsOut.assign(filePaths.size(), 1);
             for (size_t i = 0; i < filePaths.size(); ++i) {
-                if (isRetroJunkFile(filePaths[i]))
+                if (isUnpackedDumpJunkFile(filePaths[i]))
                     actionsOut[i] = 0;
             }
             return true;
@@ -2765,7 +2772,7 @@ bool planRetroAutoSelection(const std::string& platform, bool isRomset,
         if (hasRpx && hasContentOrMeta) {
             actionsOut.assign(filePaths.size(), 1);
             for (size_t i = 0; i < filePaths.size(); ++i) {
-                if (isRetroJunkFile(filePaths[i]))
+                if (isUnpackedDumpJunkFile(filePaths[i]))
                     actionsOut[i] = 0;
             }
             return true;

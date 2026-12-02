@@ -162,9 +162,9 @@ class ReportQrView : public brls::View {
         cells_ = (qr_ ? qr_->getSize() : kMinModules) + kQuietZone * 2;
         const float pixelsPerModule =
             std::max(1.0f, std::floor(cell / static_cast<float>(cells_)));
-        const float size = pixelsPerModule * static_cast<float>(cells_);
-        setWidth(size);
-        setHeight(size);
+        drawnSize_ = pixelsPerModule * static_cast<float>(cells_);
+        setWidth(cell);
+        setHeight(cell);
         // Upload here rather than lazily in draw(): deko3d uploads a texture by
         // submitting to the render queue and waiting on it, which must not
         // happen while the frame's commands are being recorded. Views are only
@@ -179,12 +179,19 @@ class ReportQrView : public brls::View {
 
     void draw(NVGcontext* vg, float x, float y, float width, float height,
               brls::Style, brls::FrameContext*) override {
-        if (texture_ <= 0)
-            return;
-        const NVGpaint paint =
-            nvgImagePattern(vg, x, y, width, height, 0.0f, texture_, 1.0f);
         nvgBeginPath(vg);
         nvgRect(vg, x, y, width, height);
+        nvgFillColor(vg, theme::qrPaper());
+        nvgFill(vg);
+        if (texture_ <= 0)
+            return;
+        const float size = std::min({drawnSize_, width, height});
+        const float originX = std::round(x + (width - size) * 0.5f);
+        const float originY = std::round(y + (height - size) * 0.5f);
+        const NVGpaint paint =
+            nvgImagePattern(vg, originX, originY, size, size, 0.0f, texture_, 1.0f);
+        nvgBeginPath(vg);
+        nvgRect(vg, originX, originY, size, size);
         nvgFillPaint(vg, paint);
         nvgFill(vg);
     }
@@ -215,7 +222,22 @@ class ReportQrView : public brls::View {
 
     std::optional<qrcodegen::QrCode> qr_;
     int cells_ = kMinModules + kQuietZone * 2;
+    float drawnSize_ = 0.0f;
     int texture_ = 0;
+};
+
+// Re-paint footer hints once the push transition unblocks input so they don't
+// stay stuck in brls/text_disabled after GridBox::onLayout gives focus early.
+class ReportFrame : public brls::AppletFrame {
+  public:
+    explicit ReportFrame(brls::View* content) : brls::AppletFrame(content) {}
+
+    void onShowAnimationEnd() override {
+        brls::AppletFrame::onShowAnimationEnd();
+        brls::sync([] {
+            brls::Application::getGlobalHintsUpdateEvent()->fire();
+        });
+    }
 };
 
 // Box that reports its own size once borealis has laid it out. The grid can
@@ -332,7 +354,7 @@ BugReportActivity::BugReportActivity(DownloadManager* manager,
     hint_->setMarginTop(4);
     root->addView(hint_);
 
-    frame_ = new brls::AppletFrame(root);
+    frame_ = new ReportFrame(root);
     frame_->setTitle(tr("pipensx/settings/report_bug"));
 }
 
@@ -451,6 +473,7 @@ void BugReportActivity::renderReport() {
     for (std::size_t i = 0; i < count;) {
         auto* row = new brls::Box(brls::Axis::ROW);
         row->setJustifyContent(brls::JustifyContent::CENTER);
+        row->setAlignItems(brls::AlignItems::CENTER);
         for (std::size_t c = 0; c < chosen.cols && i < count; ++c, ++i) {
             auto* qr = new ReportQrView(report.chunks[i], ecc, chosen.cell);
             qr->setMargins(kCardGap * 0.5f, kCardGap * 0.5f, kCardGap * 0.5f,

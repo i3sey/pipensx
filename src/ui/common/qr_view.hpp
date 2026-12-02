@@ -68,7 +68,7 @@ public:
             return;
 
         const float available = std::max(
-            0.0f, std::min(width, height) - theme::kSpacingUnit * 2.0f);
+            0.0f, std::min(width, height) - 32.0f);
         const float cellSize =
             std::floor(available / static_cast<float>(cells_));
         if (cellSize < 1.0f)
@@ -76,9 +76,9 @@ public:
 
         const float drawnSize = cellSize * static_cast<float>(cells_);
         const float originX =
-            std::floor(x + (width - drawnSize) * 0.5f);
+            std::round(x + (width - drawnSize) * 0.5f);
         const float originY =
-            std::floor(y + (height - drawnSize) * 0.5f);
+            std::round(y + (height - drawnSize) * 0.5f);
 
         const NVGpaint paint = nvgImagePattern(
             vg, originX, originY, drawnSize, drawnSize, 0.0f, texture_, 1.0f);
@@ -89,7 +89,10 @@ public:
     }
 
 private:
-    static constexpr int kQuietZone = 4;
+    // The rounded paper card already supplies the >=16px quiet zone around
+    // the drawn modules, so baking another 4-module ring inside the texture
+    // would double-count padding and vary inner margins by QR version.
+    static constexpr int kQuietZone = 0;
 
     // One texel per module, quiet zone included; light modules stay fully
     // transparent so the card fill shows through, exactly like the old

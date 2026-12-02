@@ -14,15 +14,15 @@ namespace pipensx::ui {
 
 namespace {
 
-constexpr float kHelpGap = theme::kSpacingUnit * 2.0f;
+constexpr float kHelpGap = 20.0f;
 
 inline brls::Box* helpCard(const std::string& title,
                            const std::string& body) {
     auto* card = new brls::Box(brls::Axis::COLUMN);
     card->setGrow(1);
     card->setMinWidth(0);
-    card->setMinHeight(112);
-    card->setPadding(18, 22, 18, 22);
+    card->setMinHeight(124);
+    card->setPadding(22, 24, 22, 24);
     card->setBackgroundColor(theme::panel());
     card->setBorderColor(theme::track());
     card->setBorderThickness(1.0f);
@@ -60,7 +60,7 @@ public:
         // tab's highlight never moves. CENTERED returns this frame instead.
         scroller->setScrollingBehavior(brls::ScrollingBehavior::CENTERED);
         auto* content = new brls::Box(brls::Axis::COLUMN);
-        content->setPadding(20, 34, 20, 34);
+        content->setPadding(24, 34, 24, 34);
         const char* rows[][2] = {
             {"pipensx/help/home_title", "pipensx/help/home_body"},
             {"pipensx/help/tabs_title", "pipensx/help/tabs_body"},
@@ -88,7 +88,7 @@ public:
         // reachable even when a translation makes the help cards taller.
         auto* footer = new brls::Box(brls::Axis::ROW);
         footer->setShrink(0);
-        footer->setPadding(12, 34, 12, 34);
+        footer->setPadding(16, 34, 20, 34);
         footer->setBackgroundColor(theme::sidebar());
         footer->setLineColor(theme::track());
         footer->setLineTop(1.0f);

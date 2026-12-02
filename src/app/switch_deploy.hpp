@@ -210,7 +210,8 @@ public:
     bool inventory(const std::string& taskId, TaskFileInventory& inventory,
                    std::string& error) const;
     bool start(const std::string& taskId, std::string& error,
-               bool includeArchives = true, bool manualApproved = false);
+               bool includeArchives = true, bool manualApproved = false,
+               bool overwriteConflicts = false);
     void cancel();
     void shutdown();
     SwitchDeploySnapshot snapshot() const;
@@ -241,7 +242,7 @@ private:
     void markInspecting(const std::string& taskId);
     void clearInspecting(const std::string& taskId);
     void run(DownloadManager::ExternalDeployLease lease,
-             bool includeArchives);
+             bool includeArchives, bool overwriteConflicts = false);
     void finish(SwitchDeployPhase phase, SwitchDeployProblem problem,
                 std::string detail,
                 SwitchDeployUnsafeReason unsafeReason =

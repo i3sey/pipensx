@@ -611,9 +611,11 @@ public:
         copy->setHeight(52);
         copy->setMarginTop(16);
         copy->setStyle(&brls::BUTTONSTYLE_PRIMARY);
+        const bool canOverwriteConflict =
+            inspection_.problem == SwitchDeployProblem::Conflict;
         if (!inspection_.canStart()) {
-            if (inspection_.problem == SwitchDeployProblem::Conflict)
-                copy->setText(tr("pipensx/deploy/copy_blocked_conflict"));
+            if (canOverwriteConflict)
+                copy->setText(tr("pipensx/deploy/replace_conflicts"));
             else if (inspection_.problem == SwitchDeployProblem::NoSpace)
                 copy->setText(tr("pipensx/deploy/copy_blocked_space"));
             else if (inspection_.problem == SwitchDeployProblem::NoRam)
@@ -625,13 +627,15 @@ public:
                 ? "pipensx/deploy/install_port"
                 : "pipensx/deploy/copy"));
         }
-        copy->setState(inspection_.canStart() && deploy_
+        copy->setState((inspection_.canStart() || canOverwriteConflict) && deploy_
                            ? brls::ButtonState::ENABLED
                            : brls::ButtonState::DISABLED);
         copy->registerClickAction([this, copy](brls::View*) {
             copy->setState(brls::ButtonState::DISABLED);
             std::string error;
-            if (!deploy_ || !deploy_->start(inspection_.plan.taskId, error, true, true)) {
+            const bool overwriteConflicts =
+                inspection_.problem == SwitchDeployProblem::Conflict;
+            if (!deploy_ || !deploy_->start(inspection_.plan.taskId, error, true, true, overwriteConflicts)) {
                 copy->setState(brls::ButtonState::ENABLED);
                 const bool busy = error ==
                         "Another /switch copy is already active." ||

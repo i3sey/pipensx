@@ -143,7 +143,31 @@ public:
         bar_->setData(total, free, 0, false);
         installDot_->setInsufficient(false);
         refreshHeader();
+        value_->setTextColor(theme::textPrimary());
         value_->setText(tr("pipensx/storage/preliminary"));
+        caption_->setText(tr("pipensx/storage/free", formatBytesShort(free)));
+    }
+
+    void setGameEstimate(uint64_t total, uint64_t free,
+                         uint64_t installBytes, bool approximate) {
+        if (total == 0) {
+            setUnavailable();
+            return;
+        }
+        if (installBytes == 0) {
+            setGamePending(total, free);
+            return;
+        }
+        const bool insufficient = installBytes > free;
+        bar_->setData(total, free, installBytes, insufficient);
+        installDot_->setInsufficient(insufficient);
+        refreshHeader();
+        const std::string sizeStr =
+            (approximate ? "≈" : "") + formatBytes(installBytes);
+        value_->setTextColor(insufficient ? theme::error() : theme::success());
+        value_->setText(tr(insufficient ? "pipensx/storage/no_space_short"
+                                        : "pipensx/storage/fits_short",
+                           sizeStr));
         caption_->setText(tr("pipensx/storage/free", formatBytesShort(free)));
     }
 

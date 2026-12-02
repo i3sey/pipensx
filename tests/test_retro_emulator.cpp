@@ -208,7 +208,7 @@ int main(int argc, char** argv) {
         assert(!installer.detect("ra_pcsx_rearmed", raPath, duckError));
         assert(read(raCfg) == "core opt"); // Config preserved on uninstall!
 
-        // Vita3K uses -g "<TITLEID>" for NoNpDrm eboot.bin and opens launcher for .vpk
+        // Vita3K frontend uses -g "<TITLEID>", core .emu/Vita3K.nro uses -r "<TITLEID>", and .vpk opens launcher
         std::string vitaArgs;
         assert(RetroEmulatorInstaller::launchArguments("vita3k", "sdmc:/switch/vita3k/Vita3K.nro",
                                                        "sdmc:/roms/psvita/Game.vpk", vitaArgs, duckError));
@@ -219,6 +219,12 @@ int main(int argc, char** argv) {
             "sdmc:/roms/psvita/psvita-5704778/files/NFS MW/app/PCSB00183/eboot.bin",
             vitaEbootArgs, duckError));
         assert(vitaEbootArgs == "\"sdmc:/switch/Vita3K/Vita3K.nro\" -g \"PCSB00183\"");
+        std::string vitaCoreEbootArgs;
+        assert(RetroEmulatorInstaller::launchArguments(
+            "vita3k", "sdmc:/switch/Vita3K/.emu/Vita3K.nro",
+            "sdmc:/roms/psvita/psvita-5704778/files/NFS MW/app/PCSB00183/eboot.bin",
+            vitaCoreEbootArgs, duckError));
+        assert(vitaCoreEbootArgs == "\"sdmc:/switch/Vita3K/.emu/Vita3K.nro\" -r \"PCSB00183\"");
 
         // BIOS checks
         const auto ps1BiosMissing = checkBiosStatus(root.string(), "ps1", "duckstation");

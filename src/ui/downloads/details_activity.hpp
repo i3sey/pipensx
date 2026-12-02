@@ -27,39 +27,72 @@ public:
                     SwitchDeployService* deploy = nullptr, AppSettings* settings = nullptr)
         : taskId_(std::move(taskId)), manager_(manager), deploy_(deploy), settings_(settings),
           alive_(std::make_shared<std::atomic<bool>>(true)) {
-        auto* root = new brls::Box(brls::Axis::ROW);
+        auto* root = new brls::Box(brls::Axis::COLUMN);
         root->setPadding(24, 32, 24, 32);
+
+        auto* headerRow = new brls::Box(brls::Axis::ROW);
+        headerRow->setAlignItems(brls::AlignItems::CENTER);
+        headerRow->setJustifyContent(brls::JustifyContent::SPACE_BETWEEN);
+        headerRow->setMarginBottom(16);
+
+        status_ = new brls::Label();
+        status_->setFontSize(theme::kFontHeading);
+        status_->setSingleLine(true);
+        status_->setAutoAnimate(false);
+        headerRow->addView(status_);
+
+        screenMode_ = new brls::Label();
+        screenMode_->setFontSize(theme::kFontCaption);
+        screenMode_->setTextColor(theme::textSecondary());
+        screenMode_->setSingleLine(true);
+        screenMode_->setAutoAnimate(false);
+        screenMode_->setVisibility(brls::Visibility::GONE);
+        headerRow->addView(screenMode_);
+
+        root->addView(headerRow);
+
+        auto* body = new brls::Box(brls::Axis::ROW);
+        body->setGrow(1);
+        body->setAlignItems(brls::AlignItems::STRETCH);
 
         auto* left = new brls::Box(brls::Axis::COLUMN);
         left->setAlignItems(brls::AlignItems::STRETCH);
         left->setPadding(0, 16, 0, 0);
 
-        status_ = new brls::Label();
-        status_->setFontSize(theme::kFontHeading);
-        status_->setMarginBottom(12);
-        left->addView(status_);
-
-        screenMode_ = addLine(left, theme::kFontCaption);
-        screenMode_->setTextColor(theme::textSecondary());
-        screenMode_->setMarginBottom(12);
-
         auto* progressCard = addCard(left, tr("pipensx/downloads/card_progress"));
         progressBar_ = new ProgressBar();
         progressBar_->setHeight(14);
-        progressBar_->setMarginBottom(8);
+        progressBar_->setMarginBottom(10);
         progressCard->addView(progressBar_);
-        progress_ = addLine(progressCard, theme::kFontBody);
+
+        auto* progressRow = new brls::Box(brls::Axis::ROW);
+        progressRow->setAlignItems(brls::AlignItems::CENTER);
+        progressRow->setJustifyContent(brls::JustifyContent::SPACE_BETWEEN);
+        progressRow->setMarginBottom(4);
+        progress_ = new brls::Label();
+        progress_->setFontSize(theme::kFontBody);
+        progress_->setSingleLine(true);
+        progress_->setAutoAnimate(false);
+        progressRow->addView(progress_);
+        eta_ = new brls::Label();
+        eta_->setFontSize(theme::kFontSmall);
+        eta_->setTextColor(theme::textSecondary());
+        eta_->setSingleLine(true);
+        eta_->setAutoAnimate(false);
+        eta_->setVisibility(brls::Visibility::GONE);
+        progressRow->addView(eta_);
+        progressCard->addView(progressRow);
+
         package_ = addLine(progressCard, theme::kFontSmall);
         package_->setTextColor(theme::textSecondary());
+        package_->setSingleLine(true);
+        package_->setAutoAnimate(false);
         recovery_ = addLine(progressCard, theme::kFontSmall);
         recovery_->setTextColor(theme::textSecondary());
-        currentPackage_ = addLine(progressCard, theme::kFontSmall);
-        currentPackage_->setSingleLine(true);
-        currentPackage_->setAutoAnimate(false);
-        eta_ = addLine(progressCard, theme::kFontSmall);
-        eta_->setTextColor(theme::textSecondary());
+        recovery_->setVisibility(brls::Visibility::GONE);
         uploadStats_ = addLine(progressCard, theme::kFontSmall);
         uploadStats_->setTextColor(theme::textSecondary());
+        uploadStats_->setVisibility(brls::Visibility::GONE);
 
         speedCard_ = addCard(left, tr("pipensx/downloads/card_speed"));
         auto* speedLegend = new brls::Box(brls::Axis::ROW);
@@ -70,7 +103,7 @@ public:
                                        &installSpeedItem_);
         speedCard_->addView(speedLegend);
         speedGraph_ = new SpeedGraphView();
-        speedGraph_->setHeight(64);
+        speedGraph_->setHeight(82);
         speedCard_->addView(speedGraph_);
 
         networkCard_ = addCard(left, tr("pipensx/downloads/card_network"));
@@ -83,11 +116,14 @@ public:
         filesCard_->setVisibility(brls::Visibility::GONE);
         filesSummary_ = addLine(filesCard_, theme::kFontSmall);
         filesSummary_->setTextColor(theme::textSecondary());
+        filesSummary_->setMarginBottom(6);
         deployPhase_ = addLine(filesCard_, theme::kFontBody);
         deployPhase_->setTextColor(theme::textSecondary());
+        deployPhase_->setMarginTop(4);
+        deployPhase_->setMarginBottom(10);
         deployProgress_ = new ProgressBar();
         deployProgress_->setHeight(14);
-        deployProgress_->setMarginBottom(4);
+        deployProgress_->setMarginBottom(8);
         filesCard_->addView(deployProgress_);
         deployStatus_ = addLine(filesCard_, theme::kFontSmall);
         deployStatus_->setTextColor(theme::textSecondary());
@@ -99,11 +135,14 @@ public:
         auto* scroll = new brls::ScrollingFrame();
         scroll->setGrow(1);
         scroll->setContentView(left);
-        root->addView(scroll);
+        body->addView(scroll);
 
         auto* sidebar = new brls::Box(brls::Axis::COLUMN);
         sidebar->setWidth(kSidebarWidth);
-        sidebar->setBackgroundColor(theme::surface());
+        sidebar->setAlignSelf(brls::AlignSelf::FLEX_START);
+        sidebar->setBackgroundColor(theme::panel());
+        sidebar->setBorderColor(theme::track());
+        sidebar->setBorderThickness(1.0f);
         sidebar->setCornerRadius(theme::kRadiusMedium);
         sidebar->setPadding(16, 16, 16, 16);
         sidebar->setAlignItems(brls::AlignItems::STRETCH);
@@ -122,23 +161,19 @@ public:
             return true;
         });
 
-        auto* gap = new brls::Box();
-        gap->setHeight(12);
-        sidebar->addView(gap);
-
         filesButton_ = addActionButton(sidebar, tr("pipensx/files/open"),
                                        &brls::BUTTONSTYLE_DEFAULT);
-        filesButton_->setVisibility(brls::Visibility::GONE);
+        setActionVisible(filesButton_, false);
         instructionButton_ = addActionButton(
             sidebar, tr("pipensx/port_install/how_to_install"),
             &brls::BUTTONSTYLE_DEFAULT);
-        instructionButton_->setVisibility(brls::Visibility::GONE);
+        setActionVisible(instructionButton_, false);
         copyButton_ = addActionButton(sidebar, tr("pipensx/deploy/install_port"),
                                       &brls::BUTTONSTYLE_PRIMARY);
-        copyButton_->setVisibility(brls::Visibility::GONE);
+        setActionVisible(copyButton_, false);
         autorunButton_ = addActionButton(sidebar, tr("pipensx/autorun/action_create_forwarder"),
                                          &brls::BUTTONSTYLE_PRIMARY);
-        autorunButton_->setVisibility(brls::Visibility::GONE);
+        setActionVisible(autorunButton_, false);
 
         pauseButton_->registerClickAction([this](brls::View*) {
             onPauseResume();
@@ -179,7 +214,8 @@ public:
             return true;
         });
 
-        root->addView(sidebar);
+        body->addView(sidebar);
+        root->addView(body);
         frame_ = new brls::AppletFrame(root);
     }
 
@@ -192,9 +228,7 @@ public:
         loadDeployAvailability();
         timer_.setCallback([this] { refresh(); });
         timer_.start(500);
-        brls::Application::giveFocus(
-            pauseButton_->getVisibility() == brls::Visibility::VISIBLE
-                ? pauseButton_ : detailsButton_);
+        brls::Application::giveFocus(firstVisibleActionButton());
     }
 
     ~DetailsActivity() override {
@@ -220,8 +254,8 @@ private:
         card->setShrink(0);
         card->setBackgroundColor(theme::surface());
         card->setCornerRadius(theme::kRadiusMedium);
-        card->setPadding(12, 16, 12, 16);
-        card->setMarginBottom(10);
+        card->setPadding(14, 18, 14, 18);
+        card->setMarginBottom(14);
         auto* heading = new brls::Label();
         heading->setFontSize(theme::kFontCaption);
         heading->setTextColor(theme::textSecondary());
@@ -261,12 +295,22 @@ private:
                                          const brls::ButtonStyle* style) {
         auto* button = new brls::Button();
         button->setStyle(style);
-        button->setFontSize(theme::kFontCaption);
-        button->setHeight(52);
+        button->setFontSize(theme::kFontSmall);
+        button->setHeight(48);
+        button->setShrink(0);
+        button->setPadding(0, 12, 0, 12);
         button->setMarginBottom(10);
         button->setText(text);
         column->addView(button);
         return button;
+    }
+
+    static void setActionVisible(brls::Button* button, bool visible) {
+        if (!button)
+            return;
+        button->setFocusable(visible);
+        button->setVisibility(visible ? brls::Visibility::VISIBLE
+                                      : brls::Visibility::GONE);
     }
 
     static std::string healthText(TorrentHealth health) {
@@ -323,10 +367,10 @@ private:
         const auto v = visible ? brls::Visibility::VISIBLE
                                : brls::Visibility::GONE;
         filesCard_->setVisibility(v);
-        filesButton_->setVisibility(v);
-        copyButton_->setVisibility(v);
-        if (visible)
-            deployProgress_->setVisibility(brls::Visibility::VISIBLE);
+        setActionVisible(filesButton_, visible);
+        setActionVisible(copyButton_, visible);
+        if (!visible)
+            deployProgress_->setVisibility(brls::Visibility::GONE);
     }
 
     void loadDeployAvailability() {
@@ -355,6 +399,7 @@ private:
                 installed_ = switchDeployFullyInstalled(inspection);
                 if (installed_) {
                     deployProgress_->setProgress(1.0f);
+                    deployProgress_->setVisibility(brls::Visibility::VISIBLE);
                     setTextIfChanged(deployPhase_,
                                      tr("pipensx/deploy/installed"));
                     setTextIfChanged(deployStatus_, "");
@@ -362,6 +407,7 @@ private:
                     setTextIfChanged(deployPhase_, "");
                     setTextIfChanged(deployStatus_, "");
                     deployProgress_->setProgress(0.0f);
+                    deployProgress_->setVisibility(brls::Visibility::GONE);
                 }
                 refresh();
             });
@@ -394,22 +440,34 @@ private:
     void showReceiptState() {
         if (installed_) {
             deployProgress_->setProgress(1.0f);
+            deployProgress_->setVisibility(brls::Visibility::VISIBLE);
             setTextIfChanged(deployPhase_, tr("pipensx/deploy/installed"));
             setTextIfChanged(deployStatus_, "");
             return;
         }
         if (!receiptChecked_) {
             loadReceiptState();
+            deployProgress_->setVisibility(brls::Visibility::GONE);
             setTextIfChanged(deployPhase_, tr("pipensx/deploy/preparing"));
             setTextIfChanged(deployStatus_, "");
         } else if (receiptState_ == SwitchDeployReceiptState::Valid) {
             deployProgress_->setProgress(1.0f);
+            deployProgress_->setVisibility(brls::Visibility::VISIBLE);
             setTextIfChanged(deployPhase_, tr("pipensx/deploy/receipt_valid"));
             setTextIfChanged(deployStatus_, "");
         } else if (receiptState_ == SwitchDeployReceiptState::Modified) {
             deployProgress_->setProgress(0.0f);
+            deployProgress_->setVisibility(brls::Visibility::GONE);
             setTextIfChanged(deployPhase_,
                              tr("pipensx/deploy/receipt_modified"));
+            setTextIfChanged(deployStatus_, "");
+        } else {
+            deployProgress_->setProgress(0.0f);
+            deployProgress_->setVisibility(brls::Visibility::GONE);
+            setTextIfChanged(deployPhase_,
+                             copyAvailable_
+                                 ? tr("pipensx/deploy/ready_to_install")
+                                 : std::string());
             setTextIfChanged(deployStatus_, "");
         }
     }
@@ -474,6 +532,7 @@ private:
         if (state.taskId == taskId_ && state.active()) {
             receiptChecked_ = false;
             setSwitchFilesVisible(true);
+            deployProgress_->setVisibility(brls::Visibility::VISIBLE);
             const float fraction = state.totalBytes
                 ? static_cast<float>(state.bytesCopied) /
                       static_cast<float>(state.totalBytes)
@@ -516,6 +575,7 @@ private:
                     setTextIfChanged(deployStatus_, "");
                 }
             } else if (state.phase == SwitchDeployPhase::Failed) {
+                deployProgress_->setVisibility(brls::Visibility::GONE);
                 setTextIfChanged(deployPhase_,
                                  deployProblemText(state.problem,
                                                    state.detail,
@@ -523,6 +583,7 @@ private:
                 deployPhase_->setTextColor(theme::error());
                 setTextIfChanged(deployStatus_, "");
             } else if (state.phase == SwitchDeployPhase::Cancelled) {
+                deployProgress_->setVisibility(brls::Visibility::GONE);
                 setTextIfChanged(deployPhase_,
                                  tr("pipensx/deploy/cancelled"));
                 setTextIfChanged(deployStatus_, "");
@@ -535,13 +596,63 @@ private:
             loadDeployAvailability();
     }
 
+    void popOnce() {
+        if (popped_)
+            return;
+        popped_ = true;
+        timer_.stop();
+        brls::Application::popActivity();
+    }
+
+    brls::View* firstVisibleActionButton() const {
+        brls::Button* const buttons[] = {
+            pauseButton_, verifyButton_, removeButton_, detailsButton_,
+            filesButton_, instructionButton_, copyButton_, autorunButton_};
+        for (brls::Button* button : buttons) {
+            if (button && button->getVisibility() == brls::Visibility::VISIBLE &&
+                button->isFocusable())
+                return button;
+        }
+        return removeButton_;
+    }
+
+    void syncActionButtonSpacingAndFocus() {
+        brls::Button* const buttons[] = {
+            pauseButton_, verifyButton_, removeButton_, detailsButton_,
+            filesButton_, instructionButton_, copyButton_, autorunButton_};
+        brls::Button* lastVisible = nullptr;
+        for (brls::Button* button : buttons) {
+            if (!button)
+                continue;
+            const bool visible =
+                button->getVisibility() == brls::Visibility::VISIBLE;
+            button->setMarginBottom(visible ? 10 : 0);
+            if (visible)
+                lastVisible = button;
+        }
+        if (lastVisible)
+            lastVisible->setMarginBottom(0);
+
+        brls::View* focused = brls::Application::getCurrentFocus();
+        for (brls::Button* button : buttons) {
+            if (focused == button &&
+                (button->getVisibility() != brls::Visibility::VISIBLE ||
+                 !button->isFocusable())) {
+                brls::Application::giveFocus(firstVisibleActionButton());
+                break;
+            }
+        }
+    }
+
     void refresh() {
+        if (popped_)
+            return;
         std::string persistenceError;
         if (manager_->takePersistenceError(persistenceError))
             brls::Application::notify(persistenceError);
         const DownloadTask* task = currentTask();
         if (!task) {
-            brls::Application::popActivity();
+            popOnce();
             return;
         }
         if (frameTitle_ != task->name) {
@@ -562,11 +673,13 @@ private:
             (retroPrep.active || task->status == DownloadStatus::Completed);
         const bool screenModeActive = downloadPowerActive(task->status) ||
             deploying || retroPrep.active;
-        setTextIfChanged(screenMode_, tr(!screenModeActive
-            ? "pipensx/downloads/screen_mode_idle"
-            : settings_ && settings_->get().blankScreenDuringTransfers
-                ? "pipensx/downloads/screen_indicator_off"
-                : "pipensx/downloads/screen_indicator_on"));
+        setTextIfChanged(screenMode_, screenModeActive
+            ? tr(settings_ && settings_->get().blankScreenDuringTransfers
+                     ? "pipensx/downloads/screen_indicator_off"
+                     : "pipensx/downloads/screen_indicator_on")
+            : std::string());
+        screenMode_->setVisibility(screenModeActive
+            ? brls::Visibility::VISIBLE : brls::Visibility::GONE);
         if (deploying) {
             const char* phaseKey =
                 deployState.phase == SwitchDeployPhase::Preparing
@@ -653,16 +766,32 @@ private:
         progressBar_->setVisibility(finished ? brls::Visibility::GONE
                                              : brls::Visibility::VISIBLE);
         progressBar_->setProgress(progress);
+        uint64_t displayDone = doneBytes;
+        uint64_t displayTotal = totalBytes;
         if (task && !deploying && !retroPreparing && !fetching &&
-            (account.verifyingSaved || account.showInstalled))
-            setTextIfChanged(progress_, recoveryAxesText(*task));
-        else
-            setTextIfChanged(progress_, tr("pipensx/downloads/progress_line",
-                                           percentOf(progress),
-                                           formatBytes(doneBytes),
-                                           formatBytes(totalBytes)));
-        const std::string recoveryText = (!deploying && !retroPreparing)
-            ? (showDetails_ ? recoveryNoticeText(*task) : recoveryWorkText(*task))
+            account.showDownloaded && account.downloadTotalBytes > 0) {
+            displayDone = account.downloadedBytes;
+            displayTotal = account.downloadTotalBytes;
+        }
+        setTextIfChanged(progress_, displayTotal > 0
+            ? formatBytes(displayDone) + " / " + formatBytes(displayTotal)
+            : std::to_string(percentOf(progress)) + "%");
+        const bool direct = task->source == TaskSource::Torrent;
+        const bool showSpeedCard = !finished && !retroPreparing;
+        const bool showSwitchFiles = !isRetro && deploy_ != nullptr &&
+            ((deployState.active() && deployState.taskId == taskId_) ||
+             copyAvailable_ || installed_);
+        const bool hasCollapsibleDetails =
+            showSpeedCard && (direct || showSwitchFiles);
+        const bool expanded = !hasCollapsibleDetails || showDetails_;
+        const bool quietTransfer = recoveryTransferQuiet(task->status);
+        const RecoveryNotice notice = recoveryNotice(account, quietTransfer);
+        const bool showRecoveryNotice =
+            !deploying && !retroPreparing &&
+            notice != RecoveryNotice::None &&
+            !(quietTransfer && notice == RecoveryNotice::RereadPackage);
+        const std::string recoveryText = showRecoveryNotice
+            ? recoveryWorkText(*task)
             : std::string();
         setTextIfChanged(recovery_, recoveryText);
         recovery_->setVisibility(!recoveryText.empty()
@@ -675,44 +804,42 @@ private:
         setTextIfChanged(eta_, eta.empty()
                                    ? std::string()
                                    : tr("pipensx/downloads/eta_line", eta));
+        eta_->setVisibility(!eta.empty()
+            ? brls::Visibility::VISIBLE : brls::Visibility::GONE);
 
+        std::string packageLine;
         if (fetching) {
-            setTextIfChanged(package_,
-                             tr("pipensx/downloads/cell_fetching",
-                                percentOf(progress)));
-            setTextIfChanged(currentPackage_, "");
+            packageLine = tr("pipensx/downloads/cell_fetching",
+                             percentOf(progress));
         } else if ((task->mode == TransferMode::StreamInstall ||
                     task->mode == TransferMode::PortInstall) &&
                    task->packageCount) {
             const bool hasCurrent = !task->currentPackage.empty() &&
                                     task->packagesInstalled < task->packageCount;
-            if (hasCurrent) {
-                setTextIfChanged(
-                    package_,
-                    tr("pipensx/downloads/package_of",
-                       task->packagesInstalled + 1, task->packageCount));
-            } else {
-                setTextIfChanged(
-                    package_,
-                    tr("pipensx/downloads/packages_installed",
-                       task->packagesInstalled, task->packageCount));
-            }
-            setTextIfChanged(currentPackage_, task->currentPackage);
-        } else {
-            setTextIfChanged(package_, "");
-            setTextIfChanged(currentPackage_, "");
+            packageLine = hasCurrent
+                ? tr("pipensx/downloads/package_of",
+                     task->packagesInstalled + 1, task->packageCount)
+                : tr("pipensx/downloads/packages_installed",
+                     task->packagesInstalled, task->packageCount);
+            if (!task->currentPackage.empty())
+                packageLine += " · " + task->currentPackage;
+        } else if (!task->currentPackage.empty()) {
+            packageLine = task->currentPackage;
         }
+        setTextIfChanged(package_, packageLine);
+        package_->setVisibility(!packageLine.empty()
+            ? brls::Visibility::VISIBLE : brls::Visibility::GONE);
 
         recordSpeedSample(*task, now);
         setTextIfChanged(downloadSpeed_,
                           tr("pipensx/downloads/speed_download",
                              formatSpeed(task->speedBytesPerSecond)));
         if (task->seeding || task->uploadedBytes ||
-            (showDetails_ && task->seedCacheBytes)) {
+            (expanded && task->seedCacheBytes)) {
             uploadStats_->setVisibility(brls::Visibility::VISIBLE);
             setTextIfChanged(uploadStats_, tr("pipensx/seeding/stats",
                 formatSpeed(task->uploadSpeedBytesPerSecond), formatBytes(task->uploadedBytes)) +
-                (showDetails_ && task->seedCacheBytes
+                (expanded && task->seedCacheBytes
                     ? " · RAM " + formatBytes(task->seedCacheBytes) : ""));
             if (task->seeding)
                 setTextIfChanged(status_, tr("pipensx/seeding/status"));
@@ -727,16 +854,9 @@ private:
         } else {
             installSpeedItem_->setVisibility(brls::Visibility::GONE);
         }
-        const bool direct = task->source == TaskSource::Torrent;
-        networkCard_->setVisibility(showDetails_ && direct
+        networkCard_->setVisibility(expanded && direct
             ? brls::Visibility::VISIBLE : brls::Visibility::GONE);
-        const auto detailVisibility = showDetails_ ? brls::Visibility::VISIBLE
-                                                 : brls::Visibility::GONE;
-        screenMode_->setVisibility(detailVisibility);
-        currentPackage_->setVisibility(detailVisibility);
-        package_->setVisibility(showDetails_ || task->packageCount > 1
-            ? brls::Visibility::VISIBLE : brls::Visibility::GONE);
-        speedGraph_->setVisibility(detailVisibility);
+        setActionVisible(detailsButton_, hasCollapsibleDetails);
         setTextIfChanged(detailsButton_, tr(showDetails_
             ? "pipensx/downloads/hide_details" : "pipensx/common/details"));
         if (direct) {
@@ -775,10 +895,8 @@ private:
                                task.status == DownloadStatus::Error;
         setTextIfChanged(pauseButton_, resumable ? tr("pipensx/common/resume")
                                                  : tr("pipensx/common/pause"));
-        pauseButton_->setVisibility(caps.pause.allowed || caps.resume.allowed
-            ? brls::Visibility::VISIBLE : brls::Visibility::GONE);
-        verifyButton_->setVisibility(caps.verify.allowed
-            ? brls::Visibility::VISIBLE : brls::Visibility::GONE);
+        setActionVisible(pauseButton_, caps.pause.allowed || caps.resume.allowed);
+        setActionVisible(verifyButton_, caps.verify.allowed);
         setButtonAvailable(pauseButton_,
                            caps.pause.allowed || caps.resume.allowed);
         setButtonAvailable(verifyButton_, caps.verify.allowed);
@@ -799,16 +917,15 @@ private:
             (task.mode == TransferMode::DownloadOnly ||
              task.mode == TransferMode::PortInstall) &&
             taskHasPortOrArchiveFiles(manager_->rootPath(), task);
-        instructionButton_->setVisibility(
-            showInstruction ? brls::Visibility::VISIBLE : brls::Visibility::GONE);
+        setActionVisible(instructionButton_, showInstruction);
         setButtonAvailable(instructionButton_, showInstruction);
 
         const bool showAutorun =
             task.mode == TransferMode::AutoRunInstall &&
             task.status == DownloadStatus::Completed;
-        autorunButton_->setVisibility(
-            showAutorun ? brls::Visibility::VISIBLE : brls::Visibility::GONE);
+        setActionVisible(autorunButton_, showAutorun);
         setButtonAvailable(autorunButton_, showAutorun);
+        syncActionButtonSpacingAndFocus();
         const bool copyEnabled = showSwitchFiles && !installed_ &&
             ((deploy.active() && deploy.taskId == taskId_) ||
              (copyAvailable_ && !busyElsewhere && !packageBusy));
@@ -855,31 +972,37 @@ private:
     void openRemoveDialog() {
         auto* dialog = new brls::Dialog(
             tr("pipensx/downloads/remove_question"));
-        dialog->addButton(tr("pipensx/downloads/remove_keep"), [this] {
+        auto alive = alive_;
+        dialog->addButton(tr("pipensx/common/cancel"), [] {});
+        dialog->addButton(tr("pipensx/downloads/remove_task_only"),
+                          [this, alive] {
+            if (!alive->load() || popped_)
+                return;
             std::string error;
             if (!manager_->remove(taskId_, false, error))
                 brls::Application::notify(error);
             else
-                brls::Application::popActivity();
+                popOnce();
         });
-        dialog->addButton(tr("pipensx/downloads/remove_delete"), [this] {
-            auto alive = alive_;
+        dialog->addButton(tr("pipensx/downloads/remove_task_and_files"),
+                          [this, alive] {
+            if (!alive->load() || popped_)
+                return;
             DownloadManager* manager = manager_;
             const std::string taskId = taskId_;
-            brls::async([alive, manager, taskId] {
+            brls::async([this, alive, manager, taskId] {
                 std::string error;
                 const bool ok = manager->remove(taskId, true, error);
-                brls::sync([alive, ok, error] {
+                brls::sync([this, alive, ok, error] {
                     if (!alive->load())
                         return;
                     if (!ok)
                         brls::Application::notify(error);
                     else
-                        brls::Application::popActivity();
+                        popOnce();
                 });
             });
         });
-        dialog->addButton(tr("pipensx/common/cancel"), [] {});
         dialog->open();
     }
 
@@ -897,12 +1020,12 @@ private:
     brls::Button* removeButton_;
     brls::Button* detailsButton_;
     bool showDetails_ = false;
+    bool popped_ = false;
     brls::Box* speedCard_;
     ProgressBar* progressBar_;
     brls::Label* progress_;
     brls::Label* package_;
     brls::Label* recovery_;
-    brls::Label* currentPackage_;
     brls::Label* eta_;
     brls::Label* downloadSpeed_;
     brls::Label* uploadStats_;

@@ -473,10 +473,12 @@ public:
 };
 
 HomebrewView::HomebrewView(std::string appRoot, std::string sdRoot, AppSettings* settings,
-                           GameMetadataService* metadata, bool installedOnly)
+                           GameMetadataService* metadata, bool installedOnly,
+                           std::function<void()> onOpenSelfUpdate)
     : brls::Box(brls::Axis::COLUMN), service_(std::make_shared<HomebrewCatalog>(std::move(appRoot), std::move(sdRoot))),
       settings_(settings), metadata_(metadata), alive_(std::make_shared<std::atomic<bool>>(true)),
-      cancelled_(std::make_shared<std::atomic<bool>>(false)) {
+      cancelled_(std::make_shared<std::atomic<bool>>(false)),
+      onOpenSelfUpdate_(std::move(onOpenSelfUpdate)) {
     installedOnly_ = installedOnly;
     setGrow(1);
     auto* header = new brls::Box(brls::Axis::ROW);
@@ -512,7 +514,7 @@ HomebrewView::HomebrewView(std::string appRoot, std::string sdRoot, AppSettings*
     header->addView(search_);
     addView(header);
     recycler_ = new SmoothRecyclerFrame();
-    recycler_->setGrow(1); recycler_->setPadding(2, 28, 4, 28);
+    recycler_->setGrow(1); recycler_->setPadding(6, 28, 6, 28);
     recycler_->estimatedRowHeight = kHomebrewRowHeight;
     const auto column = std::make_shared<int>(0);
     recycler_->registerCell("Homebrew", [column, installedOnly] { return new HomebrewRow(column, installedOnly); });
@@ -541,11 +543,29 @@ void HomebrewView::willAppear(bool resetState) {
     }
 }
 
+namespace {
+bool sameHomebrewPackageList(const std::vector<HomebrewPackage>& a,
+                             const std::vector<HomebrewPackage>& b) {
+    if (a.size() != b.size()) return false;
+    for (size_t i = 0; i < a.size(); ++i) {
+        if (a[i].name != b[i].name || a[i].title != b[i].title ||
+            a[i].version != b[i].version ||
+            a[i].installedVersion != b[i].installedVersion ||
+            a[i].installedPath != b[i].installedPath ||
+            a[i].iconUrl != b[i].iconUrl ||
+            a[i].downloadUrl != b[i].downloadUrl)
+            return false;
+    }
+    return true;
+}
+}  // namespace
+
 void HomebrewView::update(bool refresh) {
     if (busy_) return;
     busy_ = true;
-    status_->setText(tr("pipensx/homebrew/loading"));
-    if (packages_.empty()) {
+    const bool initialEmpty = packages_.empty();
+    if (initialEmpty) {
+        status_->setText(tr("pipensx/homebrew/loading"));
         data_->loading = true;
         recycler_->reloadData();
     }
@@ -553,7 +573,7 @@ void HomebrewView::update(bool refresh) {
     std::string language = settings_->get().language;
     if (language.empty() || language == "auto") language = brls::Application::getLocale();
     const std::string source = settings_->get().catalogSourceUrl;
-    brls::async([this, alive, cancelled, service = service_, language, source, refresh, installedOnly = installedOnly_] {
+    brls::async([this, alive, cancelled, service = service_, language, source, refresh, installedOnly = installedOnly_, initialEmpty] {
         std::vector<HomebrewPackage> packages;
         std::string error;
         const bool loaded = installedOnly ? service->loadInstalled(packages, language, error)
@@ -564,11 +584,12 @@ void HomebrewView::update(bool refresh) {
             rebuild();
         });
         const bool ok = refresh ? service->refresh(packages, language, source, *cancelled, error) : loaded;
-        brls::sync([this, alive, ok, loaded, packages = std::move(packages), error = std::move(error)]() mutable {
+        brls::sync([this, alive, ok, loaded, initialEmpty, packages = std::move(packages), error = std::move(error)]() mutable {
             if (!*alive) return;
             busy_ = false;
+            const bool changed = initialEmpty || !sameHomebrewPackageList(packages_, packages);
             if (ok || loaded) packages_ = std::move(packages);
-            rebuild();
+            if (changed) rebuild();
             status_->setText(ok ? tr("pipensx/homebrew/count", data_->packages.size())
                 : tr(loaded || !packages_.empty() ? "pipensx/homebrew/cached_error" : "pipensx/homebrew/load_failed", error));
         });
@@ -606,6 +627,10 @@ void HomebrewView::search() {
 }
 
 void HomebrewView::open(const HomebrewPackage& package) {
+    if (installedOnly_ && isSelfPipensx(package) && onOpenSelfUpdate_) {
+        onOpenSelfUpdate_();
+        return;
+    }
     const auto alive = alive_;
     if (package.downloadUrl.empty() && !package.installedPath.empty()) {
         const std::string version = package.installedVersion.empty() ? tr("pipensx/homebrew/unknown_version")

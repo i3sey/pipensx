@@ -5,12 +5,17 @@
 #include <algorithm>
 #include <cctype>
 #include <cerrno>
+#include <cstdio>
 #include <cstring>
 #include <dirent.h>
 #include <string>
 #include <sys/stat.h>
 #include <unistd.h>
 #include <vector>
+
+#ifdef __SWITCH__
+#include <switch.h>
+#endif
 
 namespace pipensx {
 namespace {
@@ -49,25 +54,98 @@ void accumulateSize(const std::string& path, uint64_t& out) {
     closedir(dir);
 }
 
-bool removeTree(const std::string& path) {
+struct RemoveFailure {
+    std::string path;
+    std::string detail;
+};
+
+void recordErrnoFailure(RemoveFailure* failure, const std::string& path,
+                        const char* op, int err) {
+    if (!failure || !failure->path.empty())
+        return;
+    failure->path = path;
+    failure->detail = std::string(op) + ": " + std::strerror(err) +
+                      " (errno=" + std::to_string(err) + ")";
+}
+
+bool removeTree(const std::string& path, RemoveFailure* failure = nullptr) {
     struct stat st {};
-    if (lstat(path.c_str(), &st) != 0)
-        return errno == ENOENT;
-    if (!S_ISDIR(st.st_mode))
-        return unlink(path.c_str()) == 0;
-    DIR* dir = opendir(path.c_str());
-    if (!dir)
+    if (lstat(path.c_str(), &st) != 0) {
+        if (errno == ENOENT)
+            return true;
+        recordErrnoFailure(failure, path, "lstat", errno);
         return false;
-    bool ok = true;
+    }
+    if (!S_ISDIR(st.st_mode)) {
+        if (unlink(path.c_str()) == 0 || errno == ENOENT)
+            return true;
+        if (errno == EACCES || errno == EPERM) {
+            chmod(path.c_str(), 0666);
+            if (unlink(path.c_str()) == 0 || errno == ENOENT)
+                return true;
+        }
+        recordErrnoFailure(failure, path, "unlink", errno);
+        return false;
+    }
+
+#ifdef __SWITCH__
+    // On Horizon OS / FAT32, fsdevDeleteDirectoryRecursively deletes the
+    // entire subtree inside fsp-srv (including split/concatenation files and
+    // read-only entries) without holding an open FsDir handle during removal.
+    const Result rc = fsdevDeleteDirectoryRecursively(path.c_str());
+    if (R_SUCCEEDED(rc))
+        return true;
+    struct stat afterSt {};
+    if (lstat(path.c_str(), &afterSt) != 0 && errno == ENOENT)
+        return true;
+#endif
+
+    // Collect children and close the directory handle BEFORE deleting any
+    // child so the directory table is never mutated mid-iteration.
+    DIR* dir = opendir(path.c_str());
+    if (!dir) {
+        if (errno == ENOENT)
+            return true;
+        recordErrnoFailure(failure, path, "opendir", errno);
+        return false;
+    }
+    std::vector<std::string> children;
     while (dirent* entry = readdir(dir)) {
         if (std::strcmp(entry->d_name, ".") == 0 ||
             std::strcmp(entry->d_name, "..") == 0)
             continue;
-        if (!removeTree(path + "/" + entry->d_name))
-            ok = false;
+        children.push_back(path + "/" + entry->d_name);
     }
     closedir(dir);
-    return ok && rmdir(path.c_str()) == 0;
+
+    bool ok = true;
+    for (const std::string& child : children) {
+        if (!removeTree(child, failure))
+            ok = false;
+    }
+    if (!ok)
+        return false;
+    if (rmdir(path.c_str()) == 0 || errno == ENOENT)
+        return true;
+    if (errno == EACCES || errno == EPERM) {
+        chmod(path.c_str(), 0777);
+        if (rmdir(path.c_str()) == 0 || errno == ENOENT)
+            return true;
+    }
+    const int rmdirErr = errno;
+#ifdef __SWITCH__
+    if (failure && failure->path.empty()) {
+        char buf[128];
+        std::snprintf(buf, sizeof(buf),
+                      "fsdevDeleteDirectoryRecursively=0x%08x; rmdir: %s (errno=%d)",
+                      rc, std::strerror(rmdirErr), rmdirErr);
+        failure->path = path;
+        failure->detail = buf;
+    }
+#else
+    recordErrnoFailure(failure, path, "rmdir", rmdirErr);
+#endif
+    return false;
 }
 
 std::string upperAscii(std::string value) {
@@ -292,15 +370,31 @@ bool clearOrphanDownloads(const std::string& downloadsRoot,
         orphans.push_back(path);
     }
     closedir(dir);
-    // Size first: a child that vanishes mid-sweep still counts what was
-    // measured, matching the estimate the UI showed before confirming.
-    for (const std::string& path : orphans)
-        accumulateSize(path, recovered);
+    RemoveFailure firstFailure;
+    bool allRemoved = true;
     for (const std::string& path : orphans) {
-        if (!removeTree(path)) {
-            error = "Unable to remove orphaned download data.";
-            return false;
+        uint64_t entrySize = 0;
+        accumulateSize(path, entrySize);
+        if (removeTree(path, &firstFailure)) {
+            addBytes(recovered, entrySize);
+        } else {
+            uint64_t remainingSize = 0;
+            accumulateSize(path, remainingSize);
+            if (entrySize > remainingSize)
+                addBytes(recovered, entrySize - remainingSize);
+            allRemoved = false;
         }
+    }
+    if (!allRemoved) {
+        error = "Unable to remove orphaned download data";
+        if (!firstFailure.path.empty()) {
+            error += " (" + firstFailure.path;
+            if (!firstFailure.detail.empty())
+                error += ": " + firstFailure.detail;
+            error += ")";
+        }
+        error += ".";
+        return false;
     }
     return true;
 }

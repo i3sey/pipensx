@@ -105,6 +105,13 @@ static void testNroDiscovery(const std::string& root) {
               makeSyntheticNro("Test App", "Developer", "0.9", jpegV1));
     writeFixture(sdRoot + "/switch/ambig/dup.nro",
               makeSyntheticNro("Ambiguous App", "Unknown", "1.0", "NOT_AN_IMAGE"));
+    // Skipped directories: hidden dot-dir, app data/cache subdir at depth >= 1, and depth > 2.
+    writeFixture(sdRoot + "/switch/.overlays/hidden.nro",
+              makeSyntheticNro("Hidden", "Dev", "1.0", jpegV1));
+    writeFixture(sdRoot + "/switch/pipensx/cache/ignored.nro",
+              makeSyntheticNro("Cached", "Dev", "1.0", jpegV1));
+    writeFixture(sdRoot + "/switch/a/b/c/too_deep.nro",
+              makeSyntheticNro("Too Deep", "Dev", "1.0", jpegV1));
     assert(symlink((sdRoot + "/switch/deep/sub/local_tool.NRO").c_str(),
                    (sdRoot + "/switch/linked.nro").c_str()) == 0);
     assert(symlink((sdRoot + "/switch/deep").c_str(),

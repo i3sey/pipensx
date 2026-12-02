@@ -18,7 +18,9 @@
 #include "app/switch_deploy.hpp"
 #include "ui/common/message_cells.hpp"
 #include "ui/common/ui_helpers.hpp"
+#include "ui/debrid_ui.hpp"
 #include "ui/i18n.hpp"
+#include "ui/pending_debrid_view.hpp"
 #include "ui/theme.hpp"
 #include "ui/downloads/details_activity.hpp"
 #include "ui/downloads/download_cell.hpp"
@@ -70,10 +72,35 @@ public:
         heading->setFontSize(theme::kFontHeading);
         heading->setGrow(1);
         toolbar->addView(heading);
+        if (settings_) {
+            cloudCacheButton_ = new theme::Button();
+            cloudCacheButton_->setMarginRight(12);
+            cloudCacheButton_->setShrink(0);
+            cloudCacheButton_->registerClickAction([this](brls::View*) {
+                PendingDebridView::push(settings_, manager_, [this] {
+                    updateCloudCacheButton(true);
+                    refresh();
+                });
+                return true;
+            });
+            toolbar->addView(cloudCacheButton_);
+            updateCloudCacheButton(true);
+
+            screenButton_ = new theme::Button();
+            screenButton_->setMarginRight(12);
+            screenButton_->setShrink(0);
+            screenButton_->registerClickAction([this](brls::View*) {
+                toggleBlankScreen();
+                return true;
+            });
+            toolbar->addView(screenButton_);
+            updateScreenButton(true);
+        }
         addButton_ = new theme::Button();
         auto* add = addButton_;
         add->setText(tr("pipensx/downloads/add_download"));
-        add->setMarginRight(16);
+        add->setMarginRight(12);
+        add->setShrink(0);
         add->registerClickAction([this](brls::View*) {
             openFilePicker();
             return true;
@@ -81,6 +108,7 @@ public:
         toolbar->addView(add);
         auto* actions = new theme::Button();
         actions->setText(tr("pipensx/downloads/manage"));
+        actions->setShrink(0);
         actions->registerClickAction([this](brls::View*) {
             openManageMenu();
             return true;
@@ -159,6 +187,8 @@ public:
 
     void willAppear(bool resetState) override {
         brls::Box::willAppear(resetState);
+        updateCloudCacheButton();
+        updateScreenButton();
         startRefreshing();
     }
 
@@ -343,14 +373,17 @@ public:
     void openRemoveDialog(const std::string& taskId) {
         auto* dialog =
             new brls::Dialog(tr("pipensx/downloads/remove_question"));
-        dialog->addButton(tr("pipensx/downloads/remove_keep"), [this, taskId] {
+        dialog->addButton(tr("pipensx/common/cancel"), [] {});
+        dialog->addButton(tr("pipensx/downloads/remove_task_only"),
+                          [this, taskId] {
             std::string error;
             if (!manager_->remove(taskId, false, error))
                 brls::Application::notify(error);
             else
                 startRefreshing(true);
         });
-        dialog->addButton(tr("pipensx/downloads/remove_delete"), [this, taskId] {
+        dialog->addButton(tr("pipensx/downloads/remove_task_and_files"),
+                          [this, taskId] {
             DownloadManager* manager = manager_;
             brls::async([manager, taskId] {
                 std::string error;
@@ -362,7 +395,6 @@ public:
             });
             startRefreshing(true);
         });
-        dialog->addButton(tr("pipensx/common/cancel"), [] {});
         dialog->open();
     }
 
@@ -422,6 +454,55 @@ private:
         }
     }
 
+    void updateCloudCacheButton(bool force = false) {
+        if (!cloudCacheButton_)
+            return;
+        const bool visible = cloudDebridModeActive(settings_);
+        const size_t count =
+            (visible && manager_) ? manager_->pendingDebrid().size() : 0;
+        if (!force && visible == cloudCacheVisible_ && count == cloudCacheCount_)
+            return;
+        if (!visible &&
+            viewContains(cloudCacheButton_, brls::Application::getCurrentFocus()))
+            brls::Application::giveFocus(addButton_);
+        cloudCacheVisible_ = visible;
+        cloudCacheCount_ = count;
+        cloudCacheButton_->setVisibility(visible ? brls::Visibility::VISIBLE
+                                                 : brls::Visibility::GONE);
+        if (visible) {
+            std::string label = tr("pipensx/settings/pending_debrid_title");
+            if (count > 0)
+                label += " (" + std::to_string(count) + ")";
+            cloudCacheButton_->setText(label);
+        }
+    }
+
+    void toggleBlankScreen() {
+        if (!settings_)
+            return;
+        auto values = settings_->get();
+        values.blankScreenDuringTransfers = !values.blankScreenDuringTransfers;
+        std::string error;
+        if (!settings_->update(values, error))
+            brls::Application::notify(error);
+        updateScreenButton(true);
+        refresh();
+    }
+
+    void updateScreenButton(bool force = false) {
+        if (!screenButton_ || !settings_)
+            return;
+        const bool enabled = settings_->get().blankScreenDuringTransfers;
+        if (!force && enabled == blankScreenState_)
+            return;
+        blankScreenState_ = enabled;
+        screenButton_->setText(tr(enabled
+            ? "pipensx/downloads/screen_mode_on"
+            : "pipensx/downloads/screen_mode_off"));
+        screenButton_->setStyle(enabled ? &brls::BUTTONSTYLE_PRIMARY
+                                        : &brls::BUTTONSTYLE_DEFAULT);
+    }
+
     void openManageMenu() {
         const auto tasks = manager_->snapshotUi();
         const bool pausable = hasPausableTask(tasks,
@@ -431,10 +512,7 @@ private:
                         : "pipensx/downloads/resume_all"),
             tr("pipensx/downloads/clear_completed",
                planClearCompleted(tasks, manager_->externalDeployTaskId()).clearable),
-            tr("pipensx/downloads/clear_files"),
-            tr(settings_ && settings_->get().blankScreenDuringTransfers
-                ? "pipensx/downloads/screen_mode_on"
-                : "pipensx/downloads/screen_mode_off")};
+            tr("pipensx/downloads/clear_files")};
         auto alive = alive_;
         auto* menu = new brls::Dropdown(tr("pipensx/downloads/manage"), labels,
             [this, alive, pausable](int selected) {
@@ -445,14 +523,6 @@ private:
                         if (pausable) pauseAll(); else resumeAll();
                     } else if (selected == 1) confirmClearEntries();
                     else if (selected == 2) confirmClearFiles();
-                    else if (selected == 3 && settings_) {
-                        auto values = settings_->get();
-                        values.blankScreenDuringTransfers = !values.blankScreenDuringTransfers;
-                        std::string error;
-                        if (!settings_->update(values, error))
-                            brls::Application::notify(error);
-                        refresh();
-                    }
                 });
             });
         brls::Application::pushActivity(new brls::Activity(menu));
@@ -701,6 +771,8 @@ private:
         }
         uint64_t settingsGeneration = settings_ ? settings_->generation() : 0;
         bool settingsChanged = settingsGeneration != settingsGeneration_;
+        updateCloudCacheButton();
+        updateScreenButton();
         const DownloadListUpdate listed = downloadListUpdate(
             tasks_, next, deployGeneration_, deployState.generation,
             activeDeployTask_, activeDeployTask);
@@ -809,6 +881,11 @@ private:
     std::shared_ptr<std::atomic<bool>> alive_ =
         std::make_shared<std::atomic<bool>>(true);
     bool clearInFlight_ = false;
+    brls::Button* cloudCacheButton_ = nullptr;
+    bool cloudCacheVisible_ = false;
+    size_t cloudCacheCount_ = 0;
+    brls::Button* screenButton_ = nullptr;
+    bool blankScreenState_ = false;
     brls::Button* addButton_ = nullptr;
     brls::Box* filters_ = nullptr;
     int selectedFilter_ = 0;

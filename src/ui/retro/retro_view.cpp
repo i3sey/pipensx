@@ -127,9 +127,9 @@ RetroView::RetroView(std::string appRoot, std::string sdRoot, AppSettings* setti
     split->setWidth(1);
     split->setHeight(22);
     split->setShrink(0);
-    split->setBackgroundColor(theme::track());
-    split->setMarginLeft(8);
-    split->setMarginRight(8);
+    split->setBackgroundColor(theme::meterBorder());
+    split->setMarginLeft(10);
+    split->setMarginRight(10);
     header->addView(split);
 
     emuBtn_ = catalogChip(tr("pipensx/retro/emulators"), [this] { openEmulators(); });

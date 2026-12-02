@@ -867,7 +867,7 @@ bool CatalogService::loadFileSnapshot(const std::string& path,
     snapshot = {};
     if (!parseJson(data, snapshot.entries, error))
         return false;
-    buildIndex(snapshot.entries, snapshot.infoHashIndex);
+    buildIndex(snapshot);
     snapshot.sourceLabel = label;
     struct stat st {};
     // Wall-clock only: now_sec() is monotonic (boot-relative), useless for
@@ -1443,7 +1443,7 @@ bool CatalogService::importJson(const std::string& body, CatalogSnapshot& snapsh
     }
     attachStats(snapshot.entries, false);
     attachCollections(snapshot.entries, false);
-    buildIndex(snapshot.entries, snapshot.infoHashIndex);
+    buildIndex(snapshot);
     if (!writeAtomic(cachePath_, body, error, nullptr)) return false;
     unlink(manifestPath_.c_str());
     unlink((cachePath_ + ".sync").c_str());
@@ -1727,7 +1727,7 @@ bool CatalogService::fetchLatest(CatalogSnapshot& snapshot,
         return false;
     }
     attachCollections(snapshot.entries, true, cancelled, sourceUrl);
-    buildIndex(snapshot.entries, snapshot.infoHashIndex);
+    buildIndex(snapshot);
     if (failIfCancelled(cancelled, error)) {
         snapshot = {};
         return false;
@@ -1739,6 +1739,83 @@ bool CatalogService::snapshotFromCache() const {
     return sourceLabel_ == kCachedCatalogLabel;
 }
 
+namespace {
+
+std::string normalizeCatalogTitleKey(const std::string& raw) {
+    std::string cleaned;
+    cleaned.reserve(raw.size());
+    int squareDepth = 0;
+    int parenDepth = 0;
+    for (size_t i = 0; i < raw.size(); ++i) {
+        const unsigned char c = static_cast<unsigned char>(raw[i]);
+        if (c == '[') {
+            ++squareDepth;
+            cleaned.push_back(' ');
+            continue;
+        }
+        if (c == ']' && squareDepth > 0) {
+            --squareDepth;
+            cleaned.push_back(' ');
+            continue;
+        }
+        if (c == '(') {
+            ++parenDepth;
+            cleaned.push_back(' ');
+            continue;
+        }
+        if (c == ')' && parenDepth > 0) {
+            --parenDepth;
+            cleaned.push_back(' ');
+            continue;
+        }
+        if (squareDepth > 0 || parenDepth > 0)
+            continue;
+        if (c == 0xE2 && i + 2 < raw.size() &&
+            static_cast<unsigned char>(raw[i + 1]) == 0x84 &&
+            static_cast<unsigned char>(raw[i + 2]) == 0xA2) {
+            i += 2;
+            continue;
+        }
+        if (c == 0xC2 && i + 1 < raw.size() &&
+            static_cast<unsigned char>(raw[i + 1]) == 0xAE) {
+            i += 1;
+            continue;
+        }
+        if (c < 0x80) {
+            cleaned.push_back(std::isalnum(c)
+                                  ? static_cast<char>(std::tolower(c))
+                                  : ' ');
+        } else {
+            cleaned.push_back(static_cast<char>(c));
+        }
+    }
+    std::string out;
+    out.reserve(cleaned.size());
+    bool prevSpace = true;
+    for (char ch : cleaned) {
+        if (ch == ' ') {
+            if (!prevSpace) {
+                out.push_back(' ');
+                prevSpace = true;
+            }
+        } else {
+            out.push_back(ch);
+            prevSpace = false;
+        }
+    }
+    if (!out.empty() && out.back() == ' ')
+        out.pop_back();
+    return out;
+}
+
+std::string upperTitleIdKey(std::string tid) {
+    for (char& c : tid)
+        c = static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
+    return tid;
+}
+
+}  // namespace
+
 const CatalogEntry* CatalogService::findByInfoHash(
     const std::string& infoHash) const {
     const auto found = infoHashIndex_.find(lowerAscii(infoHash));
@@ -1747,20 +1824,85 @@ const CatalogEntry* CatalogService::findByInfoHash(
         : &(*entries_)[found->second];
 }
 
-void CatalogService::buildIndex(
-    const std::vector<CatalogEntry>& entries,
-    std::unordered_map<std::string, size_t>& index) {
-    index.clear();
-    index.reserve(entries.size());
-    for (size_t i = 0; i < entries.size(); ++i)
-        index.emplace(lowerAscii(entries[i].infoHash), i);
+const CatalogEntry* CatalogService::findPosterByTitleId(
+    const std::string& titleId) const {
+    if (titleId.empty())
+        return nullptr;
+    std::string key = upperTitleIdKey(titleId);
+    auto found = titleIdPosterIndex_.find(key);
+    if (found != titleIdPosterIndex_.end())
+        return &(*entries_)[found->second];
+    if (key.size() == 16) {
+        key[13] = '0';
+        key[14] = '0';
+        key[15] = '0';
+        found = titleIdPosterIndex_.find(key);
+        if (found != titleIdPosterIndex_.end())
+            return &(*entries_)[found->second];
+    }
+    return nullptr;
+}
+
+const CatalogEntry* CatalogService::findPosterByTitle(
+    const std::string& title) const {
+    const std::string key = normalizeCatalogTitleKey(title);
+    if (key.empty())
+        return nullptr;
+    const auto found = namePosterIndex_.find(key);
+    return found == namePosterIndex_.end()
+        ? nullptr
+        : &(*entries_)[found->second];
+}
+
+void CatalogService::buildIndex(CatalogSnapshot& snapshot) {
+    const auto& entries = snapshot.entries;
+    snapshot.infoHashIndex.clear();
+    snapshot.infoHashIndex.reserve(entries.size());
+    snapshot.titleIdPosterIndex.clear();
+    snapshot.titleIdPosterIndex.reserve(entries.size());
+    snapshot.namePosterIndex.clear();
+    snapshot.namePosterIndex.reserve(entries.size());
+    for (size_t i = 0; i < entries.size(); ++i) {
+        const CatalogEntry& e = entries[i];
+        snapshot.infoHashIndex.emplace(lowerAscii(e.infoHash), i);
+        if (e.posterUrl.empty())
+            continue;
+        for (const CatalogTitle& t : e.titles) {
+            if (t.titleId.empty())
+                continue;
+            std::string tid = upperTitleIdKey(t.titleId);
+            auto it = snapshot.titleIdPosterIndex.find(tid);
+            if (it == snapshot.titleIdPosterIndex.end() ||
+                e.peerCount > entries[it->second].peerCount) {
+                snapshot.titleIdPosterIndex[tid] = i;
+            }
+            if (tid.size() == 16) {
+                tid[13] = '0';
+                tid[14] = '0';
+                tid[15] = '0';
+                auto bit = snapshot.titleIdPosterIndex.find(tid);
+                if (bit == snapshot.titleIdPosterIndex.end() ||
+                    e.peerCount > entries[bit->second].peerCount) {
+                    snapshot.titleIdPosterIndex[tid] = i;
+                }
+            }
+        }
+        const std::string norm = normalizeCatalogTitleKey(e.title);
+        if (!norm.empty()) {
+            auto nit = snapshot.namePosterIndex.find(norm);
+            if (nit == snapshot.namePosterIndex.end() ||
+                e.peerCount > entries[nit->second].peerCount) {
+                snapshot.namePosterIndex[norm] = i;
+            }
+        }
+    }
 }
 
 RetiredCatalogSnapshot CatalogService::adopt(
     std::vector<CatalogEntry> parsed, const std::string& sourceUrl) {
     CatalogSnapshot snapshot;
     snapshot.entries = std::move(parsed);
-    buildIndex(snapshot.entries, snapshot.infoHashIndex);
+    buildIndex(snapshot);
     return adopt(std::move(snapshot), sourceUrl);
 }
 
@@ -1773,9 +1915,13 @@ RetiredCatalogSnapshot CatalogService::adopt(
     RetiredCatalogSnapshot retired;
     retired.entries = std::move(entries_);
     retired.infoHashIndex = std::move(infoHashIndex_);
+    retired.titleIdPosterIndex = std::move(titleIdPosterIndex_);
+    retired.namePosterIndex = std::move(namePosterIndex_);
     entries_ = std::make_shared<const std::vector<CatalogEntry>>(
         std::move(snapshot.entries));
     infoHashIndex_ = std::move(snapshot.infoHashIndex);
+    titleIdPosterIndex_ = std::move(snapshot.titleIdPosterIndex);
+    namePosterIndex_ = std::move(snapshot.namePosterIndex);
     ++generation_;
     sourceLabel_ = snapshot.sourceLabel.empty()
         ? catalogSourceLabel(sourceUrl.empty() ? kDefaultCatalogUrl

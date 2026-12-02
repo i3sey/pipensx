@@ -307,7 +307,20 @@ inline void registerColors(AppTheme selected = AppTheme::System, const std::stri
         style.addMetric("brls/highlight/shadow_opacity", 0);
         style.addMetric("brls/shadow/opacity", 0);
         style.addMetric("brls/listitem/selectRadius", terminal ? 0 : 12);
+    } else {
+        // Borealis's built-in dark theme uses rgb(71,75,74) text on rgb(83,87,86)
+        // for disabled primary buttons, which makes loading labels unreadable.
+        brls::Theme::getDarkTheme().addColor("brls/button/primary_disabled_background", nvgRGB(68, 72, 76));
+        brls::Theme::getDarkTheme().addColor("brls/button/primary_disabled_text", nvgRGB(215, 220, 226));
+        brls::Theme::getDarkTheme().addColor("brls/button/default_disabled_text", nvgRGB(175, 180, 188));
+        brls::Theme::getLightTheme().addColor("brls/button/primary_disabled_background", nvgRGB(205, 208, 214));
+        brls::Theme::getLightTheme().addColor("brls/button/primary_disabled_text", nvgRGB(65, 70, 78));
+        brls::Theme::getLightTheme().addColor("brls/button/default_disabled_text", nvgRGB(95, 100, 108));
     }
+    // Align Dropdown / filter modal option rows and dividers with the header divider width.
+    auto dropdownStyle = brls::Application::getStyle();
+    dropdownStyle.addMetric("brls/dropdown/listPadding", 24.0f);
+    dropdownStyle.addMetric("brls/dropdown/listPaddingSides", 30.0f);
 }
 
 inline NVGcolor color(Tok t) {

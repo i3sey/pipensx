@@ -92,9 +92,13 @@ struct GameMetadataIndexSnapshot {
     bool hasLocalPlayerCounts = false;
     std::unordered_map<std::string, std::vector<std::string>> byTitleId;
     std::unordered_map<std::string, std::vector<size_t>> byTitleIdItems;
+    std::unordered_map<std::string, size_t> byTitleIdArtwork;
+    std::unordered_map<std::string, size_t> byNormalizedNameArtwork;
 
     const GameMetadata* findByInfoHash(const std::string& infoHash,
                                        const std::string& titleId = {}) const;
+    const GameMetadata* findArtworkByTitleId(const std::string& titleId) const;
+    const GameMetadata* findArtworkByName(const std::string& name) const;
     bool hasPlayerData() const {
         return availablePlayerModes != 0 || hasLocalPlayerCounts;
     }
@@ -162,6 +166,10 @@ public:
     RetiredMetadataSnapshot adopt(MetadataSnapshot snapshot);
     const GameMetadata* findByInfoHash(
         const std::string& infoHash, const std::string& titleId = {}) const;
+    const GameMetadata* findArtworkByTitleId(const std::string& titleId) const;
+    const GameMetadata* findArtworkByName(const std::string& name) const;
+    static std::string extractTitleId(const std::string& text);
+    static std::string normalizeArtworkTitle(const std::string& raw);
     // Appends every index entry matching titleId that carries a non-empty
     // latestVersion (the same entry set collectLatestVersions folds). The
     // caller chooses among bundles; returns false when the title has none.
@@ -184,6 +192,10 @@ public:
                         std::string& error) const;
     bool loadImage(const std::string& url, std::vector<uint8_t>& bytes,
                    std::string& error) const;
+    // Canonicalizes legacy/proxied image hosts (e.g. unwraps wsrv.nl/?url=...
+    // so Switch relay fanout applies, and rewrites *.fastpic.ru -> *.fastpic.org)
+    // before cache lookup or network fetch.
+    static std::string normalizeImageUrl(const std::string& url);
     // Jobs are scheduled Current -> Visible -> Prefetch. `current` lets the
     // service discard a recycled UI cell's superseded request before doing
     // I/O; callbacks are still completed with nullptr when discarded.

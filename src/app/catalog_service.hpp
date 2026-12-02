@@ -126,6 +126,8 @@ void joinCatalogCollection(std::vector<CatalogEntry>& entries,
 struct CatalogSnapshot {
     std::vector<CatalogEntry> entries;
     std::unordered_map<std::string, size_t> infoHashIndex;
+    std::unordered_map<std::string, size_t> titleIdPosterIndex;
+    std::unordered_map<std::string, size_t> namePosterIndex;
     std::string sourceLabel;
     int64_t snapshotEpochSec = 0;
 };
@@ -135,6 +137,8 @@ struct CatalogSnapshot {
 struct RetiredCatalogSnapshot {
     std::shared_ptr<const std::vector<CatalogEntry>> entries;
     std::unordered_map<std::string, size_t> infoHashIndex;
+    std::unordered_map<std::string, size_t> titleIdPosterIndex;
+    std::unordered_map<std::string, size_t> namePosterIndex;
 };
 
 // Langegen switch-games catalog used when catalogSourceUrl is empty.
@@ -195,6 +199,8 @@ public:
     // game-update flow: the metadata index is catalog∩titledb, so the entry
     // carries the magnet/info_dict for the hash the index alone cannot resolve.
     const CatalogEntry* findByInfoHash(const std::string& infoHash) const;
+    const CatalogEntry* findPosterByTitleId(const std::string& titleId) const;
+    const CatalogEntry* findPosterByTitle(const std::string& title) const;
 
     // Immutable shared snapshot of the live catalogue. Observers on other
     // threads (the web companion) hold this instead of a ~10 MB deep copy;
@@ -289,8 +295,7 @@ private:
     bool loadFileSnapshot(const std::string& path, const std::string& label,
                           CatalogSnapshot& snapshot,
                           std::string& error) const;
-    static void buildIndex(const std::vector<CatalogEntry>& entries,
-                           std::unordered_map<std::string, size_t>& index);
+    static void buildIndex(CatalogSnapshot& snapshot);
     // Built-in release channel: manifest fetch, SHA-256 delta against the
     // cached manifest, verified catalog download. Never touches live state.
     bool fetchDefaultChannel(std::vector<CatalogEntry>& parsed,
@@ -308,6 +313,8 @@ private:
     std::shared_ptr<const std::vector<CatalogEntry>> entries_ =
         std::make_shared<const std::vector<CatalogEntry>>();
     std::unordered_map<std::string, size_t> infoHashIndex_;
+    std::unordered_map<std::string, size_t> titleIdPosterIndex_;
+    std::unordered_map<std::string, size_t> namePosterIndex_;
     std::string sourceLabel_;
     int64_t snapshotEpochSec_ = 0;
     uint64_t generation_ = 0;

@@ -6,6 +6,7 @@
 #include "app/homebrew_catalog.hpp"
 #include "ui/common/smooth_recycler.hpp"
 #include "ui/theme.hpp"
+#include <functional>
 #include <memory>
 
 namespace pipensx::ui {
@@ -15,7 +16,8 @@ class HomebrewDataSource;
 class HomebrewView : public brls::Box {
 public:
     HomebrewView(std::string appRoot, std::string sdRoot, AppSettings* settings,
-                 GameMetadataService* metadata, bool installedOnly = false);
+                 GameMetadataService* metadata, bool installedOnly = false,
+                 std::function<void()> onOpenSelfUpdate = {});
     ~HomebrewView() override;
     void willAppear(bool resetState) override;
 
@@ -32,6 +34,7 @@ private:
     std::string query_;
     bool busy_ = false, initialized_ = false;
     bool installedOnly_ = false;
+    std::function<void()> onOpenSelfUpdate_;
     brls::Label* status_;
     theme::Button *search_ = nullptr, *reset_ = nullptr;
     SmoothRecyclerFrame* recycler_;

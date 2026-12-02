@@ -2249,7 +2249,8 @@ bool SwitchDeployService::inventory(const std::string& taskId,
 
 bool SwitchDeployService::start(const std::string& taskId,
                                 std::string& error,
-                                bool includeArchives, bool manualApproved) {
+                                bool includeArchives, bool manualApproved,
+                                bool overwriteConflicts) {
     std::lock_guard<std::recursive_mutex> layoutLock(layoutMutex_);
     PortLayoutRules rules;
     bool manual = false;
@@ -2277,7 +2278,9 @@ bool SwitchDeployService::start(const std::string& taskId,
             }
         } else {
             const auto inspection = inspect(taskId);
-            if (!inspection.canStart()) {
+            if (!inspection.canStart() &&
+                !(overwriteConflicts &&
+                  inspection.problem == SwitchDeployProblem::Conflict)) {
                 error = inspection.detail.empty()
                     ? "Review every port file and destination before installing."
                     : inspection.detail;
@@ -2331,16 +2334,17 @@ bool SwitchDeployService::start(const std::string& taskId,
     }
     workerBusy_.store(true);
     worker_ = std::thread([this, lease = std::move(*lease),
-                           includeArchives]() mutable {
-        run(std::move(lease), includeArchives);
+                           includeArchives, overwriteConflicts]() mutable {
+        run(std::move(lease), includeArchives, overwriteConflicts);
     });
-    log_msg("[deploy] worker started %s archives=%d\n", taskId.c_str(),
-            includeArchives ? 1 : 0);
+    log_msg("[deploy] worker started %s archives=%d overwrite=%d\n",
+            taskId.c_str(), includeArchives ? 1 : 0,
+            overwriteConflicts ? 1 : 0);
     return true;
 }
 
 void SwitchDeployService::run(DownloadManager::ExternalDeployLease lease,
-                              bool includeArchives) {
+                              bool includeArchives, bool overwriteConflicts) {
     TaskFileInventory inventory;
     std::string error;
     if (!buildTaskFileInventory(appRoot_, lease.task(), inventory, error)) {
@@ -2397,6 +2401,31 @@ void SwitchDeployService::run(DownloadManager::ExternalDeployLease lease,
         // rather than stranding a native release as a false-positive port.
         inspection.problem = SwitchDeployProblem::None;
         inspection.detail.clear();
+    } else if (overwriteConflicts &&
+               inspection.problem == SwitchDeployProblem::Conflict) {
+        for (SwitchDeployEntry& entry : inspection.plan.files) {
+            if (entry.state != SwitchDeployEntryState::ExistingConflict)
+                continue;
+            entry.state = SwitchDeployEntryState::WillOverwrite;
+            if (!entry.moveSource)
+                inspection.plan.bytesToCopy += entry.size;
+        }
+        inspection.plan.conflictFiles = 0;
+        const StorageSpaceSnapshot storage = queryStorageSpace(targetRoot_);
+        if (!storage.available) {
+            inspection.problem = SwitchDeployProblem::Io;
+            inspection.detail = storage.error;
+        } else {
+            inspection.plan.freeBytes = storage.freeBytes;
+            if (inspection.plan.bytesToCopy > storage.freeBytes) {
+                inspection.problem = SwitchDeployProblem::NoSpace;
+                inspection.detail =
+                    "There is not enough free space on the SD card.";
+            } else {
+                inspection.problem = SwitchDeployProblem::None;
+                inspection.detail.clear();
+            }
+        }
     }
     if (!inspection.canStart()) {
         finish(SwitchDeployPhase::Failed, inspection.problem,
@@ -2621,10 +2650,14 @@ void SwitchDeployService::run(DownloadManager::ExternalDeployLease lease,
             const bool sdRootDest =
                 i < archive.destinationSdRoot.size() &&
                 archive.destinationSdRoot[i] != 0;
-            if (!sdRootDest || !archive.manualDirectory.empty())
+            const bool removeExisting =
+                overwriteConflicts ||
+                (sdRootDest && archive.manualDirectory.empty());
+            if (!removeExisting)
                 continue;
+            const std::string& destRoot = sdRootDest ? sdRoot : targetRoot_;
             if (!removeRegularFileIfPresent(
-                    sdRoot + "/" + archive.destinationRelativePaths[i],
+                    destRoot + "/" + archive.destinationRelativePaths[i],
                     error)) {
                 const bool restored = rollbackMoves();
                 if (!restored)

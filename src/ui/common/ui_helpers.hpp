@@ -291,10 +291,16 @@ inline float progressOf(const DownloadTask& task) {
 }
 
 inline float installProgressOf(const DownloadTask& task) {
-    if (!task.installTotalBytes)
-        return 0.0f;
-    return std::min(1.0f, static_cast<float>(task.installedBytes) /
-                              static_cast<float>(task.installTotalBytes));
+    const float pkgFrac = task.installTotalBytes
+        ? std::min(1.0f, static_cast<float>(task.installedBytes) /
+                             static_cast<float>(task.installTotalBytes))
+        : 0.0f;
+    if (task.packageCount > 1) {
+        return std::min(1.0f,
+                        (static_cast<float>(task.packagesInstalled) + pkgFrac) /
+                            static_cast<float>(task.packageCount));
+    }
+    return pkgFrac;
 }
 
 inline int percentOf(float progress) {

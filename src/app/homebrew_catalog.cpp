@@ -17,6 +17,7 @@
 #include <filesystem>
 #include <fstream>
 #include <limits>
+#include <mutex>
 #include <set>
 #include <sys/stat.h>
 #include <sys/statvfs.h>
@@ -298,9 +299,33 @@ bool HomebrewCatalog::parse(const std::string& body, const std::string& language
 }
 
 void HomebrewCatalog::attachInstalled(std::vector<HomebrewPackage>& packages) const {
+    const std::string installedDir = root_ + "/installed";
+    DIR* dir = opendir(installedDir.c_str());
+    if (!dir) return;
+    std::unordered_set<std::string> receiptNames;
+    while (auto* entry = readdir(dir)) {
+        const char* raw = entry->d_name;
+        if (!raw || raw[0] == '.') continue;
+        std::string name(raw);
+        static constexpr const char* kPrevSuffix = ".json.previous";
+        static constexpr const char* kJsonSuffix = ".json";
+        if (name.size() > std::strlen(kPrevSuffix) &&
+            name.compare(name.size() - std::strlen(kPrevSuffix),
+                         std::strlen(kPrevSuffix), kPrevSuffix) == 0) {
+            receiptNames.insert(name.substr(0, name.size() - std::strlen(kPrevSuffix)));
+        } else if (name.size() > std::strlen(kJsonSuffix) &&
+                   name.compare(name.size() - std::strlen(kJsonSuffix),
+                                std::strlen(kJsonSuffix), kJsonSuffix) == 0) {
+            receiptNames.insert(name.substr(0, name.size() - std::strlen(kJsonSuffix)));
+        }
+    }
+    closedir(dir);
+    if (receiptNames.empty()) return;
+
     for (auto& package : packages) {
+        if (receiptNames.count(package.name) == 0) continue;
         std::string body;
-        if (!readFile(root_ + "/installed/" + package.name + ".json", body)) continue;
+        if (!readFile(installedDir + "/" + package.name + ".json", body)) continue;
         const auto receipt = Json::parse(body, nullptr, false);
         bool present = true;
         for (const auto& file : package.files) {
@@ -318,9 +343,28 @@ bool HomebrewCatalog::load(std::vector<HomebrewPackage>& packages, const std::st
                           std::string& error) const {
     std::lock_guard<std::mutex> lock(mutex_);
     if (!recover(error)) return false;
-    std::string body;
-    if (!readFile(root_ + "/catalog.json", body)) return fail(error, "No cached homebrew catalog.");
-    if (!parse(body, language, kCatalogGitLabBaseUrl, packages, error)) return false;
+    const std::string catalogPath = root_ + "/catalog.json";
+    struct stat st{};
+    const bool hasStat = stat(catalogPath.c_str(), &st) == 0 && S_ISREG(st.st_mode);
+    const int64_t mtime = hasStat ? static_cast<int64_t>(st.st_mtime) : 0;
+    const uint64_t fsize = hasStat ? static_cast<uint64_t>(st.st_size) : 0;
+    if (hasStat && catalogCacheValid_ && catalogCacheLang_ == language &&
+        catalogCacheMtime_ == mtime && catalogCacheSize_ == fsize) {
+        packages = catalogCache_;
+    } else {
+        std::string body;
+        if (!readFile(catalogPath, body)) return fail(error, "No cached homebrew catalog.");
+        if (!parse(body, language, kCatalogGitLabBaseUrl, packages, error)) return false;
+        if (hasStat) {
+            catalogCacheValid_ = true;
+            catalogCacheLang_ = language;
+            catalogCacheMtime_ = mtime;
+            catalogCacheSize_ = fsize;
+            catalogCache_ = packages;
+        } else {
+            catalogCacheValid_ = false;
+        }
+    }
     attachInstalled(packages);
     return true;
 }
@@ -348,6 +392,7 @@ bool HomebrewCatalog::refresh(std::vector<HomebrewPackage>& packages, const std:
             if (icon.rfind("homebrew/icons/", 0) == 0 && safePath(icon)) row["icon_url"] = base + icon;
         }
         if (!writeFile(root_ + "/catalog.json", cached.dump())) return fail(error, "Unable to save homebrew catalog.");
+        catalogCacheValid_ = false;
         attachInstalled(parsed);
         packages = std::move(parsed);
         error.clear();
@@ -866,71 +911,115 @@ size_t matchCatalog(const CatalogIndex& index, const DiscoveredNro& disc) {
     return kNoMatch;
 }
 
+bool hasNroExtension(const char* name) {
+    const size_t len = std::strlen(name);
+    if (len < 4) return false;
+    return name[len - 4] == '.' &&
+           (name[len - 3] == 'n' || name[len - 3] == 'N') &&
+           (name[len - 2] == 'r' || name[len - 2] == 'R') &&
+           (name[len - 1] == 'o' || name[len - 1] == 'O');
+}
+
+bool isSkippedNroScanDir(const std::string& lowName) {
+    static const std::unordered_set<std::string> kSkip = {
+        "cache", "caches", "downloads", "thumbnails", "assets", "shaders",
+        "shaders_glsl", "shaders_slang", "saves", "savedata", "states",
+        "screenshots", "logs", "icons", "nro-icons", "installed-icons",
+        "archives", "cheats", "playlists", "database", "autoconfig",
+        "roms", "bios", "temp", "tmp", "backup", "backups", "themes",
+        "torrents", "metadata", "catalog", "homebrew", "config", "configs",
+        "userdata", "profiles", "media", "fonts", "locales", "i18n",
+        "packs", "overlays", "records", "system",
+    };
+    return kSkip.count(lowName) != 0;
+}
+
 bool enumerateNros(const fs::path& sdRoot, std::vector<DiscoveredNro>& out, std::string& error) {
     const fs::path switchRoot = sdRoot / "switch";
-    std::error_code ec;
-    const fs::file_status rootStatus = fs::symlink_status(switchRoot, ec);
-    if (ec) {
-        if (ec == std::errc::no_such_file_or_directory) {
+    const std::string switchRootStr = switchRoot.string();
+    struct stat rootSt{};
+    if (lstat(switchRootStr.c_str(), &rootSt) != 0) {
+        if (errno == ENOENT) {
             return true;
         }
-        error = "Failed to inspect " + switchRoot.string() + ": " + ec.message();
+        error = "Failed to inspect " + switchRootStr + ": " + std::strerror(errno);
         return false;
     }
-    if (fs::is_symlink(rootStatus) || !fs::is_directory(rootStatus)) {
+    if (S_ISLNK(rootSt.st_mode) || !S_ISDIR(rootSt.st_mode)) {
         return true;
     }
 
-    std::vector<fs::path> pending;
-    pending.push_back(switchRoot);
+    constexpr int kMaxNroScanDepth = 2;
+    struct PendingDir {
+        std::string fullPath;
+        std::string relPrefix;
+        int depth = 0;
+    };
+    std::vector<PendingDir> pending;
+    pending.push_back({switchRootStr, "switch", 0});
     bool isRoot = true;
 
     while (!pending.empty()) {
-        const fs::path dir = std::move(pending.back());
+        PendingDir dir = std::move(pending.back());
         pending.pop_back();
 
-        std::vector<fs::path> subdirs;
-        {
-            fs::directory_iterator it(dir, ec);
-            if (ec) {
-                if (isRoot) {
-                    error = "Failed to read " + dir.string() + ": " + ec.message();
-                    return false;
-                }
-                ec.clear();
-                continue;
+        DIR* handle = opendir(dir.fullPath.c_str());
+        if (!handle) {
+            if (isRoot) {
+                error = "Failed to read " + dir.fullPath + ": " + std::strerror(errno);
+                return false;
             }
-            isRoot = false;
+            continue;
+        }
+        isRoot = false;
 
-            const fs::directory_iterator end;
-            while (it != end) {
-                const fs::path entryPath = it->path();
-                std::error_code stEc;
-                const fs::file_status st = fs::symlink_status(entryPath, stEc);
-                if (!stEc && !fs::is_symlink(st)) {
-                    if (fs::is_directory(st)) {
-                        subdirs.push_back(entryPath);
-                    } else if (fs::is_regular_file(st) &&
-                               lower(entryPath.extension().string()) == ".nro") {
-                        const std::string relSub = entryPath.lexically_relative(switchRoot).generic_string();
-                        if (!relSub.empty()) {
-                            DiscoveredNro item;
-                            item.fullPath = entryPath;
-                            item.relPath = normalizeRelPathDisplay("switch/" + relSub);
-                            item.stem = entryPath.stem().string();
-                            item.filename = entryPath.filename().string();
-                            out.push_back(std::move(item));
-                        }
-                    }
-                }
+        std::vector<PendingDir> subdirs;
+        while (auto* entry = readdir(handle)) {
+            const char* rawName = entry->d_name;
+            if (!rawName || rawName[0] == '\0') continue;
+            if (rawName[0] == '.') continue;
 
-                std::error_code incEc;
-                it.increment(incEc);
-                if (incEc) {
-                    break;
+            bool isDir = false;
+            bool isReg = false;
+#ifdef DT_DIR
+            if (entry->d_type == DT_LNK) {
+                continue;
+            } else if (entry->d_type == DT_DIR) {
+                isDir = true;
+            } else if (entry->d_type == DT_REG) {
+                isReg = true;
+            }
+#endif
+            if (!isDir && !isReg) {
+                const std::string probe = dir.fullPath + "/" + rawName;
+                struct stat st{};
+                if (lstat(probe.c_str(), &st) != 0 || S_ISLNK(st.st_mode)) {
+                    continue;
                 }
+                isDir = S_ISDIR(st.st_mode);
+                isReg = S_ISREG(st.st_mode);
+            }
+
+            if (isDir) {
+                if (dir.depth >= kMaxNroScanDepth) continue;
+                const std::string name(rawName);
+                if (dir.depth >= 1 && isSkippedNroScanDir(lower(name))) continue;
+                subdirs.push_back({
+                    dir.fullPath + "/" + name,
+                    dir.relPrefix + "/" + name,
+                    dir.depth + 1,
+                });
+            } else if (isReg && hasNroExtension(rawName)) {
+                const std::string name(rawName);
+                DiscoveredNro item;
+                item.fullPath = fs::path(dir.fullPath + "/" + name);
+                item.relPath = normalizeRelPathDisplay(dir.relPrefix + "/" + name);
+                item.filename = name;
+                item.stem = name.substr(0, name.size() - 4);
+                out.push_back(std::move(item));
             }
         }
+        closedir(handle);
 
         for (auto& sub : subdirs) {
             pending.push_back(std::move(sub));
@@ -987,7 +1076,8 @@ bool writeBinaryAtomic(const std::string& path, const uint8_t* data, size_t size
     return ok;
 }
 
-std::string extractNroIconToCache(const DiscoveredNro& disc, const std::string& iconDir) {
+std::string extractNroIconToCache(const DiscoveredNro& disc, const std::string& iconDir,
+                                  int64_t nroMtime, bool hasNroMtime) {
     if (iconDir.empty() || disc.relPath.empty()) {
         return {};
     }
@@ -997,12 +1087,10 @@ std::string extractNroIconToCache(const DiscoveredNro& disc, const std::string& 
         return {};
     }
 
-    struct stat nroSt{};
     struct stat iconSt{};
-    if (stat(iconPath.c_str(), &iconSt) == 0 && S_ISREG(iconSt.st_mode) &&
+    if (hasNroMtime && stat(iconPath.c_str(), &iconSt) == 0 && S_ISREG(iconSt.st_mode) &&
         iconSt.st_size == static_cast<off_t>(disc.meta.iconSize) &&
-        stat(disc.fullPath.c_str(), &nroSt) == 0 &&
-        iconSt.st_mtime >= nroSt.st_mtime) {
+        static_cast<int64_t>(iconSt.st_mtime) >= nroMtime) {
         return iconPath;
     }
 
@@ -1140,6 +1228,71 @@ bool isHomebrewUpdateAvailable(const std::string& installedVersion,
     return installedPre && !latestPre;
 }
 
+namespace {
+
+struct CachedNroMeta {
+    int64_t mtime = 0;
+    uint64_t size = 0;
+    NroMetadata meta;
+};
+
+std::mutex& nroMetaCacheMutex() {
+    static std::mutex mu;
+    return mu;
+}
+
+std::unordered_map<std::string, CachedNroMeta>& nroMetaCache() {
+    static std::unordered_map<std::string, CachedNroMeta> cache;
+    return cache;
+}
+
+bool loadNroMetaCacheFromDisk(const std::string& path,
+                              std::unordered_map<std::string, CachedNroMeta>& out) {
+    std::ifstream in(path, std::ios::binary);
+    if (!in.is_open())
+        return false;
+    std::string body((std::istreambuf_iterator<char>(in)),
+                     std::istreambuf_iterator<char>());
+    nlohmann::json j = nlohmann::json::parse(body, nullptr, false);
+    if (!j.is_object())
+        return false;
+    for (auto it = j.begin(); it != j.end(); ++it) {
+        if (!it.value().is_object())
+            continue;
+        CachedNroMeta entry;
+        entry.mtime = it.value().value("m", int64_t{0});
+        entry.size = it.value().value("s", uint64_t{0});
+        entry.meta.title = it.value().value("t", std::string{});
+        entry.meta.author = it.value().value("a", std::string{});
+        entry.meta.version = it.value().value("v", std::string{});
+        entry.meta.iconOffset = it.value().value("io", uint64_t{0});
+        entry.meta.iconSize = it.value().value("is", uint64_t{0});
+        out[it.key()] = std::move(entry);
+    }
+    return true;
+}
+
+void saveNroMetaCacheToDisk(const std::string& path,
+                            const std::unordered_map<std::string, CachedNroMeta>& cache) {
+    nlohmann::json j = nlohmann::json::object();
+    for (const auto& [key, entry] : cache) {
+        j[key] = {
+            {"m", entry.mtime},
+            {"s", entry.size},
+            {"t", entry.meta.title},
+            {"a", entry.meta.author},
+            {"v", entry.meta.version},
+            {"io", entry.meta.iconOffset},
+            {"is", entry.meta.iconSize},
+        };
+    }
+    const std::string dumped = j.dump();
+    writeBinaryAtomic(path, reinterpret_cast<const uint8_t*>(dumped.data()),
+                      dumped.size());
+}
+
+}  // namespace
+
 bool HomebrewCatalog::loadInstalled(std::vector<HomebrewPackage>& packages,
                                     const std::string& language,
                                     std::string& error) const {
@@ -1165,10 +1318,35 @@ bool HomebrewCatalog::loadInstalled(std::vector<HomebrewPackage>& packages,
     const CatalogIndex index = hasCatalog ? buildCatalogIndex(catalog) : CatalogIndex{};
     std::vector<bool> catalogMatched(catalog.size(), false);
     const std::string nroIconDir = root_ + "/nro-icons";
+    const std::string metaCachePath = root_ + "/nro-meta-cache.json";
+
+    std::unordered_map<std::string, CachedNroMeta> localCache;
+    {
+        std::lock_guard<std::mutex> lock(nroMetaCacheMutex());
+        auto& mem = nroMetaCache();
+        if (mem.empty())
+            loadNroMetaCacheFromDisk(metaCachePath, mem);
+        localCache = mem;
+    }
+    bool cacheDirty = false;
 
     packages.reserve(discovered.size());
     for (DiscoveredNro& disc : discovered) {
-        disc.meta = parseNroMetadata(disc.fullPath);
+        struct stat st{};
+        const bool hasStat = stat(disc.fullPath.c_str(), &st) == 0;
+        const int64_t mtime = hasStat ? static_cast<int64_t>(st.st_mtime) : 0;
+        const uint64_t fsize = hasStat ? static_cast<uint64_t>(st.st_size) : 0;
+        auto cit = localCache.find(disc.relPath);
+        if (hasStat && cit != localCache.end() &&
+            cit->second.mtime == mtime && cit->second.size == fsize) {
+            disc.meta = cit->second.meta;
+        } else {
+            disc.meta = parseNroMetadata(disc.fullPath);
+            if (hasStat) {
+                localCache[disc.relPath] = CachedNroMeta{mtime, fsize, disc.meta};
+                cacheDirty = true;
+            }
+        }
 
         const size_t matchIdx = hasCatalog ? matchCatalog(index, disc) : kNoMatch;
         if (matchIdx != kNoMatch) {
@@ -1179,7 +1357,7 @@ bool HomebrewCatalog::loadInstalled(std::vector<HomebrewPackage>& packages,
                 pkg.installedVersion = disc.meta.version;
             }
             if (pkg.iconUrl.empty()) {
-                pkg.iconUrl = extractNroIconToCache(disc, nroIconDir);
+                pkg.iconUrl = extractNroIconToCache(disc, nroIconDir, mtime, hasStat);
             }
             packages.push_back(std::move(pkg));
         } else {
@@ -1192,9 +1370,18 @@ bool HomebrewCatalog::loadInstalled(std::vector<HomebrewPackage>& packages,
             pkg.version = disc.meta.version;
             pkg.installedVersion = disc.meta.version;
             pkg.installedPath = disc.relPath;
-            pkg.iconUrl = extractNroIconToCache(disc, nroIconDir);
+            pkg.iconUrl = extractNroIconToCache(disc, nroIconDir, mtime, hasStat);
             packages.push_back(std::move(pkg));
         }
+    }
+
+    if (cacheDirty) {
+        {
+            std::lock_guard<std::mutex> lock(nroMetaCacheMutex());
+            nroMetaCache() = localCache;
+        }
+        directories(root_);
+        saveNroMetaCacheToDisk(metaCachePath, localCache);
     }
 
     if (hasCatalog) {

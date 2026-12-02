@@ -28,7 +28,10 @@ inline brls::Label* addNote(brls::Box* content, const std::string& text) {
     note->setText(text);
     note->setFontSize(16);
     note->setTextColor(theme::textSecondary());
-    note->setMarginBottom(10);
+    note->setMarginTop(10);
+    note->setMarginBottom(14);
+    note->setMarginLeft(16);
+    note->setMarginRight(16);
     content->addView(note);
     return note;
 }

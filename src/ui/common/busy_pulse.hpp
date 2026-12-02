@@ -9,7 +9,7 @@ namespace pipensx::ui {
 inline void startBusyPulse(brls::View* view) {
     if (!view)
         return;
-    constexpr float kLo = 0.35f;
+    constexpr float kLo = 0.68f;
     constexpr float kHi = 1.0f;
     constexpr int32_t kHalfMs = 550;
     view->alpha.stop();

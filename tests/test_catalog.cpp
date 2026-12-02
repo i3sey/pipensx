@@ -4050,6 +4050,42 @@ static void testCatalogStatsCache() {
     assert(cleanup == 0);
 }
 
+void testNormalizeImageUrl() {
+    assert(GameMetadataService::normalizeImageUrl(
+               "https://i90.fastpic.ru/thumb/2019/0721/b6/abc.jpeg") ==
+           "https://i90.fastpic.org/thumb/2019/0721/b6/abc.jpeg");
+    assert(GameMetadataService::normalizeImageUrl(
+               "http://i90.FASTPIC.RU/big/2019/0721/b6/abc.jpeg") ==
+           "https://i90.FASTPIC.org/big/2019/0721/b6/abc.jpeg");
+    assert(GameMetadataService::normalizeImageUrl(
+               "https://fastpic.ru/view/123.jpg") ==
+           "https://fastpic.org/view/123.jpg");
+    assert(GameMetadataService::normalizeImageUrl(
+               "https://i128.fastpic.org/thumb/abc.jpeg") ==
+           "https://i128.fastpic.org/thumb/abc.jpeg");
+    assert(GameMetadataService::normalizeImageUrl(
+               "https://notfastpic.ru/img/fastpic.ru.jpg") ==
+           "https://notfastpic.ru/img/fastpic.ru.jpg");
+    assert(GameMetadataService::normalizeImageUrl(
+               "https://wsrv.nl/?url=https://img-eshop.cdn.nintendo.net/i/"
+               "4f74fbbab423aba0acc28f954643f112946a9c9318e9543fd1ddea4f863fea81"
+               ".jpg&output=jpg") ==
+           "https://img-eshop.cdn.nintendo.net/i/"
+           "4f74fbbab423aba0acc28f954643f112946a9c9318e9543fd1ddea4f863fea81"
+           ".jpg");
+    assert(GameMetadataService::normalizeImageUrl(
+               "https://images.weserv.nl/?output=jpg&url=https%3A%2F%2F"
+               "img-eshop.cdn.nintendo.net%2Fi%2Fabc.jpg") ==
+           "https://img-eshop.cdn.nintendo.net/i/abc.jpg");
+    assert(GameMetadataService::normalizeImageUrl(
+               "https://wsrv.nl/?url=img-eshop.cdn.nintendo.net/i/abc.jpg") ==
+           "https://img-eshop.cdn.nintendo.net/i/abc.jpg");
+    assert(GameMetadataService::normalizeImageUrl(
+               "https://wsrv.nl/?url=http://i90.fastpic.ru/big/123.jpg&output=jpg") ==
+           "https://i90.fastpic.org/big/123.jpg");
+    assert(GameMetadataService::normalizeImageUrl("") == "");
+}
+
 int main() {
     {
         char directory[] = "/tmp/pipensx-import-XXXXXX";
@@ -4161,6 +4197,7 @@ int main() {
     testImageThumbnailReusesLargerDecode();
     testImageNetworkThrottledDuringActiveTransfer();
     testLocalImageBypassesBlockedNetworkWorkers();
+    testNormalizeImageUrl();
     testTrackerCancellation();
     runLiveResolutionIfRequested();
     dht_engine_shutdown();

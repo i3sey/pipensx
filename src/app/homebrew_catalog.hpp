@@ -52,6 +52,11 @@ private:
     std::string root_, sdRoot_;
     Fetcher fetcher_;
     mutable std::mutex mutex_;
+    mutable bool catalogCacheValid_ = false;
+    mutable std::string catalogCacheLang_;
+    mutable int64_t catalogCacheMtime_ = 0;
+    mutable uint64_t catalogCacheSize_ = 0;
+    mutable std::vector<HomebrewPackage> catalogCache_;
 };
 
 std::string homebrewMonogram(const std::string& title);

@@ -412,6 +412,14 @@ private:
     int backdropImage_ = 0;
 };
 
+// Optional interface implemented by top-level tab views that expose horizontal
+// sub-tabs cycled with ZL/ZR from anywhere on the screen (including the topbar).
+class SubTabHost {
+public:
+    virtual ~SubTabHost() = default;
+    virtual void cycleSubTab(int delta) = 0;
+};
+
 class MainFrame : public brls::Box {
 public:
     MainFrame() : brls::Box(brls::Axis::COLUMN) {
@@ -477,6 +485,16 @@ public:
                        [this](brls::View*) {
                            cycleTab(1);
                            return true;
+                       },
+                       /*hidden=*/true, /*allowRepeating=*/true);
+        registerAction("", brls::BUTTON_LT,
+                       [this](brls::View*) {
+                           return cycleContentSubTab(-1);
+                       },
+                       /*hidden=*/true, /*allowRepeating=*/true);
+        registerAction("", brls::BUTTON_RT,
+                       [this](brls::View*) {
+                           return cycleContentSubTab(1);
                        },
                        /*hidden=*/true, /*allowRepeating=*/true);
     }
@@ -787,6 +805,14 @@ private:
         else {
             selectTab(next, true);
         }
+    }
+
+    bool cycleContentSubTab(int delta) {
+        auto* host = dynamic_cast<SubTabHost*>(content_);
+        if (!host)
+            return false;
+        host->cycleSubTab(delta);
+        return true;
     }
 
     void installFooterWidget(brls::AppletFrame* frame) {

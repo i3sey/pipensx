@@ -201,6 +201,7 @@ bool httpGetOnce(const std::string& url, size_t limit,
     curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT, 8L);
     const bool relayRequest =
         url.find("weserv.nl/") != std::string::npos ||
+        url.find("wsrv.nl/") != std::string::npos ||
         url.find("i0.wp.com/") != std::string::npos ||
         url.find("duckduckgo.com/") != std::string::npos;
     /* Every handle here runs on a background thread; without this
@@ -940,15 +941,32 @@ std::shared_ptr<GameMetadataIndexSnapshot> GameMetadataService::buildIndex(
     }
     next->byTitleId.reserve(next->items.size());
     next->byTitleIdItems.reserve(next->items.size());
+    next->byTitleIdArtwork.reserve(next->items.size());
+    next->byNormalizedNameArtwork.reserve(next->items.size());
     for (size_t i = 0; i < next->items.size(); ++i) {
         const GameMetadata& metadata = next->items[i];
-        if (metadata.latestVersion.empty())
-            continue;
         std::string titleId = metadata.titleId;
         std::transform(titleId.begin(), titleId.end(), titleId.begin(),
                        [](unsigned char c) {
                            return static_cast<char>(std::toupper(c));
                        });
+        if (!metadata.iconUrl.empty()) {
+            if (!titleId.empty()) {
+                next->byTitleIdArtwork.emplace(titleId, i);
+                if (titleId.size() == 16) {
+                    std::string baseTid = titleId;
+                    baseTid[13] = '0';
+                    baseTid[14] = '0';
+                    baseTid[15] = '0';
+                    next->byTitleIdArtwork.emplace(baseTid, i);
+                }
+            }
+            const std::string normName = normalizeArtworkTitle(metadata.name);
+            if (!normName.empty())
+                next->byNormalizedNameArtwork.emplace(normName, i);
+        }
+        if (metadata.latestVersion.empty())
+            continue;
         next->byTitleId[titleId].push_back(metadata.latestVersion);
         next->byTitleIdItems[titleId].push_back(i);
     }
@@ -1196,6 +1214,152 @@ GameMetadataService::findByInfoHash(const std::string& infoHash,
     return index_->findByInfoHash(infoHash, titleId);
 }
 
+const GameMetadata*
+GameMetadataService::findArtworkByTitleId(const std::string& titleId) const {
+    return index_->findArtworkByTitleId(titleId);
+}
+
+const GameMetadata*
+GameMetadataService::findArtworkByName(const std::string& name) const {
+    return index_->findArtworkByName(name);
+}
+
+std::string GameMetadataService::extractTitleId(const std::string& text) {
+    auto isHex = [](unsigned char c) {
+        return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') ||
+               (c >= 'A' && c <= 'F');
+    };
+    const size_t n = text.size();
+    for (size_t i = 0; i + 16 <= n; ++i) {
+        if (i > 0 && isHex(static_cast<unsigned char>(text[i - 1])))
+            continue;
+        if (text[i] != '0' || text[i + 1] != '1' || text[i + 2] != '0' ||
+            text[i + 3] != '0')
+            continue;
+        bool allHex = true;
+        for (size_t j = 4; j < 16; ++j) {
+            if (!isHex(static_cast<unsigned char>(text[i + j]))) {
+                allHex = false;
+                break;
+            }
+        }
+        if (!allHex)
+            continue;
+        if (i + 16 < n && isHex(static_cast<unsigned char>(text[i + 16])))
+            continue;
+        std::string out = text.substr(i, 16);
+        std::transform(out.begin(), out.end(), out.begin(), [](unsigned char c) {
+            return static_cast<char>(std::toupper(c));
+        });
+        return out;
+    }
+    return {};
+}
+
+std::string GameMetadataService::normalizeArtworkTitle(const std::string& raw) {
+    // Strip bracketed [...] and parenthesized (...) release tags, plus ™ / ®.
+    std::string cleaned;
+    cleaned.reserve(raw.size());
+    int squareDepth = 0;
+    int parenDepth = 0;
+    for (size_t i = 0; i < raw.size(); ++i) {
+        const unsigned char c = static_cast<unsigned char>(raw[i]);
+        if (c == '[') {
+            ++squareDepth;
+            cleaned.push_back(' ');
+            continue;
+        }
+        if (c == ']' && squareDepth > 0) {
+            --squareDepth;
+            cleaned.push_back(' ');
+            continue;
+        }
+        if (c == '(') {
+            ++parenDepth;
+            cleaned.push_back(' ');
+            continue;
+        }
+        if (c == ')' && parenDepth > 0) {
+            --parenDepth;
+            cleaned.push_back(' ');
+            continue;
+        }
+        if (squareDepth > 0 || parenDepth > 0)
+            continue;
+        // Skip UTF-8 ™ (E2 84 A2) and ® (C2 AE)
+        if (c == 0xE2 && i + 2 < raw.size() &&
+            static_cast<unsigned char>(raw[i + 1]) == 0x84 &&
+            static_cast<unsigned char>(raw[i + 2]) == 0xA2) {
+            i += 2;
+            continue;
+        }
+        if (c == 0xC2 && i + 1 < raw.size() &&
+            static_cast<unsigned char>(raw[i + 1]) == 0xAE) {
+            i += 1;
+            continue;
+        }
+        if (c < 0x80) {
+            if (std::isalnum(c)) {
+                cleaned.push_back(static_cast<char>(std::tolower(c)));
+            } else {
+                cleaned.push_back(' ');
+            }
+        } else {
+            cleaned.push_back(static_cast<char>(c));
+        }
+    }
+    std::string out;
+    out.reserve(cleaned.size());
+    bool prevSpace = true;
+    for (char ch : cleaned) {
+        if (ch == ' ') {
+            if (!prevSpace) {
+                out.push_back(' ');
+                prevSpace = true;
+            }
+        } else {
+            out.push_back(ch);
+            prevSpace = false;
+        }
+    }
+    if (!out.empty() && out.back() == ' ')
+        out.pop_back();
+    return out;
+}
+
+const GameMetadata* GameMetadataIndexSnapshot::findArtworkByTitleId(
+    const std::string& titleId) const {
+    if (titleId.empty())
+        return nullptr;
+    std::string key = titleId;
+    std::transform(key.begin(), key.end(), key.begin(), [](unsigned char c) {
+        return static_cast<char>(std::toupper(c));
+    });
+    auto it = byTitleIdArtwork.find(key);
+    if (it != byTitleIdArtwork.end())
+        return &items[it->second];
+    if (key.size() == 16) {
+        key[13] = '0';
+        key[14] = '0';
+        key[15] = '0';
+        it = byTitleIdArtwork.find(key);
+        if (it != byTitleIdArtwork.end())
+            return &items[it->second];
+    }
+    return nullptr;
+}
+
+const GameMetadata* GameMetadataIndexSnapshot::findArtworkByName(
+    const std::string& name) const {
+    const std::string key = GameMetadataService::normalizeArtworkTitle(name);
+    if (key.empty())
+        return nullptr;
+    auto it = byNormalizedNameArtwork.find(key);
+    if (it == byNormalizedNameArtwork.end())
+        return nullptr;
+    return &items[it->second];
+}
+
 const GameMetadata* GameMetadataIndexSnapshot::findByInfoHash(
     const std::string& infoHash, const std::string& titleId) const {
     auto upper = [](std::string value) {
@@ -1254,9 +1418,118 @@ bool GameMetadataService::refreshDetails(const std::string& titleId,
     return true;
 }
 
-bool GameMetadataService::loadImage(const std::string& url,
+namespace {
+
+int hexValue(char c) {
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'a' && c <= 'f') return 10 + (c - 'a');
+    if (c >= 'A' && c <= 'F') return 10 + (c - 'A');
+    return -1;
+}
+
+std::string percentDecodeUrlParam(const std::string& value) {
+    std::string out;
+    out.reserve(value.size());
+    for (size_t i = 0; i < value.size(); ++i) {
+        if (value[i] == '%' && i + 2 < value.size()) {
+            const int hi = hexValue(value[i + 1]);
+            const int lo = hexValue(value[i + 2]);
+            if (hi >= 0 && lo >= 0) {
+                out.push_back(static_cast<char>((hi << 4) | lo));
+                i += 2;
+                continue;
+            }
+        }
+        out.push_back(value[i]);
+    }
+    return out;
+}
+
+std::string unwrapWeservProxyUrl(const std::string& url,
+                                 const std::string& hostLower,
+                                 size_t hostEnd) {
+    if (hostLower != "wsrv.nl" && hostLower != "images.weserv.nl" &&
+        hostLower != "weserv.nl")
+        return {};
+    const size_t queryStart = url.find('?', hostEnd);
+    if (queryStart == std::string::npos)
+        return {};
+    size_t queryEnd = url.find('#', queryStart);
+    if (queryEnd == std::string::npos)
+        queryEnd = url.size();
+    size_t pos = queryStart + 1;
+    while (pos < queryEnd) {
+        size_t amp = url.find('&', pos);
+        if (amp == std::string::npos || amp > queryEnd)
+            amp = queryEnd;
+        if (amp - pos > 4 && url.compare(pos, 4, "url=") == 0) {
+            std::string inner =
+                percentDecodeUrlParam(url.substr(pos + 4, amp - (pos + 4)));
+            if (inner.empty())
+                return {};
+            if (inner.compare(0, 2, "//") == 0)
+                inner = "https:" + inner;
+            else if (inner.find("://") == std::string::npos)
+                inner = "https://" + inner;
+            if (inner.compare(0, 7, "http://") == 0 ||
+                inner.compare(0, 8, "https://") == 0)
+                return inner;
+            return {};
+        }
+        pos = amp + 1;
+    }
+    return {};
+}
+
+} // namespace
+
+std::string GameMetadataService::normalizeImageUrl(const std::string& rawUrl) {
+    std::string url = rawUrl;
+    for (int depth = 0; depth < 2; ++depth) {
+        const size_t schemeEnd = url.find("://");
+        if (schemeEnd == std::string::npos)
+            return url;
+        const size_t hostStart = schemeEnd + 3;
+        size_t hostEnd = url.find_first_of("/?:#", hostStart);
+        if (hostEnd == std::string::npos)
+            hostEnd = url.size();
+        if (hostEnd <= hostStart)
+            return url;
+        std::string hostLower = url.substr(hostStart, hostEnd - hostStart);
+        for (char& ch : hostLower) {
+            if (ch >= 'A' && ch <= 'Z')
+                ch = static_cast<char>(ch + ('a' - 'A'));
+        }
+        std::string unwrapped = unwrapWeservProxyUrl(url, hostLower, hostEnd);
+        if (!unwrapped.empty() && unwrapped != url) {
+            url = std::move(unwrapped);
+            continue;
+        }
+        const bool isFastpicRu =
+            hostLower == "fastpic.ru" ||
+            (hostLower.size() > 11 &&
+             hostLower.compare(hostLower.size() - 11, 11, ".fastpic.ru") == 0);
+        if (!isFastpicRu)
+            return url;
+        std::string out;
+        out.reserve(url.size() + 2);
+        const std::string scheme = url.substr(0, schemeEnd);
+        if (scheme == "http" || scheme == "HTTP")
+            out.append("https://");
+        else
+            out.append(url, 0, hostStart);
+        out.append(url, hostStart, (hostEnd - hostStart) - 2);
+        out.append("org");
+        out.append(url, hostEnd, std::string::npos);
+        return out;
+    }
+    return url;
+}
+
+bool GameMetadataService::loadImage(const std::string& rawUrl,
                                     std::vector<uint8_t>& bytes,
                                     std::string& error) const {
+    const std::string url = normalizeImageUrl(rawUrl);
     return loadImageInternal(url, bytes, error) == ImageLoadResult::Loaded;
 }
 
@@ -1314,8 +1587,9 @@ GameMetadataService::ImageLoadResult GameMetadataService::probeImageSource(
 }
 
 bool GameMetadataService::fetchImageNetwork(
-    const std::string& url, std::vector<uint8_t>& bytes,
+    const std::string& rawUrl, std::vector<uint8_t>& bytes,
     std::string& error, const std::atomic<bool>* cancelled) const {
+    const std::string url = normalizeImageUrl(rawUrl);
     bytes.clear();
     if (!imageFetcher_(url, kMaxImageBytes, bytes, error,
                        cancelled))
@@ -1380,13 +1654,14 @@ bool GameMetadataService::clearImageCache(std::string& error) const {
     return true;
 }
 
-void GameMetadataService::requestImage(const std::string& url,
+void GameMetadataService::requestImage(const std::string& rawUrl,
                                        ImageCallback callback,
                                        int maxDim,
                                        ImagePriority priority,
                                        ImageRequestCurrent current) const {
     if (!callback)
         return;
+    const std::string url = normalizeImageUrl(rawUrl);
     if (url.empty()) {
         callback(nullptr);
         return;
@@ -1475,7 +1750,8 @@ void GameMetadataService::requestImage(const std::string& url,
 }
 
 GameMetadataService::ImageData
-GameMetadataService::cachedImage(const std::string& url, int maxDim) const {
+GameMetadataService::cachedImage(const std::string& rawUrl, int maxDim) const {
+    const std::string url = normalizeImageUrl(rawUrl);
     if (url.empty())
         return nullptr;
     std::lock_guard<std::mutex> lock(imageMutex_);
@@ -1486,8 +1762,9 @@ GameMetadataService::cachedImage(const std::string& url, int maxDim) const {
     return cached->second.image;
 }
 
-void GameMetadataService::prefetchImage(const std::string& url,
+void GameMetadataService::prefetchImage(const std::string& rawUrl,
                                         int maxDim) const {
+    const std::string url = normalizeImageUrl(rawUrl);
     if (url.empty())
         return;
     const std::string key = imageCacheKey(url, maxDim);
