@@ -6,16 +6,23 @@ Default target: http://192.168.1.143:4150 (override via SWITCH_HOST,
 SWITCH_PORT, SWITCH_TOKEN, or --host / --port / --token).
 """
 import argparse
+from contextlib import contextmanager
 import hashlib
 import http.client
 import json
 import os
 from pathlib import Path
 import sys
+import tempfile
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
+
+try:
+    import fcntl
+except ImportError:  # pragma: no cover - non-POSIX fallback
+    fcntl = None
 
 DEFAULT_HOST = os.environ.get('SWITCH_HOST', '192.168.1.143')
 DEFAULT_PORT = int(os.environ.get('SWITCH_PORT', '4150'))
@@ -36,6 +43,50 @@ def normalize_sd_path(path: str) -> str:
     if not path.startswith('/'):
         path = '/' + path
     return path
+
+
+@contextmanager
+def switch_lock(host: str, port: int, action: str, *, timeout: float = 30.0, enabled: bool = True):
+    """Serialize physical Switch access across concurrent agents/sessions."""
+    if not enabled or fcntl is None:
+        yield
+        return
+    safe_host = ''.join(ch if ch.isalnum() or ch in '.-' else '_' for ch in host)
+    lock_path = Path(tempfile.gettempdir()) / f'pipensx-switch-{safe_host}-{port}.lock'
+    fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR, 0o666)
+    deadline = time.monotonic() + max(timeout, 0.0)
+    acquired = False
+    try:
+        while True:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                acquired = True
+                break
+            except BlockingIOError:
+                if time.monotonic() >= deadline:
+                    try:
+                        os.lseek(fd, 0, os.SEEK_SET)
+                        holder = os.read(fd, 256).decode('utf-8', errors='replace').strip()
+                    except OSError:
+                        holder = ''
+                    detail = f' (held by: {holder})' if holder else ''
+                    raise RuntimeError(
+                        f'Switch lock busy ({lock_path}) after {timeout:.0f}s{detail}. '
+                        'Wait for the other agent/session or pass --no-lock.'
+                    ) from None
+                time.sleep(0.1)
+        os.ftruncate(fd, 0)
+        os.lseek(fd, 0, os.SEEK_SET)
+        info = f'pid={os.getpid()} action={action} ts={int(time.time())}\n'
+        os.write(fd, info.encode('utf-8'))
+        yield
+    finally:
+        if acquired:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_UN)
+            except OSError:
+                pass
+        os.close(fd)
 
 
 class AutopilotClient:
@@ -278,6 +329,8 @@ def main():
     parser.add_argument('--host', default=DEFAULT_HOST, help=f'Switch host/IP (default: {DEFAULT_HOST})')
     parser.add_argument('--port', type=int, default=DEFAULT_PORT, help=f'sys-autopilot-plus port (default: {DEFAULT_PORT})')
     parser.add_argument('--token', default=DEFAULT_TOKEN, help='Optional Bearer token (or SWITCH_TOKEN env)')
+    parser.add_argument('--lock-timeout', type=float, default=30.0, help='Seconds to wait for exclusive Switch lock (default: 30)')
+    parser.add_argument('--no-lock', action='store_true', help='Bypass exclusive Switch lock')
     sub = parser.add_subparsers(dest='action', required=True)
 
     sub.add_parser('probe', aliases=['status'], help='Query server status and foreground process')
@@ -352,54 +405,61 @@ def main():
     client = AutopilotClient(args.host, args.port, args.token)
 
     try:
-        if args.action in ('probe', 'status'):
-            cmd_probe(client, args)
-        elif args.action == 'screenshot':
-            cmd_screenshot(client, args)
-        elif args.action in ('tap', 'click'):
-            cmd_tap(client, args)
-        elif args.action == 'touch':
-            cmd_touch(client, args)
-        elif args.action == 'stick':
-            cmd_stick(client, args)
-        elif args.action == 'handshake':
-            print_json(client.request_json('POST', '/controller/handshake', {}))
-        elif args.action == 'detach':
-            print_json(client.request_json('POST', '/controller/detach', {}))
-        elif args.action == 'clear-input':
-            print_json(client.request_json('POST', '/input/clear', {}))
-        elif args.action == 'upload':
-            cmd_upload(client, args)
-        elif args.action == 'download':
-            cmd_download(client, args)
-        elif args.action == 'tail':
-            cmd_tail(client, args)
-        elif args.action in ('ls', 'file-list'):
-            cmd_ls(client, args)
-        elif args.action in ('rm', 'file-delete'):
-            cmd_rm(client, args)
-        elif args.action == 'hash':
-            cmd_hash(client, args)
-        elif args.action == 'launch-title':
-            cmd_launch_title(client, args)
-        elif args.action == 'launch-nro':
-            cmd_launch_nro(client, args)
-        elif args.action == 'launch-pipensx':
-            cmd_launch_pipensx(client, args)
-        elif args.action in ('terminate', 'kill-game'):
-            print_json(client.request_json('POST', '/process/terminate', {}))
-        elif args.action == 'install':
-            cmd_install(client, args)
-        elif args.action == 'titles':
-            print_json(client.request_json('GET', '/titles'))
-        elif args.action == 'telemetry':
-            print_json(client.request_json('GET', '/telemetry'))
-        elif args.action == 'crash':
-            print_json(client.request_json('GET', '/diagnostics/crash'))
-        elif args.action == 'restart':
-            print_json(client.request_json('POST', '/power/restart', {}))
-        elif args.action == 'sleep':
-            print_json(client.request_json('POST', '/power/sleep', {}))
+        with switch_lock(
+            args.host,
+            args.port,
+            args.action,
+            timeout=args.lock_timeout,
+            enabled=not args.no_lock,
+        ):
+            if args.action in ('probe', 'status'):
+                cmd_probe(client, args)
+            elif args.action == 'screenshot':
+                cmd_screenshot(client, args)
+            elif args.action in ('tap', 'click'):
+                cmd_tap(client, args)
+            elif args.action == 'touch':
+                cmd_touch(client, args)
+            elif args.action == 'stick':
+                cmd_stick(client, args)
+            elif args.action == 'handshake':
+                print_json(client.request_json('POST', '/controller/handshake', {}))
+            elif args.action == 'detach':
+                print_json(client.request_json('POST', '/controller/detach', {}))
+            elif args.action == 'clear-input':
+                print_json(client.request_json('POST', '/input/clear', {}))
+            elif args.action == 'upload':
+                cmd_upload(client, args)
+            elif args.action == 'download':
+                cmd_download(client, args)
+            elif args.action == 'tail':
+                cmd_tail(client, args)
+            elif args.action in ('ls', 'file-list'):
+                cmd_ls(client, args)
+            elif args.action in ('rm', 'file-delete'):
+                cmd_rm(client, args)
+            elif args.action == 'hash':
+                cmd_hash(client, args)
+            elif args.action == 'launch-title':
+                cmd_launch_title(client, args)
+            elif args.action == 'launch-nro':
+                cmd_launch_nro(client, args)
+            elif args.action == 'launch-pipensx':
+                cmd_launch_pipensx(client, args)
+            elif args.action in ('terminate', 'kill-game'):
+                print_json(client.request_json('POST', '/process/terminate', {}))
+            elif args.action == 'install':
+                cmd_install(client, args)
+            elif args.action == 'titles':
+                print_json(client.request_json('GET', '/titles'))
+            elif args.action == 'telemetry':
+                print_json(client.request_json('GET', '/telemetry'))
+            elif args.action == 'crash':
+                print_json(client.request_json('GET', '/diagnostics/crash'))
+            elif args.action == 'restart':
+                print_json(client.request_json('POST', '/power/restart', {}))
+            elif args.action == 'sleep':
+                print_json(client.request_json('POST', '/power/sleep', {}))
     except (OSError, ValueError, RuntimeError) as exc:
         parser.exit(1, f'{exc}\n')
 

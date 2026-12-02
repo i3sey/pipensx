@@ -110,6 +110,19 @@ python3 "$CLI" sleep
   profile picker if one appears), then verify `probe` shows `03db1f658ab5e000`
   running and call `detach`.
 
+## Console-Specific Gotchas & Locking
+
+- **Exclusive host lock**: `switch_autopilot.py` acquires an OS-level `flock`
+  (`/tmp/pipensx-switch-<host>-<port>.lock`, `--lock-timeout 30`, override with
+  `--no-lock`) so concurrent agents/sessions cannot collide on the console.
+- **Atmosphère Album override**: `override_key=R` — opening Album without `R`
+  opens Horizon OS Album; holding `R` opens `hbmenu`.
+- **Horizon OS SD file locking**: a file held open for writing by a running
+  homebrew (such as `pipensx.log`) returns HTTP `404` on `GET /files?path=...`.
+  Terminate the process first (with authorization) if you must read it.
+- **Horizon OS Auto-Sleep**: virtual `/input/*` calls do **not** reset the
+  Switch idle sleep timer; keep automated runs brisk.
+
 ## Visual Test Loop
 
 Translate the user's requested behavior into observable checkpoints. Capture and

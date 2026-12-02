@@ -85,6 +85,9 @@ on pattern (a).
   `"Unable to query SD storage (0x%08x)."` form.
 - Never `assert`/abort on a bad `Result`. This is homebrew running on someone's
   console — degrade and report. (Same reason `pipensx_utp` is built `NDEBUG`.)
+- **FAT32 `rename()` overwrites**: Switch `fsdev` rejects `rename(tmp, dst)`
+  when `dst` already exists. Write to a `.tmp` file, try `rename(tmp, dst)`,
+  and on failure `unlink(dst)` and retry `rename(tmp, dst)`.
 
 ## 4. Verify with both builds
 

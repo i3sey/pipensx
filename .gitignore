@@ -32,6 +32,7 @@ compile_commands.json
 docs/download-speed-analysis.md
 codex-session-*.md
 bug_reports/
+tickets/
 
 # Local scratch / working directories
 .codex/

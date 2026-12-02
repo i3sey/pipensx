@@ -1,0 +1,5 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Fast staged-only pre-commit gate (bypass with `git commit --no-verify` if needed).
+exec python3 scripts/verify.py --staged --quick

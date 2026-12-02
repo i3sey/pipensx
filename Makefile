@@ -6,21 +6,25 @@ MTP_DIR ?=
 NRO_SRC ?= $(CURDIR)/build-switch/pipensx.nro
 PIPENSX_DAEMON_HEAP_MB ?= 32
 DEPLOY_CLEAN ?= 0
+DOCKER_SWITCH_IMAGE ?= devkitpro/devkita64:zstd
 
-.PHONY: help pc test switch probe daemon clean audit deploy bot-deploy bot-run
+.PHONY: help pc test switch switch-docker compdb hooks probe daemon clean audit deploy bot-deploy bot-run
 
 help:
 	@echo "pipensx build targets:"
-	@echo "  make pc       Build the portable command-line client"
-	@echo "  make test     Build and run the PC test suite"
-	@echo "  make switch   Build build-switch/pipensx.nro"
-	@echo "  make probe    Build the sysmodule probe (src/probe/README.md)"
-	@echo "  make daemon   Build the pipensx daemon sysmodule (src/daemon/)"
-	@echo "  make audit    Scan the complete Git history with gitleaks"
+	@echo "  make pc            Build the portable command-line client"
+	@echo "  make test          Build and run the PC test suite"
+	@echo "  make switch        Build build-switch/pipensx.nro (host devkitPro)"
+	@echo "  make switch-docker Build build-switch/pipensx.nro inside Docker ($(DOCKER_SWITCH_IMAGE))"
+	@echo "  make compdb        Regenerate build-pc/compile_commands.json via bear"
+	@echo "  make hooks         Enable repo git hooks (.githooks/pre-commit)"
+	@echo "  make probe         Build the sysmodule probe (src/probe/README.md)"
+	@echo "  make daemon        Build the pipensx daemon sysmodule (src/daemon/)"
+	@echo "  make audit         Scan the complete Git history with gitleaks"
 	@echo "  make deploy MTP_DIR='mtp://...' [DEPLOY_CLEAN=1]"
-	@echo "  make bot-deploy Upload build-switch/pipensx.nro to Switch via sys-autopilot-plus"
-	@echo "  make bot-run  Build, upload, and launch pipensx via sys-autopilot-plus"
-	@echo "  make clean    Remove PC and Switch build outputs"
+	@echo "  make bot-deploy    Upload build-switch/pipensx.nro to Switch via sys-autopilot-plus"
+	@echo "  make bot-run       Build, upload, and launch pipensx via sys-autopilot-plus"
+	@echo "  make clean         Remove PC and Switch build outputs"
 
 pc:
 	$(MAKE) -f Makefile.pc
@@ -33,6 +37,24 @@ switch:
 	PIPENSX_METADATA_INDEX="$(PIPENSX_METADATA_INDEX)" \
 	PIPENSX_BUNDLE_CATALOG="$(PIPENSX_BUNDLE_CATALOG)" \
 	$(MAKE) -f Makefile.switch
+
+switch-docker:
+	docker run --rm --pull=never --user "$$(id -u):$$(id -g)" \
+		-e DEVKITPRO=/opt/devkitpro -v "$(CURDIR):$(CURDIR)" -w "$(CURDIR)" \
+		$(DOCKER_SWITCH_IMAGE) make switch
+
+compdb:
+	@command -v bear >/dev/null || { \
+		echo "bear is required to generate build-pc/compile_commands.json" >&2; \
+		exit 2; \
+	}
+	$(MAKE) -f Makefile.pc clean
+	mkdir -p build-pc
+	bear --output build-pc/compile_commands.json -- $(MAKE) -f Makefile.pc test
+
+hooks:
+	git config core.hooksPath .githooks
+	@echo "Enabled git hooks path: .githooks"
 
 # Kept out of `make switch`: the probe is an investigation artifact, not part of
 # the app's release path.

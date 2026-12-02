@@ -50,12 +50,34 @@ downloads do not sit in the LAN server's list until the user clears the queue.
 
 ## Settings and state versioning
 
-- **App settings** (`src/app/app_settings.cpp`): `kSettingsVersion` (currently 3).
+- **App settings** (`src/app/app_settings.cpp`): `kSettingsVersion` (currently 5).
   Adding a new stored field that requires migration needs a version bump and a
-  rule in `parseSettings()`. The old field comment `"realdebrid" was a provider we
+  rule in `parseSettings()`; purely additive optional fields can keep the
+  current version. The old field comment `"realdebrid" was a provider we
   no longer ship` was written before Real-Debrid was added — do not cargo-cult it.
 - **Download state** (`src/app/download_manager.cpp`): `saveLocked` writes
-  version 6 (bencode `7:versioni6e`). The `load()` function gates optional
-  fields behind
-  `version.ival >= N`. Adding a new persisted task field requires bumping to 7,
-  adding a `version.ival >= 7` load gate, and writing the new key to `saveLocked`.
+  version 9 (bencode `7:versioni9e`). The `load()` function gates optional
+  fields behind `version.ival >= N`. Adding a new persisted task field requires
+  bumping the version, adding a `version.ival >= N` load gate, and writing the
+  new key to `saveLocked`.
+
+## Direct-HTTP providers (non-torrent sources like notUltraNX)
+
+A direct-HTTP game source can reuse `DebridTransfer` (streaming NSP/NSZ
+install, resume, FAT32 split cache, queue persistence) without torrent
+magnets:
+
+- Add the kind to `DebridProviderKind` (e.g. `UltraNx`), keeping it out of
+  the First-Run / torrent-debrid provider selector when it is an independent
+  opt-in source.
+- **`infoHash` must be 40 lowercase hex characters**: `DownloadManager::importDebrid()`
+  rejects non-40-char hashes (`"Invalid torrent hash for the debrid task."`).
+  Synthesize a deterministic 40-hex namespace ID (e.g.
+  `"000000000000000000000001" + lowercase(titleId)`) rather than a short prefix.
+- Pre-populate `DebridImport::debridId` (e.g. normalized `titleId`) so
+  `DebridTransfer` skips `createFromMagnet()`, return `Phase::Ready` from
+  `fetchInfo()`, and resolve temporary download URLs in `resolveDownloadUrl()`
+  with `CURLOPT_FOLLOWLOCATION = 0L`, capturing `Location` and rejecting
+  non-HTTPS redirects.
+- Pass `PIPENSX_USER_AGENT` (`"pipensx/" PIPENSX_VERSION`) on API calls and
+  never log passwords, JWTs, or full temporary CDN URLs.

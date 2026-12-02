@@ -5,6 +5,8 @@
 /docs/archive/
 /docs/plans/
 /docs/mockups/
+/docs/product-roadmap.md
+/docs/seeding-ram-research.md
 
 # Generated agent indexes and local harness state
 /.cache/
@@ -12,3 +14,4 @@
 /.codewhale/
 /.opencode/
 /.tmp/
+/tickets/

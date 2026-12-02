@@ -37,20 +37,18 @@ complete independent checks and report the blocked command and reason.
 For documentation-only changes, verify local link targets and run
 `git diff --check`. No application rebuild is needed.
 
-## Clangd database
+## Clangd database & git hooks
 
 `.clangd` reads the PC compilation database from `build-pc/`. After changing
-source lists or compiler flags, capture a clean build from the repository root:
-
-```sh
-make -f Makefile.pc clean
-mkdir -p build-pc
-bear --output build-pc/compile_commands.json -- make -f Makefile.pc test
-```
+source lists or compiler flags, regenerate it with `make compdb` (which runs
+`bear --output build-pc/compile_commands.json -- make -f Makefile.pc test`).
 
 This provides PC flags for shared code; it does not validate Switch-only APIs.
 Do not commit the generated database. If Bear is unavailable, report that and
 continue with source searches and the required builds.
+
+To enable the fast staged-only pre-commit check (`.githooks/pre-commit`, running
+`python3 scripts/verify.py --staged --quick`), run `make hooks`.
 
 ## Finish
 

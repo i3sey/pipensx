@@ -19,6 +19,7 @@ dht.cache
 # Logs and crash dumps
 *.log
 bug-reports/
+tickets/
 
 # Pixels and binaries — do not read PNGs/JPEGs in agent context
 *.png
@@ -34,6 +35,8 @@ resources/catalog/*.json
 docs/plans/
 docs/archive/
 docs/mockups/
+docs/product-roadmap.md
+docs/seeding-ram-research.md
 
 # Third-party trees. libnx-ext and borealis (minus nested extern) stay searchable.
 vendor/zstd/
