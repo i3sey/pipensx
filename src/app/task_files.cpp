@@ -21,6 +21,7 @@ extern "C" {
 #include <set>
 #include <sys/stat.h>
 #include <unistd.h>
+#include <unordered_map>
 
 namespace pipensx {
 namespace {
@@ -345,6 +346,15 @@ bool isRetroDownloadTask(const std::string& appRoot, const std::string& taskId) 
     DIR* dir = opendir(opsDir.c_str());
     if (!dir)
         return false;
+
+    struct CachedOpFile {
+        time_t mtime = 0;
+        off_t size = 0;
+        std::string content;
+    };
+    static std::mutex cacheMutex;
+    static std::unordered_map<std::string, CachedOpFile> opFileCache;
+
     bool found = false;
     while (struct dirent* ent = readdir(dir)) {
         const std::string name = ent->d_name;
@@ -355,12 +365,33 @@ bool isRetroDownloadTask(const std::string& appRoot, const std::string& taskId) 
         if (lstat(path.c_str(), &fileSt) != 0 || !S_ISREG(fileSt.st_mode) ||
             fileSt.st_size <= 0 || fileSt.st_size > 256 * 1024)
             continue;
-        std::ifstream in(path, std::ios::binary);
-        if (!in)
-            continue;
-        std::string content(static_cast<size_t>(fileSt.st_size), '\0');
-        in.read(&content[0], static_cast<std::streamsize>(content.size()));
-        if (in.gcount() > 0 && jsonHasTaskIdField(content, taskId)) {
+        std::string content;
+        bool cacheHit = false;
+        {
+            std::lock_guard<std::mutex> lock(cacheMutex);
+            auto it = opFileCache.find(path);
+            if (it != opFileCache.end() &&
+                it->second.mtime == fileSt.st_mtime &&
+                it->second.size == fileSt.st_size) {
+                content = it->second.content;
+                cacheHit = true;
+            }
+        }
+        if (!cacheHit) {
+            std::ifstream in(path, std::ios::binary);
+            if (!in)
+                continue;
+            content.assign(static_cast<size_t>(fileSt.st_size), '\0');
+            in.read(&content[0], static_cast<std::streamsize>(content.size()));
+            if (in.gcount() <= 0)
+                continue;
+            content.resize(static_cast<size_t>(in.gcount()));
+            std::lock_guard<std::mutex> lock(cacheMutex);
+            if (opFileCache.size() > 128)
+                opFileCache.clear();
+            opFileCache[path] = CachedOpFile{fileSt.st_mtime, fileSt.st_size, content};
+        }
+        if (jsonHasTaskIdField(content, taskId)) {
             found = true;
             break;
         }

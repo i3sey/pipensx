@@ -261,7 +261,7 @@ bool matchTaskSourceForTitle(const DownloadTask& task,
                              const std::string& upperId,
                              const std::string& appRoot,
                              const CatalogEntry* catMatch,
-                             GameMetadataService* metadata,
+                             const GameMetadataIndexSnapshot* metaIndex,
                              ArchiveSourceKind& kindOut,
                              std::string& infoHashOut,
                              std::string& magnetOut,
@@ -312,8 +312,8 @@ bool matchTaskSourceForTitle(const DownloadTask& task,
         }
     }
     if (!matchesBase && catMatch) {
-        const GameMetadata* meta = metadata
-            ? metadata->findByInfoHash(catMatch->infoHash, upperId)
+        const GameMetadata* meta = metaIndex
+            ? metaIndex->findByInfoHash(catMatch->infoHash, upperId)
             : nullptr;
         if (isEligibleBaseCatalogEntry(*catMatch, meta) &&
             entryMatchesTitle(*catMatch, meta, upperId)) {
@@ -731,11 +731,11 @@ bool ArchiveService::resolveSource(const std::string& upperId,
     out = ResolvedSource {};
     (void)appId;
 
+    auto entries = catalog_ ? catalog_->sharedEntries() : nullptr;
+    auto metaIndex = metadata_ ? metadata_->sharedIndex() : nullptr;
+
     auto findCatalogByHash = [&](const std::string& infoHashLower) -> const CatalogEntry* {
-        if (!catalog_ || infoHashLower.empty())
-            return nullptr;
-        auto entries = catalog_->sharedEntries();
-        if (!entries)
+        if (!entries || infoHashLower.empty())
             return nullptr;
         for (const auto& e : *entries) {
             if (lowerAscii(e.infoHash) == infoHashLower)
@@ -750,7 +750,7 @@ bool ArchiveService::resolveSource(const std::string& upperId,
         for (auto it = tasks.rbegin(); it != tasks.rend(); ++it) {
             const CatalogEntry* catMatch = findCatalogByHash(lowerAscii(it->id));
             if (matchTaskSourceForTitle(
-                    *it, upperId, appRoot_, catMatch, metadata_,
+                    *it, upperId, appRoot_, catMatch, metaIndex.get(),
                     out.kind, out.infoHash, out.magnetUri,
                     out.releaseTitle, out.localTorrentPath, out.infoDict)) {
                 return true;
@@ -759,42 +759,39 @@ bool ArchiveService::resolveSource(const std::string& upperId,
     }
 
     // 2. Check CatalogService + GameMetadataService.
-    if (catalog_) {
-        auto entries = catalog_->sharedEntries();
-        if (entries) {
-            const CatalogEntry* best = nullptr;
-            int bestScore = -10000;
-            for (const auto& entry : *entries) {
-                const GameMetadata* meta = metadata_
-                    ? metadata_->findByInfoHash(entry.infoHash, upperId)
-                    : nullptr;
-                if (!entryMatchesTitle(entry, meta, upperId) ||
-                    !isEligibleBaseCatalogEntry(entry, meta)) {
-                    continue;
-                }
-                const int score = scoreCatalogCandidate(entry, meta, upperId, appRoot_);
-                if (!best || score > bestScore) {
-                    best = &entry;
-                    bestScore = score;
-                }
+    if (entries) {
+        const CatalogEntry* best = nullptr;
+        int bestScore = -10000;
+        for (const auto& entry : *entries) {
+            const GameMetadata* meta = metaIndex
+                ? metaIndex->findByInfoHash(entry.infoHash, upperId)
+                : nullptr;
+            if (!entryMatchesTitle(entry, meta, upperId) ||
+                !isEligibleBaseCatalogEntry(entry, meta)) {
+                continue;
             }
-            if (best) {
-                out.kind = ArchiveSourceKind::Catalog;
-                out.infoHash = lowerAscii(best->infoHash);
-                out.magnetUri = best->magnetUri.empty()
-                    ? updateMagnetFor(out.infoHash, best)
-                    : best->magnetUri;
-                out.releaseTitle = best->title;
-                out.infoDict = best->infoDict;
-                struct stat st {};
-                const std::string cachedTorrent =
-                    appRoot_ + "/torrents/" + out.infoHash + ".torrent";
-                if (!out.infoHash.empty() && stat(cachedTorrent.c_str(), &st) == 0 &&
-                    st.st_size > 0) {
-                    out.localTorrentPath = cachedTorrent;
-                }
-                return true;
+            const int score = scoreCatalogCandidate(entry, meta, upperId, appRoot_);
+            if (!best || score > bestScore) {
+                best = &entry;
+                bestScore = score;
             }
+        }
+        if (best) {
+            out.kind = ArchiveSourceKind::Catalog;
+            out.infoHash = lowerAscii(best->infoHash);
+            out.magnetUri = best->magnetUri.empty()
+                ? updateMagnetFor(out.infoHash, best)
+                : best->magnetUri;
+            out.releaseTitle = best->title;
+            out.infoDict = best->infoDict;
+            struct stat st {};
+            const std::string cachedTorrent =
+                appRoot_ + "/torrents/" + out.infoHash + ".torrent";
+            if (!out.infoHash.empty() && stat(cachedTorrent.c_str(), &st) == 0 &&
+                st.st_size > 0) {
+                out.localTorrentPath = cachedTorrent;
+            }
+            return true;
         }
     }
 
@@ -965,13 +962,16 @@ ArchiveService::inspectLibrary(const std::vector<InstalledTitle>& titles) const 
     std::shared_ptr<const std::vector<CatalogEntry>> entries;
     if (catalog_)
         entries = catalog_->sharedEntries();
+    std::shared_ptr<const GameMetadataIndexSnapshot> metaIndex;
+    if (metadata_)
+        metaIndex = metadata_->sharedIndex();
     if (entries) {
         catalogByHash.reserve(entries->size());
         for (const auto& entry : *entries) {
             if (!entry.infoHash.empty())
                 catalogByHash.emplace(lowerAscii(entry.infoHash), &entry);
-            const GameMetadata* meta = metadata_
-                ? metadata_->findByInfoHash(entry.infoHash)
+            const GameMetadata* meta = metaIndex
+                ? metaIndex->findByInfoHash(entry.infoHash)
                 : nullptr;
             if (!isEligibleBaseCatalogEntry(entry, meta))
                 continue;
@@ -1014,7 +1014,7 @@ ArchiveService::inspectLibrary(const std::vector<InstalledTitle>& titles) const 
                 if (hashIt != catalogByHash.end())
                     catMatch = hashIt->second;
                 if (matchTaskSourceForTitle(
-                        *it, upper, appRoot_, catMatch, metadata_,
+                        *it, upper, appRoot_, catMatch, metaIndex.get(),
                         src.kind, src.infoHash, src.magnetUri,
                         src.releaseTitle, src.localTorrentPath, src.infoDict)) {
                     break;
@@ -1348,7 +1348,7 @@ bool ArchiveService::restoreTitle(const std::string& titleId,
         : updateMagnetFor(recipe.infoHash, nullptr);
     req.infoDict = liveSrc.infoDict;
     req.requestedMode = TransferMode::StreamInstall;
-    req.selection = settings_ ? settings_->get().streamSelection
+    req.selection = settings_ ? settings_->snapshot().streamSelection
                               : StreamSelection::AllFiles;
     req.oneTap.titleInstalled = false;
     req.oneTap.titleId = upper;

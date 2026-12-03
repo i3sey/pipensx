@@ -77,11 +77,9 @@ public:
             new GeneralPanel(settings_, onShowHomeTab_);
         host_->addView(panels_[0]);
         sidebar_->setActive(SettingsSection::General);
-        scheduleWarmup();
     }
 
     ~SettingsView() override {
-        warmupTimer_.stop();
         alive_->store(false);
     }
 
@@ -141,20 +139,6 @@ private:
                                    : brls::Visibility::GONE);
         host_->addView(created);
         return created;
-    }
-
-    void scheduleWarmup() {
-        warmupTimer_.setCallback([this] {
-            while (warmupCursor_ < kSettingsSectionCount) {
-                const size_t idx = warmupCursor_++;
-                if (!panels_[idx]) {
-                    ensurePanel(static_cast<SettingsSection>(idx));
-                    return;
-                }
-            }
-            warmupTimer_.stop();
-        });
-        warmupTimer_.start(60);
     }
 
     void showSection(SettingsSection section) {
@@ -257,8 +241,6 @@ private:
     SettingsPanel* panels_[kSettingsSectionCount] = {};
     SourcePanel* source_ = nullptr;
     SettingsSection activeSection_ = SettingsSection::General;
-    brls::RepeatingTimer warmupTimer_;
-    size_t warmupCursor_ = 1;
 };
 
 }  // namespace pipensx::ui

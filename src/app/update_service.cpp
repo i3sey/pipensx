@@ -417,12 +417,29 @@ void UpdateService::cancel() {
     stopReady_.notify_all();
 }
 
+void UpdateService::reapFinishedWorkersLocked() {
+    auto it = workers_.begin();
+    while (it != workers_.end()) {
+        if (it->done && it->done->load()) {
+            if (it->thread.joinable())
+                it->thread.join();
+            it = workers_.erase(it);
+        } else {
+            ++it;
+        }
+    }
+}
+
 void UpdateService::shutdown() {
     cancel();
-    for (std::thread& worker : workers_)
-        if (worker.joinable())
-            worker.join();
-    workers_.clear();
+    std::vector<WorkerSlot> workers;
+    {
+        std::lock_guard<std::mutex> lock(workersMutex_);
+        workers.swap(workers_);
+    }
+    for (WorkerSlot& worker : workers)
+        if (worker.thread.joinable())
+            worker.thread.join();
 }
 
 bool UpdateService::isNewerVersion(const std::string& candidate,
@@ -773,20 +790,34 @@ void UpdateService::discardStaged() const {
 }
 
 void UpdateService::checkAsync(CheckCallback callback) {
-    workers_.emplace_back([this, callback = std::move(callback)]() mutable {
+    std::lock_guard<std::mutex> lock(workersMutex_);
+    reapFinishedWorkersLocked();
+    auto done = std::make_shared<std::atomic<bool>>(false);
+    WorkerSlot slot;
+    slot.done = done;
+    slot.thread = std::thread([this, done, callback = std::move(callback)]() mutable {
         UpdateCheckResult result = check();
         checkCompleted_.store(true);
         callback(std::move(result));
+        done->store(true);
     });
+    workers_.push_back(std::move(slot));
 }
 
 void UpdateService::installAsync(ReleaseInfo release, InstallCallback callback) {
-    workers_.emplace_back([this, release = std::move(release),
-                           callback = std::move(callback)]() mutable {
+    std::lock_guard<std::mutex> lock(workersMutex_);
+    reapFinishedWorkersLocked();
+    auto done = std::make_shared<std::atomic<bool>>(false);
+    WorkerSlot slot;
+    slot.done = done;
+    slot.thread = std::thread([this, done, release = std::move(release),
+                               callback = std::move(callback)]() mutable {
         std::string error;
         const bool installed = install(release, error);
         callback(installed, std::move(error));
+        done->store(true);
     });
+    workers_.push_back(std::move(slot));
 }
 
 } // namespace pipensx

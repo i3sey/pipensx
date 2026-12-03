@@ -108,11 +108,12 @@ using namespace pipensx::ui;
 namespace {
 
 constexpr auto kCompanionSettingsTimeout = std::chrono::seconds(5);
+std::atomic<bool> gUiShuttingDown{false};
 
 bool runOnUiThread(const std::function<void()>& fn) {
     return pipensx::dispatchUiCall(
         [](std::function<void()> callback) { brls::sync(std::move(callback)); },
-        fn, kCompanionSettingsTimeout);
+        fn, kCompanionSettingsTimeout, &gUiShuttingDown);
 }
 
 constexpr const char* BundledCatalogPath =
@@ -397,6 +398,12 @@ public:
 
     // Called when a task reaches Installed: the installed scan and the
     // game-update results both go stale the moment the title version changes,
+    ~MainActivity() override {
+        alive_->store(false);
+        if (installedRefreshThread_.joinable())
+            installedRefreshThread_.join();
+    }
+
     // so refresh the scan off-thread and re-check the update results — this
     // is what drops an installed update from the Updates list and the
     // sidebar badge without the user touching anything.
@@ -404,11 +411,19 @@ public:
         if (!gameUpdates_ || !installed_ || !settings_ ||
             installedRefreshInFlight_)
             return;
+        if (installedRefreshThread_.joinable())
+            installedRefreshThread_.join();
         installedRefreshInFlight_ = true;
-        brls::async([this] {
+        auto alive = alive_;
+        InstalledTitleService* installed = installed_;
+        installedRefreshThread_ = std::thread([this, alive, installed] {
             std::string error;
-            const bool ok = installed_->refresh(error);
-            brls::sync([this, ok, error] {
+            const bool ok = installed->refresh(error);
+            if (!alive->load())
+                return;
+            brls::sync([this, alive, ok, error] {
+                if (!alive->load())
+                    return;
                 installedRefreshInFlight_ = false;
                 if (!ok) {
                     diagnostic_error("installed", "post_install_refresh",
@@ -531,8 +546,9 @@ public:
                         manager_, catalog_, metadata_, installed_));
                     return true;
                 }
-                brls::delay(450, [this, seq] {
-                    if (minusPressSeq_ != seq)
+                auto alive = alive_;
+                brls::delay(450, [this, alive, seq] {
+                    if (!alive->load() || minusPressSeq_ != seq)
                         return;
                     minusPressCount_ = 0;
                     const pipensx::AppSettingsData& values = settings_->get();
@@ -570,6 +586,9 @@ private:
     pipensx::ui::MainFrame* tabs_ = nullptr;
     brls::AppletFrame* frame_;
     bool installedRefreshInFlight_ = false;
+    std::shared_ptr<std::atomic<bool>> alive_ =
+        std::make_shared<std::atomic<bool>>(true);
+    std::thread installedRefreshThread_;
     uint64_t lastMinusPressMs_ = 0;
     uint64_t minusPressSeq_ = 0;
     int minusPressCount_ = 0;
@@ -845,19 +864,15 @@ int main(int argc, char** argv) {
         };
         auto initialData = std::make_shared<InitialDataLoad>();
         // Parse cache/bundle off-thread so it overlaps DownloadManager and the
-        // installed-title scan. The first frame need not wait for this disk
-        // work; the main loop publishes the completed snapshots later.
+        // installed-title scan. Keep catalog and metadata parsing sequential so
+        // Switch RAM does not hold both full JSON DOMs simultaneously.
         ThreadJoiner initialDataLoader{std::thread([&catalog, &metadata,
                                                     initialData] {
             configureStartupWorkerThread(1, 0x34);
-            std::thread metadataThread([&metadata, initialData] {
-                configureStartupWorkerThread(2, 0x34);
-                initialData->metadataOk = metadata.prepareInitialSnapshot(
-                    initialData->metadata, initialData->metadataError);
-            });
             initialData->catalogOk = catalog.prepareInitialSnapshot(
                 initialData->catalog, initialData->catalogError);
-            metadataThread.join();
+            initialData->metadataOk = metadata.prepareInitialSnapshot(
+                initialData->metadata, initialData->metadataError);
             initialData->ready.store(true, std::memory_order_release);
         })};
 
@@ -1203,28 +1218,77 @@ int main(int argc, char** argv) {
         webServer.setLibraryHandlers(
             [&installed, &metadata, &catalog, &gameUpdates, &portUninstall, &archive](
                 std::string& json, std::string& error) {
+                const auto titles = installed.titles();
+                const uint64_t generation = installed.generation();
+                const auto catalogEntries = catalog.sharedEntries();
+                const auto metaIndex = metadata.sharedIndex();
+                std::vector<GameUpdateResult> updateResults(titles.size());
                 if (!runOnUiThread([&] {
-                    const auto titles = installed.titles();
-                    const auto archiveMap = archive.inspectLibrary(titles);
-                    nlohmann::json rows = nlohmann::json::array();
-                    for (const auto& title : titles) {
-                        if (title.publisher == "pipensx Retro")
+                    for (size_t i = 0; i < titles.size(); ++i) {
+                        const auto& title = titles[i];
+                        if (title.publisher == "pipensx Retro" || title.isArchived)
                             continue;
-                        const auto archIt = archiveMap.find(title.titleId);
-                        const ArchiveInspection insp = archIt != archiveMap.end()
-                            ? archIt->second : ArchiveInspection{};
-                        const auto result = title.isArchived
-                            ? GameUpdateResult{}
-                            : gameUpdates.inspect(title.titleId, title.version);
-                        const CatalogEntry* bundle = nullptr;
-                        if (!title.isArchived) {
-                            std::vector<const GameMetadata*> matches;
-                            metadata.findByTitleId(title.titleId, matches);
-                            for (const auto& candidate : catalog.entries()) {
+                        updateResults[i] =
+                            gameUpdates.inspect(title.titleId, title.version);
+                    }
+                })) { error = "installed library timed out"; return false; }
+
+                const auto archiveMap = archive.inspectLibrary(titles);
+                std::unordered_map<std::string, const CatalogEntry*> catalogByHash;
+                if (catalogEntries) {
+                    catalogByHash.reserve(catalogEntries->size());
+                    for (const auto& entry : *catalogEntries) {
+                        std::string key = entry.infoHash;
+                        std::transform(key.begin(), key.end(), key.begin(),
+                                       [](unsigned char c) {
+                                           return static_cast<char>(std::tolower(c));
+                                       });
+                        if (!key.empty())
+                            catalogByHash.emplace(std::move(key), &entry);
+                    }
+                }
+                auto findCatalogByHash = [&](const std::string& infoHash)
+                    -> const CatalogEntry* {
+                    std::string key = infoHash;
+                    std::transform(key.begin(), key.end(), key.begin(),
+                                   [](unsigned char c) {
+                                       return static_cast<char>(std::tolower(c));
+                                   });
+                    const auto it = catalogByHash.find(key);
+                    return it == catalogByHash.end() ? nullptr : it->second;
+                };
+
+                nlohmann::json rows = nlohmann::json::array();
+                for (size_t i = 0; i < titles.size(); ++i) {
+                    const auto& title = titles[i];
+                    if (title.publisher == "pipensx Retro")
+                        continue;
+                    const auto archIt = archiveMap.find(title.titleId);
+                    const ArchiveInspection insp = archIt != archiveMap.end()
+                        ? archIt->second : ArchiveInspection{};
+                    const auto& result = updateResults[i];
+                    const CatalogEntry* bundle = nullptr;
+                    if (!title.isArchived && catalogEntries) {
+                        std::vector<const GameMetadata*> matches;
+                        if (metaIndex) {
+                            std::string upperId = title.titleId;
+                            std::transform(upperId.begin(), upperId.end(),
+                                           upperId.begin(),
+                                           [](unsigned char c) {
+                                               return static_cast<char>(std::toupper(c));
+                                           });
+                            const auto it = metaIndex->byTitleIdItems.find(upperId);
+                            if (it != metaIndex->byTitleIdItems.end()) {
+                                matches.reserve(it->second.size());
+                                for (size_t idx : it->second)
+                                    matches.push_back(&metaIndex->items[idx]);
+                            }
+                        }
+                        if (!result.foundVersion.empty()) {
+                            for (const auto& candidate : *catalogEntries) {
                                 for (const auto& item : candidate.titles) {
                                     uint64_t candidateId = 0;
-                                    if (!result.foundVersion.empty() &&
-                                        item.updateVersion == result.foundVersion &&
+                                    if (item.updateVersion == result.foundVersion &&
                                         InstalledTitleService::parseTitleId(item.titleId, candidateId) &&
                                         candidateId == title.applicationId) {
                                         bundle = &candidate;
@@ -1233,58 +1297,58 @@ int main(int argc, char** argv) {
                                 }
                                 if (bundle) break;
                             }
-                            if (!bundle) if (const auto* exact = GameMetadataService::preferVersionMatch(
-                                    matches, result.foundVersion))
-                                bundle = catalog.findByInfoHash(exact->infoHash);
-                            if (!bundle) for (const auto* match : matches) {
-                                if (!match) continue;
-                                const auto* candidate = catalog.findByInfoHash(match->infoHash);
-                                if (candidate && (!bundle || candidate->publishedAt > bundle->publishedAt))
-                                    bundle = candidate;
-                            }
-                            // Same direct-id fallback as the native Installed view.
-                            if (!bundle) for (const auto& candidate : catalog.entries()) {
-                                uint64_t candidateId = 0;
-                                bool matchesId = InstalledTitleService::parseTitleId(candidate.titleId, candidateId) &&
-                                                 candidateId == title.applicationId;
-                                for (const auto& item : candidate.titles) {
-                                    if (InstalledTitleService::parseTitleId(item.titleId, candidateId) &&
-                                        candidateId == title.applicationId) {
-                                        matchesId = true;
-                                        break;
-                                    }
-                                }
-                                if (matchesId && (!bundle || candidate.publishedAt > bundle->publishedAt))
-                                    bundle = &candidate;
-                            }
                         }
-                        pipensx::PortUninstallPlan portPlan;
-                        const bool isPort = !title.isArchived &&
-                            portUninstall.plan(title.titleId, {}, portPlan);
-                        rows.push_back({{"titleId", title.titleId}, {"name", title.name},
-                            {"isPort", isPort},
-                            {"isArchived", title.isArchived},
-                            {"canArchive", insp.canArchive},
-                            {"archiveBlockReason", pipensx::archiveBlockReasonCode(insp.blockReason)},
-                            {"installedBytes", insp.installedBytes},
-                            {"freedBytes", insp.estimatedFreedBytes},
-                            {"deployedFiles", portPlan.switchFiles.size() + portPlan.sdRootFiles.size()},
-                            {"deployedBytes", portPlan.switchBytes + portPlan.sdRootBytes},
-                            {"wholeFolders", portPlan.wholeFolders},
-                            {"hasDownloadData", portPlan.taskHasData},
-                            {"publisher", title.publisher}, {"version", title.version},
-                            {"displayVersion", title.displayVersion},
-                            {"latestVersion", result.foundVersion},
-                            {"updateState", title.isArchived ? std::string("not_checked")
-                                                             : GameUpdateService::stateName(result.state)},
-                            {"updateHash", bundle ? bundle->infoHash : std::string()},
-                            {"hasLayeredFsMods", title.hasLayeredFsMods},
-                            {"dlcCount", title.isArchived ? size_t{0}
-                                                          : installed.dlcCountForBase(title.titleId)}});
+                        if (!bundle) if (const auto* exact = GameMetadataService::preferVersionMatch(
+                                matches, result.foundVersion))
+                            bundle = findCatalogByHash(exact->infoHash);
+                        if (!bundle) for (const auto* match : matches) {
+                            if (!match) continue;
+                            const auto* candidate = findCatalogByHash(match->infoHash);
+                            if (candidate && (!bundle || candidate->publishedAt > bundle->publishedAt))
+                                bundle = candidate;
+                        }
+                        // Same direct-id fallback as the native Installed view.
+                        if (!bundle) for (const auto& candidate : *catalogEntries) {
+                            uint64_t candidateId = 0;
+                            bool matchesId = InstalledTitleService::parseTitleId(candidate.titleId, candidateId) &&
+                                             candidateId == title.applicationId;
+                            for (const auto& item : candidate.titles) {
+                                if (InstalledTitleService::parseTitleId(item.titleId, candidateId) &&
+                                    candidateId == title.applicationId) {
+                                    matchesId = true;
+                                    break;
+                                }
+                            }
+                            if (matchesId && (!bundle || candidate.publishedAt > bundle->publishedAt))
+                                bundle = &candidate;
+                        }
                     }
-                    json = nlohmann::json({{"titles", rows},
-                        {"generation", installed.generation()}}).dump();
-                })) { error = "installed library timed out"; return false; }
+                    pipensx::PortUninstallPlan portPlan;
+                    const bool isPort = !title.isArchived &&
+                        portUninstall.plan(title.titleId, {}, portPlan);
+                    rows.push_back({{"titleId", title.titleId}, {"name", title.name},
+                        {"isPort", isPort},
+                        {"isArchived", title.isArchived},
+                        {"canArchive", insp.canArchive},
+                        {"archiveBlockReason", pipensx::archiveBlockReasonCode(insp.blockReason)},
+                        {"installedBytes", insp.installedBytes},
+                        {"freedBytes", insp.estimatedFreedBytes},
+                        {"deployedFiles", portPlan.switchFiles.size() + portPlan.sdRootFiles.size()},
+                        {"deployedBytes", portPlan.switchBytes + portPlan.sdRootBytes},
+                        {"wholeFolders", portPlan.wholeFolders},
+                        {"hasDownloadData", portPlan.taskHasData},
+                        {"publisher", title.publisher}, {"version", title.version},
+                        {"displayVersion", title.displayVersion},
+                        {"latestVersion", result.foundVersion},
+                        {"updateState", title.isArchived ? std::string("not_checked")
+                                                         : GameUpdateService::stateName(result.state)},
+                        {"updateHash", bundle ? bundle->infoHash : std::string()},
+                        {"hasLayeredFsMods", title.hasLayeredFsMods},
+                        {"dlcCount", title.isArchived ? size_t{0}
+                                                      : installed.dlcCountForBase(title.titleId)}});
+                }
+                json = nlohmann::json({{"titles", rows},
+                    {"generation", generation}}).dump();
                 return true;
             },
             [&installed, &manager, &portUninstall, &catalog, &settings, &archive](
@@ -1375,12 +1439,34 @@ int main(int argc, char** argv) {
         };
         PendingArchiveRestore pendingArchiveRestore;
         std::atomic<bool> uiAlive{true};
-        std::thread archiveRestoreWorker;
+        struct ArchiveWorkerSlot {
+            std::thread thread;
+            std::shared_ptr<std::atomic<bool>> done;
+        };
+        std::vector<ArchiveWorkerSlot> archiveRestoreWorkers;
+        std::thread pendingArchiveRefreshWorker;
+        auto reapFinishedArchiveWorkers = [&]() {
+            auto it = archiveRestoreWorkers.begin();
+            while (it != archiveRestoreWorkers.end()) {
+                if (it->done && it->done->load()) {
+                    if (it->thread.joinable())
+                        it->thread.join();
+                    it = archiveRestoreWorkers.erase(it);
+                } else {
+                    ++it;
+                }
+            }
+        };
         auto joinArchiveWorker = [&]() {
             if (pendingArchiveRestore.cancelled)
                 pendingArchiveRestore.cancelled->store(true);
-            if (archiveRestoreWorker.joinable())
-                archiveRestoreWorker.join();
+            for (auto& slot : archiveRestoreWorkers) {
+                if (slot.thread.joinable())
+                    slot.thread.join();
+            }
+            archiveRestoreWorkers.clear();
+            if (pendingArchiveRefreshWorker.joinable())
+                pendingArchiveRefreshWorker.join();
         };
 
         startupStage("MainActivity construction");
@@ -1392,7 +1478,9 @@ int main(int argc, char** argv) {
                                              std::string("Invalid title ID")));
                 return;
             }
-            joinArchiveWorker();
+            if (pendingArchiveRestore.cancelled)
+                pendingArchiveRestore.cancelled->store(true);
+            reapFinishedArchiveWorkers();
             pendingArchiveRestore = PendingArchiveRestore{};
             pendingArchiveRestore.titleId = normId;
             pendingArchiveRestore.cancelled = std::make_shared<std::atomic<bool>>(false);
@@ -1400,12 +1488,16 @@ int main(int argc, char** argv) {
                 activity->focusDownloadsTab();
             brls::Application::notify(tr("pipensx/installed/restore_starting"));
             auto cancelFlag = pendingArchiveRestore.cancelled;
-            archiveRestoreWorker = std::thread(
-                [&archive, &pendingArchiveRestore, &uiAlive, normId, cancelFlag] {
+            auto doneFlag = std::make_shared<std::atomic<bool>>(false);
+            ArchiveWorkerSlot slot;
+            slot.done = doneFlag;
+            slot.thread = std::thread(
+                [&archive, &pendingArchiveRestore, &uiAlive, normId, cancelFlag, doneFlag] {
                     pipensx::RestoreStartResult res;
                     std::string err;
                     const bool ok = archive.restoreTitle(
                         normId, *cancelFlag, res, err, true);
+                    doneFlag->store(true);
                     if (!uiAlive.load() || cancelFlag->load())
                         return;
                     brls::sync([&pendingArchiveRestore, &uiAlive, cancelFlag, ok, res, err] {
@@ -1423,6 +1515,7 @@ int main(int argc, char** argv) {
                         pendingArchiveRestore.taskId = res.taskId;
                     });
                 });
+            archiveRestoreWorkers.push_back(std::move(slot));
         };
 
         activity = new MainActivity(&manager, &catalog, &metadata,
@@ -2102,9 +2195,12 @@ int main(int argc, char** argv) {
                     pendingArchiveRestore.refreshInFlight = true;
                     const std::string targetTitleId = pendingArchiveRestore.titleId;
                     const std::string taskName = taskOpt->name;
-                    brls::async([&installed, &pendingArchiveRestore, &uiAlive,
-                                 &settings, &saverOpen, &backlightOff,
-                                 targetTitleId, taskName] {
+                    if (pendingArchiveRefreshWorker.joinable())
+                        pendingArchiveRefreshWorker.join();
+                    pendingArchiveRefreshWorker = std::thread(
+                        [&installed, &pendingArchiveRestore, &uiAlive,
+                         &settings, &saverOpen, &backlightOff,
+                         targetTitleId, taskName] {
                         std::string ignoreErr;
                         installed.refresh(ignoreErr);
                         if (!uiAlive.load())
@@ -2222,6 +2318,7 @@ int main(int argc, char** argv) {
 
         startupStage("manager shutdown");
         uiAlive.store(false);
+        gUiShuttingDown.store(true, std::memory_order_relaxed);
         joinArchiveWorker();
         if (initialDataLoader.thread.joinable())
             initialDataLoader.thread.join();

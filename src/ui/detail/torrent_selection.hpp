@@ -1019,7 +1019,10 @@ public:
         recycler_->reloadData();
         // reloadData re-homes focus; nudge back onto the folder row once cells
         // exist. Golden and Switch both need a frame of layout first.
-        brls::sync([this, focusRow] {
+        auto alive = alive_;
+        brls::sync([this, alive, focusRow] {
+            if (!alive->load())
+                return;
             for (brls::View* child : recycler_->getChildren()) {
                 auto* box = dynamic_cast<brls::Box*>(child);
                 if (!box)

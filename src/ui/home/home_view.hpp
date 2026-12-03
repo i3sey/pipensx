@@ -154,6 +154,14 @@ public:
         setTextIfChanged(placeholder_, "···");
     }
 
+    void releaseArtwork() {
+        currentUrl_.clear();
+        ++imageState_->generation;
+        imageState_->pending = false;
+        if (image_)
+            image_->resetArtwork();
+    }
+
     void onFocusGained() override {
         brls::Box::onFocusGained();
         title_->setAnimated(true);
@@ -234,7 +242,6 @@ public:
 
         rebuild();
         timer_.setCallback([this] { onTick(); });
-        timer_.start(kHeroMs);
     }
 
     void willAppear(bool resetState) override {
@@ -248,6 +255,8 @@ public:
     void willDisappear(bool resetState) override {
         visible_ = false;
         timer_.stop();
+        if (hero_)
+            hero_->releaseArtwork();
         brls::Box::willDisappear(resetState);
     }
 
@@ -256,7 +265,10 @@ public:
         timer_.stop();
     }
 
-    ~HomeView() override { timer_.stop(); }
+    ~HomeView() override {
+        alive_->store(false);
+        timer_.stop();
+    }
 
     // Initial catalogue loading is asynchronous. Publish its first prepared
     // snapshot immediately instead of waiting for the carousel timer.
@@ -504,10 +516,16 @@ private:
         const GameMetadata* meta =
             metadata_ ? metadata_->findByInfoHash(entry.infoHash) : nullptr;
         const bool port = catalogEntryIsPort(entry, meta);
+        auto alive = alive_;
+        auto onRebuild = [this, alive] {
+            if (!alive->load())
+                return;
+            rebuild();
+        };
         brls::Application::pushActivity(new GameDetailActivity(
             std::move(entry), "", manager_, metadata_, installed_, settings_,
             [](const std::string&, const std::string&) {},
-            [this] { rebuild(); }, [this] { rebuild(); }, favorites_, deploy_,
+            onRebuild, onRebuild, favorites_, deploy_,
             false, port));
     }
 
@@ -566,6 +584,8 @@ private:
     bool visible_ = false;
     bool autoplay_ = true;
     brls::RepeatingTimer timer_;
+    std::shared_ptr<std::atomic<bool>> alive_ =
+        std::make_shared<std::atomic<bool>>(true);
 };
 
 }  // namespace pipensx::ui

@@ -322,6 +322,7 @@ public:
         title_->setAutoAnimate(false);
         title_->setHorizontalAlign(brls::HorizontalAlign::LEFT);
         title_->setMarginTop(6); title_->setMarginBottom(4);
+        title_->setIsWrapping(true);
         subtitle_ = label(this, "", theme::kFontCaption);
         subtitle_->setWidth(208); subtitle_->setMinHeight(18); subtitle_->setMaxHeight(18); subtitle_->setShrink(0);
         subtitle_->setHorizontalAlign(brls::HorizontalAlign::LEFT);
@@ -362,7 +363,8 @@ public:
                 : tr("pipensx/homebrew/installed_version", package.installedVersion));
             subtitle_->setTextColor(theme::textSecondary());
         }
-        setArtworkUrl(icon_, metadata, package.iconUrl, iconUrl_, imageState_);
+        setArtworkUrl(icon_, metadata, package.iconUrl, iconUrl_, imageState_,
+                      GameMetadataService::kImageDimGrid);
     }
     void setEmpty() {
         setVisibility(brls::Visibility::INVISIBLE);
@@ -388,7 +390,6 @@ public:
                 : brls::Visibility::VISIBLE;
         if (placeholder_->getVisibility() != placeholderVis)
             placeholder_->setVisibility(placeholderVis);
-        title_->setIsWrapping(true);
         brls::Box::draw(vg, x, y, width, height, style, context);
     }
 private:

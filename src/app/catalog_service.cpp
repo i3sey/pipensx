@@ -1014,8 +1014,12 @@ bool CatalogService::load(std::string& error) {
     CatalogSnapshot snapshot;
     if (!prepareInitialSnapshot(snapshot, error))
         return false;
-    entries_ = std::make_shared<const std::vector<CatalogEntry>>(
+    auto nextEntries = std::make_shared<const std::vector<CatalogEntry>>(
         std::move(snapshot.entries));
+    {
+        std::lock_guard<std::mutex> lock(entriesMutex_);
+        entries_ = std::move(nextEntries);
+    }
     infoHashIndex_ = std::move(snapshot.infoHashIndex);
     sourceLabel_ = std::move(snapshot.sourceLabel);
     snapshotEpochSec_ = snapshot.snapshotEpochSec;
@@ -1913,12 +1917,16 @@ RetiredCatalogSnapshot CatalogService::adopt(
     // Observers holding the previous shared snapshot keep it alive until they
     // pick up the new one.
     RetiredCatalogSnapshot retired;
-    retired.entries = std::move(entries_);
+    auto nextEntries = std::make_shared<const std::vector<CatalogEntry>>(
+        std::move(snapshot.entries));
+    {
+        std::lock_guard<std::mutex> lock(entriesMutex_);
+        retired.entries = std::move(entries_);
+        entries_ = std::move(nextEntries);
+    }
     retired.infoHashIndex = std::move(infoHashIndex_);
     retired.titleIdPosterIndex = std::move(titleIdPosterIndex_);
     retired.namePosterIndex = std::move(namePosterIndex_);
-    entries_ = std::make_shared<const std::vector<CatalogEntry>>(
-        std::move(snapshot.entries));
     infoHashIndex_ = std::move(snapshot.infoHashIndex);
     titleIdPosterIndex_ = std::move(snapshot.titleIdPosterIndex);
     namePosterIndex_ = std::move(snapshot.namePosterIndex);

@@ -1,5 +1,6 @@
 #pragma once
 
+#include <atomic>
 #include <chrono>
 #include <condition_variable>
 #include <exception>
@@ -13,7 +14,10 @@ namespace pipensx {
 // Once execution starts, wait for completion so the result is authoritative.
 template <class Dispatch>
 bool dispatchUiCall(Dispatch dispatch, const std::function<void()>& fn,
-                    std::chrono::milliseconds timeout) {
+                    std::chrono::milliseconds timeout,
+                    const std::atomic<bool>* stopFlag = nullptr) {
+    if (stopFlag && stopFlag->load(std::memory_order_relaxed))
+        return false;
     struct Call {
         std::mutex mutex;
         std::condition_variable cv;
@@ -39,7 +43,22 @@ bool dispatchUiCall(Dispatch dispatch, const std::function<void()>& fn,
         call->cv.notify_one();
     });
     std::unique_lock<std::mutex> lock(call->mutex);
-    if (!call->cv.wait_for(lock, timeout, [&] { return call->completed; })) {
+    const auto deadline = std::chrono::steady_clock::now() + timeout;
+    bool finished = false;
+    while (!finished) {
+        if (stopFlag && stopFlag->load(std::memory_order_relaxed))
+            break;
+        const auto now = std::chrono::steady_clock::now();
+        if (now >= deadline)
+            break;
+        const auto slice = stopFlag
+            ? std::min(deadline - now,
+                       std::chrono::duration_cast<std::chrono::steady_clock::duration>(
+                           std::chrono::milliseconds(50)))
+            : (deadline - now);
+        finished = call->cv.wait_for(lock, slice, [&] { return call->completed; });
+    }
+    if (!finished) {
         if (!call->started) {
             call->cancelled = true;
             return false;

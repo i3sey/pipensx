@@ -59,8 +59,8 @@ public:
 
     ~MyGamesView() override {
         for (size_t i = 0; i < pages_.size(); ++i)
-            if (i != active_)
-                delete pages_[i];
+            if (i != active_ && pages_[i])
+                pages_[i]->freeView();
     }
 
     void cycleSubTab(int delta) override {

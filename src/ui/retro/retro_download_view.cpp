@@ -3671,6 +3671,9 @@ private:
 
     brls::Label *status_ = nullptr, *emuFact_ = nullptr;
     StatusChip* homeChip_ = nullptr;
+    std::string coverUrl_;
+    std::shared_ptr<ImageRequestState> imageState_ =
+        std::make_shared<ImageRequestState>();
     brls::Box* biosSlot_ = nullptr;
     RetroActionButton *launch_ = nullptr, *changeEmu_ = nullptr, *createHome_ = nullptr,
                       *removeHome_ = nullptr, *remove_ = nullptr;
@@ -3766,8 +3769,13 @@ public:
         if (!item.entry.coverUrl.empty() && metadata) {
             cover_->setVisibility(brls::Visibility::VISIBLE);
             badgeFallback_->setVisibility(brls::Visibility::GONE);
-            loadImageInto(cover_, metadata, item.entry.coverUrl);
+            setArtworkUrl(cover_, metadata, item.entry.coverUrl, coverUrl_,
+                          imageState_, GameMetadataService::kImageDimIcon);
         } else {
+            coverUrl_.clear();
+            ++imageState_->generation;
+            imageState_->pending = false;
+            cover_->resetArtwork();
             cover_->setVisibility(brls::Visibility::GONE);
             badgeFallback_->setVisibility(brls::Visibility::VISIBLE);
             badgeFallback_->setText(consoleShortBadge(item.entry.platform));
@@ -3788,6 +3796,9 @@ private:
     AsyncRgbaImage* cover_ = nullptr;
     brls::Label *badgeFallback_ = nullptr, *title_ = nullptr, *sub_ = nullptr;
     StatusChip* homeChip_ = nullptr;
+    std::string coverUrl_;
+    std::shared_ptr<ImageRequestState> imageState_ =
+        std::make_shared<ImageRequestState>();
 };
 
 class RetroLibraryDataSource : public brls::RecyclerDataSource {

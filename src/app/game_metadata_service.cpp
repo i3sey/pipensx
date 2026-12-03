@@ -1087,7 +1087,10 @@ bool GameMetadataService::prepareInitialSnapshot(
 }
 
 bool GameMetadataService::load(std::string& error) {
-    index_ = std::make_shared<const GameMetadataIndexSnapshot>();
+    {
+        std::lock_guard<std::mutex> lock(indexMutex_);
+        index_ = std::make_shared<const GameMetadataIndexSnapshot>();
+    }
     manifest_ = {};
     MetadataSnapshot snapshot;
     if (!prepareInitialSnapshot(snapshot, error))
@@ -1102,11 +1105,14 @@ RetiredMetadataSnapshot GameMetadataService::adopt(MetadataSnapshot snapshot) {
         snapshot.preparedIndex = buildIndex(std::move(snapshot.items));
     snapshot.preparedIndex->generation = generation_;
     RetiredMetadataSnapshot retired;
-    retired.index = std::move(index_);
+    {
+        std::lock_guard<std::mutex> lock(indexMutex_);
+        retired.index = std::move(index_);
+        index_ = std::move(snapshot.preparedIndex);
+    }
     retired.items = std::move(snapshot.items);
     retired.manifestJson = std::move(snapshot.manifestJson);
     retired.indexData = std::move(snapshot.indexData);
-    index_ = std::move(snapshot.preparedIndex);
     manifest_ = std::move(snapshot.manifest);
     return retired;
 }
@@ -1617,12 +1623,15 @@ bool GameMetadataService::fetchImageNetwork(
 }
 
 bool GameMetadataService::clearImageCache(std::string& error) const {
+    std::unordered_map<std::string, CachedImage> retired;
     {
         std::lock_guard<std::mutex> lock(imageMutex_);
-        imageCache_.clear();
+        retired.swap(imageCache_);
+        imageLru_.clear();
         imageCacheBytes_ = 0;
         imageRetryAfter_.clear();
     }
+    retired.clear();
     DIR* directory = opendir(imageRoot_.c_str());
     if (!directory) {
         if (errno == ENOENT) {
@@ -2055,6 +2064,7 @@ void GameMetadataService::imageLocalWorkerMain() const {
         const std::string key = imageCacheKey(job.url, job.maxDim);
 
         ImageData result;
+        ImageData downscaleSource;
         bool memoryCacheHit = false;
         {
             std::lock_guard<std::mutex> lock(imageMutex_);
@@ -2085,20 +2095,22 @@ void GameMetadataService::imageLocalWorkerMain() const {
                 }
                 if (larger != imageCache_.end()) {
                     touchImageLocked(larger->second);
-                    const ImageData source = larger->second.image;
-                    int width = source->width;
-                    int height = source->height;
-                    std::vector<uint8_t> rgba = sizedRgba(
-                        source->pixels.data(), width, height, job.maxDim);
-                    if (!rgba.empty()) {
-                        auto thumbnail = std::make_shared<DecodedImage>();
-                        thumbnail->width = width;
-                        thumbnail->height = height;
-                        thumbnail->pixels = std::move(rgba);
-                        result = std::move(thumbnail);
-                        memoryCacheHit = true;
-                    }
+                    downscaleSource = larger->second.image;
                 }
+            }
+        }
+        if (!result && downscaleSource) {
+            int width = downscaleSource->width;
+            int height = downscaleSource->height;
+            std::vector<uint8_t> rgba = sizedRgba(
+                downscaleSource->pixels.data(), width, height, job.maxDim);
+            if (!rgba.empty()) {
+                auto thumbnail = std::make_shared<DecodedImage>();
+                thumbnail->width = width;
+                thumbnail->height = height;
+                thumbnail->pixels = std::move(rgba);
+                result = std::move(thumbnail);
+                memoryCacheHit = true;
             }
         }
 
@@ -2136,15 +2148,23 @@ void GameMetadataService::imageLocalWorkerMain() const {
                           bytes.data(), static_cast<int>(bytes.size()),
                           &width, &height, &channels, 4)
                     : nullptr;
+                bytes.clear();
+                bytes.shrink_to_fit();
                 if (pixels && validDecodedImageSize(width, height)) {
                     std::vector<uint8_t> cropped;
                     const uint8_t* sourcePixels = pixels;
                     cropped = trimWhitePosterBorder(pixels, width, height);
                     if (!cropped.empty()) {
                         sourcePixels = cropped.data();
+                        stbi_image_free(pixels);
+                        pixels = nullptr;
                     } else if (isSwitchBoxartTemplate(width, height, pixels)) {
                         cropped = cropSwitchBoxartTemplate(pixels, width, height);
-                        sourcePixels = cropped.data();
+                        if (!cropped.empty()) {
+                            sourcePixels = cropped.data();
+                            stbi_image_free(pixels);
+                            pixels = nullptr;
+                        }
                     }
                     std::vector<uint8_t> rgba =
                         sizedRgba(sourcePixels, width, height, job.maxDim);

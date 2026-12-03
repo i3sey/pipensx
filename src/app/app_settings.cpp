@@ -562,7 +562,10 @@ AppSettings::AppSettings(std::string path, std::string legacyTelemetryPath)
       legacyTelemetryPath_(std::move(legacyTelemetryPath)) {}
 
 bool AppSettings::load(std::string& error) {
-    values_ = AppSettingsData{};
+    {
+        std::lock_guard<std::mutex> lock(valuesMutex_);
+        values_ = AppSettingsData{};
+    }
     error.clear();
 
     std::ifstream input(path_, std::ios::binary);
@@ -579,14 +582,20 @@ bool AppSettings::load(std::string& error) {
             ensureWebPin(migrated);
             if (!write(migrated, error))
                 return false;
-            values_ = migrated;
+            {
+                std::lock_guard<std::mutex> lock(valuesMutex_);
+                values_ = migrated;
+            }
             unlink(legacyTelemetryPath_.c_str());
         } else {
             AppSettingsData fresh;
             ensureWebPin(fresh);
             if (!write(fresh, error))
                 return false;
-            values_ = fresh;
+            {
+                std::lock_guard<std::mutex> lock(valuesMutex_);
+                values_ = fresh;
+            }
         }
         ++generation_;
         return true;
@@ -611,7 +620,10 @@ bool AppSettings::load(std::string& error) {
                              writeError.c_str());
         }
     }
-    values_ = parsed;
+    {
+        std::lock_guard<std::mutex> lock(valuesMutex_);
+        values_ = parsed;
+    }
     ++generation_;
     return true;
 }
@@ -669,7 +681,10 @@ bool AppSettings::update(const AppSettingsData& values, std::string& error) {
     ensureWebPin(next);
     if (!write(next, error))
         return false;
-    values_ = next;
+    {
+        std::lock_guard<std::mutex> lock(valuesMutex_);
+        values_ = next;
+    }
     ++generation_;
     return true;
 }

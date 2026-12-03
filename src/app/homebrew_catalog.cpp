@@ -372,7 +372,6 @@ bool HomebrewCatalog::load(std::vector<HomebrewPackage>& packages, const std::st
 bool HomebrewCatalog::refresh(std::vector<HomebrewPackage>& packages, const std::string& language,
                              const std::string& sourceUrl, const std::atomic<bool>& cancelled,
                              std::string& error) const {
-    std::lock_guard<std::mutex> lock(mutex_);
     for (const auto& url : catalogAuxiliaryUrls("homebrew.json", sourceUrl)) {
         if (cancelled) return fail(error, "Cancelled.");
         std::string body;
@@ -391,9 +390,14 @@ bool HomebrewCatalog::refresh(std::vector<HomebrewPackage>& packages, const std:
             const std::string icon = field(row, "icon_url");
             if (icon.rfind("homebrew/icons/", 0) == 0 && safePath(icon)) row["icon_url"] = base + icon;
         }
-        if (!writeFile(root_ + "/catalog.json", cached.dump())) return fail(error, "Unable to save homebrew catalog.");
-        catalogCacheValid_ = false;
-        attachInstalled(parsed);
+        const std::string dumped = cached.dump();
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            if (!writeFile(root_ + "/catalog.json", dumped))
+                return fail(error, "Unable to save homebrew catalog.");
+            catalogCacheValid_ = false;
+            attachInstalled(parsed);
+        }
         packages = std::move(parsed);
         error.clear();
         return true;

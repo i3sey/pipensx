@@ -547,7 +547,6 @@ bool RetroCatalog::refresh(RetroCatalogSnapshot& snapshot, const std::string& pr
 bool RetroCatalog::refresh(const std::string& platform, RetroCatalogSnapshot& snapshot,
                            const std::string& preferredSource, bool forceShared,
                            const std::atomic<bool>& cancelled, std::string& error) const {
-    std::lock_guard<std::mutex> lock(*mutex_);
     const RetroConsoleDef* console = findRetroConsole(platform);
     if (!console) {
         error = "Unsupported retro platform.";
@@ -569,7 +568,12 @@ bool RetroCatalog::refresh(const std::string& platform, RetroCatalogSnapshot& sn
         std::map<std::string, RetroStats> cachedStats;
         std::vector<RetroEmulatorPackage> cachedEmus;
         RetroSource sharedSource;
-        if (readSharedFiles(root_, cachedStats, cachedEmus, sharedSource)) {
+        bool hasShared = false;
+        {
+            std::lock_guard<std::mutex> lock(*mutex_);
+            hasShared = readSharedFiles(root_, cachedStats, cachedEmus, sharedSource);
+        }
+        if (hasShared) {
             const auto sources = retroCatalogSources(preferredSource);
             const bool matchesPreferred = preferredSource.empty() ||
                 (!sources.empty() && sources[0].dataBaseUrl == sharedSource.dataBaseUrl);
@@ -579,21 +583,24 @@ bool RetroCatalog::refresh(const std::string& platform, RetroCatalogSnapshot& sn
                 if (fetchBody(sharedSource.dataBaseUrl + console->jsonFile, gamesBody) &&
                     !cancelled &&
                     parseRetroCatalog(platform, gamesBody, sharedSource, releases, error)) {
-                    if (!ensureDir(root_) || !ensureDir(root_ + "/consoles")) {
-                        error = "Unable to create retro cache directory.";
-                        return false;
-                    }
                     const std::string consoleCache = buildConsoleCacheBody(platform, sharedSource, gamesBody);
-                    if (!saveWithPrevious(root_ + "/consoles/" + platform + ".json", consoleCache,
-                            [&](const std::string& b) {
-                                std::vector<RetroRelease> dummy;
-                                RetroSource ds;
-                                std::string de;
-                                return decodeConsoleV2(platform, Json::parse(b, nullptr, false), dummy, ds, de);
-                            },
-                            error, "Unable to preserve previous retro console cache.",
-                            "Unable to save retro console cache."))
-                        return false;
+                    {
+                        std::lock_guard<std::mutex> lock(*mutex_);
+                        if (!ensureDir(root_) || !ensureDir(root_ + "/consoles")) {
+                            error = "Unable to create retro cache directory.";
+                            return false;
+                        }
+                        if (!saveWithPrevious(root_ + "/consoles/" + platform + ".json", consoleCache,
+                                [&](const std::string& b) {
+                                    std::vector<RetroRelease> dummy;
+                                    RetroSource ds;
+                                    std::string de;
+                                    return decodeConsoleV2(platform, Json::parse(b, nullptr, false), dummy, ds, de);
+                                },
+                                error, "Unable to preserve previous retro console cache.",
+                                "Unable to save retro console cache."))
+                            return false;
+                    }
                     snapshot.platform = platform;
                     snapshot.releases = std::move(releases);
                     snapshot.stats = std::move(cachedStats);
@@ -632,34 +639,37 @@ bool RetroCatalog::refresh(const std::string& platform, RetroCatalogSnapshot& sn
             continue;
         }
 
-        if (!ensureDir(root_) || !ensureDir(root_ + "/consoles")) {
-            error = "Unable to create retro cache directory.";
-            return false;
-        }
         const std::string sharedCache = buildSharedCacheBody(source, statsBody, emusBody);
         const std::string consoleCache = buildConsoleCacheBody(platform, source, gamesBody);
 
-        if (!saveWithPrevious(root_ + "/shared.json", sharedCache,
-                [](const std::string& b) {
-                    std::map<std::string, RetroStats> ds;
-                    std::vector<RetroEmulatorPackage> de;
-                    RetroSource s;
-                    return decodeSharedV2(Json::parse(b, nullptr, false), ds, de, s);
-                },
-                error, "Unable to preserve previous retro shared cache.",
-                "Unable to save retro shared cache."))
-            return false;
+        {
+            std::lock_guard<std::mutex> lock(*mutex_);
+            if (!ensureDir(root_) || !ensureDir(root_ + "/consoles")) {
+                error = "Unable to create retro cache directory.";
+                return false;
+            }
+            if (!saveWithPrevious(root_ + "/shared.json", sharedCache,
+                    [](const std::string& b) {
+                        std::map<std::string, RetroStats> ds;
+                        std::vector<RetroEmulatorPackage> de;
+                        RetroSource s;
+                        return decodeSharedV2(Json::parse(b, nullptr, false), ds, de, s);
+                    },
+                    error, "Unable to preserve previous retro shared cache.",
+                    "Unable to save retro shared cache."))
+                return false;
 
-        if (!saveWithPrevious(root_ + "/consoles/" + platform + ".json", consoleCache,
-                [&](const std::string& b) {
-                    std::vector<RetroRelease> dr;
-                    RetroSource ds;
-                    std::string de;
-                    return decodeConsoleV2(platform, Json::parse(b, nullptr, false), dr, ds, de);
-                },
-                error, "Unable to preserve previous retro console cache.",
-                "Unable to save retro console cache."))
-            return false;
+            if (!saveWithPrevious(root_ + "/consoles/" + platform + ".json", consoleCache,
+                    [&](const std::string& b) {
+                        std::vector<RetroRelease> dr;
+                        RetroSource ds;
+                        std::string de;
+                        return decodeConsoleV2(platform, Json::parse(b, nullptr, false), dr, ds, de);
+                    },
+                    error, "Unable to preserve previous retro console cache.",
+                    "Unable to save retro console cache."))
+                return false;
+        }
 
         snapshot = std::move(parsed);
         error.clear();

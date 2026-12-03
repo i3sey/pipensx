@@ -93,7 +93,7 @@ public:
 
     void draw(NVGcontext* vg, float x, float y, float width, float height,
               brls::Style style, brls::FrameContext* ctx) override {
-        flushDeferred();
+        scheduleDeferredUpload();
         if (this->texture == 0)
             return;
         if (artworkFadeStartedUs_ != 0) {
@@ -121,6 +121,7 @@ public:
 
     void resetArtwork() {
         deferred_.reset();
+        uploadScheduled_ = false;
         artworkFadeStartedUs_ = 0;
         setAlpha(1.0f);
         clear();
@@ -235,6 +236,31 @@ private:
                                  std::move(current)};
     }
 
+    void scheduleDeferredUpload() {
+        if (!deferred_ || uploadScheduled_)
+            return;
+        if (deferred_->current && !deferred_->current()) {
+            deferred_.reset();
+            return;
+        }
+        if (streamInstallActive() && deferred_->previewUploaded)
+            return;
+        uploadScheduled_ = true;
+        std::weak_ptr<AsyncImageLifetime> weakLifetime = lifetime_;
+        // Upload textures via brls::sync() before the next nvgBeginFrame() so
+        // deko3d's transferQueue.waitIdle() never stalls mid-frame draw().
+        brls::sync([weakLifetime] {
+            auto lifetime = weakLifetime.lock();
+            if (!lifetime)
+                return;
+            std::lock_guard<std::mutex> lock(lifetime->mutex);
+            if (!lifetime->image)
+                return;
+            lifetime->image->uploadScheduled_ = false;
+            lifetime->image->flushDeferred();
+        });
+    }
+
     void flushDeferred() {
         if (!deferred_)
             return;
@@ -257,8 +283,11 @@ private:
             if (uploadRgba(deferred_->preview.data(),
                            deferred_->previewWidth,
                            deferred_->previewHeight, true,
-                           deferred_->current))
+                           deferred_->current)) {
                 deferred_->previewUploaded = true;
+                deferred_->preview.clear();
+                deferred_->preview.shrink_to_fit();
+            }
             return;
         }
 
@@ -268,6 +297,7 @@ private:
     }
 
     uint64_t artworkFadeStartedUs_ = 0;
+    bool uploadScheduled_ = false;
     std::shared_ptr<AsyncImageLifetime> lifetime_;
     std::optional<DeferredRgba> deferred_;
 };

@@ -129,7 +129,7 @@ public:
             ? brls::Visibility::VISIBLE : brls::Visibility::GONE);
         updateSubtitle();
         setArtworkUrl(image_, metadata, title.iconPath, currentIconPath_,
-                      imageState_);
+                      imageState_, GameMetadataService::kImageDimIcon);
     }
 
     void setResult(const GameUpdateResult* result, bool ignored,

@@ -208,7 +208,10 @@ public:
             return true;
         });
         autorunButton_->registerClickAction([this](brls::View*) {
-            openAutorunPostInstallDialog(taskId_, *manager_, nullptr, [this] {
+            auto alive = alive_;
+            openAutorunPostInstallDialog(taskId_, *manager_, nullptr, [this, alive] {
+                if (!alive->load())
+                    return;
                 refresh();
             });
             return true;
@@ -229,6 +232,16 @@ public:
         timer_.setCallback([this] { refresh(); });
         timer_.start(500);
         brls::Application::giveFocus(firstVisibleActionButton());
+    }
+
+    void willAppear(bool resetState) override {
+        brls::Activity::willAppear(resetState);
+        timer_.start(500);
+    }
+
+    void willDisappear(bool resetState) override {
+        timer_.stop();
+        brls::Activity::willDisappear(resetState);
     }
 
     ~DetailsActivity() override {
@@ -666,7 +679,19 @@ private:
             deploy_ ? deploy_->snapshot() : SwitchDeploySnapshot{};
         const bool deploying =
             deployState.active() && deployState.taskId == taskId_;
-        const bool isRetro = manager_ && isRetroDownloadTask(manager_->rootPath(), taskId_);
+        if (!cachedTaskFlagsValid_ || cachedTaskFlagsStatus_ != task->status) {
+            cachedTaskFlagsStatus_ = task->status;
+            cachedIsRetro_ =
+                manager_ && isRetroDownloadTask(manager_->rootPath(), taskId_);
+            cachedHasPortOrArchive_ =
+                manager_ && !cachedIsRetro_ &&
+                task->status == DownloadStatus::Completed &&
+                (task->mode == TransferMode::DownloadOnly ||
+                 task->mode == TransferMode::PortInstall) &&
+                taskHasPortOrArchiveFiles(manager_->rootPath(), *task);
+            cachedTaskFlagsValid_ = true;
+        }
+        const bool isRetro = cachedIsRetro_;
         const RetroAutoPrepareSnapshot retroPrep =
             isRetro ? retroAutoPrepareSnapshot(taskId_) : RetroAutoPrepareSnapshot{};
         const bool retroPreparing = isRetro &&
@@ -884,7 +909,7 @@ private:
     void updateButtons(const DownloadTask& task) {
         const SwitchDeploySnapshot deploy = deploy_ ? deploy_->snapshot()
                                                      : SwitchDeploySnapshot{};
-        const bool isRetro = manager_ && isRetroDownloadTask(manager_->rootPath(), task.id);
+        const bool isRetro = cachedIsRetro_;
         const RetroAutoPrepareSnapshot retroPrep =
             isRetro ? retroAutoPrepareSnapshot(task.id) : RetroAutoPrepareSnapshot{};
         const bool leased = (deploy.active() && deploy.taskId == taskId_) ||
@@ -911,12 +936,7 @@ private:
              installed_);
         setSwitchFilesVisible(showSwitchFiles);
         setButtonAvailable(filesButton_, showSwitchFiles);
-        const bool showInstruction =
-            !isRetro &&
-            task.status == DownloadStatus::Completed &&
-            (task.mode == TransferMode::DownloadOnly ||
-             task.mode == TransferMode::PortInstall) &&
-            taskHasPortOrArchiveFiles(manager_->rootPath(), task);
+        const bool showInstruction = cachedHasPortOrArchive_;
         setActionVisible(instructionButton_, showInstruction);
         setButtonAvailable(instructionButton_, showInstruction);
 
@@ -1053,6 +1073,10 @@ private:
     bool installed_ = false;
     bool receiptChecked_ = false;
     bool receiptLoading_ = false;
+    bool cachedTaskFlagsValid_ = false;
+    bool cachedIsRetro_ = false;
+    bool cachedHasPortOrArchive_ = false;
+    DownloadStatus cachedTaskFlagsStatus_ = DownloadStatus::Queued;
     SwitchDeployReceiptState receiptState_ = SwitchDeployReceiptState::None;
     std::vector<DownloadTask> cache_;
     std::vector<uint64_t> downloadSpeedSamples_;

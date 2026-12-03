@@ -101,9 +101,6 @@ public:
                  CatalogService* catalog = nullptr) {
         updateActionHint(brls::BUTTON_A, tr("pipensx/downloads/details"));
         const RetroAutoPrepareSnapshot retroPrep = retroAutoPrepareSnapshot(task.id);
-        const bool isRetro = retroPrep.active ||
-            (!appRoot.empty() && task.status == DownloadStatus::Completed &&
-             isRetroDownloadTask(appRoot, task.id));
         const uint64_t deployGen = (deploy ? deploy->generation : 0) ^
                                    (retroPrep.generation << 32);
         const uint64_t deployBytes = (deploy && deploy->taskId == task.id)
@@ -116,6 +113,10 @@ public:
             refreshArtwork(task, service, appRoot, catalog);
             return;
         }
+
+        const bool isRetro = retroPrep.active ||
+            (!appRoot.empty() && task.status == DownloadStatus::Completed &&
+             isRetroDownloadTask(appRoot, task.id));
 
         paintedId_ = task.id;
         paintedStatus_ = task.status;

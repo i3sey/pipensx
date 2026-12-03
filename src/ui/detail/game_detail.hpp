@@ -179,6 +179,16 @@ public:
 
     brls::View* createContentView() override { return frame_; }
 
+    void willAppear(bool resetState) override {
+        brls::Activity::willAppear(resetState);
+        timer_.start(500);
+    }
+
+    void willDisappear(bool resetState) override {
+        timer_.stop();
+        brls::Activity::willDisappear(resetState);
+    }
+
     void onContentAvailable() override {
         if (!presentation_.topicUrl.empty()) {
             registerAction(tr("pipensx/detail/topic_action"), brls::BUTTON_BACK,

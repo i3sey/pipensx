@@ -387,7 +387,6 @@ public:
         observedPendingDebridGeneration_ =
             manager_ ? manager_->pendingDebrid().generation() : 0;
         timer_.setCallback([this] { refreshLiveState(); });
-        timer_.start(1000);
         scheduleStorageRefresh();
         refreshCatalogIfDue();
     }
@@ -627,9 +626,22 @@ private:
         observedUltraNxEnabled_ = settingsUltraNxEnabled;
         observedCatalogUltraNxOnly_ = settingsUltraNxOnly;
         if (settingsUltraNxEnabled && ultraNxIndex_ &&
-            ultraNxIndex_->count() == 0 && section_ == CatalogSection::Games) {
-            std::string loadErr;
-            ultraNxIndex_->load(loadErr);
+            ultraNxIndex_->count() == 0 && section_ == CatalogSection::Games &&
+            !ultraNxLoadInFlight_) {
+            ultraNxLoadInFlight_ = true;
+            auto alive = alive_;
+            UltraNxIndexService* index = ultraNxIndex_;
+            brls::async([this, alive, index] {
+                std::string loadErr;
+                const bool loaded = index->load(loadErr) && index->count() > 0;
+                brls::sync([this, alive, loaded] {
+                    if (!alive->load())
+                        return;
+                    ultraNxLoadInFlight_ = false;
+                    if (loaded)
+                        rebuildEntries(true);
+                });
+            });
         }
         const bool unxActive = settingsUltraNxEnabled &&
                                ultraNxIndex_ && ultraNxIndex_->count() > 0 &&
@@ -882,8 +894,11 @@ private:
         searchField_->setIconColor(query_.empty() ? theme::textPrimary()
                                                   : theme::onAccent());
         styleChip(searchField_, !query_.empty());
+        const bool dirty = filtersDirty();
+        if (!dirty && brls::Application::getCurrentFocus() == clearSearch_)
+            brls::Application::giveFocus(searchField_);
         clearSearch_->setVisibility(
-            filtersDirty() ? brls::Visibility::VISIBLE : brls::Visibility::GONE);
+            dirty ? brls::Visibility::VISIBLE : brls::Visibility::GONE);
         const bool descending = naturalDescending(sort_) != sortReversed_;
         sortButton_->setText(sortLabel(sort_) + (descending ? " ↓" : " ↑"));
         styleChip(sortButton_, true);
@@ -1889,6 +1904,10 @@ private:
             (runtimeInstallInFlight_->load() || !isAutorunRuntimeInstalled())) {
             autorunBanner_->setVisibility(brls::Visibility::VISIBLE);
         } else {
+            if (autorunInstallButton_ &&
+                brls::Application::getCurrentFocus() == autorunInstallButton_) {
+                brls::Application::giveFocus(searchField_);
+            }
             autorunBanner_->setVisibility(brls::Visibility::GONE);
         }
     }
@@ -2086,6 +2105,7 @@ private:
     uint64_t observedSettingsGeneration_ = 0;
     bool observedUltraNxEnabled_ = false;
     bool observedCatalogUltraNxOnly_ = false;
+    bool ultraNxLoadInFlight_ = false;
     uint64_t observedPendingDebridGeneration_ = 0;
     std::shared_ptr<const std::vector<CatalogEntry>> observedCatalog_;
     uint64_t observedMetadataGeneration_ = 0;

@@ -238,6 +238,7 @@ public:
     // polls this to pick up a refresh that finished after the view was built.
     uint64_t generation() const { return generation_; }
     std::shared_ptr<const GameMetadataIndexSnapshot> sharedIndex() const {
+        std::lock_guard<std::mutex> lock(indexMutex_);
         return index_;
     }
     const MetadataManifest& manifest() const { return manifest_; }
@@ -366,6 +367,7 @@ private:
     mutable std::atomic<ImageNetwork> imageNetwork_{ImageNetwork::Full};
     mutable std::atomic<bool> stoppingRequested_{false};
     mutable bool stoppingImages_ = false;
+    mutable std::mutex indexMutex_;
     std::shared_ptr<const GameMetadataIndexSnapshot> index_ =
         std::make_shared<const GameMetadataIndexSnapshot>();
     MetadataManifest manifest_;

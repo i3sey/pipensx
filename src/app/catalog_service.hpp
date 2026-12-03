@@ -6,6 +6,7 @@
 #include <cstdint>
 #include <functional>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <string>
 #include <unordered_map>
@@ -207,6 +208,7 @@ public:
     // adopt() publishes a fresh vector, so a held snapshot stays valid and
     // consistent for as long as the pointer is kept.
     std::shared_ptr<const std::vector<CatalogEntry>> sharedEntries() const {
+        std::lock_guard<std::mutex> lock(entriesMutex_);
         return entries_;
     }
 
@@ -309,7 +311,9 @@ private:
     std::string manifestPath_;
     std::string bundledPath_;
     // Never null — starts as an empty vector. Reassigned only on the UI
-    // thread (see adopt()).
+    // thread (see adopt()); entriesMutex_ synchronises cross-thread
+    // sharedEntries() snapshots against adopt()/load().
+    mutable std::mutex entriesMutex_;
     std::shared_ptr<const std::vector<CatalogEntry>> entries_ =
         std::make_shared<const std::vector<CatalogEntry>>();
     std::unordered_map<std::string, size_t> infoHashIndex_;

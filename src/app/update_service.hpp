@@ -76,6 +76,12 @@ public:
                              std::string& error);
 
 private:
+    struct WorkerSlot {
+        std::thread thread;
+        std::shared_ptr<std::atomic<bool>> done;
+    };
+
+    void reapFinishedWorkersLocked();
     bool prepareStagedFiles(const std::string& expectedChecksum,
                             std::string& error) const;
     std::string targetPath_;
@@ -84,7 +90,8 @@ private:
     MetadataFetcher metadataFetcher_;
     AssetFetcher assetFetcher_;
     ProgressCallback progress_;
-    std::vector<std::thread> workers_;
+    std::mutex workersMutex_;
+    std::vector<WorkerSlot> workers_;
     mutable std::atomic<bool> stopping_{false};
     mutable std::mutex stopMutex_;
     mutable std::condition_variable stopReady_;

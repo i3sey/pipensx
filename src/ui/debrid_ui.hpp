@@ -186,14 +186,14 @@ public:
             left->addView(url);
         }
 
-        auto* enter = new brls::DetailCell();
-        enter->setText(tr("pipensx/debrid/enter_key"));
-        enter->setDetailText(tr("pipensx/debrid/enter_key_detail"));
-        enter->registerClickAction([this](brls::View*) {
+        enter_ = new brls::DetailCell();
+        enter_->setText(tr("pipensx/debrid/enter_key"));
+        enter_->setDetailText(tr("pipensx/debrid/enter_key_detail"));
+        enter_->registerClickAction([this](brls::View*) {
             openKeyboard();
             return true;
         });
-        left->addView(enter);
+        left->addView(enter_);
 
         unlink_ = new brls::DetailCell();
         unlink_->setText(tr("pipensx/debrid/unlink"));
@@ -282,6 +282,8 @@ private:
                   : tr("pipensx/setup_summary/provider_not_saved",
                        debridProviderName(provider_)),
             saved ? theme::success() : theme::accent());
+        if (!saved && enter_ && brls::Application::getCurrentFocus() == unlink_)
+            brls::Application::giveFocus(enter_);
         unlink_->setVisibility(saved ? brls::Visibility::VISIBLE
                                      : brls::Visibility::GONE);
     }
@@ -302,13 +304,14 @@ private:
                 ? tr("pipensx/debrid/keyboard_prompt_url")
                 : tr("pipensx/debrid/keyboard_prompt",
                      debridProviderName(provider_));
+        auto alive = alive_;
         brls::Application::getImeManager()->openForText(
-            [this](std::string text) {
+            [this, alive](std::string text) {
                 // SwitchImeManager calls this before swkbdClose(). Starting
                 // curl while the keyboard applet is still up takes the
                 // process down with std::terminate and no exception.
-                brls::sync([this, text = std::move(text)]() mutable {
-                    if (!alive_->load())
+                brls::sync([this, alive, text = std::move(text)]() mutable {
+                    if (!alive->load())
                         return;
                     validate(std::move(text));
                 });
@@ -409,6 +412,7 @@ private:
     std::unique_ptr<TorboxPairingServer> server_;
     brls::RepeatingTimer timer_;
     SetupSummaryPanel* summary_ = nullptr;
+    brls::DetailCell* enter_ = nullptr;
     brls::DetailCell* unlink_ = nullptr;
 };
 

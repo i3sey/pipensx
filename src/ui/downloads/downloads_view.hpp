@@ -176,7 +176,6 @@ public:
                 timer_.setPeriod(750);
             }
         });
-        startRefreshing();
     }
 
     brls::View* getDefaultFocus() override {

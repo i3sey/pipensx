@@ -3,6 +3,7 @@
 #include "debrid_provider.hpp"
 
 #include <cstdint>
+#include <mutex>
 #include <string>
 
 namespace pipensx {
@@ -229,6 +230,10 @@ public:
     bool reset(std::string& error);
 
     const AppSettingsData& get() const { return values_; }
+    AppSettingsData snapshot() const {
+        std::lock_guard<std::mutex> lock(valuesMutex_);
+        return values_;
+    }
     uint64_t generation() const { return generation_; }
     const std::string& path() const { return path_; }
 
@@ -237,6 +242,7 @@ private:
 
     std::string path_;
     std::string legacyTelemetryPath_;
+    mutable std::mutex valuesMutex_;
     AppSettingsData values_;
     uint64_t generation_ = 0;
 };
