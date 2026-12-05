@@ -2496,6 +2496,55 @@ int main() {
         dlManager.shutdown();
     }
 
+    // BUG-059: precomputed inspection passed to start() avoids redundant main-thread
+    // inspection and destination-directory cache handles multi-file fresh ports.
+    {
+        const std::string fastRoot = root + "/precomputed-many-files";
+        const std::string fastData = fastRoot + "/downloads/task";
+        const std::string fastTarget = fastRoot + "/sd/switch";
+        const std::string fastId = "6666666666666666666666666666666666666666";
+        fs::create_directories(fastTarget);
+        writeFile(fastData + "/switch/ManyPort/ManyPort.nro", nro);
+        TaskFileManifest fastManifest;
+        fastManifest.taskId = fastId;
+        auto addRec = [&](const std::string& rel, uint64_t sz) {
+            TaskFileRecord rec;
+            rec.logicalPath = rel;
+            rec.localPath = rel;
+            rec.size = sz;
+            rec.action = TaskFileAction::Install;
+            fastManifest.files.push_back(rec);
+        };
+        addRec("switch/ManyPort/ManyPort.nro", nro.size());
+        uint64_t totalBytes = nro.size();
+        for (int i = 0; i < 60; ++i) {
+            const std::string rel =
+                "switch/ManyPort/assets/sub" + std::to_string(i % 6) +
+                "/item_" + std::to_string(i) + ".bin";
+            const std::string payload = "asset-" + std::to_string(i);
+            writeFile(fastData + "/" + rel, payload);
+            addRec(rel, payload.size());
+            totalBytes += payload.size();
+        }
+        writeCompletedQueue(fastRoot, fastId, fastData, totalBytes,
+                            "port", "completed");
+        assert(saveTaskFileManifest(fastRoot, fastManifest, error));
+
+        DownloadManager fastManager(fastRoot, false);
+        SwitchDeployService fastDeploy(fastManager, fastRoot, fastTarget);
+        const auto inspection = fastDeploy.inspect(fastId);
+        assert(inspection.canStart());
+        assert(inspection.plan.files.size() == 61);
+        assert(fastDeploy.start(fastId, error, true, true, false, &inspection));
+        for (int i = 0; i < 500 && fastDeploy.snapshot().active(); ++i)
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        assert(fastDeploy.snapshot().phase == SwitchDeployPhase::Completed);
+        assert(fs::exists(fastTarget + "/ManyPort/ManyPort.nro"));
+        assert(fs::exists(fastTarget + "/ManyPort/assets/sub5/item_59.bin"));
+        fastDeploy.shutdown();
+        fastManager.shutdown();
+    }
+
     storage.freeBytes = 1024 * 1024;
     setStorageSpaceOverride(nullptr);
     fs::remove_all(root);

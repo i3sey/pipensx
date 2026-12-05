@@ -211,7 +211,8 @@ public:
                    std::string& error) const;
     bool start(const std::string& taskId, std::string& error,
                bool includeArchives = true, bool manualApproved = false,
-               bool overwriteConflicts = false);
+               bool overwriteConflicts = false,
+               const SwitchDeployInspection* precomputedInspection = nullptr);
     void cancel();
     void shutdown();
     SwitchDeploySnapshot snapshot() const;
@@ -242,7 +243,8 @@ private:
     void markInspecting(const std::string& taskId);
     void clearInspecting(const std::string& taskId);
     void run(DownloadManager::ExternalDeployLease lease,
-             bool includeArchives, bool overwriteConflicts = false);
+             bool includeArchives, bool overwriteConflicts = false,
+             std::optional<SwitchDeployInspection> precomputedInspection = std::nullopt);
     void finish(SwitchDeployPhase phase, SwitchDeployProblem problem,
                 std::string detail,
                 SwitchDeployUnsafeReason unsafeReason =

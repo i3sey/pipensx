@@ -635,7 +635,7 @@ public:
             std::string error;
             const bool overwriteConflicts =
                 inspection_.problem == SwitchDeployProblem::Conflict;
-            if (!deploy_ || !deploy_->start(inspection_.plan.taskId, error, true, true, overwriteConflicts)) {
+            if (!deploy_ || !deploy_->start(inspection_.plan.taskId, error, true, true, overwriteConflicts, &inspection_)) {
                 copy->setState(brls::ButtonState::ENABLED);
                 const bool busy = error ==
                         "Another /switch copy is already active." ||

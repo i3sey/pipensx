@@ -2023,7 +2023,7 @@ int main(int argc, char** argv) {
                         auto inspection = std::move(offer->inspection);
                     if (offer->autoStart && inspection.canStart()) {
                         std::string startError;
-                        if (deploy.start(offerId, startError))
+                        if (deploy.start(offerId, startError, true, false, false, &inspection))
                             deploy.dismissDeployOffer(offerId);
                         else
                             brls::Application::notify(startError.empty()

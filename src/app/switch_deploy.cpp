@@ -1688,7 +1688,63 @@ SwitchDeployInspection inspectSwitchDeploy(TaskFileInventory inventory,
     };
     std::map<std::string, PlannedLooseFile> plannedLoose;
 
+    // Cache destination parent directory existence so inspecting large multi-file
+    // ports into a fresh destination avoids thousands of redundant ENOENT lstats
+    // on Switch FAT32 SD.
+    std::unordered_set<std::string> missingDestDirs;
+    std::unordered_set<std::string> existingDestDirs;
+    auto destinationParentMissing = [&](const std::string& destPath) -> bool {
+        const std::string parent = parentPath(destPath);
+        if (parent.empty() || parent == targetRoot || parent == sdRoot)
+            return false;
+        if (missingDestDirs.count(parent))
+            return true;
+        if (existingDestDirs.count(parent))
+            return false;
+        // Walk ancestors up to targetRoot/sdRoot to reuse cached missing roots.
+        std::vector<std::string> chain;
+        std::string cur = parent;
+        while (!cur.empty() && cur != targetRoot && cur != sdRoot) {
+            if (missingDestDirs.count(cur)) {
+                for (const std::string& d : chain)
+                    missingDestDirs.insert(d);
+                return true;
+            }
+            if (existingDestDirs.count(cur))
+                break;
+            chain.push_back(cur);
+            std::string next = parentPath(cur);
+            if (next == cur)
+                break;
+            cur = std::move(next);
+        }
+        // Probe from highest unknown ancestor down so a missing top-level port
+        // directory resolves all nested children in a single lstat.
+        for (auto it = chain.rbegin(); it != chain.rend(); ++it) {
+            struct stat st {};
+            if (lstat(it->c_str(), &st) != 0) {
+                if (errno == ENOENT) {
+                    for (auto miss = it; miss != chain.rend(); ++miss)
+                        missingDestDirs.insert(*miss);
+                    return true;
+                }
+                return false;
+            }
+            if (S_ISDIR(st.st_mode)) {
+                existingDestDirs.insert(*it);
+            } else {
+                return false;
+            }
+        }
+        return false;
+    };
+
     auto assessEntry = [&](SwitchDeployEntry& e) -> bool {
+        if (destinationParentMissing(e.destinationPath)) {
+            e.state = SwitchDeployEntryState::Missing;
+            result.plan.bytesToCopy += e.size;
+            return true;
+        }
         struct stat destination {};
         if (lstat(e.destinationPath.c_str(), &destination) != 0) {
             if (errno != ENOENT) {
@@ -2250,7 +2306,8 @@ bool SwitchDeployService::inventory(const std::string& taskId,
 bool SwitchDeployService::start(const std::string& taskId,
                                 std::string& error,
                                 bool includeArchives, bool manualApproved,
-                                bool overwriteConflicts) {
+                                bool overwriteConflicts,
+                                const SwitchDeployInspection* precomputedInspection) {
     std::lock_guard<std::recursive_mutex> layoutLock(layoutMutex_);
     PortLayoutRules rules;
     bool manual = false;
@@ -2266,6 +2323,15 @@ bool SwitchDeployService::start(const std::string& taskId,
         clearInspecting(taskId);
         return false;
     }
+    std::optional<SwitchDeployInspection> reusableInspection;
+    const bool hasMatchingPrecomputed =
+        precomputedInspection != nullptr &&
+        precomputedInspection->plan.taskId == taskId &&
+        precomputedInspection->plan.targetRoot == targetRoot_;
+    if (hasMatchingPrecomputed && precomputedInspection->canStart() &&
+        !overwriteConflicts) {
+        reusableInspection = *precomputedInspection;
+    }
     if (task && task->mode == TransferMode::PortInstall) {
         if (manual) {
             TaskFileInventory inventory;
@@ -2273,6 +2339,16 @@ bool SwitchDeployService::start(const std::string& taskId,
             if (!std::all_of(inventory.files.begin(), inventory.files.end(),
                 [&rules](const TaskFileInfo& file) { return rules.count(file.logicalPath) != 0; })) {
                 error = "Review every port file and destination before installing.";
+                clearInspecting(taskId);
+                return false;
+            }
+        } else if (hasMatchingPrecomputed) {
+            if (!precomputedInspection->canStart() &&
+                !(overwriteConflicts &&
+                  precomputedInspection->problem == SwitchDeployProblem::Conflict)) {
+                error = precomputedInspection->detail.empty()
+                    ? "Review every port file and destination before installing."
+                    : precomputedInspection->detail;
                 clearInspecting(taskId);
                 return false;
             }
@@ -2287,6 +2363,8 @@ bool SwitchDeployService::start(const std::string& taskId,
                 clearInspecting(taskId);
                 return false;
             }
+            if (inspection.canStart() && !overwriteConflicts)
+                reusableInspection = inspection;
         }
     }
     if (workerBusy_.load()) {
@@ -2334,8 +2412,10 @@ bool SwitchDeployService::start(const std::string& taskId,
     }
     workerBusy_.store(true);
     worker_ = std::thread([this, lease = std::move(*lease),
-                           includeArchives, overwriteConflicts]() mutable {
-        run(std::move(lease), includeArchives, overwriteConflicts);
+                           includeArchives, overwriteConflicts,
+                           reusable = std::move(reusableInspection)]() mutable {
+        run(std::move(lease), includeArchives, overwriteConflicts,
+            std::move(reusable));
     });
     log_msg("[deploy] worker started %s archives=%d overwrite=%d\n",
             taskId.c_str(), includeArchives ? 1 : 0,
@@ -2344,13 +2424,38 @@ bool SwitchDeployService::start(const std::string& taskId,
 }
 
 void SwitchDeployService::run(DownloadManager::ExternalDeployLease lease,
-                              bool includeArchives, bool overwriteConflicts) {
-    TaskFileInventory inventory;
+                              bool includeArchives, bool overwriteConflicts,
+                              std::optional<SwitchDeployInspection> precomputedInspection) {
+    const bool portTransaction =
+        lease.task().mode == TransferMode::PortInstall;
+    const bool payloadReceiptValid =
+        portTransaction &&
+        receiptState(lease.task().id) == SwitchDeployReceiptState::Valid;
+    SwitchDeployInspection inspection;
     std::string error;
-    if (!buildTaskFileInventory(appRoot_, lease.task(), inventory, error)) {
-        finish(SwitchDeployPhase::Failed, SwitchDeployProblem::Io,
-               std::move(error));
-        return;
+    const bool reusePrecomputed =
+        precomputedInspection.has_value() && !payloadReceiptValid &&
+        precomputedInspection->canStart() &&
+        precomputedInspection->plan.taskId == lease.task().id &&
+        precomputedInspection->plan.targetRoot == targetRoot_;
+    if (reusePrecomputed) {
+        inspection = std::move(*precomputedInspection);
+    } else {
+        TaskFileInventory inventory;
+        if (!buildTaskFileInventory(appRoot_, lease.task(), inventory, error)) {
+            finish(SwitchDeployPhase::Failed, SwitchDeployProblem::Io,
+                   std::move(error));
+            return;
+        }
+        PortLayoutRules rules;
+        bool manual = false;
+        if (portTransaction && !loadLayout(lease.task().id, rules, manual, error)) {
+            finish(SwitchDeployPhase::Failed, SwitchDeployProblem::Io, error);
+            return;
+        }
+        inspection = inspectSwitchDeploy(
+            std::move(inventory), targetRoot_,
+            lease.task().mode == TransferMode::StreamInstall, portTransaction, rules);
     }
     // The receipt records the title ids of the installed packages (the
     // forwarder NSP carries its id in the file name): Uninstall links a
@@ -2358,28 +2463,15 @@ void SwitchDeployService::run(DownloadManager::ExternalDeployLease lease,
     std::vector<std::string> receiptTitleIds;
     {
         std::set<std::string> seen;
-        const bool explicitInstall = std::any_of(inventory.files.begin(), inventory.files.end(),
+        const bool explicitInstall = std::any_of(
+            inspection.inventory.files.begin(), inspection.inventory.files.end(),
             [](const TaskFileInfo& file) { return file.action == TaskFileAction::Install; });
-        for (const TaskFileInfo& file : inventory.files)
+        for (const TaskFileInfo& file : inspection.inventory.files)
             if (file.package && (!explicitInstall || file.action == TaskFileAction::Install))
                 for (const std::string& id : titleIdsInPath(file.logicalPath))
                     if (seen.insert(id).second)
                         receiptTitleIds.push_back(id);
     }
-    const bool portTransaction =
-        lease.task().mode == TransferMode::PortInstall;
-    const bool payloadReceiptValid =
-        portTransaction &&
-        receiptState(lease.task().id) == SwitchDeployReceiptState::Valid;
-    PortLayoutRules rules;
-    bool manual = false;
-    if (portTransaction && !loadLayout(lease.task().id, rules, manual, error)) {
-        finish(SwitchDeployPhase::Failed, SwitchDeployProblem::Io, error);
-        return;
-    }
-    SwitchDeployInspection inspection = inspectSwitchDeploy(
-        std::move(inventory), targetRoot_,
-        lease.task().mode == TransferMode::StreamInstall, portTransaction, rules);
     if (payloadReceiptValid) {
         // A failed package stage retries from the durable payload receipt.
         // Do not re-extract archives (which would now correctly conflict with
