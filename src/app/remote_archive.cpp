@@ -68,6 +68,20 @@ bool rarName(const uint8_t* data, size_t size, bool unicode, std::string& name) 
     }
     return !name.empty();
 }
+bool readVint(const uint8_t* data, size_t size, size_t& pos, uint64_t& value) {
+    value = 0;
+    unsigned shift = 0;
+    for (int i = 0; i < 10; ++i) {
+        if (pos >= size) return false;
+        const uint8_t b = data[pos++];
+        if (i == 9 && (b & 0xfe)) return false;
+        value |= uint64_t(b & 0x7f) << shift;
+        if (!(b & 0x80)) return true;
+        shift += 7;
+    }
+    return false;
+}
+
 }
 
 RemoteArchive::RemoteArchive(std::string url, uint64_t bytes, RangeFetcher fetcher)
@@ -138,6 +152,122 @@ bool RemoteArchive::openRar4(const std::function<bool()>& stopped, std::string& 
     return main;
 }
 
+bool RemoteArchive::openRar5(const std::function<bool()>& stopped, std::string& error) {
+    uint64_t cursor = 8, metadata = 0;
+    size_t blocks = 0;
+    bool main = false;
+    directoryOffset_ = bytes_;
+    while (cursor < bytes_) {
+        if (stopped()) return false;
+        if (bytes_ - cursor < 6)
+            return fail(error, "Truncated grouped RAR5 header.");
+        const size_t probeBytes = static_cast<size_t>(std::min<uint64_t>(16, bytes_ - cursor));
+        std::vector<uint8_t> probe;
+        if (!readBytes(cursor, probeBytes, probe, stopped, error)) return false;
+        size_t pos = 4;
+        uint64_t headerSize = 0;
+        if (!readVint(probe.data(), probe.size(), pos, headerSize) ||
+            headerSize < 2 || headerSize > (16u << 20))
+            return fail(error, "Grouped RAR5 has an invalid header or exceeds the metadata limit.");
+        const uint64_t totalHeader = pos + headerSize;
+        if (++blocks > 65536 || metadata + totalHeader > (16u << 20) ||
+            totalHeader > bytes_ - cursor)
+            return fail(error, "Grouped RAR5 has an invalid header or exceeds the metadata limit.");
+        metadata += totalHeader;
+        std::vector<uint8_t> header;
+        if (!readBytes(cursor, static_cast<size_t>(totalHeader), header, stopped, error))
+            return false;
+        const uint8_t* h = header.data();
+        if (crc32(0, h + 4, static_cast<uInt>(totalHeader - 4)) != u32(h))
+            return fail(error, "Grouped RAR5 header failed CRC validation.");
+        size_t p = pos;
+        const size_t end = static_cast<size_t>(totalHeader);
+        uint64_t type = 0, flags = 0, extraSize = 0, dataSize = 0;
+        if (!readVint(h, end, p, type) || !readVint(h, end, p, flags))
+            return fail(error, "Truncated grouped RAR5 header.");
+        if ((flags & 0x0001) && !readVint(h, end, p, extraSize))
+            return fail(error, "Truncated grouped RAR5 extra size.");
+        if ((flags & 0x0002) && !readVint(h, end, p, dataSize))
+            return fail(error, "Truncated grouped RAR5 data size.");
+        if (extraSize > end - p)
+            return fail(error, "Invalid grouped RAR5 extra area.");
+        const size_t fieldEnd = end - static_cast<size_t>(extraSize);
+        if (type == 1) {
+            uint64_t archiveFlags = 0;
+            if (main || (flags & 0x0018) || !readVint(h, fieldEnd, p, archiveFlags) ||
+                (archiveFlags & 0x0001))
+                return fail(error, "Encrypted or multi-volume grouped RAR5 is not supported.");
+            main = true;
+        } else if (type == 4) {
+            return fail(error, "Encrypted grouped RAR5 is not supported.");
+        } else if (type == 2) {
+            if (!main)
+                return fail(error, "Grouped RAR5 file header appeared before main header.");
+            uint64_t fileFlags = 0, unpackedSize = 0, attrs = 0, compInfo = 0, hostOs = 0, nameLen = 0;
+            if (!readVint(h, fieldEnd, p, fileFlags) ||
+                !readVint(h, fieldEnd, p, unpackedSize) ||
+                !readVint(h, fieldEnd, p, attrs))
+                return fail(error, "Truncated grouped RAR5 file header.");
+            if (fileFlags & 0x0002) {
+                if (fieldEnd - p < 4) return fail(error, "Truncated grouped RAR5 mtime.");
+                p += 4;
+            }
+            uint32_t dataCrc = 0;
+            if (fileFlags & 0x0004) {
+                if (fieldEnd - p < 4) return fail(error, "Truncated grouped RAR5 file CRC.");
+                dataCrc = u32(h + p);
+                p += 4;
+            }
+            if (!readVint(h, fieldEnd, p, compInfo) ||
+                !readVint(h, fieldEnd, p, hostOs) ||
+                !readVint(h, fieldEnd, p, nameLen))
+                return fail(error, "Truncated grouped RAR5 file metadata.");
+            if (!nameLen || nameLen > 4096 || nameLen > fieldEnd - p)
+                return fail(error, "Invalid grouped RAR5 member name.");
+            Entry entry;
+            entry.headerOffset = cursor;
+            entry.dataOffset = cursor + totalHeader;
+            entry.bytes = unpackedSize;
+            entry.packedBytes = dataSize;
+            entry.crc = dataCrc;
+            entry.hasCrc = (fileFlags & 0x0004) != 0;
+            entry.path.assign(reinterpret_cast<const char*>(h + p), static_cast<size_t>(nameLen));
+            std::replace(entry.path.begin(), entry.path.end(), '\\', '/');
+            const uint64_t method = (compInfo >> 7) & 7;
+            const bool solid = (compInfo & 0x0040) != 0;
+            entry.method = (method == 0 && !solid) ? 0 : 0xffff;
+            if ((flags & 0x0018) || (fileFlags & 0x0008))
+                entry.flags |= 1;
+            size_t ep = fieldEnd;
+            while (ep < end) {
+                uint64_t recSize = 0, recType = 0;
+                if (!readVint(h, end, ep, recSize) || recSize > end - ep)
+                    return fail(error, "Truncated grouped RAR5 extra record.");
+                const size_t recEnd = ep + static_cast<size_t>(recSize);
+                if (!readVint(h, recEnd, ep, recType))
+                    return fail(error, "Truncated grouped RAR5 extra record type.");
+                if (recType == 1) entry.flags |= 1;      // File encryption
+                else if (recType == 5) entry.symlink = true; // Redirection / symlink
+                ep = recEnd;
+            }
+            if (!(fileFlags & 0x0001))
+                entries_.push_back(std::move(entry));
+        } else if (type == 5) {
+            uint64_t endFlags = 0;
+            if (!main || (p < fieldEnd && !readVint(h, fieldEnd, p, endFlags)) ||
+                (endFlags & 0x0001))
+                return fail(error, "Grouped RAR5 requires another volume.");
+            return true;
+        } else if (type != 3 && !(flags & 0x0004)) {
+            return fail(error, "Grouped RAR5 contains an unsupported mandatory header.");
+        }
+        if (dataSize > bytes_ - cursor - totalHeader)
+            return fail(error, "Grouped RAR5 member extends beyond the download.");
+        cursor += totalHeader + dataSize;
+    }
+    return main;
+}
+
 bool RemoteArchive::readBytes(uint64_t offset, size_t count, std::vector<uint8_t>& out,
                           const std::function<bool()>& stopped, std::string& error) const {
     if (offset > bytes_ || count > bytes_ - offset)
@@ -162,12 +292,18 @@ bool RemoteArchive::readBytes(uint64_t offset, size_t count, std::vector<uint8_t
 
 bool RemoteArchive::open(const std::function<bool()>& stopped, std::string& error) {
     entries_.clear();
-    rar4_ = false;
-    std::vector<uint8_t> signature;
-    if (!readBytes(0, 7, signature, stopped, error)) return false;
-    if (std::memcmp(signature.data(), "Rar!\x1a\x07\x00", 7) == 0) {
-        rar4_ = true;
-        return openRar4(stopped, error);
+    format_ = Format::Zip;
+    if (bytes_ >= 8) {
+        std::vector<uint8_t> signature;
+        if (!readBytes(0, 8, signature, stopped, error)) return false;
+        if (std::memcmp(signature.data(), "Rar!\x1a\x07\x00", 7) == 0) {
+            format_ = Format::Rar4;
+            return openRar4(stopped, error);
+        }
+        if (std::memcmp(signature.data(), "Rar!\x1a\x07\x01\x00", 8) == 0) {
+            format_ = Format::Rar5;
+            return openRar5(stopped, error);
+        }
     }
     if (bytes_ < 22) return fail(error, "Grouped download is not a valid ZIP archive.");
     const size_t tailBytes = static_cast<size_t>(std::min<uint64_t>(bytes_, 65557));
@@ -185,7 +321,7 @@ bool RemoteArchive::open(const std::function<bool()>& stopped, std::string& erro
         if (!readBytes(0, 8, signature, stopped, error)) return false;
         char detail[160];
         std::snprintf(detail, sizeof(detail),
-            "Grouped download is not supported ZIP/RAR4 (size=%llu signature=%02x%02x%02x%02x%02x%02x%02x%02x).",
+            "Grouped download is not supported ZIP/RAR (size=%llu signature=%02x%02x%02x%02x%02x%02x%02x%02x).",
             (unsigned long long)bytes_, signature[0], signature[1], signature[2], signature[3],
             signature[4], signature[5], signature[6], signature[7]);
         error = detail;
@@ -281,7 +417,7 @@ bool RemoteArchive::prepare(size_t index, const std::function<bool()>& stopped, 
         return fail(error, "Selected grouped archive member is encrypted or uses unsupported compression.");
     if (e.method == 0 && e.bytes != e.packedBytes)
         return fail(error, "Stored grouped archive member has inconsistent sizes.");
-    if (rar4_) { e.prepared = true; return !stopped(); }
+    if (format_ != Format::Zip) { e.prepared = true; return !stopped(); }
     std::vector<uint8_t> header;
     // The directory already supplies the expected name length: validate the
     // local header and name in one request, reducing per-DLC round trips.
@@ -360,7 +496,7 @@ bool RemoteArchive::read(size_t index, uint64_t offset, uint64_t end,
     if (error == kDebridRangeNotSupported)
         return fail(error, "Grouped archive server ignored HTTP Range; no new torrent was created.");
     if (bad || (ok && (received != packedEnd - start || produced != (e.method == 0 ? limit : e.bytes) ||
-        (e.method == 8 && !finished) || ((e.method == 8 || (offset == 0 && limit == e.bytes)) && crc != e.crc))))
+        (e.method == 8 && !finished) || ((e.method == 8 || (offset == 0 && limit == e.bytes)) && e.hasCrc && crc != e.crc))))
         return fail(error, "Grouped archive member failed size/decompression/CRC validation.");
     return ok;
 }

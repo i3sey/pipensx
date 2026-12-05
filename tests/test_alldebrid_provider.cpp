@@ -84,6 +84,15 @@ int main() {
     assert(!zipP.resolveDownloadUrl(id, info, 0, info.files[0], url, err));
     assert(err.find("archive") != std::string::npos);
 
+    // Legitimate archive file in torrent (file.path is itself a .zip) must be allowed.
+    DebridFile zipFile = info.files[0];
+    zipFile.path = "game.zip";
+    zipFile.bytes = 900000;
+    url.clear();
+    err.clear();
+    assert(zipP.resolveDownloadUrl(id, info, 0, zipFile, url, err));
+    assert(url == "https://xx.debrid.it/x.zip");
+
     AdTransport sizeT =
         [](const AdHttpRequest& r, AdHttpResponse& res, std::string&) {
             res.status = 200;

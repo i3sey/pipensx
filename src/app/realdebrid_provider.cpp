@@ -179,8 +179,9 @@ bool RealdebridProvider::resolveDownloadUrl(const std::string& /*id*/,
     RdUnrestrict got;
     if (!client_.unrestrictLink(info.links[kthSelected], got, error))
         return false;
-    if (isCompressedArchiveName(got.filename) ||
-        mimeLooksLikeArchive(got.mimeType)) {
+    if (!isCompressedArchiveName(file.path) &&
+        (isCompressedArchiveName(got.filename) ||
+         mimeLooksLikeArchive(got.mimeType))) {
         error = "Real-Debrid returned an archive ('" +
                 (got.filename.empty() ? got.mimeType : got.filename) +
                 "'), not the NSP. Delete the torrent on Real-Debrid and retry.";

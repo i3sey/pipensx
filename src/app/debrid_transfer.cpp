@@ -471,8 +471,16 @@ std::string baseName(const std::string& path) {
     return slash == std::string::npos ? path : path.substr(slash + 1);
 }
 
+bool hasInstallablePackage(const std::vector<DebridFile>& files) {
+    for (const auto& f : files)
+        if (isPackageName(f.path))
+            return true;
+    return false;
+}
+
 bool selected(const DebridTaskSpec& spec, size_t index,
-              const DebridFile& file, const std::string& torrentName) {
+              const DebridFile& file, const std::string& torrentName,
+              bool torrentHasPackages) {
     bool wanted = false;
     if (!spec.selectionRelativePaths.empty()) {
         bool safe = false;
@@ -499,7 +507,9 @@ bool selected(const DebridTaskSpec& spec, size_t index,
     // Stream-install packages go to NCM. Explicit Download extras (zip /
     // LayeredFS) still fetch so they can deploy after the packages commit.
     // Unselected junk stays skipped so a leftover rusifikator cannot fail
-    // the task at 100%.
+    // the task at 100%. If a magnet-only StreamInstall torrent contains no
+    // NSP/NSZ packages at all (e.g. only ZIP/RAR/port archives), fall back
+    // to downloading its files to disk instead of selecting nothing.
     //
     // Live debrid tasks send the mask as selectionPaths (basename+size)
     // because the provider's file order is not the torrent's. Do not index
@@ -508,6 +518,8 @@ bool selected(const DebridTaskSpec& spec, size_t index,
     if (spec.mode == TransferMode::StreamInstall && !isPackageName(file.path)) {
         if (!spec.selectionPaths.empty() || !spec.selectionRelativePaths.empty())
             return true;
+        if (spec.fileSelection.empty())
+            return !torrentHasPackages;
         if (index >= spec.fileSelection.size())
             return false;
         const uint8_t action = spec.fileSelection[index];
@@ -520,9 +532,10 @@ bool selected(const DebridTaskSpec& spec, size_t index,
 size_t kthSelectedIndex(const DebridTaskSpec& spec,
                         const std::vector<DebridFile>& files, size_t index,
                         const std::string& torrentName) {
+    const bool hasPackages = hasInstallablePackage(files);
     size_t k = 0;
     for (size_t i = 0; i < index; ++i)
-        if (selected(spec, i, files[i], torrentName))
+        if (selected(spec, i, files[i], torrentName, hasPackages))
             ++k;
     return k;
 }
@@ -530,9 +543,10 @@ size_t kthSelectedIndex(const DebridTaskSpec& spec,
 std::vector<size_t> selectedFileOrder(const DebridTaskSpec& spec,
                                       const std::vector<DebridFile>& files,
                                       const std::string& torrentName) {
+    const bool hasPackages = hasInstallablePackage(files);
     std::vector<size_t> order;
     for (size_t i = 0; i < files.size(); ++i)
-        if (selected(spec, i, files[i], torrentName))
+        if (selected(spec, i, files[i], torrentName, hasPackages))
             order.push_back(i);
     std::stable_sort(order.begin(), order.end(),
                      [&](size_t a, size_t b) {
@@ -1104,8 +1118,9 @@ Step pollUntilReady(RunContext& ctx) {
         size_t wantedCount = 0;
         size_t wantedSelectedOnServer = 0;
         size_t serverSelectedCount = 0;
+        const bool infoHasPackages = hasInstallablePackage(info.files);
         for (size_t i = 0; i < info.files.size(); ++i) {
-            const bool wanted = selected(ctx.spec, i, info.files[i], info.name);
+            const bool wanted = selected(ctx.spec, i, info.files[i], info.name, infoHasPackages);
             if (wanted) {
                 ++wantedCount;
                 if (!info.files[i].id.empty())
@@ -1217,7 +1232,7 @@ Step pollUntilReady(RunContext& ctx) {
                         file.path.erase(file.path.begin());
                     file.localPath = file.path;
                     file.bytes = info.files[i].bytes;
-                    file.action = !selected(ctx.spec, i, info.files[i], info.name)
+                    file.action = !selected(ctx.spec, i, info.files[i], info.name, infoHasPackages)
                         ? static_cast<uint8_t>(FileAction::Skip)
                         : installs(ctx.spec, i, info.files[i])
                             ? static_cast<uint8_t>(FileAction::Install)
@@ -2715,9 +2730,10 @@ DebridRunResult DebridTransfer::run(
             if (v) { hadNonEmptySelection = true; break; }
     }
 
+    const bool torrentHasPackages = hasInstallablePackage(ctx.files);
     uint64_t selectedCount = 0;
     for (size_t i = 0; i < ctx.files.size(); ++i) {
-        if (selected(spec, i, ctx.files[i], ctx.torrentName)) {
+        if (selected(spec, i, ctx.files[i], ctx.torrentName, torrentHasPackages)) {
             ctx.totalBytes += ctx.files[i].bytes;
             ++selectedCount;
         }
@@ -2750,7 +2766,10 @@ DebridRunResult DebridTransfer::run(
                 if (ctx.files[j].serverSelected == 1) ++kthSelected;
         }
         Step fs = Step::Ok;
-        if (installs(ctx.spec, i, file)) {
+        const bool isRealDebrid =
+            std::strcmp(ctx.provider.name(), "realdebrid") == 0;
+        const bool doInstall = installs(ctx.spec, i, file);
+        if (doInstall) {
             if (packageOrdinal >= spec.packagesInstalled) {
                 if (groupedSources.count(i)) {
                     fs = transferGroupedFile(ctx, groupedSources.at(i), file, true);
@@ -2762,7 +2781,6 @@ DebridRunResult DebridTransfer::run(
                         spec.taskId.c_str(), packageOrdinal, file.path.c_str(),
                         static_cast<unsigned long long>(file.bytes));
             }
-            ++packageOrdinal;
         } else {
             if (groupedSources.count(i)) {
                 fs = transferGroupedFile(ctx, groupedSources.at(i), file, false);
@@ -2770,6 +2788,24 @@ DebridRunResult DebridTransfer::run(
                 fs = downloadPlainFile(ctx, kthSelected, file);
             }
         }
+        if (fs == Step::Failed && isRealDebrid && !ctx.groupedDownload &&
+            ctx.error.find("returned an archive") != std::string::npos) {
+            log_msg("[debrid] Real-Debrid returned an archive for 1:1 link "
+                    "id=%s path='%s'; falling back to grouped archive reader\n",
+                    ctx.debridId.c_str(), file.path.c_str());
+            ctx.groupedDownload = true;
+            ctx.error.clear();
+            const Step prepared = prepareGroupedSources(ctx, order, groupedSources);
+            if (prepared == Step::Stopped)
+                return DebridRunResult::Stopped;
+            if (prepared == Step::Ok && groupedSources.count(i)) {
+                fs = transferGroupedFile(ctx, groupedSources.at(i), file, doInstall);
+            } else {
+                fs = Step::Failed;
+            }
+        }
+        if (doInstall)
+            ++packageOrdinal;
         if (fs == Step::Stopped)
             return DebridRunResult::Stopped;
         if (fs == Step::Failed) {

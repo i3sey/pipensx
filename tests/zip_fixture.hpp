@@ -95,4 +95,60 @@ inline std::string build(const std::vector<File>& files, bool zip64 = false,
     number(out, 0, 2);
     return out;
 }
+
+inline void vint(std::string& out, uint64_t value) {
+    do {
+        uint8_t byte = static_cast<uint8_t>(value & 0x7f);
+        value >>= 7;
+        if (value) byte |= 0x80;
+        out.push_back(static_cast<char>(byte));
+    } while (value);
+}
+
+inline std::string rar5(const std::vector<File>& files) {
+    std::string out("Rar!\x1a\x07\x01\x00", 8);
+    auto block = [&](uint64_t type, uint64_t flags, const std::string& body,
+                     uint64_t dataSize = 0) {
+        std::string payload;
+        vint(payload, type);
+        vint(payload, flags);
+        if (flags & 0x0002) vint(payload, dataSize);
+        payload += body;
+        std::string sizeBytes;
+        vint(sizeBytes, payload.size());
+        std::string crcInput = sizeBytes + payload;
+        const uint32_t crc = static_cast<uint32_t>(
+            crc32(0, reinterpret_cast<const Bytef*>(crcInput.data()),
+                  static_cast<uInt>(crcInput.size())));
+        number(out, crc, 4);
+        out += crcInput;
+    };
+    {
+        std::string mainBody;
+        vint(mainBody, 0); // archive flags: single volume
+        block(1, 0, mainBody);
+    }
+    for (const auto& file : files) {
+        std::string body;
+        vint(body, 0x0004); // file flags: CRC32 present
+        vint(body, file.data.size()); // unpacked size
+        vint(body, 0); // attributes
+        const uint32_t dataCrc = static_cast<uint32_t>(
+            crc32(0, reinterpret_cast<const Bytef*>(file.data.data()),
+                  static_cast<uInt>(file.data.size())));
+        number(body, dataCrc, 4);
+        vint(body, 0); // compression info: method 0 (Store), non-solid
+        vint(body, 1); // host OS: Unix
+        vint(body, file.path.size());
+        body += file.path;
+        block(2, 0x0002, body, file.data.size());
+        out += file.data;
+    }
+    {
+        std::string endBody;
+        vint(endBody, 0); // end flags: last volume
+        block(5, 0, endBody);
+    }
+    return out;
+}
 } // namespace zip_fixture

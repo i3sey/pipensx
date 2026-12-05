@@ -2949,6 +2949,210 @@ void testSolidNszInStreamResumeOnRecvError() {
 
 } // namespace
 
+void testRealdebridGroupedRar5StreamInstall() {
+    using Json = nlohmann::json;
+    const std::string root = "/tmp/pipensx-rd-rar5-test";
+    std::filesystem::remove_all(root);
+    std::filesystem::create_directories(root);
+    const auto package = makePfs0({{"00112233445566778899aabbccddeeff.nca",
+                                    std::vector<uint8_t>(64, 0x22)}});
+    const std::string body(package.begin(), package.end());
+    std::vector<zip_fixture::File> members = {
+        {"Game/Base [0100D71004694000][v0].nsp", body, false},
+        {"Game/Update [0100D71004694800][v1].nsp", body, false},
+    };
+    const std::string archive = zip_fixture::rar5(members);
+    RdTransport transport = [&](const RdHttpRequest& request, RdHttpResponse& response, std::string&) {
+        response.status = 200;
+        if (request.url.find("/torrents/info/") != std::string::npos) {
+            Json files = Json::array();
+            for (size_t i = 0; i < members.size(); ++i)
+                files.push_back({{"id", i + 1}, {"path", "/" + members[i].path},
+                                 {"bytes", body.size()}, {"selected", 1}});
+            response.body = Json({{"id", "rar5id"}, {"filename", "Game"},
+                                  {"status", "downloaded"}, {"progress", 100},
+                                  {"files", files},
+                                  {"links", Json::array({"https://rd.to/rar5.rar"})}}).dump();
+        } else if (request.url.find("/unrestrict/link") != std::string::npos) {
+            response.body = Json({{"filename", "bundle.rar"}, {"filesize", archive.size()},
+                                  {"mimeType", "application/x-rar-compressed"},
+                                  {"download", "https://cdn.example/bundle.rar"}}).dump();
+        }
+        return true;
+    };
+    RangeFetcher fetcher = [&](const std::string&, uint64_t offset, uint64_t end,
+        const std::function<bool(const uint8_t*, size_t)>& sink,
+        const std::function<bool()>&, std::string&) {
+        assert(end && offset <= end && end <= archive.size());
+        return sink(reinterpret_cast<const uint8_t*>(archive.data() + offset), end - offset);
+    };
+    RealdebridProvider provider("k", transport);
+    DebridTransfer transfer(provider, fetcher);
+    DebridTaskSpec spec;
+    spec.taskId = std::string(40, 'b');
+    spec.debridId = "rar5id";
+    spec.dataPath = root;
+    spec.workingRoot = root;
+    spec.mode = TransferMode::StreamInstall;
+    std::string id, error;
+    DebridProgress last;
+    const auto result = transfer.run(spec, [] { return false; },
+        [&](const DebridProgress& p) { last = p; }, id, error);
+    if (result != DebridRunResult::Finished)
+        std::fprintf(stderr, "rar5 grouped error=%s\n", error.c_str());
+    assert(result == DebridRunResult::Finished);
+    assert(last.packagesInstalled == 2);
+    std::filesystem::remove_all(root);
+    std::puts("testRealdebridGroupedRar5StreamInstall ok");
+}
+
+void testRealdebridSingleLinkArchiveFallback() {
+    using Json = nlohmann::json;
+    const std::string root = "/tmp/pipensx-rd-single-archive-test";
+    std::filesystem::remove_all(root);
+    std::filesystem::create_directories(root);
+    const auto package = makePfs0({{"00112233445566778899aabbccddeeff.nca",
+                                    std::vector<uint8_t>(64, 0x33)}});
+    const std::string body(package.begin(), package.end());
+    std::vector<zip_fixture::File> members = {
+        {"Single/Game [0100D71004694000][v0].nsp", body, false},
+    };
+    const std::string archive = zip_fixture::build(members, false);
+    RdTransport transport = [&](const RdHttpRequest& request, RdHttpResponse& response, std::string&) {
+        response.status = 200;
+        if (request.url.find("/torrents/info/") != std::string::npos) {
+            Json files = Json::array({
+                {{"id", 1}, {"path", "/Single/Game [0100D71004694000][v0].nsp"},
+                 {"bytes", body.size()}, {"selected", 1}}
+            });
+            response.body = Json({{"id", "single1"}, {"filename", "Single"},
+                                  {"status", "downloaded"}, {"progress", 100},
+                                  {"files", files},
+                                  {"links", Json::array({"https://rd.to/single.zip"})}}).dump();
+        } else if (request.url.find("/unrestrict/link") != std::string::npos) {
+            response.body = Json({{"filename", "Single.zip"}, {"filesize", archive.size()},
+                                  {"mimeType", "application/zip"},
+                                  {"download", "https://cdn.example/Single.zip"}}).dump();
+        }
+        return true;
+    };
+    RangeFetcher fetcher = [&](const std::string&, uint64_t offset, uint64_t end,
+        const std::function<bool(const uint8_t*, size_t)>& sink,
+        const std::function<bool()>&, std::string&) {
+        assert(end && offset <= end && end <= archive.size());
+        return sink(reinterpret_cast<const uint8_t*>(archive.data() + offset), end - offset);
+    };
+    RealdebridProvider provider("k", transport);
+    DebridTransfer transfer(provider, fetcher);
+    DebridTaskSpec spec;
+    spec.taskId = std::string(40, 'c');
+    spec.debridId = "single1";
+    spec.dataPath = root;
+    spec.workingRoot = root;
+    spec.mode = TransferMode::StreamInstall;
+    std::string id, error;
+    DebridProgress last;
+    const auto result = transfer.run(spec, [] { return false; },
+        [&](const DebridProgress& p) { last = p; }, id, error);
+    if (result != DebridRunResult::Finished)
+        std::fprintf(stderr, "single-link archive fallback error=%s\n", error.c_str());
+    assert(result == DebridRunResult::Finished);
+    assert(last.packagesInstalled == 1);
+    std::filesystem::remove_all(root);
+    std::puts("testRealdebridSingleLinkArchiveFallback ok");
+}
+
+void testMagnetOnlyArchiveTorrentDownloadsInStreamInstallMode() {
+    using Json = nlohmann::json;
+    const std::string root = "/tmp/pipensx-magnet-archive-fallback-test";
+    std::filesystem::remove_all(root);
+    std::filesystem::create_directories(root + "/tb");
+    std::filesystem::create_directories(root + "/rd");
+    const std::string payload = "PK\x03\x04" "fake-port-zip-payload";
+
+    // 1. TorBox: magnet-only StreamInstall with only a .zip file downloads it to disk.
+    {
+        TorboxTransport tbTransport = [&](const TorboxHttpRequest& req, TorboxHttpResponse& resp, std::string&) {
+            resp.status = 200;
+            if (req.url.find("mylist") != std::string::npos) {
+                resp.body = Json({{"success", true}, {"data", {
+                    {"id", 77}, {"name", "PortRelease"}, {"size", payload.size()},
+                    {"progress", 1.0}, {"download_state", "cached"},
+                    {"download_finished", true}, {"download_present", true},
+                    {"files", Json::array({{{"id", 0}, {"name", "PortRelease/port.zip"}, {"size", payload.size()}}})}
+                }}}).dump();
+            } else if (req.url.find("requestdl") != std::string::npos) {
+                resp.body = "{\"success\":true,\"data\":\"https://cdn.example/port.zip\"}";
+            }
+            return true;
+        };
+        RangeFetcher fetcher = [&](const std::string&, uint64_t offset, uint64_t end,
+            const std::function<bool(const uint8_t*, size_t)>& sink,
+            const std::function<bool()>&, std::string&) {
+            const uint64_t lim = end ? end : payload.size();
+            return sink(reinterpret_cast<const uint8_t*>(payload.data() + offset), lim - offset);
+        };
+        TorboxProvider provider("k", tbTransport);
+        DebridTransfer transfer(provider, fetcher);
+        DebridTaskSpec spec;
+        spec.taskId = std::string(40, 'd');
+        spec.debridId = "77";
+        spec.dataPath = root + "/tb";
+        spec.workingRoot = root + "/tb";
+        spec.mode = TransferMode::StreamInstall;
+        std::string id, error;
+        const auto result = transfer.run(spec, [] { return false; }, [](const DebridProgress&) {}, id, error);
+        if (result != DebridRunResult::Finished)
+            std::fprintf(stderr, "torbox archive-only error=%s\n", error.c_str());
+        assert(result == DebridRunResult::Finished);
+        assert(std::filesystem::exists(root + "/tb/port.zip"));
+        assert(std::filesystem::file_size(root + "/tb/port.zip") == payload.size());
+    }
+
+    // 2. Real-Debrid: magnet-only StreamInstall with only a .zip file selects and downloads it to disk.
+    {
+        RdTransport rdTransport = [&](const RdHttpRequest& req, RdHttpResponse& resp, std::string&) {
+            resp.status = 200;
+            if (req.url.find("/torrents/info/") != std::string::npos) {
+                resp.body = Json({{"id", "rdzip1"}, {"filename", "PortRelease"},
+                                  {"status", "downloaded"}, {"progress", 100},
+                                  {"files", Json::array({{{"id", 1}, {"path", "/PortRelease/port.zip"},
+                                                          {"bytes", payload.size()}, {"selected", 1}}})},
+                                  {"links", Json::array({"https://rd.to/port.zip"})}}).dump();
+            } else if (req.url.find("/unrestrict/link") != std::string::npos) {
+                resp.body = Json({{"filename", "port.zip"}, {"filesize", payload.size()},
+                                  {"mimeType", "application/zip"},
+                                  {"download", "https://cdn.example/port.zip"}}).dump();
+            }
+            return true;
+        };
+        RangeFetcher fetcher = [&](const std::string&, uint64_t offset, uint64_t end,
+            const std::function<bool(const uint8_t*, size_t)>& sink,
+            const std::function<bool()>&, std::string&) {
+            const uint64_t lim = end ? end : payload.size();
+            return sink(reinterpret_cast<const uint8_t*>(payload.data() + offset), lim - offset);
+        };
+        RealdebridProvider provider("k", rdTransport);
+        DebridTransfer transfer(provider, fetcher);
+        DebridTaskSpec spec;
+        spec.taskId = std::string(40, 'e');
+        spec.debridId = "rdzip1";
+        spec.dataPath = root + "/rd";
+        spec.workingRoot = root + "/rd";
+        spec.mode = TransferMode::StreamInstall;
+        std::string id, error;
+        const auto result = transfer.run(spec, [] { return false; }, [](const DebridProgress&) {}, id, error);
+        if (result != DebridRunResult::Finished)
+            std::fprintf(stderr, "realdebrid archive-only error=%s\n", error.c_str());
+        assert(result == DebridRunResult::Finished);
+        assert(std::filesystem::exists(root + "/rd/PortRelease/port.zip"));
+        assert(std::filesystem::file_size(root + "/rd/PortRelease/port.zip") == payload.size());
+    }
+
+    std::filesystem::remove_all(root);
+    std::puts("testMagnetOnlyArchiveTorrentDownloadsInStreamInstallMode ok");
+}
+
 int main() {
     testFourPackagesResumeAfterRepeatedInterruptions();
     assert(curl_global_init(CURL_GLOBAL_DEFAULT) == CURLE_OK);
@@ -3026,6 +3230,9 @@ int main() {
     testSplitDownloadOffsetBehaviors();
     testTorboxRetainAndResumeFromAccountHash();
     testSolidNszInStreamResumeOnRecvError();
+    testRealdebridGroupedRar5StreamInstall();
+    testRealdebridSingleLinkArchiveFallback();
+    testMagnetOnlyArchiveTorrentDownloadsInStreamInstallMode();
     std::printf("test_debrid_transfer ok\n");
     curl_global_cleanup();
     return 0;

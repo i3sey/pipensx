@@ -113,7 +113,8 @@ bool AlldebridProvider::resolveDownloadUrl(const std::string& /*id*/,
     AdUnrestrict got;
     if (!client_.unrestrictLink(hosted, got, error))
         return false;
-    if (isCompressedArchiveName(got.filename)) {
+    if (!isCompressedArchiveName(file.path) &&
+        isCompressedArchiveName(got.filename)) {
         error = "AllDebrid returned an archive ('" + got.filename +
                 "'), not the NSP. Delete the torrent on AllDebrid and retry.";
         return false;
