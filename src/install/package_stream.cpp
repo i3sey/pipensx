@@ -1,4 +1,5 @@
 #include "package_stream.hpp"
+#include "content_meta.hpp"
 
 #include <algorithm>
 #include <array>
@@ -1139,8 +1140,8 @@ private:
             if (state.dataPosition !=
                 entry.offset + (entry.size - state.currentInputRemaining))
                 return false;
-            bool ncz = compressed_ && entry.name.size() >= 4 &&
-                       entry.name.substr(entry.name.size() - 4) == ".ncz";
+            bool ncz = compressed_ &&
+                       hasAsciiSuffixCaseInsensitive(entry.name, ".ncz");
             bool wantsDecoder = ncz && !state.skipped;
             if (state.decoderPresent != wantsDecoder)
                 return false;
@@ -1260,8 +1261,8 @@ private:
         const PfsEntry& entry = entries_[entryIndex_];
         currentInputRemaining_ = entry.size;
         currentName_ = entry.name;
-        bool ncz = compressed_ && currentName_.size() >= 4 &&
-                   currentName_.substr(currentName_.size() - 4) == ".ncz";
+        bool ncz = compressed_ &&
+                   hasAsciiSuffixCaseInsensitive(currentName_, ".ncz");
         uint64_t announcedSize = ncz ? 0 : entry.size;
         std::string announcedName = currentName_;
         if (ncz)

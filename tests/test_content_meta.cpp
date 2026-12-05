@@ -218,6 +218,79 @@ int main() {
             assert(path[i] == '\0');
     }
 
+    // Case-insensitive suffix matching and NCA content ID parsing (BUG-062).
+    {
+        using pipensx::install::hasAsciiSuffixCaseInsensitive;
+        using pipensx::install::parseNcaContentId;
+
+        assert(hasAsciiSuffixCaseInsensitive("abc.NCA", ".nca"));
+        assert(hasAsciiSuffixCaseInsensitive("abc.CNMT.NCA", ".cnmt.nca"));
+        assert(hasAsciiSuffixCaseInsensitive("abc.NCZ", ".ncz"));
+        assert(hasAsciiSuffixCaseInsensitive("abc.TIK", ".tik"));
+        assert(hasAsciiSuffixCaseInsensitive("abc.Cert", ".cert"));
+        assert(!hasAsciiSuffixCaseInsensitive("ab", ".nca"));
+
+        uint8_t id[16] {};
+        bool isMeta = false;
+        assert(parseNcaContentId("0123456789abcdef0123456789abcdef.nca", id, isMeta));
+        assert(!isMeta && id[0] == 0x01 && id[15] == 0xef);
+
+        assert(parseNcaContentId("0123456789ABCDEF0123456789ABCDEF.CNMT.NCA", id, isMeta));
+        assert(isMeta && id[0] == 0x01 && id[7] == 0xef);
+
+        assert(parseNcaContentId("subdir/0123456789abcdef0123456789abcdef.NCA", id, isMeta));
+        assert(!isMeta && id[0] == 0x01 && id[15] == 0xef);
+
+        assert(!parseNcaContentId("0123456789abcdef.nca", id, isMeta));
+        assert(!parseNcaContentId("0123456789abcdef0123456789abcdeg.nca", id, isMeta));
+        assert(!parseNcaContentId("0123456789abcdef0123456789abcdef.tik", id, isMeta));
+    }
+
+    // CNMT content verification: streamed match, shared NCM storage fallback,
+    // and structured missing vs size mismatch reporting (BUG-062).
+    {
+        using pipensx::install::CnmtContentStatus;
+        using pipensx::install::verifyCnmtContentEntry;
+
+        struct FakeId { uint8_t c[16]; };
+        struct FakeContent { FakeId id; uint64_t size; bool meta; };
+        const FakeId idA {{1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16}};
+        const FakeId idB {{16,15,14,13,12,11,10,9,8,7,6,5,4,3,2,1}};
+        const FakeId idMeta {{9,9,9,9,9,9,9,9,9,9,9,9,9,9,9,9}};
+        const std::vector<FakeContent> streamed {
+            {idMeta, 4096, true},
+            {idA, 150000, false},
+        };
+        auto noStorage = [](const uint8_t[16], uint64_t&) { return false; };
+
+        auto ok = verifyCnmtContentEntry(idA.c, 150000, streamed, noStorage);
+        assert(ok.status == CnmtContentStatus::OkStreamed);
+
+        auto mismatch = verifyCnmtContentEntry(idA.c, 153440, streamed, noStorage);
+        assert(mismatch.status == CnmtContentStatus::SizeMismatch);
+        assert(mismatch.actualSize == 150000 && mismatch.expectedSize == 153440);
+
+        auto metaIgnored = verifyCnmtContentEntry(idMeta.c, 4096, streamed, noStorage);
+        assert(metaIgnored.status == CnmtContentStatus::Missing);
+
+        auto missing = verifyCnmtContentEntry(idB.c, 65536, streamed, noStorage);
+        assert(missing.status == CnmtContentStatus::Missing);
+
+        auto hasShared = [&](const uint8_t cid[16], uint64_t& storedSize) {
+            if (std::memcmp(cid, idB.c, 16) == 0) {
+                storedSize = 65536;
+                return true;
+            }
+            return false;
+        };
+        auto sharedOk = verifyCnmtContentEntry(idB.c, 65536, streamed, hasShared);
+        assert(sharedOk.status == CnmtContentStatus::OkAlreadyInstalled);
+
+        auto sharedMismatch = verifyCnmtContentEntry(idB.c, 32768, streamed, hasShared);
+        assert(sharedMismatch.status == CnmtContentStatus::SizeMismatch);
+        assert(sharedMismatch.actualSize == 65536 && sharedMismatch.expectedSize == 32768);
+    }
+
     std::printf("test_content_meta: all ok\n");
     return 0;
 }

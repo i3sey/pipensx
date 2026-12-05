@@ -4,11 +4,13 @@
 // test suite. install_backend_switch.cpp is __SWITCH__-only, so the pure
 // byte-level logic lives here to stay unit-testable on the PC.
 
+#include <cctype>
 #include <cstddef>
 #include <cstdio>
 #include <cstdint>
 #include <cstring>
 #include <algorithm>
+#include <string>
 #include <vector>
 
 namespace pipensx::install {
@@ -126,6 +128,103 @@ inline size_t formatCnmtOpenError(char* out, size_t outSize, uint32_t result) {
     }
     return static_cast<size_t>(std::snprintf(
         out, outSize, "Unable to open CNMT NCA (0x%08x).", result));
+}
+
+inline bool hasAsciiSuffixCaseInsensitive(const std::string& name,
+                                          const char* suffix) {
+    const size_t suffixLen = std::strlen(suffix);
+    if (name.size() < suffixLen)
+        return false;
+    const size_t offset = name.size() - suffixLen;
+    for (size_t i = 0; i < suffixLen; ++i) {
+        const unsigned char a = static_cast<unsigned char>(name[offset + i]);
+        const unsigned char b = static_cast<unsigned char>(suffix[i]);
+        if (std::tolower(a) != std::tolower(b))
+            return false;
+    }
+    return true;
+}
+
+// Parses a 32-hex-digit NCA content ID from a PFS0 entry name. Strips any
+// leading directory prefix and matches .cnmt.nca / .nca case-insensitively so
+// community-repacked NSPs with uppercase extensions or folder prefixes are not
+// silently ignored as non-NCA entries.
+inline bool parseNcaContentId(const std::string& name,
+                              uint8_t outId[16],
+                              bool& isMeta) {
+    isMeta = false;
+    const size_t slash = name.find_last_of("/\\");
+    std::string base = slash == std::string::npos ? name : name.substr(slash + 1);
+    if (hasAsciiSuffixCaseInsensitive(base, ".cnmt.nca")) {
+        base.resize(base.size() - 9);
+        isMeta = true;
+    } else if (hasAsciiSuffixCaseInsensitive(base, ".nca")) {
+        base.resize(base.size() - 4);
+    } else {
+        return false;
+    }
+    if (base.size() != 32)
+        return false;
+    auto hexDigit = [](char c, uint8_t& nibble) -> bool {
+        if (c >= '0' && c <= '9') { nibble = static_cast<uint8_t>(c - '0'); return true; }
+        if (c >= 'a' && c <= 'f') { nibble = static_cast<uint8_t>(c - 'a' + 10); return true; }
+        if (c >= 'A' && c <= 'F') { nibble = static_cast<uint8_t>(c - 'A' + 10); return true; }
+        return false;
+    };
+    for (size_t i = 0; i < 16; ++i) {
+        uint8_t hi = 0, lo = 0;
+        if (!hexDigit(base[i * 2], hi) || !hexDigit(base[i * 2 + 1], lo))
+            return false;
+        outId[i] = static_cast<uint8_t>((hi << 4) | lo);
+    }
+    return true;
+}
+
+enum class CnmtContentStatus {
+    OkStreamed,
+    OkAlreadyInstalled,
+    Missing,
+    SizeMismatch,
+};
+
+struct CnmtContentCheck {
+    CnmtContentStatus status = CnmtContentStatus::Missing;
+    uint64_t expectedSize = 0;
+    uint64_t actualSize = 0;
+};
+
+// Validates one CNMT-referenced NCA against streamed non-meta contents first,
+// then against already-installed NCM storage (for shared/pre-installed NCAs in
+// multi-package DLC/repack sets).
+template <typename ContentRange, typename StorageLookup>
+inline CnmtContentCheck verifyCnmtContentEntry(
+    const uint8_t expectedId[16],
+    uint64_t expectedSize,
+    const ContentRange& streamedContents,
+    StorageLookup lookupInstalledSize) {
+    CnmtContentCheck result;
+    result.expectedSize = expectedSize;
+    for (const auto& content : streamedContents) {
+        if (content.meta)
+            continue;
+        if (std::memcmp(content.id.c, expectedId, 16) == 0) {
+            result.actualSize = content.size;
+            result.status = (content.size == expectedSize)
+                ? CnmtContentStatus::OkStreamed
+                : CnmtContentStatus::SizeMismatch;
+            return result;
+        }
+    }
+    uint64_t storedSize = 0;
+    if (lookupInstalledSize(expectedId, storedSize)) {
+        result.actualSize = storedSize;
+        result.status = (storedSize == expectedSize)
+            ? CnmtContentStatus::OkAlreadyInstalled
+            : CnmtContentStatus::SizeMismatch;
+        return result;
+    }
+    result.status = CnmtContentStatus::Missing;
+    return result;
 }
 
 } // namespace pipensx::install

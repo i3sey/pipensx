@@ -100,26 +100,13 @@ bool removeTree(const std::string& path) {
     return ok && rmdir(path.c_str()) == 0;
 }
 
-bool parseContentId(const std::string& name, NcmContentId& id) {
-    std::string base = name;
-    const std::string suffix = ".cnmt.nca";
-    if (base.size() > suffix.size() &&
-        base.substr(base.size() - suffix.size()) == suffix)
-        base.resize(base.size() - suffix.size());
-    else if (base.size() > 4 && base.substr(base.size() - 4) == ".nca")
-        base.resize(base.size() - 4);
-    else
+bool parseContentId(const std::string& name, NcmContentId& id,
+                    bool* isMeta = nullptr) {
+    bool meta = false;
+    if (!parseNcaContentId(name, id.c, meta))
         return false;
-    if (base.size() != 32)
-        return false;
-    for (size_t i = 0; i < 16; ++i) {
-        char pair[3] { base[i * 2], base[i * 2 + 1], 0 };
-        char* end = nullptr;
-        unsigned long value = std::strtoul(pair, &end, 16);
-        if (!end || *end)
-            return false;
-        id.c[i] = static_cast<uint8_t>(value);
-    }
+    if (isMeta)
+        *isMeta = meta;
     return true;
 }
 
@@ -430,7 +417,7 @@ bool readPackagedMeta(const std::string& ncaPath, ParsedMeta& out,
     uint64_t cnmtSize = 0;
     while (R_SUCCEEDED(fsDirRead(&dir, &count, 1, &entry)) && count == 1) {
         std::string name = entry.name;
-        if (name.size() >= 5 && name.substr(name.size() - 5) == ".cnmt") {
+        if (hasAsciiSuffixCaseInsensitive(name, ".cnmt")) {
             cnmtName = "/" + name;
             cnmtSize = static_cast<uint64_t>(entry.file_size);
             break;
@@ -507,7 +494,7 @@ bool readPackagedMeta(const std::string& ncaPath, ParsedMeta& out,
     for (const auto& content : packaged) {
         if (content.info.content_type == NcmContentType_DeltaFragment)
             out.deltaIds.push_back(content.info.content_id);
-        else
+        else if (content.info.content_type != NcmContentType_Meta)
             out.contents.push_back(content);
     }
 
@@ -585,10 +572,8 @@ public:
             return false;
         }
         currentName_ = name;
-        bool ticket = name.size() >= 4 &&
-                      name.substr(name.size() - 4) == ".tik";
-        bool certificate = name.size() >= 5 &&
-                           name.substr(name.size() - 5) == ".cert";
+        bool ticket = hasAsciiSuffixCaseInsensitive(name, ".tik");
+        bool certificate = hasAsciiSuffixCaseInsensitive(name, ".cert");
         if (ticket || certificate) {
             auxiliary_.clear();
             auxiliaryExpected_ = size;
@@ -597,7 +582,8 @@ public:
             return true;
         }
         NcmContentId id {};
-        if (!parseContentId(name, id)) {
+        bool isMeta = false;
+        if (!parseContentId(name, id, &isMeta)) {
             ignoredRemaining_ = size;
             return true;
         }
@@ -605,8 +591,7 @@ public:
         current_ = &contents_.back();
         current_->name = name;
         current_->id = id;
-        current_->meta = name.size() >= 9 &&
-                         name.substr(name.size() - 9) == ".cnmt.nca";
+        current_->meta = isMeta;
         resetFileTelemetry(now_ms());
         if (size == 0) {
             log_msg("[install] NCA begin '%s' size=pending id=%s meta=%d\n",
@@ -986,17 +971,52 @@ public:
         for (const auto& packaged : meta.contents) {
             uint64_t packagedSize = 0;
             ncmContentInfoSizeToU64(&packaged.info, &packagedSize);
-            auto installed = std::find_if(
-                contents_.begin(), contents_.end(),
-                [&packaged](const Content& content) {
-                    return !content.meta &&
-                           std::memcmp(content.id.c,
-                                       packaged.info.content_id.c,
-                                       sizeof(content.id.c)) == 0;
+            const auto check = verifyCnmtContentEntry(
+                packaged.info.content_id.c, packagedSize, contents_,
+                [this](const uint8_t idBytes[16], uint64_t& storedSize) {
+                    NcmContentId cid {};
+                    std::memcpy(cid.c, idBytes, sizeof(cid.c));
+                    bool has = false;
+                    if (R_FAILED(ncmContentStorageHas(&storage_, &has, &cid)) || !has)
+                        return false;
+                    s64 sz = 0;
+                    if (R_FAILED(ncmContentStorageGetSizeFromContentId(
+                            &storage_, &sz, &cid)) || sz < 0)
+                        return false;
+                    storedSize = static_cast<uint64_t>(sz);
+                    return true;
                 });
-            if (installed == contents_.end() ||
-                installed->size != packagedSize) {
-                error_ = "CNMT references missing or mismatched NCA content.";
+            if (check.status == CnmtContentStatus::OkAlreadyInstalled) {
+                log_msg("[install] CNMT content id=%s (%llu bytes) already present in NCM storage\n",
+                        hexBytes(packaged.info.content_id.c,
+                                 sizeof(packaged.info.content_id.c)).c_str(),
+                        static_cast<unsigned long long>(packagedSize));
+                continue;
+            }
+            if (check.status != CnmtContentStatus::OkStreamed) {
+                const std::string cidHex = hexBytes(
+                    packaged.info.content_id.c,
+                    sizeof(packaged.info.content_id.c));
+                const char* reason = check.status == CnmtContentStatus::Missing
+                    ? "missing" : "size_mismatch";
+                log_msg("[install] CNMT content mismatch title=%016llx id=%s type=%u "
+                        "reason=%s expected=%llu actual=%llu streamed_ncas=%zu\n",
+                        static_cast<unsigned long long>(meta.header.id),
+                        cidHex.c_str(),
+                        static_cast<unsigned>(packaged.info.content_type),
+                        reason,
+                        static_cast<unsigned long long>(check.expectedSize),
+                        static_cast<unsigned long long>(check.actualSize),
+                        contents_.size());
+                if (check.status == CnmtContentStatus::Missing) {
+                    error_ = "CNMT references missing or mismatched NCA content "
+                             "(missing " + cidHex + ").";
+                } else {
+                    error_ = "CNMT references missing or mismatched NCA content "
+                             "(" + cidHex + " size " +
+                             std::to_string(check.actualSize) + " != " +
+                             std::to_string(check.expectedSize) + ").";
+                }
                 return false;
             }
         }
