@@ -710,8 +710,7 @@ private:
         const bool isRetro = cachedIsRetro_;
         const RetroAutoPrepareSnapshot retroPrep =
             isRetro ? retroAutoPrepareSnapshot(taskId_) : RetroAutoPrepareSnapshot{};
-        const bool retroPreparing = isRetro &&
-            (retroPrep.active || task->status == DownloadStatus::Completed);
+        const bool retroPreparing = isRetro && retroPrep.active;
         const bool screenModeActive = downloadPowerActive(task->status) ||
             deploying || retroPrep.active;
         setTextIfChanged(screenMode_, screenModeActive

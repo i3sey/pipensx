@@ -688,6 +688,35 @@ int main(int argc, char **argv) {
         assert(!fs::exists(root / "sd/switch/vita3k/vita/ux0/app/PCSE01262/eboot.bin"));
     }
 
+    // BUG-060: Wii U FAT32 split-folder (.wua directory with 00/01 parts) prepares cleanly.
+    {
+        RetroRelease wiiuRel;
+        wiiuRel.platform = "wiiu";
+        wiiuRel.topicId = "88001";
+        wiiuRel.title = "Breath of the Wild";
+        wiiuRel.infoHash = "8888888888888888888888888888888888888888";
+        RetroRomOperation wiiuOp;
+        assert(store.plan(wiiuRel, "roms/wiiu", "cemu", wiiuOp, error, true));
+
+        const auto splitWua = root / "dl_wiiu/Zelda.wua";
+        write(splitWua / "00", std::string(1024, 'W'));
+        write(splitWua / "01", std::string(512, 'U'));
+
+        std::atomic<bool> cancel{false};
+        assert(store.prepare(
+            wiiuOp.id,
+            {{"Zelda.wua", splitWua.string(), 1536}},
+            cancel, wiiuOp, error));
+        assert(wiiuOp.ready && wiiuOp.games.size() == 1);
+        assert(wiiuOp.games[0].path == "files/Zelda.wua");
+        assert(wiiuOp.games[0].size == 1536);
+        assert(store.addSelectedToLibrary(wiiuOp.id, error));
+        const auto stagedSplit = root / "sd/roms/wiiu" / wiiuOp.id / "files/Zelda.wua";
+        assert(fs::is_directory(stagedSplit));
+        assert(fs::file_size(stagedSplit / "00") == 1024);
+        assert(fs::file_size(stagedSplit / "01") == 512);
+    }
+
     fs::remove_all(root);
     std::cout << "retro ROM preparation: OK\n";
 }

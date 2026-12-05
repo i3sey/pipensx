@@ -22,6 +22,9 @@
 #include <sys/statvfs.h>
 #include <unistd.h>
 #include <zlib.h>
+#ifdef __SWITCH__
+#include <switch.h>
+#endif
 
 namespace pipensx {
 namespace {
@@ -649,6 +652,57 @@ bool consoleHasExtension(const RetroConsoleDef& console, const std::string& ext)
     return false;
 }
 
+bool splitFolderParts(const std::string& path, std::vector<std::string>& partsOut,
+                      uint64_t* totalBytes = nullptr) {
+    partsOut.clear();
+    struct stat st {};
+    if (lstat(path.c_str(), &st) != 0 || !S_ISDIR(st.st_mode) || S_ISLNK(st.st_mode))
+        return false;
+    DIR* dir = opendir(path.c_str());
+    if (!dir)
+        return false;
+    uint64_t total = 0;
+    struct dirent* ent = nullptr;
+    while ((ent = readdir(dir)) != nullptr) {
+        const std::string name = ent->d_name;
+        if (name == "." || name == "..")
+            continue;
+        const bool allDigits =
+            !name.empty() &&
+            std::all_of(name.begin(), name.end(), [](unsigned char c) {
+                return c >= '0' && c <= '9';
+            });
+        if (!allDigits) {
+            closedir(dir);
+            partsOut.clear();
+            return false;
+        }
+        const std::string full = path + "/" + name;
+        struct stat pst {};
+        if (lstat(full.c_str(), &pst) != 0 || !S_ISREG(pst.st_mode) || S_ISLNK(pst.st_mode)) {
+            closedir(dir);
+            partsOut.clear();
+            return false;
+        }
+        total += static_cast<uint64_t>(pst.st_size);
+        partsOut.push_back(name);
+    }
+    closedir(dir);
+    if (partsOut.empty())
+        return false;
+    std::sort(partsOut.begin(), partsOut.end());
+    if (totalBytes)
+        *totalBytes = total;
+    return true;
+}
+
+bool regularOrSplit(const std::string& path, uint64_t* size = nullptr) {
+    if (regular(path, size))
+        return true;
+    std::vector<std::string> parts;
+    return splitFolderParts(path, parts, size);
+}
+
 bool validateRomForConsole(const RetroConsoleDef& console, const std::string& fullPath,
                            bool strictGbaHeader, std::string& titleOut, uint64_t& sizeOut) {
     const std::string ext = suffix(fullPath);
@@ -673,7 +727,7 @@ bool validateRomForConsole(const RetroConsoleDef& console, const std::string& fu
     }
     if (!consoleHasExtension(console, ext))
         return false;
-    if (!regular(fullPath, &sizeOut))
+    if (!regularOrSplit(fullPath, &sizeOut))
         return false;
     if (console.id == "gba" && strictGbaHeader) {
         return rom(fullPath, titleOut);
@@ -929,7 +983,82 @@ bool rarChecksums(const std::string& path, RarChecksums& checksums,
     return true;
 }
 
-bool archiveContainsExtension(const std::string& archivePath, const std::string& ext) {
+// Fast ZIP Central Directory scan so multi-GB PS Vita .zip packages do not
+// stall for minutes in libarchive's sequential reader while checking for .vpk.
+bool zipCentralDirContainsExtension(const std::string& archivePath,
+                                    const std::string& ext,
+                                    bool& handled) {
+    handled = false;
+    FILE* f = fopen(archivePath.c_str(), "rb");
+    if (!f) return false;
+    struct Close {
+        FILE* fp;
+        ~Close() { fclose(fp); }
+    } close{f};
+    if (fseeko(f, 0, SEEK_END) != 0) return false;
+    const off_t fileSize = ftello(f);
+    if (fileSize < 22) return false;
+    const size_t tailLen = static_cast<size_t>(std::min<off_t>(fileSize, 65557));
+    if (fseeko(f, fileSize - static_cast<off_t>(tailLen), SEEK_SET) != 0) return false;
+    std::vector<uint8_t> tail(tailLen);
+    if (fread(tail.data(), 1, tailLen, f) != tailLen) return false;
+    auto rd16 = [](const uint8_t* p) -> uint16_t {
+        return static_cast<uint16_t>(p[0] | (uint16_t(p[1]) << 8));
+    };
+    auto rd32 = [](const uint8_t* p) -> uint32_t {
+        return uint32_t(p[0]) | (uint32_t(p[1]) << 8) |
+               (uint32_t(p[2]) << 16) | (uint32_t(p[3]) << 24);
+    };
+    size_t eocd = std::string::npos;
+    for (size_t i = tailLen - 22 + 1; i-- > 0;) {
+        if (tail[i] == 0x50 && tail[i + 1] == 0x4b &&
+            tail[i + 2] == 0x05 && tail[i + 3] == 0x06) {
+            const uint16_t commentLen = rd16(&tail[i + 20]);
+            if (i + 22 + commentLen == tailLen) {
+                eocd = i;
+                break;
+            }
+        }
+    }
+    if (eocd == std::string::npos) return false;
+    const uint32_t cdSize = rd32(&tail[eocd + 12]);
+    const uint32_t cdOffset = rd32(&tail[eocd + 16]);
+    const uint16_t totalEntries = rd16(&tail[eocd + 10]);
+    if (cdSize == 0xFFFFFFFFu || cdOffset == 0xFFFFFFFFu || totalEntries == 0xFFFFu ||
+        cdSize > 32u * 1024 * 1024 ||
+        static_cast<off_t>(cdOffset) + static_cast<off_t>(cdSize) > fileSize)
+        return false; // ZIP64 or malformed — let libarchive handle it.
+    if (fseeko(f, static_cast<off_t>(cdOffset), SEEK_SET) != 0) return false;
+    std::vector<uint8_t> cd(cdSize);
+    if (fread(cd.data(), 1, cdSize, f) != cdSize) return false;
+    handled = true;
+    size_t pos = 0;
+    size_t count = 0;
+    while (pos + 46 <= cdSize && ++count <= kDiscFileLimit) {
+        if (cd[pos] != 0x50 || cd[pos + 1] != 0x4b ||
+            cd[pos + 2] != 0x01 || cd[pos + 3] != 0x02)
+            break;
+        const uint16_t nameLen = rd16(&cd[pos + 28]);
+        const uint16_t extraLen = rd16(&cd[pos + 30]);
+        const uint16_t commentLen = rd16(&cd[pos + 32]);
+        if (pos + 46 + nameLen + extraLen + commentLen > cdSize)
+            break;
+        const std::string name(reinterpret_cast<const char*>(&cd[pos + 46]), nameLen);
+        if (!name.empty() && name.back() != '/' && endsWithCi(name, ext))
+            return true;
+        pos += 46 + nameLen + extraLen + commentLen;
+    }
+    return false;
+}
+
+bool archiveContainsExtension(const std::string& archivePath, const std::string& ext,
+                              const std::atomic<bool>* cancelled = nullptr) {
+    if (suffix(archivePath) == ".zip") {
+        bool handled = false;
+        const bool found = zipCentralDirContainsExtension(archivePath, ext, handled);
+        if (handled)
+            return found;
+    }
     archive* reader = archive_read_new();
     if (!reader) return false;
     struct Release {
@@ -944,7 +1073,9 @@ bool archiveContainsExtension(const std::string& archivePath, const std::string&
         return false;
     archive_entry* entry = nullptr;
     size_t count = 0;
-    while (archive_read_next_header(reader, &entry) == ARCHIVE_OK && ++count <= kDiscFileLimit) {
+    while ((!cancelled || !cancelled->load()) &&
+           archive_read_next_header(reader, &entry) == ARCHIVE_OK &&
+           ++count <= kDiscFileLimit) {
         const char* name = archive_entry_pathname_utf8(entry);
         if (!name) name = archive_entry_pathname(entry);
         if (name && archive_entry_filetype(entry) == AE_IFREG && endsWithCi(name, ext))
@@ -1814,7 +1945,7 @@ bool RetroRomStore::prepare(const std::string& id, const std::vector<RetroRomInp
     std::set<std::string> paths;
     for (const auto& file : files) {
         uint64_t bytes = 0;
-        if (!safe(file.path) || !regular(file.absolutePath, &bytes) || bytes != file.bytes ||
+        if (!safe(file.path) || !regularOrSplit(file.absolutePath, &bytes) || bytes != file.bytes ||
             bytes > maxSizeLimit - totalAllBytes)
             return fail(error, "Missing, unsafe or oversized download input.");
         if (!paths.insert(folded(file.path)).second)
@@ -1853,13 +1984,55 @@ bool RetroRomStore::prepare(const std::string& id, const std::vector<RetroRomInp
         bool unpackDirect = isArchivePath(file.path);
         if (unpackDirect && console->packageInstallInEmulator && suffix(file.path) == ".zip") {
             // Vita3K can install .zip packages directly unless the .zip wraps a .vpk.
-            unpackDirect = archiveContainsExtension(file.absolutePath, ".vpk");
+            unpackDirect = archiveContainsExtension(file.absolutePath, ".vpk", &cancelled);
         }
         if (unpackDirect) {
             workspace.queue.push_back({"files/" + file.path, file.absolutePath, 0, false});
             continue;
         }
         const auto relative = "files/" + file.path;
+        std::vector<std::string> splitParts;
+        if (splitFolderParts(file.absolutePath, splitParts)) {
+            const std::string destDir = stage + "/" + relative;
+            if (!directories(destDir))
+                return fail(error, "Unable to create split ROM staging directory.");
+            for (const std::string& partName : splitParts) {
+                if (cancelled)
+                    return fail(error, "Cancelled.");
+                uint64_t partBytes = 0;
+                const std::string srcPart = file.absolutePath + "/" + partName;
+                if (!regular(srcPart, &partBytes))
+                    return fail(error, "Unable to read split ROM part.");
+                FILE* input = fopen(srcPart.c_str(), "rb");
+                if (!input)
+                    return fail(error, "Unable to read downloaded ROM data.");
+                const bool ok = workspace.output(
+                    relative + "/" + partName, partBytes,
+                    [&](char* data, size_t size) -> ssize_t {
+                        const auto count = fread(data, 1, size, input);
+                        return ferror(input) ? -1 : ssize_t(count);
+                    },
+                    false, error);
+                fclose(input);
+                if (!ok)
+                    return false;
+            }
+#ifdef __SWITCH__
+            fsdevSetConcatenationFileAttribute(destDir.c_str());
+#endif
+            // Replace individual part entries with the logical split-file path so
+            // candidate discovery sees e.g. files/game.wua directly.
+            workspace.stagedRegularFiles.erase(
+                std::remove_if(workspace.stagedRegularFiles.begin(),
+                               workspace.stagedRegularFiles.end(),
+                               [&](const std::string& p) {
+                                   return p.rfind(relative + "/", 0) == 0;
+                               }),
+                workspace.stagedRegularFiles.end());
+            workspace.stagedRegularFiles.push_back(relative);
+            workspace.queue.push_back({relative, {}, 0, false});
+            continue;
+        }
         FILE* input = fopen(file.absolutePath.c_str(), "rb");
         if (!input)
             return fail(error, "Unable to read downloaded ROM data.");
@@ -1883,7 +2056,7 @@ bool RetroRomStore::prepare(const std::string& id, const std::vector<RetroRomInp
         bool shouldUnpack = !item.sourcePath.empty() || (item.depth > 0 && isArchivePath(item.relativePath));
         if (shouldUnpack && console->packageInstallInEmulator && item.depth > 0 &&
             suffix(item.relativePath) == ".zip") {
-            shouldUnpack = archiveContainsExtension(stage + "/" + item.relativePath, ".vpk");
+            shouldUnpack = archiveContainsExtension(stage + "/" + item.relativePath, ".vpk", &cancelled);
         }
         if (shouldUnpack) {
             if (!workspace.unpack(item, error))

@@ -4332,13 +4332,27 @@ void autoPrepareCompletedRetroTask(DownloadManager* manager, GameMetadataService
             return;
 
         auto lease = manager->beginExternalDeploy(taskId, error);
-        if (!lease || lease->task().mode != TransferMode::DownloadOnly)
+        if (!lease || lease->task().mode != TransferMode::DownloadOnly) {
+            if (!error.empty()) {
+                brls::sync([error] {
+                    brls::Application::notify(
+                        tr("pipensx/retro/preparation_failed", localizeRetroError(error)));
+                });
+            }
             return;
+        }
 
         TaskFileInventory inventory;
         if (!buildTaskFileInventory(appRoot, lease->task(), inventory, error) ||
-            !inventory.completeManifest)
+            !inventory.completeManifest) {
+            if (error.empty())
+                error = "The downloaded file list is unavailable.";
+            brls::sync([error] {
+                brls::Application::notify(
+                    tr("pipensx/retro/preparation_failed", localizeRetroError(error)));
+            });
             return;
+        }
 
         std::vector<RetroRomInput> files;
         uint64_t totalInputBytes = 0;

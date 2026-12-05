@@ -217,8 +217,7 @@ public:
                 setTextIfChanged(status_, tr("pipensx/deploy/cancelled"));
             }
         }
-        const bool retroPrepActive = isRetro &&
-            (retroPrep.active || task.status == DownloadStatus::Completed);
+        const bool retroPrepActive = isRetro && retroPrep.active;
         if (retroPrepActive) {
             const char* phaseKey = retroPrep.creatingForwarder
                 ? "pipensx/retro/home_working"
