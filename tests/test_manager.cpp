@@ -1720,6 +1720,79 @@ int main() {
         manager.shutdown();
     }
 
+    {
+        // Regression (BUG-057): canonicalize task IDs on importDebrid and
+        // deduplicate duplicate / case-differing entries on DownloadManager::load().
+        char dedupeRoot[] = "/tmp/pipensx-dedupe-XXXXXX";
+        assert(mkdtemp(dedupeRoot) != nullptr);
+        const std::string appDir = std::string(dedupeRoot) + "/app";
+        {
+            DownloadManager manager(appDir, false);
+            pipensx::DebridImport upper;
+            upper.infoHash = "AABBCCDDEEFF00112233445566778899AABBCCDD";
+            upper.name = "DupGame";
+            upper.totalBytes = 1024;
+            upper.mode = TransferMode::DownloadOnly;
+            upper.provider = pipensx::DebridProviderKind::TorBox;
+            std::string id1, err;
+            assert(manager.importDebrid(upper, id1, err));
+            assert(id1 == "aabbccddeeff00112233445566778899aabbccdd");
+
+            pipensx::DebridImport lower = upper;
+            lower.infoHash = id1;
+            std::string id2;
+            assert(!manager.importDebrid(lower, id2, err, /*requireNewTask=*/true));
+            assert(manager.snapshot().size() == 1);
+            assert(manager.snapshotUi(upper.infoHash).has_value());
+        }
+
+        // Write a state file containing duplicate entries (mixed case, one
+        // with higher progress and resume-bf) and verify load() collapses them.
+        {
+            const std::string statePath = appDir + "/queue.bencode";
+            const std::string dataPath =
+                appDir + "/downloads/DupGame-aabbccdd";
+            auto bstr = [](const std::string& s) {
+                return std::to_string(s.size()) + ":" + s;
+            };
+            std::string state = "d5:tasksl";
+            // Entry 1: uppercase id, 0 completed, queued
+            state += "d4:data" + bstr(dataPath) +
+                     "2:id" + bstr("AABBCCDDEEFF00112233445566778899AABBCCDD") +
+                     "8:metainfo0:" +
+                     "4:mode8:download" +
+                     "4:name" + bstr("DupGame") +
+                     "6:source6:debrid" +
+                     "6:status6:queued" +
+                     "5:totali1024ee";
+            // Entry 2: lowercase id, 512 completed, paused, with resume-bf
+            state += "d9:completedi512e"
+                     "4:data" + bstr(dataPath) +
+                     "2:id" + bstr("aabbccddeeff00112233445566778899aabbccdd") +
+                     "8:metainfo0:" +
+                     "4:mode8:download" +
+                     "4:name" + bstr("DupGame") +
+                     "9:resume-bf1:\x80" +
+                     "6:source6:debrid" +
+                     "6:status6:paused" +
+                     "5:totali1024ee";
+            state += "e7:versioni9ee";
+            std::ofstream out(statePath, std::ios::binary | std::ios::trunc);
+            out.write(state.data(), static_cast<std::streamsize>(state.size()));
+            assert(out.good());
+        }
+        {
+            DownloadManager reloaded(appDir, false);
+            const auto tasks = reloaded.snapshot();
+            assert(tasks.size() == 1);
+            assert(tasks[0].id == "aabbccddeeff00112233445566778899aabbccdd");
+            assert(tasks[0].status == DownloadStatus::Paused);
+            assert(tasks[0].completedBytes == 512);
+            assert(tasks[0].resumeBitfield.size() == 1 &&
+                   tasks[0].resumeBitfield[0] == 0x80);
+        }
+    }
+
     dht_engine_shutdown();
     std::puts("manager tests passed");
     std::fflush(stdout);

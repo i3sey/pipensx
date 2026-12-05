@@ -58,6 +58,41 @@ uint8_t actionValue(FileAction action) {
     return static_cast<uint8_t>(action);
 }
 
+std::string canonicalTaskId(std::string value) {
+    for (char& ch : value) {
+        if (ch >= 'A' && ch <= 'Z')
+            ch = static_cast<char>(ch - 'A' + 'a');
+    }
+    return value;
+}
+
+int taskStatusRetentionRank(DownloadStatus status) {
+    switch (status) {
+        case DownloadStatus::Installed: return 4;
+        case DownloadStatus::Completed: return 3;
+        case DownloadStatus::Paused: return 2;
+        case DownloadStatus::Error: return 0;
+        default: return 1;
+    }
+}
+
+bool shouldReplaceDuplicateTask(const DownloadTask& existing,
+                                const DownloadTask& candidate) {
+    const int existingRank = taskStatusRetentionRank(existing.status);
+    const int candidateRank = taskStatusRetentionRank(candidate.status);
+    if (existingRank != candidateRank)
+        return candidateRank > existingRank;
+    if (existing.packagesInstalled != candidate.packagesInstalled)
+        return candidate.packagesInstalled > existing.packagesInstalled;
+    if (existing.completedBytes != candidate.completedBytes)
+        return candidate.completedBytes > existing.completedBytes;
+    if (existing.resumeBitfield.empty() != candidate.resumeBitfield.empty())
+        return !candidate.resumeBitfield.empty();
+    if (existing.debridId.empty() != candidate.debridId.empty())
+        return !candidate.debridId.empty();
+    return false;
+}
+
 bool isValidFileAction(uint8_t value) {
     return value == actionValue(FileAction::Skip) ||
            value == actionValue(FileAction::Download) ||
@@ -1150,7 +1185,8 @@ bool DownloadManager::importTorrentActions(
 
 bool DownloadManager::importDebrid(const DebridImport& import,
                                     std::string& taskId, std::string& error, bool requireNewTask) {
-    if (import.infoHash.size() != 40) {
+    const std::string canonicalHash = canonicalTaskId(import.infoHash);
+    if (canonicalHash.size() != 40) {
         error = "Invalid torrent hash for the debrid task.";
         return false;
     }
@@ -1211,7 +1247,7 @@ bool DownloadManager::importDebrid(const DebridImport& import,
         }
     }
     std::unique_lock<std::mutex> lock(mutex_);
-    if (DownloadTask* existing = findLocked(import.infoHash)) {
+    if (DownloadTask* existing = findLocked(canonicalHash)) {
         if (requireNewTask) {
             error = "This torrent is already in the download manager.";
             return false;
@@ -1237,25 +1273,25 @@ bool DownloadManager::importDebrid(const DebridImport& import,
         // the per-file selection.
         if (existing->metainfoPath.empty() && !import.torrentPath.empty()) {
             const std::string metainfoPath =
-                torrentRoot_ + "/" + import.infoHash + ".torrent";
+                torrentRoot_ + "/" + canonicalHash + ".torrent";
             if (copyFile(import.torrentPath, metainfoPath))
                 existing->metainfoPath = metainfoPath;
             else
                 diagnostic_error("manager", "merge-metainfo",
-                                 "task=%s", import.infoHash.c_str());
+                                 "task=%s", canonicalHash.c_str());
         }
         taskId = existing->id;
         std::string persistError;
         persistState(lock, persistError);
         lock.unlock();
         std::string pendingError;
-        pendingDebrid_.remove(import.provider, import.infoHash, pendingError);
+        pendingDebrid_.remove(import.provider, canonicalHash, pendingError);
         return true;
     }
 
     std::string metainfoPath;
     if (!import.torrentPath.empty()) {
-        metainfoPath = torrentRoot_ + "/" + import.infoHash + ".torrent";
+        metainfoPath = torrentRoot_ + "/" + canonicalHash + ".torrent";
         if (!copyFile(import.torrentPath, metainfoPath)) {
             error = "Unable to copy the torrent file into application storage.";
             return false;
@@ -1269,7 +1305,7 @@ bool DownloadManager::importDebrid(const DebridImport& import,
         dataPath = autorunGamesRoot_ + "/" + folder;
     } else {
         dataPath = downloadRoot_ + "/" + safeComponent(import.name) +
-                   "-" + import.infoHash.substr(0, 8);
+                   "-" + canonicalHash.substr(0, 8);
     }
     if (!makeDirectories(dataPath)) {
         if (!metainfoPath.empty())
@@ -1279,7 +1315,7 @@ bool DownloadManager::importDebrid(const DebridImport& import,
     }
 
     DownloadTask task;
-    task.id = import.infoHash;
+    task.id = canonicalHash;
     task.name = import.name;
     task.metainfoPath = metainfoPath;
     task.dataPath = dataPath;
@@ -1296,7 +1332,7 @@ bool DownloadManager::importDebrid(const DebridImport& import,
             ? importPackageCount : 0;
     task.fileSelection = importSelection;
     tasks_.push_back(std::move(task));
-    taskId = import.infoHash;
+    taskId = canonicalHash;
 
     if (!persistState(lock, error)) {
         tasks_.pop_back();
@@ -1331,7 +1367,7 @@ bool DownloadManager::importDebrid(const DebridImport& import,
     condition_.notify_all();
     lock.unlock();
     std::string pendingError;
-    pendingDebrid_.remove(import.provider, import.infoHash, pendingError);
+    pendingDebrid_.remove(import.provider, canonicalHash, pendingError);
     return true;
 }
 
@@ -2509,20 +2545,44 @@ void DownloadManager::load() {
         }
         if (version.ival == 3 && task.status != DownloadStatus::Error)
             upgradeLegacySelection(task);
+        task.id = canonicalTaskId(std::move(task.id));
+        if (DownloadTask* existing = findLocked(task.id)) {
+            log_msg("[manager] deduplicated stored task id=%s\n",
+                    task.id.c_str());
+            if (shouldReplaceDuplicateTask(*existing, task)) {
+                if (task.resumeBitfield.empty() && !existing->resumeBitfield.empty()) {
+                    task.resumeBitfield = std::move(existing->resumeBitfield);
+                    task.recoveryTrusted = true;
+                }
+                if (task.debridId.empty() && !existing->debridId.empty())
+                    task.debridId = std::move(existing->debridId);
+                *existing = std::move(task);
+            } else {
+                if (existing->resumeBitfield.empty() && !task.resumeBitfield.empty()) {
+                    existing->resumeBitfield = std::move(task.resumeBitfield);
+                    existing->recoveryTrusted = true;
+                }
+                if (existing->debridId.empty() && !task.debridId.empty())
+                    existing->debridId = std::move(task.debridId);
+            }
+            continue;
+        }
         tasks_.push_back(std::move(task));
     }
 }
 
 DownloadTask* DownloadManager::findLocked(const std::string& id) {
+    const std::string canonical = canonicalTaskId(id);
     for (DownloadTask& task : tasks_)
-        if (task.id == id)
+        if (task.id == canonical)
             return &task;
     return nullptr;
 }
 
 const DownloadTask* DownloadManager::findLocked(const std::string& id) const {
+    const std::string canonical = canonicalTaskId(id);
     for (const DownloadTask& task : tasks_)
-        if (task.id == id)
+        if (task.id == canonical)
             return &task;
     return nullptr;
 }
