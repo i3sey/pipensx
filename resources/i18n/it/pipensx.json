@@ -550,7 +550,7 @@
     "problem_unsafe_symlink": "Il download contiene un collegamento simbolico o un altro file che non può essere copiato.",
     "problem_unsafe_appdir": "Copiare nella cartella pipensx della scheda SD non è consentito.",
     "problem_missing": "Un file sorgente selezionato è mancante o ha dimensione errata.",
-    "problem_conflict": "File di destinazione esistenti differenti. Nulla verrà copiato.",
+    "problem_conflict": "Alcuni file di destinazione esistono già e differiscono. Controlla l'elenco o sostituisci i conflitti qui sotto.",
     "problem_space": "Spazio insufficiente sulla scheda SD.",
     "problem_ram": "RAM libera insufficiente per estrarre questo archivio solido. Seleziona meno file oppure estrailo su un PC.",
     "problem_busy": "Un'altra copia /switch o installazione pacchetto è attiva.",

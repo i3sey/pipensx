@@ -550,7 +550,7 @@
     "problem_unsafe_symlink": "The download contains a symlink or another file that cannot be copied.",
     "problem_unsafe_appdir": "Copying into the pipensx folder on the SD card is not allowed.",
     "problem_missing": "A selected source file is missing or has the wrong size.",
-    "problem_conflict": "Existing destination files differ. Nothing will be copied.",
+    "problem_conflict": "Some destination files already exist and differ. Review the list or replace conflicts below.",
     "problem_space": "There is not enough free space on the SD card.",
     "problem_ram": "Not enough free RAM to unpack this solid archive. Select fewer files, or unpack it on a PC.",
     "problem_busy": "Another /switch copy or package install is active.",

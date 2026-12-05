@@ -285,6 +285,22 @@ public:
                 [this, inspection = *inspection]() mutable {
                 if (!deploy_)
                     return;
+                if (inspection.canStart()) {
+                    std::string startError;
+                    if (!deploy_->start(inspection.plan.taskId, startError,
+                                        true, true, false, &inspection)) {
+                        const bool busy =
+                            startError ==
+                                "Another /switch copy is already active." ||
+                            startError == "A package installation is active.";
+                        brls::Application::notify(deployProblemText(
+                            busy ? SwitchDeployProblem::Busy
+                                 : SwitchDeployProblem::Io,
+                            startError));
+                    }
+                    startRefreshing(true);
+                    return;
+                }
                 brls::Application::pushActivity(
                     new SwitchDeployPreviewActivity(std::move(inspection),
                                                     deploy_));

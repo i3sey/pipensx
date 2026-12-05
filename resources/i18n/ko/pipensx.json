@@ -550,7 +550,7 @@
     "problem_unsafe_symlink": "다운로드에 심볼릭 링크나 복사할 수 없는 파일이 들어 있습니다.",
     "problem_unsafe_appdir": "SD 카드의 pipensx 폴더로는 복사할 수 없습니다.",
     "problem_missing": "선택한 원본 파일이 없거나 크기가 다릅니다.",
-    "problem_conflict": "대상에 이미 있는 파일이 서로 다릅니다. 아무것도 복사하지 않습니다.",
+    "problem_conflict": "일부 대상 파일이 이미 존재하며 내용이 다릅니다. 목록을 확인하거나 아래에서 충돌 파일을 덮어쓰세요.",
     "problem_space": "SD 카드의 여유 공간이 부족합니다.",
     "problem_ram": "이 solid 압축 파일을 해제할 여유 RAM이 부족합니다. 파일을 더 적게 선택하거나 PC에서 압축을 해제하세요.",
     "problem_busy": "다른 /switch 복사 또는 패키지 설치가 진행 중입니다.",

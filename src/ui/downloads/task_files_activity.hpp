@@ -118,8 +118,13 @@ inline std::string deployProblemText(
     // whole thing. A canned English sentence in detail would repeat it;
     // a path (it contains '/') is still worth showing.
     const bool translatedReason =
-        problem == SwitchDeployProblem::UnsafePath &&
-        unsafeReason != SwitchDeployUnsafeReason::Generic;
+        (problem == SwitchDeployProblem::UnsafePath &&
+         unsafeReason != SwitchDeployUnsafeReason::Generic) ||
+        problem == SwitchDeployProblem::Conflict ||
+        problem == SwitchDeployProblem::NoSpace ||
+        problem == SwitchDeployProblem::NotReady ||
+        problem == SwitchDeployProblem::NotAPort ||
+        problem == SwitchDeployProblem::LayoutNotFound;
     const bool cannedRam =
         problem == SwitchDeployProblem::NoRam &&
         detail.rfind("Not enough free RAM", 0) == 0;
@@ -513,6 +518,8 @@ public:
         }
         auto* summary = new brls::Label();
         summary->setFontSize(theme::kFontBody);
+        summary->setSingleLine(false);
+        summary->setShrink(0.0f);
         summary->setMarginBottom(6);
         summary->setText(tr("pipensx/deploy/summary",
                             inspection_.plan.files.size(),
@@ -527,6 +534,7 @@ public:
             archives->setFontSize(theme::kFontSmall);
             archives->setMarginBottom(6);
             archives->setSingleLine(false);
+            archives->setShrink(0.0f);
             uint64_t archiveBytes = 0;
             std::string names;
             size_t ready = 0;
@@ -562,6 +570,8 @@ public:
         }
         auto* warning = new brls::Label();
         warning->setFontSize(theme::kFontSmall);
+        warning->setSingleLine(false);
+        warning->setShrink(0.0f);
         warning->setTextColor(inspection_.problem == SwitchDeployProblem::None
                                   ? theme::textSecondary() : theme::error());
         if (inspection_.problem != SwitchDeployProblem::None) {
@@ -599,8 +609,8 @@ public:
         constexpr size_t kDeployPreviewScrollAfter = 6;
         if (inspection_.plan.files.size() > kDeployPreviewScrollAfter) {
             auto* scroll = new brls::ScrollingFrame();
-            scroll->setHeight(
-                static_cast<float>(kDeployPreviewScrollAfter) * 64.0f);
+            scroll->setGrow(1.0f);
+            scroll->setShrink(1.0f);
             scroll->setContentView(list);
             content->addView(scroll);
         } else {
@@ -609,6 +619,7 @@ public:
 
         auto* copy = new brls::Button();
         copy->setHeight(52);
+        copy->setShrink(0.0f);
         copy->setMarginTop(16);
         copy->setStyle(&brls::BUTTONSTYLE_PRIMARY);
         const bool canOverwriteConflict =

@@ -550,7 +550,7 @@
     "problem_unsafe_symlink": "下载内容包含符号链接或其他无法复制的文件。",
     "problem_unsafe_appdir": "不允许复制到 SD 卡上的 pipensx 文件夹。",
     "problem_missing": "所选源文件缺失或大小错误。",
-    "problem_conflict": "目标文件与现有文件不同。不会复制任何内容。",
+    "problem_conflict": "部分目标文件已存在且内容不同。请检查列表或在下方覆盖冲突文件。",
     "problem_space": "SD 卡可用空间不足。",
     "problem_ram": "可用内存不足，无法解压此固实压缩包。请少选一些文件，或在电脑上解压。",
     "problem_busy": "另一个 /switch 复制或包安装正在进行。",
