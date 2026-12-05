@@ -129,7 +129,6 @@
     "players_lan": "По локалке",
     "players_online": "Онлайн",
     "action_favorite": "Избранное",
-    "favorites_full": "Избранное заполнено ({} игр).",
     "favorites_failed": "Не удалось сохранить избранное: {}",
     "action_batch": "Выбор игр",
     "action_batch_close": "Закрыть выбор",

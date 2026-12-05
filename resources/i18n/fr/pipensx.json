@@ -129,7 +129,6 @@
     "players_lan": "Sans fil local",
     "players_online": "En ligne",
     "action_favorite": "Favoris",
-    "favorites_full": "La liste de souhaits est pleine ({} jeux).",
     "favorites_failed": "Impossible d'enregistrer la liste de souhaits : {}",
     "action_batch": "Installation par lots",
     "action_batch_close": "Fermer le lot",

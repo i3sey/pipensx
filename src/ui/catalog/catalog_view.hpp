@@ -567,15 +567,6 @@ private:
             resolveCatalogPresentation(*entry, meta, catalogTextPreference(),
                                        brls::Application::getLocale());
 
-        // The service reports the cap through `error` too, but the cap is the
-        // one case worth phrasing for the user rather than surfacing raw.
-        if (!favorites_->contains(hash) &&
-            favorites_->items().size() >= FavoritesService::kMaxFavorites) {
-            brls::Application::notify(
-                tr("pipensx/catalog/favorites_full",
-                   FavoritesService::kMaxFavorites));
-            return;
-        }
         std::string error;
         favorites_->toggle(hash, presentation.title, error);
         if (!error.empty()) {

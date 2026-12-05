@@ -76,6 +76,7 @@ FavoritesService::FavoritesService(std::string rootPath)
 
 bool FavoritesService::load(std::string& error) {
     items_.clear();
+    hashSet_.clear();
     error.clear();
 
     std::ifstream input(path_, std::ios::binary);
@@ -98,17 +99,18 @@ bool FavoritesService::load(std::string& error) {
     std::vector<FavoriteEntry> parsed;
     if (!parse(buffer.str(), parsed, error))
         return false;
-    items_ = std::move(parsed);
+    hashSet_.reserve(parsed.size());
+    items_.reserve(parsed.size());
+    for (FavoriteEntry& entry : parsed) {
+        if (hashSet_.insert(entry.infoHash).second)
+            items_.push_back(std::move(entry));
+    }
     ++generation_;
     return true;
 }
 
 bool FavoritesService::contains(const std::string& infoHash) const {
-    const std::string needle = lowerAscii(infoHash);
-    for (const FavoriteEntry& item : items_)
-        if (item.infoHash == needle)
-            return true;
-    return false;
+    return hashSet_.find(lowerAscii(infoHash)) != hashSet_.end();
 }
 
 bool FavoritesService::toggle(const std::string& infoHash,
@@ -120,25 +122,26 @@ bool FavoritesService::toggle(const std::string& infoHash,
         return false;
     }
 
+    const bool adding = hashSet_.find(key) == hashSet_.end();
     std::vector<FavoriteEntry> next = items_;
-    auto found = std::find_if(next.begin(), next.end(),
-                              [&key](const FavoriteEntry& item) {
-                                  return item.infoHash == key;
-                              });
-    const bool adding = found == next.end();
     if (adding) {
-        if (next.size() >= kMaxFavorites) {
-            error = "Favourites list is full.";
-            return false;
-        }
         next.push_back(FavoriteEntry{key, title});
     } else {
-        next.erase(found);
+        auto found = std::find_if(next.begin(), next.end(),
+                                  [&key](const FavoriteEntry& item) {
+                                      return item.infoHash == key;
+                                  });
+        if (found != next.end())
+            next.erase(found);
     }
 
     if (!write(next, error))
         return false;
     items_ = std::move(next);
+    if (adding)
+        hashSet_.insert(key);
+    else
+        hashSet_.erase(key);
     ++generation_;
     return adding;
 }

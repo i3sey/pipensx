@@ -129,7 +129,6 @@
     "players_lan": "Wireless locale",
     "players_online": "Online",
     "action_favorite": "Preferiti",
-    "favorites_full": "La lista dei desideri è piena ({} giochi).",
     "favorites_failed": "Non posso salvare la lista dei desideri: {}",
     "action_batch": "Installa in batch",
     "action_batch_close": "Chiudi batch",

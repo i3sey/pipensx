@@ -129,7 +129,6 @@
     "players_lan": "Sem fio local",
     "players_online": "Online",
     "action_favorite": "Favoritos",
-    "favorites_full": "A lista de desejos está cheia ({} jogos).",
     "favorites_failed": "Não foi possível salvar a lista de desejos: {}",
     "action_batch": "Instalação em lote",
     "action_batch_close": "Fechar lote",

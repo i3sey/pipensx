@@ -3,6 +3,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <string>
+#include <unordered_set>
 #include <vector>
 
 namespace pipensx {
@@ -22,10 +23,6 @@ struct FavoriteEntry {
 // — folding the wishlist in there would let a settings reset silently wipe it.
 class FavoritesService {
 public:
-    // An unbounded file on SD with no UI to prune it is the failure mode, so
-    // adds stop here.
-    static constexpr size_t kMaxFavorites = 500;
-
     explicit FavoritesService(std::string rootPath);
 
     // Missing file is an empty wishlist, not an error.
@@ -34,8 +31,8 @@ public:
     bool contains(const std::string& infoHash) const;
 
     // Flips the starred state of infoHash and persists. Returns the new state;
-    // on a write failure or when the cap is reached it returns false with a
-    // non-empty error and leaves the in-memory list untouched.
+    // on a write failure it returns false with a non-empty error and leaves
+    // the in-memory list untouched.
     bool toggle(const std::string& infoHash, const std::string& title,
                 std::string& error);
 
@@ -49,6 +46,7 @@ private:
 
     std::string path_;
     std::vector<FavoriteEntry> items_;
+    std::unordered_set<std::string> hashSet_;
     uint64_t generation_ = 0;
 };
 

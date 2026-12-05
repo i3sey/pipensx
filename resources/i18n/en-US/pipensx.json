@@ -129,7 +129,6 @@
     "players_lan": "Local wireless",
     "players_online": "Online",
     "action_favorite": "Favourites",
-    "favorites_full": "The wishlist is full ({} games).",
     "favorites_failed": "Could not save the wishlist: {}",
     "action_batch": "Batch install",
     "action_batch_close": "Close batch",

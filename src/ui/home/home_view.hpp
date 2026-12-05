@@ -545,13 +545,6 @@ private:
         }
         if (!slot)
             return;
-        if (!favorites_->contains(slot->entry.infoHash) &&
-            favorites_->items().size() >= FavoritesService::kMaxFavorites) {
-            brls::Application::notify(
-                tr("pipensx/catalog/favorites_full",
-                   FavoritesService::kMaxFavorites));
-            return;
-        }
         const GameMetadata* meta =
             metadata_ ? metadata_->findByInfoHash(slot->entry.infoHash)
                       : nullptr;

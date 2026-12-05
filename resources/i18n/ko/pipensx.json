@@ -129,7 +129,6 @@
     "players_lan": "로컬 무선",
     "players_online": "온라인",
     "action_favorite": "즐겨찾기",
-    "favorites_full": "위시리스트가 가득 찼습니다 ({}개).",
     "favorites_failed": "위시리스트를 저장하지 못했습니다: {}",
     "action_batch": "일괄 설치",
     "action_batch_close": "일괄 설치 닫기",

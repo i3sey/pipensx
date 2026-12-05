@@ -72,27 +72,53 @@ void testToggleOffRemoves() {
     assert(reloaded.items().empty());
 }
 
-void testCapRefusesOneTooMany() {
+void testSupportsMoreThanFiveHundredEntries() {
     cleanup();
+    // Seed 1000 favorites on disk to exercise O(1) lookup, deduplication, and
+    // adding/removing beyond the former 500-item limit.
+    constexpr size_t kSeedCount = 1000;
+    std::string json = "{\"version\":1,\"favorites\":[";
+    for (size_t i = 0; i < kSeedCount; ++i) {
+        if (i > 0)
+            json += ",";
+        char entry[96];
+        std::snprintf(entry, sizeof(entry),
+                      "{\"info_hash\":\"%08zx\",\"title\":\"Game %zu\"}", i, i);
+        json += entry;
+    }
+    json += "]}\n";
+    writeFile(json);
+
     FavoritesService favorites(Root);
     std::string error;
     assert(favorites.load(error));
-    for (size_t i = 0; i < FavoritesService::kMaxFavorites; ++i) {
-        char hash[32];
-        std::snprintf(hash, sizeof(hash), "%08zx", i);
-        assert(favorites.toggle(hash, "Game", error));
-    }
-    assert(favorites.items().size() == FavoritesService::kMaxFavorites);
-
-    assert(!favorites.toggle("ffffffff", "One Too Many", error));
-    assert(!error.empty());
-    assert(favorites.items().size() == FavoritesService::kMaxFavorites);
+    assert(error.empty());
+    assert(favorites.items().size() == kSeedCount);
+    assert(favorites.contains("00000000"));
+    assert(favorites.contains("000001F4")); // 500 in hex, mixed case
+    assert(favorites.contains("000003e7")); // 999 in hex
     assert(!favorites.contains("ffffffff"));
 
-    // The cap blocks adds, never removals.
-    assert(!favorites.toggle("00000000", "Game", error));
+    // Adding past 500 and 1000 succeeds.
+    assert(favorites.toggle("FFFFFFFF", "Game 1001", error));
     assert(error.empty());
-    assert(favorites.items().size() == FavoritesService::kMaxFavorites - 1);
+    assert(favorites.items().size() == kSeedCount + 1);
+    assert(favorites.contains("ffffffff"));
+
+    // Reloading preserves all 1001 entries.
+    FavoritesService reloaded(Root);
+    assert(reloaded.load(error));
+    assert(error.empty());
+    assert(reloaded.items().size() == kSeedCount + 1);
+    assert(reloaded.contains("ffffffff"));
+    assert(reloaded.contains("00000000"));
+
+    // Removing an entry keeps hash index and vector in sync.
+    assert(!reloaded.toggle("00000000", "Game 0", error));
+    assert(error.empty());
+    assert(reloaded.items().size() == kSeedCount);
+    assert(!reloaded.contains("00000000"));
+    assert(reloaded.contains("ffffffff"));
 }
 
 void testMalformedFileReportsAnError() {
@@ -125,7 +151,7 @@ int main() {
     testMissingFileIsEmptyNotAnError();
     testTogglePersistsAndFoldsCase();
     testToggleOffRemoves();
-    testCapRefusesOneTooMany();
+    testSupportsMoreThanFiveHundredEntries();
     testMalformedFileReportsAnError();
     cleanup();
     std::puts("favorites tests passed");

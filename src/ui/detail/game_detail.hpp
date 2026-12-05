@@ -942,19 +942,11 @@ private:
         }
     }
 
-    // Star/unstar this game. The cap is reported in the user's words; any
-    // other failure is a write error worth showing verbatim.
+    // Star/unstar this game. Any failure is a write error worth showing
+    // verbatim.
     void onFavorite() {
         if (!favorites_)
             return;
-        const bool starred = favorites_->contains(entry_.infoHash);
-        if (!starred &&
-            favorites_->items().size() >= FavoritesService::kMaxFavorites) {
-            brls::Application::notify(
-                tr("pipensx/catalog/favorites_full",
-                   FavoritesService::kMaxFavorites));
-            return;
-        }
         std::string error;
         favorites_->toggle(entry_.infoHash, presentation_.title, error);
         if (!error.empty()) {
