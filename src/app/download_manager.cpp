@@ -3564,8 +3564,11 @@ void DownloadManager::runTask(RunnerSlot* slot, ClaimedTask claim) {
                     // bits pre-mark the added files' pieces as done, so they
                     // must never be re-armed over the merged mask.
                     if (!checkpointBitfield.empty() &&
-                        claim.fileSelection == task->fileSelection)
+                        claim.fileSelection == task->fileSelection) {
+                        if (mode == TransferMode::StreamInstall && coordinator)
+                            coordinator->clampResumeBitfield(checkpointBitfield);
                         task->resumeBitfield = checkpointBitfield;
+                    }
                     lastCheckpointMs = now_ms();
                     lastCheckpointPieces = task->piecesDone;
                     lastCheckpointBytes = task->completedBytes;
@@ -3712,10 +3715,15 @@ void DownloadManager::runTask(RunnerSlot* slot, ClaimedTask claim) {
     torrent_destroy(torrent);
     log_msg("[manager] torrent destroyed %s\n", activeId.c_str());
     if (coordinator) {
-        std::unique_lock<std::mutex> lock(mutex_);
-        const DownloadTask* task = findLocked(activeId);
-        if (!task || task->status == DownloadStatus::Removing)
-            coordinator->abandonResume();
+        {
+            std::unique_lock<std::mutex> lock(mutex_);
+            const DownloadTask* task = findLocked(activeId);
+            if (!task || task->status == DownloadStatus::Removing)
+                coordinator->abandonResume();
+        }
+        coordinator->stopForTeardown();
+        if (mode == TransferMode::StreamInstall && !finished)
+            coordinator->clampResumeBitfield(teardownBitfield);
     }
     coordinator.reset();
     metainfo_free(&metainfo);

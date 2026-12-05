@@ -2265,7 +2265,7 @@ Step attemptStreamInstall(
                                          : journalError.c_str());
             return;
         }
-        journalConsumed = consumed;
+        journalConsumed = journal.state.consumed;
         noteFileRecovery(ctx, true, journalConsumed, file.bytes);
         // Same safe point as the journal, so the startup report names the
         // exact byte the resumed install continues from.
@@ -2325,8 +2325,13 @@ Step attemptStreamInstall(
     if (!fetchOk || !streamOk) {
         if (ctx.stop()) {
             maybeCheckpoint(true);
-            backend->suspendPackage();
-            install::removeInstallMarker(markerPath);
+            if (journalConsumed > 0) {
+                backend->suspendPackage();
+                install::removeInstallMarker(markerPath);
+            } else {
+                backend->rollbackPackage();
+                clearJournal();
+            }
             return Step::Stopped;
         }
         // A disconnected HTTP stream is not a corrupt package. Preserve its

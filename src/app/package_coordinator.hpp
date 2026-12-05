@@ -49,6 +49,8 @@ public:
                        : nullptr),
           streamInstall_(streamInstall),
           completedPackages_(completedPackages),
+          completedPackagesPublished_(completedPackages),
+          activeFileIndexPublished_(UINT32_MAX),
           initialCompletedPackages_(completedPackages),
           producerOrdinal_(completedPackages),
           pacer_(64 * 1024 * 1024),
@@ -221,6 +223,59 @@ public:
 
     // The task is going away: never keep partial data or the journal.
     void abandonResume() { abandonResume_ = true; }
+
+    // Stop the install worker and persist its final journal checkpoint before
+    // clamping fast-resume state or destroying the coordinator.
+    void stopForTeardown() { cancel(); }
+
+    // Clear fast-resume bits for any uncommitted SINK package range so a
+    // resumed torrent never claims pieces beyond the durable journal point.
+    void clampResumeBitfield(std::vector<uint8_t>& bitfield) const {
+        if (!streamInstall_ || bitfield.empty() || metainfo_.piece_length <= 0 ||
+            metainfo_.num_pieces == 0)
+            return;
+        const size_t expectedBytes = (metainfo_.num_pieces + 7u) / 8u;
+        if (bitfield.size() != expectedBytes)
+            return;
+        const bool keepJournal =
+            journalValidPublished_.load(std::memory_order_acquire) &&
+            !abandonResume_ &&
+            (error().empty() || recoverableError_.load());
+        const uint64_t durableActive =
+            keepJournal ? journalConsumedPublished_.load(std::memory_order_acquire)
+                        : 0;
+        const uint32_t completed =
+            completedPackagesPublished_.load(std::memory_order_acquire);
+        const uint32_t activeFile =
+            activeFileIndexPublished_.load(std::memory_order_acquire);
+        const uint64_t pieceLen = static_cast<uint64_t>(metainfo_.piece_length);
+        for (const auto& item : packageOrdinals_) {
+            const uint32_t fileIndex = item.first;
+            const uint32_t ordinal = item.second;
+            if (ordinal < completed || fileIndex >= metainfo_.num_files)
+                continue;
+            const mi_file_t& file = metainfo_.files[fileIndex];
+            if (file.length <= 0)
+                continue;
+            const uint64_t fileLen = static_cast<uint64_t>(file.length);
+            const uint64_t durableBytes =
+                (fileIndex == activeFile)
+                    ? std::min<uint64_t>(durableActive, fileLen)
+                    : 0;
+            if (durableBytes >= fileLen)
+                continue;
+            const uint64_t startByte =
+                static_cast<uint64_t>(file.offset) + durableBytes;
+            const uint64_t endByte =
+                static_cast<uint64_t>(file.offset) + fileLen;
+            const uint32_t firstPiece = static_cast<uint32_t>(startByte / pieceLen);
+            uint32_t lastPiece = static_cast<uint32_t>((endByte - 1) / pieceLen);
+            if (lastPiece >= metainfo_.num_pieces)
+                lastPiece = metainfo_.num_pieces - 1;
+            for (uint32_t p = firstPiece; p <= lastPiece; ++p)
+                bf_clear(bitfield.data(), p);
+        }
+    }
 
     // The package stream is intact, but the transfer source failed (peer loss,
     // timeout, disconnect). Keep the journal/placeholder safe point so retry
@@ -692,6 +747,7 @@ private:
         }
         stream_ = std::move(stream);
         activeFileIndex_ = fileIndex;
+        activeFileIndexPublished_.store(fileIndex, std::memory_order_release);
         activeOrdinal_.store(completedPackages_);
         currentPackage_ = file.path;
         pacer_.beginPackage(journal.compressed);
@@ -793,7 +849,7 @@ private:
             }
             return;
         }
-        journalConsumed_ = consumed;
+        journalConsumed_ = journal.state.consumed;
         journalValid_ = true;
         publishJournal();
         // Same safe point as the journal: the startup report then names the
@@ -836,6 +892,8 @@ private:
                 return setError(backend_->error());
             }
             activeFileIndex_ = chunk.fileIndex;
+            activeFileIndexPublished_.store(activeFileIndex_,
+                                            std::memory_order_release);
             activeOrdinal_.store(packageOrdinals_.at(chunk.fileIndex));
             currentPackage_ = file.path;
             pacer_.beginPackage(isCompressedName(file.path));
@@ -899,9 +957,13 @@ private:
                 return false;
             }
             ++completedPackages_;
+            completedPackagesPublished_.store(completedPackages_,
+                                              std::memory_order_release);
             pacer_.endPackage();
             stream_.reset();
             activeFileIndex_ = UINT32_MAX;
+            activeFileIndexPublished_.store(UINT32_MAX,
+                                            std::memory_order_release);
             activeOrdinal_.store(UINT32_MAX);
             // The finished package's resume point is obsolete.
             clearJournal();
@@ -1218,9 +1280,11 @@ private:
     std::map<uint32_t, uint32_t> packageOrdinals_;
     std::unique_ptr<install::PackageStream> stream_;
     uint32_t completedPackages_ = 0;
+    std::atomic<uint32_t> completedPackagesPublished_{0};
     uint32_t initialCompletedPackages_ = 0;
     uint32_t packageCount_ = 0;
     uint32_t activeFileIndex_ = UINT32_MAX;
+    std::atomic<uint32_t> activeFileIndexPublished_{UINT32_MAX};
     std::atomic<uint32_t> activeOrdinal_ {UINT32_MAX};
     std::string currentPackage_;
     mutable std::mutex queueMutex_;

@@ -351,6 +351,70 @@ int main() {
         std::filesystem::remove_all(portRoot);
     }
 
+    {
+        // Regression (BUG-061): stopForTeardown() + clampResumeBitfield() must
+        // clear fast-resume bits beyond the durable journal point so a resumed
+        // StreamInstall torrent never skips un-journaled pieces.
+        const std::string clampRoot = root + "-clamp-test";
+        std::filesystem::remove_all(clampRoot);
+        std::filesystem::create_directories(clampRoot);
+        const std::string clampTaskId =
+            "dddddddddddddddddddddddddddddddddddddddd";
+        metainfo_t clampMi = makeSingleFileMetainfo("game.nsp", nsp.size());
+        const size_t bfLen = (clampMi.num_pieces + 7u) / 8u;
+
+        // Case 1: paused before any journal exists -> all SINK pieces cleared.
+        {
+            pipensx::StreamBudgetArbiter arbiter;
+            pipensx::PackageCoordinator coordinator(
+                clampMi, clampTaskId, clampRoot, true, {}, 0,
+                pipensx::install::InstallStorageTarget::SdCard,
+                arbiter, nullptr);
+            assert(coordinator.error().empty());
+            coordinator.stopForTeardown();
+            std::vector<uint8_t> bf(bfLen, 0xFF);
+            coordinator.clampResumeBitfield(bf);
+            for (uint32_t p = 0; p < clampMi.num_pieces; ++p)
+                assert(!bf_has(bf.data(), p));
+        }
+
+        // Case 2: paused after checkpoint -> pieces strictly below durable
+        // journalConsumed stay 1; boundary and later pieces are cleared to 0.
+        {
+            pipensx::StreamBudgetArbiter arbiter;
+            pipensx::PackageCoordinator coordinator(
+                clampMi, clampTaskId, clampRoot, true, {}, 0,
+                pipensx::install::InstallStorageTarget::SdCard,
+                arbiter, nullptr);
+            assert(coordinator.error().empty());
+            const uint64_t feedBytes =
+                static_cast<uint64_t>(clampMi.piece_length) + 128 * 1024;
+            assert(feedBytes < nsp.size());
+            assert(feedRange(coordinator, nsp, 0, feedBytes));
+            for (int spins = 0; spins < 500 && !coordinator.packageResumeActive();
+                 ++spins) {
+                if (coordinator.packageResumeBytes() > 0)
+                    break;
+                usleep(5000);
+            }
+            coordinator.stopForTeardown();
+            assert(coordinator.packageResumeActive());
+            const uint64_t durable = coordinator.packageResumeBytes();
+            assert(durable > 0 && durable <= feedBytes);
+            std::vector<uint8_t> bf(bfLen, 0xFF);
+            coordinator.clampResumeBitfield(bf);
+            const uint32_t firstCleared =
+                static_cast<uint32_t>(durable / clampMi.piece_length);
+            for (uint32_t p = 0; p < firstCleared; ++p)
+                assert(bf_has(bf.data(), p));
+            for (uint32_t p = firstCleared; p < clampMi.num_pieces; ++p)
+                assert(!bf_has(bf.data(), p));
+        }
+
+        metainfo_free(&clampMi);
+        std::filesystem::remove_all(clampRoot);
+    }
+
     struct stat st{};
     std::string committed = root + "/install-sim/" + taskId + "-game.nsp";
     assert(stat(committed.c_str(), &st) == 0);
