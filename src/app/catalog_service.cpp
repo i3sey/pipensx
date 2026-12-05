@@ -971,8 +971,10 @@ void CatalogService::attachCollections(std::vector<CatalogEntry>& entries,
             }
             if (!loaded) {
                 log_msg("[catalog] collection %s unavailable: %s\n", name.c_str(), error.c_str());
-                // Avoid repeating connection timeouts for every file while offline.
-                if (!error.empty()) refresh = false;
+                // Avoid repeating connection timeouts for every file while offline,
+                // but do not abort remaining collections on a single HTTP 4xx/5xx.
+                if (!error.empty() && error.find("HTTP ") == std::string::npos)
+                    refresh = false;
             }
         }
         if (!loaded) {

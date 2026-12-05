@@ -2646,17 +2646,24 @@ void SwitchDeployService::run(DownloadManager::ExternalDeployLease lease,
                          return a.nro < b.nro;
                      });
     const size_t copyFiles = plan.files.size() - plan.identicalFiles;
+    uint64_t identicalBytes = 0;
+    for (const SwitchDeployEntry& entry : plan.files) {
+        if (entry.state == SwitchDeployEntryState::ExistingIdentical)
+            identicalBytes += entry.size;
+    }
     {
         std::lock_guard<std::mutex> lock(mutex_);
         snapshot_.phase = copyFiles ? SwitchDeployPhase::Copying
                                     : (plan.archives.empty()
                                            ? SwitchDeployPhase::Copying
                                            : SwitchDeployPhase::Extracting);
-        snapshot_.totalBytes = plan.bytesToCopy + plan.bytesToMove;
+        snapshot_.bytesCopied = identicalBytes;
+        snapshot_.totalBytes = identicalBytes + plan.bytesToCopy + plan.bytesToMove;
         const size_t remainingPackages = portTransaction &&
                 plan.packages.size() > lease.task().packagesInstalled
             ? plan.packages.size() - lease.task().packagesInstalled : 0;
-        snapshot_.totalFiles = copyFiles + plan.archives.size() +
+        snapshot_.filesCopied = plan.identicalFiles;
+        snapshot_.totalFiles = plan.files.size() + plan.archives.size() +
                                remainingPackages;
         snapshot_.identicalFiles = plan.identicalFiles;
         snapshot_.layeredFs = plan.layeredFs;

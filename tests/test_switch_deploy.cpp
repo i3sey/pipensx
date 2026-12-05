@@ -2545,6 +2545,56 @@ int main() {
         fastManager.shutdown();
     }
 
+    // BUG-064: resumed deploy credits already-deployed identical files in
+    // filesCopied / bytesCopied / totalFiles / totalBytes instead of starting at 0.
+    {
+        const std::string resRoot = root + "/resume-identical-credit";
+        const std::string resData = resRoot + "/downloads/task";
+        const std::string resTarget = resRoot + "/sd/switch";
+        const std::string resId = "7777777777777777777777777777777777777777";
+        const std::string extra = "remaining-payload-bytes";
+        fs::create_directories(resTarget + "/ResPort");
+        writeFile(resData + "/switch/ResPort/ResPort.nro", nro);
+        writeFile(resData + "/switch/ResPort/extra.bin", extra);
+        // Pre-populate the NRO identically in destination to simulate partial prior deploy.
+        writeFile(resTarget + "/ResPort/ResPort.nro", nro);
+        writeCompletedQueue(resRoot, resId, resData, nro.size() + extra.size(),
+                            "port", "completed");
+        TaskFileManifest resManifest;
+        resManifest.taskId = resId;
+        for (const auto& item :
+             std::vector<std::pair<std::string, uint64_t>>{
+                 {"switch/ResPort/ResPort.nro", nro.size()},
+                 {"switch/ResPort/extra.bin", extra.size()},
+             }) {
+            TaskFileRecord rec;
+            rec.logicalPath = item.first;
+            rec.localPath = item.first;
+            rec.size = item.second;
+            rec.action = TaskFileAction::Install;
+            resManifest.files.push_back(rec);
+        }
+        assert(saveTaskFileManifest(resRoot, resManifest, error));
+
+        DownloadManager resManager(resRoot, false);
+        SwitchDeployService resDeploy(resManager, resRoot, resTarget);
+        const auto inspection = resDeploy.inspect(resId);
+        assert(inspection.canStart());
+        assert(inspection.plan.identicalFiles == 1);
+        assert(resDeploy.start(resId, error, true, true, false, &inspection));
+        for (int i = 0; i < 500 && resDeploy.snapshot().active(); ++i)
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        const auto snap = resDeploy.snapshot();
+        assert(snap.phase == SwitchDeployPhase::Completed);
+        assert(snap.identicalFiles == 1);
+        assert(snap.totalFiles == 2);
+        assert(snap.filesCopied == 2);
+        assert(snap.totalBytes == nro.size() + extra.size());
+        assert(snap.bytesCopied == nro.size() + extra.size());
+        resDeploy.shutdown();
+        resManager.shutdown();
+    }
+
     storage.freeBytes = 1024 * 1024;
     setStorageSpaceOverride(nullptr);
     fs::remove_all(root);

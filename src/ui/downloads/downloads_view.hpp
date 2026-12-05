@@ -375,7 +375,7 @@ public:
                     [this, taskId] { openRemoveDialog(taskId); });
 
         auto* dropdown = new brls::Dropdown(
-            task.name, labels, [runners](int selected) {
+            task.name, labels, [](int) {}, 0, [runners](int selected) {
                 if (selected < 0 ||
                     selected >= static_cast<int>(runners->size()))
                     return;
@@ -395,7 +395,7 @@ public:
             if (!manager_->remove(taskId, false, error))
                 brls::Application::notify(error);
             else
-                startRefreshing(true);
+                brls::sync([this] { startRefreshing(true); });
         });
         dialog->addButton(tr("pipensx/downloads/remove_task_and_files"),
                           [this, taskId] {
@@ -408,7 +408,7 @@ public:
                         brls::Application::notify(error);
                 });
             });
-            startRefreshing(true);
+            brls::sync([this] { startRefreshing(true); });
         });
         dialog->open();
     }
@@ -860,8 +860,13 @@ private:
             emptyState_->setVisibility(brls::Visibility::GONE);
         recyclerHost_->setVisibility(empty ? brls::Visibility::GONE
                                            : brls::Visibility::VISIBLE);
-        if (ownsFocus && (focusedCell ||
-                          (emptyState_ && viewContains(emptyState_, focused)))) {
+        const bool focusInList =
+            ownsFocus && (focusedCell || viewContains(recyclerHost_, focused) ||
+                          (emptyState_ && viewContains(emptyState_, focused)));
+        const bool focusStranded =
+            !focused && !activityStackHasOverlay() &&
+            getVisibility() == brls::Visibility::VISIBLE;
+        if (focusInList || focusStranded) {
             if (empty) {
                 brls::Application::giveFocus(ensureEmptyState());
             } else {
