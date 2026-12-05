@@ -1384,7 +1384,7 @@
     "account_title": "notUltraNX Account",
     "account_hint": "Sign in with your notUltraNX username (or verified email) and password. Credentials are stored locally on the SD card.",
     "guide_title": "How to set up notUltraNX",
-    "guide_step1": "1. Scan the QR code on the right or open ultranx.ru on your phone or PC to register.",
+    "guide_step1": "1. Scan the QR code on the right or open not.ultranx.ru on your phone or PC to register.",
     "guide_step2": "2. Confirm your email if prompted and note your username and password.",
     "guide_step3": "3. Enter your username and password below, then press Sign in.",
     "qr_caption": "Register & Account",

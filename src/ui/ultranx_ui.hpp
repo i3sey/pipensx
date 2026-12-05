@@ -585,7 +585,7 @@ public:
         qrCaption->setMarginBottom(12);
         qrCard->addView(qrCaption);
 
-        constexpr const char* kPortalUrl = "https://ultranx.ru";
+        constexpr const char* kPortalUrl = "https://not.ultranx.ru/";
         auto* qr = new QrCodeView(kPortalUrl, true);
         qr->setWidth(248);
         qr->setHeight(248);
