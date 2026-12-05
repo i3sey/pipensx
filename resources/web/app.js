@@ -371,15 +371,25 @@ async function loadCatalog(force = false) {
     $("catalog-status").textContent = errorText(error);
   } finally { catalogBusy = false; }
 }
+function hasRuLang(list, legacy) {
+  if (Array.isArray(list) && list.length > 0)
+    return list.some(item => /^(ru|rus|russian|русский|ru[-_].*)$/i.test(String(item || "").trim()));
+  return /(^|[^\p{L}\p{N}])(ru|rus|russian|русский)(?=$|[^\p{L}\p{N}])/iu.test(String(legacy || ""));
+}
+function ruTier(entry) {
+  return (hasRuLang(entry.languagesVoice, entry.voiceLang) ? 2 : 0) + (hasRuLang(entry.languagesInterface, entry.interfaceLang) ? 1 : 0);
+}
 function renderCatalog() {
   if (!catalog) return;
-  const query = $("catalog-search").value.trim().toLowerCase(), genre = $("flt-genre").value, year = $("flt-year").value, size = $("flt-size").value;
+  const query = $("catalog-search").value.trim().toLowerCase(), genre = $("flt-genre").value, year = $("flt-year").value, size = $("flt-size").value, langFilter = $("flt-lang").value;
   const section = catalog.filter(entry => favoritesOnly ? favorites.has(entry.infoHash) : entry.section === catalogSection);
   filteredCatalog = section.filter(entry => [entry.title, entry.developer, entry.publisher].some(value => String(value || "").toLowerCase().includes(query)) &&
     (!genre || entry.genre === genre) && (!year || String(entry.year) === year) &&
-    (!size || (size === "small" ? entry.size < 4 * 1024 ** 3 : size === "medium" ? entry.size >= 4 * 1024 ** 3 && entry.size <= 10 * 1024 ** 3 : entry.size > 10 * 1024 ** 3)));
+    (!size || (size === "small" ? entry.size < 4 * 1024 ** 3 : size === "medium" ? entry.size >= 4 * 1024 ** 3 && entry.size <= 10 * 1024 ** 3 : entry.size > 10 * 1024 ** 3)) &&
+    (!langFilter || (langFilter === "ru" ? ruTier(entry) > 0 : langFilter === "ru-text" ? hasRuLang(entry.languagesInterface, entry.interfaceLang) : hasRuLang(entry.languagesVoice, entry.voiceLang))));
   const sort = $("flt-sort").value;
-  filteredCatalog.sort((a, b) => sort === "recent" ? (b.publishedAt || 0) - (a.publishedAt || 0) : sort === "year" ? Number(b.year || 0) - Number(a.year || 0) :
+  filteredCatalog.sort((a, b) => sort === "ru" ? (ruTier(b) - ruTier(a) || (b.publishedAt || 0) - (a.publishedAt || 0) || (a.title || "").localeCompare(b.title || "", lang)) :
+    sort === "recent" ? (b.publishedAt || 0) - (a.publishedAt || 0) : sort === "year" ? Number(b.year || 0) - Number(a.year || 0) :
     sort === "size" ? a.size - b.size : (a.title || "").localeCompare(b.title || "", lang));
   $("catalog-count").textContent = t("catalog.count", filteredCatalog.length, section.length);
   $("catalog-status").hidden = filteredCatalog.length > 0;
@@ -439,7 +449,7 @@ for (const section of ["games", "ports", "favorites"]) $("catalog-" + section).o
   for (const name of ["games", "ports", "favorites"]) $("catalog-" + name).setAttribute("aria-pressed", String(name === section));
   renderCatalog();
 };
-for (const id of ["catalog-search", "flt-genre", "flt-year", "flt-size", "flt-sort"]) $(id).addEventListener(id.endsWith("search") ? "input" : "change", renderCatalog);
+for (const id of ["catalog-search", "flt-genre", "flt-year", "flt-size", "flt-lang", "flt-sort"]) $(id).addEventListener(id.endsWith("search") ? "input" : "change", renderCatalog);
 $("catalog-select-mode").onchange = () => { if (!$("catalog-select-mode").checked) selected.clear(); renderCatalog(); };
 $("catalog-more").onclick = appendCatalog;
 $("catalog-refresh").onclick = event => busy(event.currentTarget, () => loadCatalog(true));
@@ -461,7 +471,7 @@ $("catalog-fetch").onclick = event => busy(event.currentTarget, async () => {
   });
 }, $("catalog-status"));
 $("flt-reset").onclick = () => {
-  for (const id of ["catalog-search", "flt-genre", "flt-year", "flt-size"]) $(id).value = "";
+  for (const id of ["catalog-search", "flt-genre", "flt-year", "flt-size", "flt-lang"]) $(id).value = "";
   $("flt-sort").value = "title"; renderCatalog();
 };
 $("batch-clear").onclick = () => { selected.clear(); $("catalog-select-mode").checked = false; renderCatalog(); };

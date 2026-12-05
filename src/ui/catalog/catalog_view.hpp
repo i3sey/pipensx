@@ -512,7 +512,7 @@ public:
     }
 
 private:
-    enum class SortMode { Latest, Popular, Alphabetical, Largest, Metacritic };
+    enum class SortMode { Latest, Popular, Alphabetical, Largest, Metacritic, RussianFirst };
 
     static std::string lowerAscii(std::string value) {
         std::transform(value.begin(), value.end(), value.begin(),
@@ -650,6 +650,7 @@ private:
                 ultraNxIndex_ ? ultraNxIndex_->generation() : 0;
         }
         job.request.playerFilter = playerFilter_;
+        job.request.languageFilter = languageFilter_;
         job.request.genreFilters = genreFilters_;
         job.request.selectedHashes = selectedHashes_;
         job.request.freeBytes = storage_.freeBytes;
@@ -900,7 +901,8 @@ private:
             : ui::playerFilterLabel(playerFilter_));
         styleChip(filterPlayers_, playerFilter_ != PlayerFilter::Any);
         filterGenres_->setText(genreFilterLabel());
-        styleChip(filterGenres_, !genreFilters_.empty() || !collection_.empty());
+        styleChip(filterGenres_, !genreFilters_.empty() || !collection_.empty() ||
+                                     languageFilter_ != LanguageFilter::Any);
         updateUltraNxChipVisibility();
         if (filterUltraNx_)
             styleChip(filterUltraNx_, ultraNxOnly_);
@@ -955,6 +957,7 @@ private:
             case SortMode::Alphabetical: return tr("pipensx/catalog/sort_alpha");
             case SortMode::Metacritic: return tr("pipensx/catalog/sort_metacritic");
             case SortMode::Largest: return tr("pipensx/catalog/sort_size");
+            case SortMode::RussianFirst: return tr("pipensx/catalog/sort_ru_first");
             case SortMode::Latest:
             default: return tr("pipensx/catalog/sort_latest");
         }
@@ -963,6 +966,7 @@ private:
     bool filtersDirty() const {
         return !query_.empty() || favoritesOnly_ || fitsOnly_ ||
                ultraNxOnly_ || playerFilter_ != PlayerFilter::Any ||
+               languageFilter_ != LanguageFilter::Any ||
                !genreFilters_.empty() || !collection_.empty();
     }
 
@@ -972,6 +976,7 @@ private:
         fitsOnly_ = false;
         ultraNxOnly_ = false;
         playerFilter_ = PlayerFilter::Any;
+        languageFilter_ = LanguageFilter::Any;
         genreFilters_.clear();
         collection_.clear();
         rebuildEntries();
@@ -993,7 +998,7 @@ private:
     void openSortSheet() {
         const std::vector<SortMode> modes = {
             SortMode::Latest, SortMode::Popular, SortMode::Alphabetical,
-            SortMode::Largest, SortMode::Metacritic};
+            SortMode::Largest, SortMode::Metacritic, SortMode::RussianFirst};
         std::vector<std::string> labels;
         int selected = 0;
         for (size_t i = 0; i < modes.size(); ++i) {
@@ -1012,14 +1017,53 @@ private:
     }
 
     void openFilterSheet() {
+        const std::string langItem =
+            languageFilter_ == LanguageFilter::Any
+                ? tr("pipensx/catalog/filter_language")
+                : tr("pipensx/catalog/filter_language") + ": " +
+                      ui::languageFilterChipLabel(languageFilter_);
         std::vector<std::string> labels = {tr("pipensx/catalog/filter_genres"),
-                                           tr("pipensx/catalog/collections_title")};
+                                           tr("pipensx/catalog/collections_title"),
+                                           langItem};
         auto* menu = new brls::Dropdown(tr("pipensx/catalog/filter_title"), labels,
             [](int) {}, 0, [this](int index) {
                 if (index == 0) openGenreSheet();
                 else if (index == 1) openCollectionSheet();
+                else if (index == 2) openLanguageFilterMenu();
             });
         brls::Application::pushActivity(new brls::Activity(menu));
+    }
+
+    void openLanguageFilterMenu() {
+        const std::vector<LanguageFilter> choices = {
+            LanguageFilter::Any,
+            LanguageFilter::RussianAny,
+            LanguageFilter::RussianText,
+            LanguageFilter::RussianVoice,
+        };
+        std::vector<std::string> labels;
+        labels.reserve(choices.size());
+        int selected = 0;
+        for (size_t i = 0; i < choices.size(); ++i) {
+            labels.push_back(ui::languageFilterLabel(choices[i]));
+            if (choices[i] == languageFilter_)
+                selected = static_cast<int>(i);
+        }
+        auto* dropdown = new brls::Dropdown(
+            tr("pipensx/catalog/lang_title"), labels, [](int) {}, selected,
+            [this, choices](int index) {
+                if (index < 0 || index >= static_cast<int>(choices.size()))
+                    return;
+                setLanguageFilter(choices[static_cast<size_t>(index)]);
+            });
+        brls::Application::pushActivity(new brls::Activity(dropdown));
+    }
+
+    void setLanguageFilter(LanguageFilter filter) {
+        if (languageFilter_ == filter)
+            return;
+        languageFilter_ = filter;
+        rebuildEntries();
     }
 
     void openCollectionSheet() {
@@ -1053,9 +1097,17 @@ private:
     }
 
     std::string genreFilterLabel() const {
-        if (!collection_.empty()) return tr("pipensx/catalog/collections_title");
-        if (genreFilters_.empty())
+        const int activeKinds =
+            (!genreFilters_.empty() ? 1 : 0) + (!collection_.empty() ? 1 : 0) +
+            (languageFilter_ != LanguageFilter::Any ? 1 : 0);
+        if (activeKinds == 0)
             return tr("pipensx/catalog/filter_title");
+        if (activeKinds > 1)
+            return tr("pipensx/catalog/filter_title") + " · " +
+                   std::to_string(activeKinds);
+        if (languageFilter_ != LanguageFilter::Any)
+            return ui::languageFilterChipLabel(languageFilter_);
+        if (!collection_.empty()) return tr("pipensx/catalog/collections_title");
         if (genreFilters_.size() == 1)
             return ui::catalogGenreLabel(*genreFilters_.begin());
         return tr("pipensx/catalog/filter_genres") + " · " +
@@ -2046,6 +2098,7 @@ private:
     bool ultraNxOnly_ = false;
     uint64_t observedUltraNxGeneration_ = 0;
     PlayerFilter playerFilter_ = PlayerFilter::Any;
+    LanguageFilter languageFilter_ = LanguageFilter::Any;
     std::unordered_set<std::string> genreFilters_;
     void syncPendingDebridChanges() {
         if (!manager_ || !dataSource_ || !recycler_)

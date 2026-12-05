@@ -731,6 +731,31 @@ int entrySearchRank(const CatalogEntry& entry, const GameMetadata* metadata,
 
 using ReleaseFacts = std::array<std::string, 6>;
 
+bool hasRussianLanguage(const std::vector<std::string>& languages,
+                        const std::string& legacy) {
+    if (!languages.empty()) {
+        for (const auto& lang : languages) {
+            const std::string folded = catalogFoldForSearch(lang);
+            if (folded == "ru" || folded == "rus" || folded == "russian" ||
+                folded == "русский" || folded.rfind("ru-", 0) == 0 ||
+                folded.rfind("ru_", 0) == 0)
+                return true;
+        }
+        return false;
+    }
+    for (const auto& word : searchWords(catalogFoldForSearch(legacy))) {
+        if (word == U"ru" || word == U"rus" || word == U"russian" ||
+            word == U"русский")
+            return true;
+    }
+    return false;
+}
+
+int russianLocalizationTier(const CatalogEntry& entry) {
+    return (catalogEntryHasRussianVoice(entry) ? 2 : 0) +
+           (catalogEntryHasRussianText(entry) ? 1 : 0);
+}
+
 std::string languageFact(const std::vector<std::string>& languages,
                          const std::string& legacy) {
     std::vector<std::string> values;
@@ -812,6 +837,30 @@ std::string releaseGroup(const CatalogEntry& entry, const GameMetadata* metadata
 
 } // namespace
 
+bool catalogEntryHasRussianText(const CatalogEntry& entry) {
+    return hasRussianLanguage(entry.languagesInterface, entry.interfaceLang);
+}
+
+bool catalogEntryHasRussianVoice(const CatalogEntry& entry) {
+    return hasRussianLanguage(entry.languagesVoice, entry.voiceLang);
+}
+
+bool catalogEntryMatchesLanguageFilter(const CatalogEntry& entry,
+                                       LanguageFilter filter) {
+    switch (filter) {
+        case LanguageFilter::Any:
+            return true;
+        case LanguageFilter::RussianAny:
+            return catalogEntryHasRussianText(entry) ||
+                   catalogEntryHasRussianVoice(entry);
+        case LanguageFilter::RussianText:
+            return catalogEntryHasRussianText(entry);
+        case LanguageFilter::RussianVoice:
+            return catalogEntryHasRussianVoice(entry);
+    }
+    return true;
+}
+
 int catalogEntrySearchRank(const CatalogEntry& entry,
                            const GameMetadata* metadata,
                            const std::string& needleFolded) {
@@ -887,6 +936,8 @@ bool buildCatalogBrowse(const CatalogBrowseRequest& request,
             continue;
         if (!catalogEntryMatchesPlayerFilter(meta, entry, request.playerFilter))
             continue;
+        if (!catalogEntryMatchesLanguageFilter(entry, request.languageFilter))
+            continue;
         if (!request.genreFilters.empty() &&
             !catalogEntryMatchesGenreFilter(entry, meta, request.genreFilters))
             continue;
@@ -932,6 +983,32 @@ bool buildCatalogBrowse(const CatalogBrowseRequest& request,
         if (!stableSortCancelled(result.indices,
                 [&](int a, int b) {
                     return entryAt(a).size > entryAt(b).size;
+                }, cancelled))
+            return false;
+    } else if (request.sort == CatalogSortMode::RussianFirst) {
+        std::vector<uint8_t> tiers(all.size(), 0);
+        size_t tierIndex = 0;
+        for (int index : result.indices) {
+            if ((tierIndex++ & 127u) == 0 && isCancelled())
+                return false;
+            tiers[static_cast<size_t>(index)] =
+                static_cast<uint8_t>(russianLocalizationTier(entryAt(index)));
+        }
+        if (!stableSortCancelled(result.indices,
+                [&](int a, int b) {
+                    const uint8_t ta = tiers[static_cast<size_t>(a)];
+                    const uint8_t tb = tiers[static_cast<size_t>(b)];
+                    if (ta != tb)
+                        return ta > tb;
+                    const CatalogEntry& left = entryAt(a);
+                    const CatalogEntry& right = entryAt(b);
+                    if (left.peerCount != right.peerCount)
+                        return left.peerCount > right.peerCount;
+                    if (left.publishedAt != right.publishedAt)
+                        return left.publishedAt > right.publishedAt;
+                    if (left.topicId != right.topicId)
+                        return left.topicId > right.topicId;
+                    return false;
                 }, cancelled))
             return false;
     } else if (request.sort == CatalogSortMode::Latest) {

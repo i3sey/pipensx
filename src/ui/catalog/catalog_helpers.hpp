@@ -124,6 +124,34 @@ inline std::string playerFilterLabel(PlayerFilter filter) {
     return {};
 }
 
+inline std::string languageFilterLabel(LanguageFilter filter) {
+    switch (filter) {
+        case LanguageFilter::Any:
+            return tr("pipensx/catalog/lang_any");
+        case LanguageFilter::RussianAny:
+            return tr("pipensx/catalog/lang_ru_any");
+        case LanguageFilter::RussianText:
+            return tr("pipensx/catalog/lang_ru_text");
+        case LanguageFilter::RussianVoice:
+            return tr("pipensx/catalog/lang_ru_voice");
+    }
+    return tr("pipensx/catalog/lang_any");
+}
+
+inline std::string languageFilterChipLabel(LanguageFilter filter) {
+    switch (filter) {
+        case LanguageFilter::RussianAny:
+            return tr("pipensx/catalog/lang_chip_ru");
+        case LanguageFilter::RussianText:
+            return tr("pipensx/catalog/lang_chip_ru_text");
+        case LanguageFilter::RussianVoice:
+            return tr("pipensx/catalog/lang_chip_ru_voice");
+        case LanguageFilter::Any:
+            break;
+    }
+    return tr("pipensx/catalog/filter_language");
+}
+
 inline std::string catalogGenreLabel(const std::string& genre) {
     if (genre == catalog_genres::kAction)
         return tr("pipensx/catalog/genre_action");

@@ -4086,6 +4086,89 @@ void testNormalizeImageUrl() {
     assert(GameMetadataService::normalizeImageUrl("") == "");
 }
 
+void testRussianLanguageFilterAndSort() {
+    auto entries = std::make_shared<std::vector<CatalogEntry>>();
+
+    CatalogEntry enOnly;
+    enOnly.infoHash = "1111111111111111111111111111111111111111";
+    enOnly.title = "English Game [NSP]";
+    enOnly.titleId = "0100000000001000";
+    enOnly.languagesInterface = {"en", "ja"};
+    enOnly.languagesVoice = {"en"};
+    enOnly.peerCount = 500;
+    entries->push_back(enOnly);
+
+    CatalogEntry ruTextV2;
+    ruTextV2.infoHash = "2222222222222222222222222222222222222222";
+    ruTextV2.title = "Ru Text Game [NSP]";
+    ruTextV2.titleId = "0100000000002000";
+    ruTextV2.languagesInterface = {"en", "ru"};
+    ruTextV2.languagesVoice = {"en"};
+    ruTextV2.peerCount = 100;
+    entries->push_back(ruTextV2);
+
+    CatalogEntry ruVoiceLegacy;
+    ruVoiceLegacy.infoHash = "3333333333333333333333333333333333333333";
+    ruVoiceLegacy.title = "Ru Voice Legacy [NSP]";
+    ruVoiceLegacy.titleId = "0100000000003000";
+    ruVoiceLegacy.interfaceLang = "English";
+    ruVoiceLegacy.voiceLang = "Русский, Английский";
+    ruVoiceLegacy.peerCount = 50;
+    entries->push_back(ruVoiceLegacy);
+
+    CatalogEntry ruFull;
+    ruFull.infoHash = "4444444444444444444444444444444444444444";
+    ruFull.title = "Ru Full Game [NSP]";
+    ruFull.titleId = "0100000000004000";
+    ruFull.languagesInterface = {"RU"};
+    ruFull.languagesVoice = {"ru-RU"};
+    ruFull.peerCount = 10;
+    entries->push_back(ruFull);
+
+    assert(!pipensx::catalogEntryHasRussianText(enOnly));
+    assert(!pipensx::catalogEntryHasRussianVoice(enOnly));
+    assert(pipensx::catalogEntryHasRussianText(ruTextV2));
+    assert(!pipensx::catalogEntryHasRussianVoice(ruTextV2));
+    assert(!pipensx::catalogEntryHasRussianText(ruVoiceLegacy));
+    assert(pipensx::catalogEntryHasRussianVoice(ruVoiceLegacy));
+    assert(pipensx::catalogEntryHasRussianText(ruFull));
+    assert(pipensx::catalogEntryHasRussianVoice(ruFull));
+
+    pipensx::CatalogBrowseRequest req;
+    req.catalog = entries;
+    req.section = pipensx::CatalogSection::Games;
+    req.sort = pipensx::CatalogSortMode::Popular;
+
+    pipensx::CatalogBrowseResult res;
+    req.languageFilter = pipensx::LanguageFilter::Any;
+    assert(pipensx::buildCatalogBrowse(req, res));
+    assert(res.indices.size() == 4);
+
+    req.languageFilter = pipensx::LanguageFilter::RussianAny;
+    assert(pipensx::buildCatalogBrowse(req, res));
+    assert(res.indices.size() == 3);
+
+    req.languageFilter = pipensx::LanguageFilter::RussianText;
+    assert(pipensx::buildCatalogBrowse(req, res));
+    assert(res.indices.size() == 2);
+    assert(res.indices[0] == 1 && res.indices[1] == 3);
+
+    req.languageFilter = pipensx::LanguageFilter::RussianVoice;
+    assert(pipensx::buildCatalogBrowse(req, res));
+    assert(res.indices.size() == 2);
+    assert(res.indices[0] == 2 && res.indices[1] == 3);
+
+    // RussianFirst sort: Voice+Text (3) > Voice (2) > Text (1) > None (0).
+    req.languageFilter = pipensx::LanguageFilter::Any;
+    req.sort = pipensx::CatalogSortMode::RussianFirst;
+    assert(pipensx::buildCatalogBrowse(req, res));
+    assert(res.indices.size() == 4);
+    assert(res.indices[0] == 3);
+    assert(res.indices[1] == 2);
+    assert(res.indices[2] == 1);
+    assert(res.indices[3] == 0);
+}
+
 int main() {
     {
         char directory[] = "/tmp/pipensx-import-XXXXXX";
@@ -4163,6 +4246,7 @@ int main() {
     testPreferVersionMatchPicksUpdateBundle();
     testPlayerFilterPredicate();
     testPlayerFilterCatalogFallback();
+    testRussianLanguageFilterAndSort();
     testMetadataSnapshotAcceptsVerifiedIndex();
     testMetadataSnapshotRejectsTamperedIndex();
     testMetadataLoadPrefersVerifiedRuntimeCache();

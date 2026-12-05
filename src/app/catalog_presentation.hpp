@@ -53,6 +53,13 @@ enum class PlayerFilter {
     Online,
 };
 
+enum class LanguageFilter {
+    Any,
+    RussianAny,
+    RussianText,
+    RussianVoice,
+};
+
 // Which source wins for prose the catalogue and the metadata index both carry.
 // The metadata index is English; the catalogue is Russian, so a
 // Russian UI reads better from the catalogue. Only `description` differs:
@@ -102,6 +109,7 @@ enum class CatalogSortMode {
     Alphabetical,
     Largest,
     Metacritic,
+    RussianFirst,
 };
 
 struct CatalogBrowseResult;
@@ -123,6 +131,7 @@ struct CatalogBrowseRequest {
     bool fitsOnly = false;
     bool ultraNxOnly = false;
     PlayerFilter playerFilter = PlayerFilter::Any;
+    LanguageFilter languageFilter = LanguageFilter::Any;
     std::unordered_set<std::string> genreFilters;
     // Lower-case info hash -> already localized task status label.
     std::unordered_map<std::string, std::string> taskBadges;
@@ -255,6 +264,11 @@ bool catalogEntryHasMatchedTitle(const GameMetadata* metadata);
 bool catalogEntryMatchesPlayerFilter(const GameMetadata* metadata,
                                      const CatalogEntry& entry,
                                      PlayerFilter filter);
+
+bool catalogEntryHasRussianText(const CatalogEntry& entry);
+bool catalogEntryHasRussianVoice(const CatalogEntry& entry);
+bool catalogEntryMatchesLanguageFilter(const CatalogEntry& entry,
+                                       LanguageFilter filter);
 
 namespace catalog_genres {
 inline constexpr const char* kAction = "Action";

@@ -1307,6 +1307,8 @@ HttpResponse WebServer::handleCatalog(const HttpRequest& req) {
             j["multiplayer"] = e.multiplayer;
             j["interfaceLang"] = e.interfaceLang;
             j["voiceLang"] = e.voiceLang;
+            j["languagesInterface"] = e.languagesInterface;
+            j["languagesVoice"] = e.languagesVoice;
             j["topicId"] = e.topicId;
             j["publishedAt"] = e.publishedAt;
             j["peerCount"] = e.peerCount;
