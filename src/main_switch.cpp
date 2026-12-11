@@ -934,6 +934,8 @@ int main(int argc, char** argv) {
         manager.setTorrserverUrl(settings.get().torrserverUrl);
         manager.setRealdebridApiKey(settings.get().realdebridApiKey);
         manager.setAlldebridApiKey(settings.get().alldebridApiKey);
+        manager.setDebridlinkApiKey(settings.get().debridlinkApiKey);
+        manager.setPremiumizeApiKey(settings.get().premiumizeApiKey);
         manager.setUltraNxCredentials(
             settings.get().ultraNxUsername, settings.get().ultraNxPassword,
             settings.get().ultraNxAccessToken,

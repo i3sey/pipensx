@@ -13,7 +13,8 @@ using Json = nlohmann::json;
 const std::unordered_set<std::string> kAllowedKeys = {
     "maxActiveDownloads", "streamSelection",   "installLocation",
     "debridProvider",     "torboxApiKey",      "realdebridApiKey",
-    "alldebridApiKey",    "torrserverUrl",     "proxyUrl",
+    "alldebridApiKey",    "debridlinkApiKey",  "premiumizeApiKey",
+    "torrserverUrl",      "proxyUrl",
     "ultraNxEnabled",     "ultraNxUsername",   "ultraNxPassword",
     "catalogSourceUrl",
     "catalogFilter",      "refreshCatalogOnLaunch",
@@ -46,6 +47,10 @@ const char* debridProviderJson(DebridProviderKind value) {
             return "realdebrid";
         case DebridProviderKind::AllDebrid:
             return "alldebrid";
+        case DebridProviderKind::DebridLink:
+            return "debridlink";
+        case DebridProviderKind::Premiumize:
+            return "premiumize";
         case DebridProviderKind::UltraNx:
             return "ultranx";
         case DebridProviderKind::TorBox:
@@ -75,6 +80,8 @@ std::string companionSettingsJson(const AppSettingsData& values) {
     j["torboxConfigured"] = !values.torboxApiKey.empty();
     j["realdebridConfigured"] = !values.realdebridApiKey.empty();
     j["alldebridConfigured"] = !values.alldebridApiKey.empty();
+    j["debridlinkConfigured"] = !values.debridlinkApiKey.empty();
+    j["premiumizeConfigured"] = !values.premiumizeApiKey.empty();
     j["ultraNxEnabled"] = values.ultraNxEnabled;
     j["ultraNxUsername"] = values.ultraNxUsername;
     j["ultraNxConfigured"] = !values.ultraNxPassword.empty() ||
@@ -209,6 +216,10 @@ bool applyCompanionSettingsPatch(AppSettingsData& values,
             values.debridProvider = DebridProviderKind::RealDebrid;
         else if (v == "alldebrid")
             values.debridProvider = DebridProviderKind::AllDebrid;
+        else if (v == "debridlink")
+            values.debridProvider = DebridProviderKind::DebridLink;
+        else if (v == "premiumize")
+            values.debridProvider = DebridProviderKind::Premiumize;
         else {
             error = "debridProvider has an unknown value";
             return false;
@@ -234,6 +245,20 @@ bool applyCompanionSettingsPatch(AppSettingsData& values,
             return false;
         }
         values.alldebridApiKey = root["alldebridApiKey"].get<std::string>();
+    }
+    if (root.contains("debridlinkApiKey")) {
+        if (!root["debridlinkApiKey"].is_string()) {
+            error = "debridlinkApiKey must be a string";
+            return false;
+        }
+        values.debridlinkApiKey = root["debridlinkApiKey"].get<std::string>();
+    }
+    if (root.contains("premiumizeApiKey")) {
+        if (!root["premiumizeApiKey"].is_string()) {
+            error = "premiumizeApiKey must be a string";
+            return false;
+        }
+        values.premiumizeApiKey = root["premiumizeApiKey"].get<std::string>();
     }
     if (root.contains("ultraNxUsername")) {
         if (!root["ultraNxUsername"].is_string()) {

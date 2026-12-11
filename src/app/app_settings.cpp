@@ -166,6 +166,10 @@ bool parseSettings(const std::string& text, AppSettingsData& values,
                      error) ||
         !readString(root, "alldebrid_api_key", values.alldebridApiKey,
                      error) ||
+        !readString(root, "debridlink_api_key", values.debridlinkApiKey,
+                     error) ||
+        !readString(root, "premiumize_api_key", values.premiumizeApiKey,
+                     error) ||
         !readBool(root, "ultranx_enabled", values.ultraNxEnabled, error) ||
         !readBool(root, "catalog_ultranx_only", values.catalogUltraNxOnly, error) ||
         !readString(root, "ultranx_username", values.ultraNxUsername, error) ||
@@ -241,6 +245,10 @@ bool parseSettings(const std::string& text, AppSettingsData& values,
             ? DebridProviderKind::RealDebrid
             : provider == "alldebrid"
             ? DebridProviderKind::AllDebrid
+            : provider == "debridlink"
+            ? DebridProviderKind::DebridLink
+            : provider == "premiumize"
+            ? DebridProviderKind::Premiumize
             : provider == "ultranx"
             ? DebridProviderKind::UltraNx
             : DebridProviderKind::TorBox;
@@ -337,6 +345,8 @@ std::string serializeSettings(const AppSettingsData& values) {
     root["torrserver_url"] = values.torrserverUrl;
     root["realdebrid_api_key"] = values.realdebridApiKey;
     root["alldebrid_api_key"] = values.alldebridApiKey;
+    root["debridlink_api_key"] = values.debridlinkApiKey;
+    root["premiumize_api_key"] = values.premiumizeApiKey;
     root["ultranx_enabled"] = values.ultraNxEnabled;
     root["catalog_ultranx_only"] = values.catalogUltraNxOnly;
     root["ultranx_preference"] =
@@ -355,6 +365,10 @@ std::string serializeSettings(const AppSettingsData& values) {
             ? "realdebrid"
             : values.debridProvider == DebridProviderKind::AllDebrid
             ? "alldebrid"
+            : values.debridProvider == DebridProviderKind::DebridLink
+            ? "debridlink"
+            : values.debridProvider == DebridProviderKind::Premiumize
+            ? "premiumize"
             : values.debridProvider == DebridProviderKind::UltraNx
             ? "ultranx"
             : "torbox";
@@ -517,6 +531,8 @@ bool AppSettingsData::operator==(const AppSettingsData& other) const {
            torrserverUrl == other.torrserverUrl &&
            realdebridApiKey == other.realdebridApiKey &&
            alldebridApiKey == other.alldebridApiKey &&
+           debridlinkApiKey == other.debridlinkApiKey &&
+           premiumizeApiKey == other.premiumizeApiKey &&
            debridProvider == other.debridProvider &&
            keepUncachedDebrid == other.keepUncachedDebrid &&
            ultraNxEnabled == other.ultraNxEnabled &&

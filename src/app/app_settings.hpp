@@ -147,6 +147,8 @@ struct AppSettingsData {
     std::string torrserverUrl;
     std::string realdebridApiKey;
     std::string alldebridApiKey;
+    std::string debridlinkApiKey;
+    std::string premiumizeApiKey;
     DebridProviderKind debridProvider = DebridProviderKind::TorBox;
     bool keepUncachedDebrid = false;
     // Opt-in direct HTTP game source (api.ultranx.ru). Disabled by default so

@@ -1014,7 +1014,17 @@
     "ultranx_peer": "Funziona su rete mobile senza abbonamento debrid. I server sono gestiti da terze parti e potrebbero non essere sempre disponibili.",
     "ultranx_setup": "Richiede accesso con account notUltraNX in Impostazioni → Sorgente.",
     "ultranx_disclaimer": "I server notUltraNX appartengono a terze parti (come i torrent) e potrebbero non essere sempre disponibili.",
-    "ultranx_disclaimer_mobile": "Suggerimento: notUltraNX usa HTTPS e funziona su rete mobile senza pagare debrid."
+    "ultranx_disclaimer_mobile": "Suggerimento: notUltraNX usa HTTPS e funziona su rete mobile senza pagare debrid.",
+    "diagram_debridlink": "Debrid-Link",
+    "debridlink": "Debrid-Link",
+    "debridlink_how": "Servizio cloud a pagamento: Debrid-Link scarica i torrent per te, e la console prende i file dal suo cloud.",
+    "debridlink_peer": "Lo swarm vede solo Debrid-Link — il tuo IP resta nascosto.",
+    "debridlink_setup": "Configurazione richiesta: inserisci la chiave API sulla console, o inviala dal telefono scansionando un QR code.",
+    "diagram_premiumize": "Premiumize",
+    "premiumize": "Premiumize",
+    "premiumize_how": "Servizio cloud a pagamento: Premiumize scarica i torrent per te, e la console prende i file dal suo cloud.",
+    "premiumize_peer": "Lo swarm vede solo Premiumize — il tuo IP resta nascosto.",
+    "premiumize_setup": "Configurazione richiesta: inserisci la chiave API sulla console, o inviala dal telefono scansionando un QR code."
   },
   "debrid": {
     "kept_for_caching": "Torrent conservato nel servizio debrid per la cache. Aggiungilo di nuovo più tardi.",

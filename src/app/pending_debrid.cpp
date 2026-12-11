@@ -107,6 +107,8 @@ const char* pendingProviderKey(DebridProviderKind kind) {
         case DebridProviderKind::TorrServer: return "torrserver";
         case DebridProviderKind::RealDebrid: return "realdebrid";
         case DebridProviderKind::AllDebrid: return "alldebrid";
+        case DebridProviderKind::DebridLink: return "debridlink";
+        case DebridProviderKind::Premiumize: return "premiumize";
         case DebridProviderKind::UltraNx: return "ultranx";
     }
     return "torbox";
@@ -128,6 +130,14 @@ bool parsePendingProviderKey(const std::string& text, DebridProviderKind& out) {
     }
     if (key == "alldebrid") {
         out = DebridProviderKind::AllDebrid;
+        return true;
+    }
+    if (key == "debridlink") {
+        out = DebridProviderKind::DebridLink;
+        return true;
+    }
+    if (key == "premiumize") {
+        out = DebridProviderKind::Premiumize;
         return true;
     }
     return false;

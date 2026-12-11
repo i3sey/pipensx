@@ -88,7 +88,16 @@ private:
 // Direct mode hides the server, so the diagram collapses to a single hop.
 class ModeDiagram : public brls::Box {
 public:
-    enum class Kind { TorrServer, TorBox, RealDebrid, AllDebrid, Direct, UltraNx };
+    enum class Kind {
+        TorrServer,
+        TorBox,
+        RealDebrid,
+        AllDebrid,
+        DebridLink,
+        Premiumize,
+        Direct,
+        UltraNx
+    };
 
     ModeDiagram() : brls::Box(brls::Axis::ROW) {
         setFocusable(false);
@@ -128,11 +137,17 @@ public:
             case Kind::TorBox:
             case Kind::RealDebrid:
             case Kind::AllDebrid:
+            case Kind::DebridLink:
+            case Kind::Premiumize:
                 serverLabel_->setText(
                     kind == Kind::RealDebrid
                         ? tr("pipensx/first_run/diagram_realdebrid")
                         : kind == Kind::AllDebrid
                         ? tr("pipensx/first_run/diagram_alldebrid")
+                        : kind == Kind::DebridLink
+                        ? tr("pipensx/first_run/diagram_debridlink")
+                        : kind == Kind::Premiumize
+                        ? tr("pipensx/first_run/diagram_premiumize")
                         : tr("pipensx/first_run/diagram_torbox"));
                 serverHop_->setCaption(
                     tr("pipensx/first_run/diagram_internet"));
@@ -541,6 +556,16 @@ public:
             [this] { updateSelection(DebridProviderKind::AllDebrid, false); },
             "", tr("pipensx/first_run/chip_paid"), theme::warning()));
         left->addView(new FirstRunOption(
+            tr("pipensx/first_run/debridlink"),
+            [this] { choose(DebridProviderKind::DebridLink, false); },
+            [this] { updateSelection(DebridProviderKind::DebridLink, false); },
+            "", tr("pipensx/first_run/chip_paid"), theme::warning()));
+        left->addView(new FirstRunOption(
+            tr("pipensx/first_run/premiumize"),
+            [this] { choose(DebridProviderKind::Premiumize, false); },
+            [this] { updateSelection(DebridProviderKind::Premiumize, false); },
+            "", tr("pipensx/first_run/chip_paid"), theme::warning()));
+        left->addView(new FirstRunOption(
             tr("pipensx/first_run/torbox"),
             [this] { choose(DebridProviderKind::TorBox, false); },
             [this] { updateSelection(DebridProviderKind::TorBox, false); },
@@ -673,6 +698,18 @@ private:
             how = tr("pipensx/first_run/alldebrid_how");
             peer = tr("pipensx/first_run/alldebrid_peer");
             setup = tr("pipensx/first_run/alldebrid_setup");
+        } else if (provider == DebridProviderKind::DebridLink) {
+            kind = ModeDiagram::Kind::DebridLink;
+            name = tr("pipensx/first_run/debridlink");
+            how = tr("pipensx/first_run/debridlink_how");
+            peer = tr("pipensx/first_run/debridlink_peer");
+            setup = tr("pipensx/first_run/debridlink_setup");
+        } else if (provider == DebridProviderKind::Premiumize) {
+            kind = ModeDiagram::Kind::Premiumize;
+            name = tr("pipensx/first_run/premiumize");
+            how = tr("pipensx/first_run/premiumize_how");
+            peer = tr("pipensx/first_run/premiumize_peer");
+            setup = tr("pipensx/first_run/premiumize_setup");
         } else if (provider == DebridProviderKind::UltraNx) {
             kind = ModeDiagram::Kind::UltraNx;
             name = tr("pipensx/first_run/ultranx");

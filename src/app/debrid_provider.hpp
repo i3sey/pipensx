@@ -25,7 +25,15 @@ struct DebridInfo {
     std::vector<std::string> links;
 };
 
-enum class DebridProviderKind { TorBox, TorrServer, RealDebrid, AllDebrid, UltraNx };
+enum class DebridProviderKind {
+    TorBox,
+    TorrServer,
+    RealDebrid,
+    AllDebrid,
+    DebridLink,
+    Premiumize,
+    UltraNx
+};
 
 class DebridProvider {
 public:

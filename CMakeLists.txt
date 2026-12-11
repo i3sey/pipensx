@@ -210,6 +210,10 @@ set(APP_SERVICE_SOURCES
     src/app/realdebrid_provider.cpp
     src/app/alldebrid_client.cpp
     src/app/alldebrid_provider.cpp
+    src/app/debridlink_client.cpp
+    src/app/debridlink_provider.cpp
+    src/app/premiumize_client.cpp
+    src/app/premiumize_provider.cpp
     src/app/ultranx_client.cpp
     src/app/ultranx_provider.cpp
     src/app/debrid_transfer.cpp

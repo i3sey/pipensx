@@ -1014,7 +1014,17 @@
     "ultranx_peer": "无需购买 debrid 即可在移动网络下使用。服务器由第三方运营，可能并非始终可用。",
     "ultranx_setup": "需要在「设置 → 来源」中登录 notUltraNX 账号。",
     "ultranx_disclaimer": "notUltraNX 服务器由第三方运营（与种子资源类似），可能并非始终可用或包含全部游戏。",
-    "ultranx_disclaimer_mobile": "提示：notUltraNX 通过 HTTPS 下载，适合移动网络且无需付费 debrid。"
+    "ultranx_disclaimer_mobile": "提示：notUltraNX 通过 HTTPS 下载，适合移动网络且无需付费 debrid。",
+    "diagram_debridlink": "Debrid-Link",
+    "debridlink": "Debrid-Link",
+    "debridlink_how": "付费云服务：Debrid-Link 帮你下载种子，主机从其云端拉取文件。",
+    "debridlink_peer": "节点群只能看到 Debrid-Link — 你的 IP 保持隐藏。",
+    "debridlink_setup": "需要配置：在主机上输入 API 密钥，或用手机扫码发送。",
+    "diagram_premiumize": "Premiumize",
+    "premiumize": "Premiumize",
+    "premiumize_how": "付费云服务：Premiumize 帮你下载种子，主机从其云端拉取文件。",
+    "premiumize_peer": "节点群只能看到 Premiumize — 你的 IP 保持隐藏。",
+    "premiumize_setup": "需要配置：在主机上输入 API 密钥，或用手机扫码发送。"
   },
   "debrid": {
     "kept_for_caching": "种子已保留在 debrid 服务中以供缓存。请稍后重新添加。",

@@ -427,6 +427,8 @@ public:
     void setTorrserverUrl(const std::string& url);
     void setRealdebridApiKey(const std::string& key);
     void setAlldebridApiKey(const std::string& key);
+    void setDebridlinkApiKey(const std::string& key);
+    void setPremiumizeApiKey(const std::string& key);
     void setUltraNxCredentials(
         const std::string& username, const std::string& password,
         const std::string& accessToken,
@@ -670,6 +672,8 @@ private:
     std::string torrserverUrl_;
     std::string realdebridApiKey_;
     std::string alldebridApiKey_;
+    std::string debridlinkApiKey_;
+    std::string premiumizeApiKey_;
     std::string ultraNxCredential_;
     std::function<void(const std::string&)> ultraNxTokenCallback_;
     DebridProviderKind activeDebridProvider_ = DebridProviderKind::TorBox;

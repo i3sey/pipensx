@@ -173,6 +173,8 @@ private:
         manager_->setTorrserverUrl(values.torrserverUrl);
         manager_->setRealdebridApiKey(values.realdebridApiKey);
         manager_->setAlldebridApiKey(values.alldebridApiKey);
+        manager_->setDebridlinkApiKey(values.debridlinkApiKey);
+        manager_->setPremiumizeApiKey(values.premiumizeApiKey);
         manager_->setActiveDebridProvider(values.debridProvider);
         manager_->setKeepUncachedDebrid(values.keepUncachedDebrid);
         if (source_)

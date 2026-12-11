@@ -19,6 +19,8 @@
 #include "app/torrserver_provider.hpp"
 #include "app/realdebrid_provider.hpp"
 #include "app/alldebrid_provider.hpp"
+#include "app/debridlink_provider.hpp"
+#include "app/premiumize_provider.hpp"
 #include "ui/common/qr_view.hpp"
 #include "ui/common/setup_summary_panel.hpp"
 #include "ui/common/ui_helpers.hpp"
@@ -35,6 +37,10 @@ inline const std::string& debridKeyFor(const AppSettingsData& values,
         return values.realdebridApiKey;
     if (kind == DebridProviderKind::AllDebrid)
         return values.alldebridApiKey;
+    if (kind == DebridProviderKind::DebridLink)
+        return values.debridlinkApiKey;
+    if (kind == DebridProviderKind::Premiumize)
+        return values.premiumizeApiKey;
     if (kind == DebridProviderKind::UltraNx)
         return values.ultraNxAccessToken;
     return values.torboxApiKey;
@@ -52,6 +58,10 @@ inline std::unique_ptr<DebridProvider> makeDebridProvider(
         return std::unique_ptr<DebridProvider>(new RealdebridProvider(key));
     if (kind == DebridProviderKind::AllDebrid)
         return std::unique_ptr<DebridProvider>(new AlldebridProvider(key));
+    if (kind == DebridProviderKind::DebridLink)
+        return std::unique_ptr<DebridProvider>(new DebridlinkProvider(key));
+    if (kind == DebridProviderKind::Premiumize)
+        return std::unique_ptr<DebridProvider>(new PremiumizeProvider(key));
     return std::unique_ptr<DebridProvider>(new TorboxProvider(key));
 }
 
@@ -62,6 +72,10 @@ inline const char* debridProviderName(DebridProviderKind kind) {
         return "Real-Debrid";
     if (kind == DebridProviderKind::AllDebrid)
         return "AllDebrid";
+    if (kind == DebridProviderKind::DebridLink)
+        return "Debrid-Link";
+    if (kind == DebridProviderKind::Premiumize)
+        return "Premiumize";
     if (kind == DebridProviderKind::UltraNx)
         return "notUltraNX";
     return "TorBox";
@@ -163,6 +177,14 @@ public:
                     : provider == DebridProviderKind::AllDebrid
                     ? "Paste your AllDebrid API key. Find it at "
                       "alldebrid.com/apikeys. A premium subscription "
+                      "is required — free accounts cannot add torrents."
+                    : provider == DebridProviderKind::DebridLink
+                    ? "Paste your Debrid-Link API key. Find it at "
+                      "debrid-link.com/webapp/apikey. A premium subscription "
+                      "is required — free accounts cannot add torrents."
+                    : provider == DebridProviderKind::Premiumize
+                    ? "Paste your Premiumize API key. Find it at "
+                      "premiumize.me/account. A premium subscription "
                       "is required — free accounts cannot add torrents."
                     : kTorboxPairingHint);
             std::string error;
@@ -271,6 +293,10 @@ private:
             return settings_->get().realdebridApiKey;
         if (provider_ == DebridProviderKind::AllDebrid)
             return settings_->get().alldebridApiKey;
+        if (provider_ == DebridProviderKind::DebridLink)
+            return settings_->get().debridlinkApiKey;
+        if (provider_ == DebridProviderKind::Premiumize)
+            return settings_->get().premiumizeApiKey;
         return settings_->get().torboxApiKey;
     }
 
@@ -374,6 +400,10 @@ private:
             values.realdebridApiKey = key;
         else if (provider_ == DebridProviderKind::AllDebrid)
             values.alldebridApiKey = key;
+        else if (provider_ == DebridProviderKind::DebridLink)
+            values.debridlinkApiKey = key;
+        else if (provider_ == DebridProviderKind::Premiumize)
+            values.premiumizeApiKey = key;
         else
             values.torboxApiKey = key;
         std::string error;
@@ -390,6 +420,12 @@ private:
         } else if (provider_ == DebridProviderKind::AllDebrid) {
             if (manager_)
                 manager_->setAlldebridApiKey(key);
+        } else if (provider_ == DebridProviderKind::DebridLink) {
+            if (manager_)
+                manager_->setDebridlinkApiKey(key);
+        } else if (provider_ == DebridProviderKind::Premiumize) {
+            if (manager_)
+                manager_->setPremiumizeApiKey(key);
         } else {
             if (manager_)
                 manager_->setTorboxApiKey(key);
@@ -460,7 +496,9 @@ inline bool cloudDebridModeActive(const AppSettings* settings) {
     const DebridProviderKind kind = settings->get().debridProvider;
     return kind == DebridProviderKind::TorBox ||
            kind == DebridProviderKind::RealDebrid ||
-           kind == DebridProviderKind::AllDebrid;
+           kind == DebridProviderKind::AllDebrid ||
+           kind == DebridProviderKind::DebridLink ||
+           kind == DebridProviderKind::Premiumize;
 }
 
 }  // namespace pipensx::ui

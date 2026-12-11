@@ -42,6 +42,8 @@ inline void applyCompanionSettingsRuntime(const AppSettingsData& values,
     manager.setTorrserverUrl(values.torrserverUrl);
     manager.setRealdebridApiKey(values.realdebridApiKey);
     manager.setAlldebridApiKey(values.alldebridApiKey);
+    manager.setDebridlinkApiKey(values.debridlinkApiKey);
+    manager.setPremiumizeApiKey(values.premiumizeApiKey);
     manager.setUltraNxCredentials(values.ultraNxUsername,
                                   values.ultraNxPassword,
                                   values.ultraNxAccessToken);

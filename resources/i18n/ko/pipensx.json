@@ -1014,7 +1014,17 @@
     "ultranx_peer": "유료 debrid 없이 모바일 네트워크에서 작동합니다. 제3자 서버이므로 항상 이용 가능하지 않을 수 있습니다.",
     "ultranx_setup": "설정 → 소스에서 notUltraNX 계정 로그인이 필요합니다.",
     "ultranx_disclaimer": "notUltraNX 서버는 제3자가 운영하며(토렌트와 마찬가지로) 항상 이용 가능하지 않을 수 있습니다.",
-    "ultranx_disclaimer_mobile": "팁: notUltraNX는 HTTPS를 사용하므로 유료 debrid 없이 모바일 네트워크에서도 사용할 수 있습니다."
+    "ultranx_disclaimer_mobile": "팁: notUltraNX는 HTTPS를 사용하므로 유료 debrid 없이 모바일 네트워크에서도 사용할 수 있습니다.",
+    "diagram_debridlink": "Debrid-Link",
+    "debridlink": "Debrid-Link",
+    "debridlink_how": "유료 클라우드 서비스입니다. Debrid-Link가 토렌트를 대신 받아 주고, 본체는 그 클라우드에서 파일을 가져옵니다.",
+    "debridlink_peer": "스웜에는 Debrid-Link만 보이며 내 IP는 숨겨집니다.",
+    "debridlink_setup": "설정 필요: 본체에서 API 키를 입력하거나, QR 코드를 스캔해 휴대폰에서 보내세요.",
+    "diagram_premiumize": "Premiumize",
+    "premiumize": "Premiumize",
+    "premiumize_how": "유료 클라우드 서비스입니다. Premiumize가 토렌트를 대신 받아 주고, 본체는 그 클라우드에서 파일을 가져옵니다.",
+    "premiumize_peer": "스웜에는 Premiumize만 보이며 내 IP는 숨겨집니다.",
+    "premiumize_setup": "설정 필요: 본체에서 API 키를 입력하거나, QR 코드를 스캔해 휴대폰에서 보내세요."
   },
   "debrid": {
     "kept_for_caching": "캐시할 수 있도록 debrid 서비스에 토렌트를 유지했습니다. 나중에 다시 추가하세요.",

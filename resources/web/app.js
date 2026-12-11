@@ -181,7 +181,7 @@ function setConnection(connected) {
 function renderDevice() {
   $("device-version").textContent = state.version ? "v" + state.version : "";
   $("storage-summary").textContent = state.storage?.available ? t("web.freeSpace", bytes(state.storage.freeBytes)) : "";
-  const providers = { torbox: "TorBox", realdebrid: "Real-Debrid", alldebrid: "AllDebrid", torrserver: "TorrServer" };
+  const providers = { torbox: "TorBox", realdebrid: "Real-Debrid", alldebrid: "AllDebrid", debridlink: "Debrid-Link", premiumize: "Premiumize", torrserver: "TorrServer" };
   $("source-name").textContent = state.source?.direct ? "BitTorrent" : providers[state.source?.provider] || "";
 }
 function acceptState(next) {
@@ -698,8 +698,8 @@ const settingsGroups = [
   ]],
   ["web.source", [
     ["torrentingEnabled", "web.direct", "checkbox"], ["liveSeedingEnabled", "web.seeding", "checkbox"],
-    ["debridProvider", "web.provider", "select", [["torbox", "TorBox", true], ["torrserver", "TorrServer", true], ["realdebrid", "Real-Debrid", true], ["alldebrid", "AllDebrid", true]]],
-    ["torboxApiKey", "TorBox API key", "password"], ["realdebridApiKey", "Real-Debrid API token", "password"], ["alldebridApiKey", "AllDebrid API key", "password"],
+    ["debridProvider", "web.provider", "select", [["torbox", "TorBox", true], ["torrserver", "TorrServer", true], ["realdebrid", "Real-Debrid", true], ["alldebrid", "AllDebrid", true], ["debridlink", "Debrid-Link", true], ["premiumize", "Premiumize", true]]],
+    ["torboxApiKey", "TorBox API key", "password"], ["realdebridApiKey", "Real-Debrid API token", "password"], ["alldebridApiKey", "AllDebrid API key", "password"], ["debridlinkApiKey", "Debrid-Link API key", "password"], ["premiumizeApiKey", "Premiumize API key", "password"],
     ["torrserverUrl", "TorrServer URL", "url"], ["keepUncachedDebrid", "web.keepUncached", "checkbox"],
     ["ultraNxEnabled", "notUltraNX", "checkbox"], ["ultraNxUsername", "notUltraNX username", "text"], ["ultraNxPassword", "notUltraNX password", "password"]
   ]],

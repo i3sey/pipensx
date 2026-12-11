@@ -104,6 +104,8 @@ MANAGER_TEST_OBJS = \
 		$(BUILD_DIR)/src/app/torbox_provider.o $(BUILD_DIR)/src/app/pending_debrid.o $(BUILD_DIR)/src/app/torrserver_provider.o \
 		$(BUILD_DIR)/src/app/realdebrid_client.o $(BUILD_DIR)/src/app/realdebrid_provider.o \
 		$(BUILD_DIR)/src/app/alldebrid_client.o $(BUILD_DIR)/src/app/alldebrid_provider.o \
+		$(BUILD_DIR)/src/app/debridlink_client.o $(BUILD_DIR)/src/app/debridlink_provider.o \
+		$(BUILD_DIR)/src/app/premiumize_client.o $(BUILD_DIR)/src/app/premiumize_provider.o \
 		$(BUILD_DIR)/src/app/ultranx_client.o $(BUILD_DIR)/src/app/ultranx_provider.o \
 		$(BUILD_DIR)/src/install/package_stream.o $(BUILD_DIR)/src/install/install_journal.o \
 		$(BUILD_DIR)/src/install/system_cleanup.o \
@@ -170,6 +172,22 @@ $(BUILD_DIR)/src/app/alldebrid_client.o: src/app/alldebrid_client.cpp
 	$(CXX) $(CXXFLAGS) -c -o $@ $<
 
 $(BUILD_DIR)/src/app/alldebrid_provider.o: src/app/alldebrid_provider.cpp
+	@mkdir -p $(dir $@)
+	$(CXX) $(CXXFLAGS) -c -o $@ $<
+
+$(BUILD_DIR)/src/app/debridlink_client.o: src/app/debridlink_client.cpp
+	@mkdir -p $(dir $@)
+	$(CXX) $(CXXFLAGS) -c -o $@ $<
+
+$(BUILD_DIR)/src/app/debridlink_provider.o: src/app/debridlink_provider.cpp
+	@mkdir -p $(dir $@)
+	$(CXX) $(CXXFLAGS) -c -o $@ $<
+
+$(BUILD_DIR)/src/app/premiumize_client.o: src/app/premiumize_client.cpp
+	@mkdir -p $(dir $@)
+	$(CXX) $(CXXFLAGS) -c -o $@ $<
+
+$(BUILD_DIR)/src/app/premiumize_provider.o: src/app/premiumize_provider.cpp
 	@mkdir -p $(dir $@)
 	$(CXX) $(CXXFLAGS) -c -o $@ $<
 
@@ -393,6 +411,8 @@ $(BUILD_DIR)/tests/test_web_server: tests/test_web_server.cpp \
 		$(BUILD_DIR)/src/app/torbox_provider.o $(BUILD_DIR)/src/app/pending_debrid.o $(BUILD_DIR)/src/app/torrserver_provider.o \
 		$(BUILD_DIR)/src/app/realdebrid_client.o $(BUILD_DIR)/src/app/realdebrid_provider.o \
 		$(BUILD_DIR)/src/app/alldebrid_client.o $(BUILD_DIR)/src/app/alldebrid_provider.o \
+		$(BUILD_DIR)/src/app/debridlink_client.o $(BUILD_DIR)/src/app/debridlink_provider.o \
+		$(BUILD_DIR)/src/app/premiumize_client.o $(BUILD_DIR)/src/app/premiumize_provider.o \
 		$(BUILD_DIR)/src/app/ultranx_client.o $(BUILD_DIR)/src/app/ultranx_provider.o \
 		$(BUILD_DIR)/src/install/package_stream.o $(BUILD_DIR)/src/install/install_journal.o \
 		$(BUILD_DIR)/src/install/system_cleanup.o \
@@ -586,6 +606,8 @@ $(BUILD_DIR)/tests/test_batch_install: tests/test_batch_install.cpp \
 		$(BUILD_DIR)/src/app/torrserver_provider.o \
 		$(BUILD_DIR)/src/app/realdebrid_client.o $(BUILD_DIR)/src/app/realdebrid_provider.o \
 		$(BUILD_DIR)/src/app/alldebrid_client.o $(BUILD_DIR)/src/app/alldebrid_provider.o \
+		$(BUILD_DIR)/src/app/debridlink_client.o $(BUILD_DIR)/src/app/debridlink_provider.o \
+		$(BUILD_DIR)/src/app/premiumize_client.o $(BUILD_DIR)/src/app/premiumize_provider.o \
 		$(BUILD_DIR)/src/app/ultranx_client.o $(BUILD_DIR)/src/app/ultranx_provider.o \
 		$(BUILD_DIR)/src/install/package_stream.o $(BUILD_DIR)/src/install/install_journal.o \
 		$(BUILD_DIR)/src/install/system_cleanup.o \
@@ -719,6 +741,26 @@ $(BUILD_DIR)/tests/test_alldebrid_provider: tests/test_alldebrid_provider.cpp \
 	@mkdir -p $(dir $@)
 	$(CXX) $(CXXFLAGS) -Isrc -o $@ $^ $(LDFLAGS)
 
+$(BUILD_DIR)/tests/test_debridlink_client: tests/test_debridlink_client.cpp \
+		$(BUILD_DIR)/src/app/debridlink_client.o $(BUILD_DIR)/src/core/util.o
+	@mkdir -p $(dir $@)
+	$(CXX) $(CXXFLAGS) -Isrc -o $@ $^ $(LDFLAGS)
+
+$(BUILD_DIR)/tests/test_debridlink_provider: tests/test_debridlink_provider.cpp \
+		$(BUILD_DIR)/src/app/debridlink_provider.o $(BUILD_DIR)/src/app/debridlink_client.o $(BUILD_DIR)/src/core/util.o
+	@mkdir -p $(dir $@)
+	$(CXX) $(CXXFLAGS) -Isrc -o $@ $^ $(LDFLAGS)
+
+$(BUILD_DIR)/tests/test_premiumize_client: tests/test_premiumize_client.cpp \
+		$(BUILD_DIR)/src/app/premiumize_client.o $(BUILD_DIR)/src/core/util.o
+	@mkdir -p $(dir $@)
+	$(CXX) $(CXXFLAGS) -Isrc -o $@ $^ $(LDFLAGS)
+
+$(BUILD_DIR)/tests/test_premiumize_provider: tests/test_premiumize_provider.cpp \
+		$(BUILD_DIR)/src/app/premiumize_provider.o $(BUILD_DIR)/src/app/premiumize_client.o $(BUILD_DIR)/src/core/util.o
+	@mkdir -p $(dir $@)
+	$(CXX) $(CXXFLAGS) -Isrc -o $@ $^ $(LDFLAGS)
+
 $(BUILD_DIR)/tests/test_ultranx_client: tests/test_ultranx_client.cpp \
 		$(BUILD_DIR)/src/app/ultranx_provider.o $(BUILD_DIR)/src/app/ultranx_client.o $(BUILD_DIR)/src/core/util.o
 	@mkdir -p $(dir $@)
@@ -755,6 +797,8 @@ $(BUILD_DIR)/tests/test_debrid_transfer: tests/test_debrid_transfer.cpp \
 		$(BUILD_DIR)/src/app/torrserver_provider.o \
 		$(BUILD_DIR)/src/app/realdebrid_client.o $(BUILD_DIR)/src/app/realdebrid_provider.o \
 		$(BUILD_DIR)/src/app/alldebrid_client.o $(BUILD_DIR)/src/app/alldebrid_provider.o \
+		$(BUILD_DIR)/src/app/debridlink_client.o $(BUILD_DIR)/src/app/debridlink_provider.o \
+		$(BUILD_DIR)/src/app/premiumize_client.o $(BUILD_DIR)/src/app/premiumize_provider.o \
 		$(BUILD_DIR)/src/app/ultranx_client.o $(BUILD_DIR)/src/app/ultranx_provider.o \
 		$(BUILD_DIR)/src/install/package_stream.o $(BUILD_DIR)/src/install/install_journal.o \
 		$(BUILD_DIR)/src/install/install_backend_pc.o \
@@ -784,6 +828,8 @@ $(BUILD_DIR)/tests/test_switch_deploy: tests/test_switch_deploy.cpp \
 		$(BUILD_DIR)/src/app/torbox_provider.o $(BUILD_DIR)/src/app/pending_debrid.o $(BUILD_DIR)/src/app/torrserver_provider.o \
 		$(BUILD_DIR)/src/app/realdebrid_client.o $(BUILD_DIR)/src/app/realdebrid_provider.o \
 		$(BUILD_DIR)/src/app/alldebrid_client.o $(BUILD_DIR)/src/app/alldebrid_provider.o \
+		$(BUILD_DIR)/src/app/debridlink_client.o $(BUILD_DIR)/src/app/debridlink_provider.o \
+		$(BUILD_DIR)/src/app/premiumize_client.o $(BUILD_DIR)/src/app/premiumize_provider.o \
 		$(BUILD_DIR)/src/app/ultranx_client.o $(BUILD_DIR)/src/app/ultranx_provider.o \
 		$(BUILD_DIR)/src/install/package_stream.o $(BUILD_DIR)/src/install/install_journal.o \
 		$(BUILD_DIR)/src/install/system_cleanup.o \
@@ -929,6 +975,8 @@ $(BUILD_DIR)/tools/webserver: tools/web_server_main.cpp \
 		$(BUILD_DIR)/src/app/torbox_provider.o $(BUILD_DIR)/src/app/pending_debrid.o $(BUILD_DIR)/src/app/torrserver_provider.o \
 		$(BUILD_DIR)/src/app/realdebrid_client.o $(BUILD_DIR)/src/app/realdebrid_provider.o \
 		$(BUILD_DIR)/src/app/alldebrid_client.o $(BUILD_DIR)/src/app/alldebrid_provider.o \
+		$(BUILD_DIR)/src/app/debridlink_client.o $(BUILD_DIR)/src/app/debridlink_provider.o \
+		$(BUILD_DIR)/src/app/premiumize_client.o $(BUILD_DIR)/src/app/premiumize_provider.o \
 		$(BUILD_DIR)/src/app/ultranx_client.o $(BUILD_DIR)/src/app/ultranx_provider.o \
 		$(BUILD_DIR)/src/install/package_stream.o $(BUILD_DIR)/src/install/install_journal.o \
 		$(BUILD_DIR)/src/install/system_cleanup.o \

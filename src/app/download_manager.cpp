@@ -9,6 +9,8 @@
 #include "torrserver_provider.hpp"
 #include "realdebrid_provider.hpp"
 #include "alldebrid_provider.hpp"
+#include "debridlink_provider.hpp"
+#include "premiumize_provider.hpp"
 #include "ultranx_provider.hpp"
 #include "debrid_transfer.hpp"
 #include "package_coordinator.hpp"
@@ -1444,6 +1446,22 @@ void DownloadManager::setAlldebridApiKey(const std::string& key) {
     flushDeferredPendingCleanups(DebridProviderKind::AllDebrid, key);
 }
 
+void DownloadManager::setDebridlinkApiKey(const std::string& key) {
+    {
+        std::unique_lock<std::mutex> lock(mutex_);
+        debridlinkApiKey_ = key;
+    }
+    flushDeferredPendingCleanups(DebridProviderKind::DebridLink, key);
+}
+
+void DownloadManager::setPremiumizeApiKey(const std::string& key) {
+    {
+        std::unique_lock<std::mutex> lock(mutex_);
+        premiumizeApiKey_ = key;
+    }
+    flushDeferredPendingCleanups(DebridProviderKind::Premiumize, key);
+}
+
 void DownloadManager::setUltraNxCredentials(
     const std::string& username, const std::string& password,
     const std::string& accessToken,
@@ -1463,6 +1481,10 @@ std::string DownloadManager::apiKeyFor(DebridProviderKind provider) const {
         return realdebridApiKey_;
     if (provider == DebridProviderKind::AllDebrid)
         return alldebridApiKey_;
+    if (provider == DebridProviderKind::DebridLink)
+        return debridlinkApiKey_;
+    if (provider == DebridProviderKind::Premiumize)
+        return premiumizeApiKey_;
     if (provider == DebridProviderKind::UltraNx)
         return ultraNxCredential_;
     return torboxApiKey_;
@@ -1476,6 +1498,10 @@ std::unique_ptr<DebridProvider> DownloadManager::makeProvider(
         return std::make_unique<RealdebridProvider>(key);
     if (provider == DebridProviderKind::AllDebrid)
         return std::make_unique<AlldebridProvider>(key);
+    if (provider == DebridProviderKind::DebridLink)
+        return std::make_unique<DebridlinkProvider>(key);
+    if (provider == DebridProviderKind::Premiumize)
+        return std::make_unique<PremiumizeProvider>(key);
     if (provider == DebridProviderKind::UltraNx)
         return std::make_unique<UltraNxProvider>(key);
     return std::make_unique<TorboxProvider>(key);
@@ -2166,6 +2192,10 @@ std::string DownloadManager::serializeStateLocked() const {
                 ? "realdebrid"
                 : task.debridProvider == DebridProviderKind::AllDebrid
                 ? "alldebrid"
+                : task.debridProvider == DebridProviderKind::DebridLink
+                ? "debridlink"
+                : task.debridProvider == DebridProviderKind::Premiumize
+                ? "premiumize"
                 : task.debridProvider == DebridProviderKind::UltraNx
                 ? "ultranx"
                 : "torbox");
@@ -2476,6 +2506,10 @@ void DownloadManager::load() {
                         ? DebridProviderKind::RealDebrid
                         : provider == "alldebrid"
                         ? DebridProviderKind::AllDebrid
+                        : provider == "debridlink"
+                        ? DebridProviderKind::DebridLink
+                        : provider == "premiumize"
+                        ? DebridProviderKind::Premiumize
                         : provider == "ultranx"
                         ? DebridProviderKind::UltraNx
                         : DebridProviderKind::TorBox;
@@ -2962,6 +2996,10 @@ void DownloadManager::runDebridTask(const ClaimedTask& claim) {
                     ? "Real-Debrid key missing — link your account in Settings."
                     : claim.debridProvider == DebridProviderKind::AllDebrid
                     ? "AllDebrid key missing — link your account in Settings."
+                    : claim.debridProvider == DebridProviderKind::DebridLink
+                    ? "Debrid-Link key missing — link your account in Settings."
+                    : claim.debridProvider == DebridProviderKind::Premiumize
+                    ? "Premiumize key missing — link your account in Settings."
                     : claim.debridProvider == DebridProviderKind::UltraNx
                     ? "notUltraNX account not linked — sign in under Settings -> Source."
                     : "TorBox key missing — link your account in Settings.";

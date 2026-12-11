@@ -1014,7 +1014,17 @@
     "ultranx_peer": "Работает через мобильный интернет без покупки debrid.\nСерверы принадлежат третьей стороне и могут быть доступны не всегда.",
     "ultranx_setup": "Потребуется вход в аккаунт notUltraNX в «Настройки → Источник».",
     "ultranx_disclaimer": "Серверы notUltraNX принадлежат третьей стороне (как и торрент-раздачи), поэтому они могут быть не всегда доступны и содержать не все игры.",
-    "ultranx_disclaimer_mobile": "Совет: notUltraNX работает по HTTPS и подходит для мобильной сети без покупки debrid."
+    "ultranx_disclaimer_mobile": "Совет: notUltraNX работает по HTTPS и подходит для мобильной сети без покупки debrid.",
+    "diagram_debridlink": "Debrid-Link",
+    "debridlink": "Debrid-Link",
+    "debridlink_how": "Платный облачный сервис: Debrid-Link качает торренты за вас, а свич забирает файлы из облака.",
+    "debridlink_peer": "Раздача видит только Debrid-Link — ваш IP остаётся скрыт.",
+    "debridlink_setup": "Нужна настройка: API-ключ вводится на консоли или передаётся с телефона по QR-коду.",
+    "diagram_premiumize": "Premiumize",
+    "premiumize": "Premiumize",
+    "premiumize_how": "Платный облачный сервис: Premiumize качает торренты за вас, а свич забирает файлы из облака.",
+    "premiumize_peer": "Раздача видит только Premiumize — ваш IP остаётся скрыт.",
+    "premiumize_setup": "Нужна настройка: API-ключ вводится на консоли или передаётся с телефона по QR-коду."
   },
   "debrid": {
     "kept_for_caching": "Торрент оставлен у debrid-провайдера для кэширования. Добавьте его позже.",

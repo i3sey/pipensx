@@ -1,6 +1,8 @@
 #include "add_release.hpp"
 
 #include "alldebrid_provider.hpp"
+#include "debridlink_provider.hpp"
+#include "premiumize_provider.hpp"
 #include "ultranx_provider.hpp"
 #include "nx_file_types.hpp"
 #include "port_selection.hpp"
@@ -122,6 +124,10 @@ std::unique_ptr<DebridProvider> defaultDebridFactory(
         return std::make_unique<RealdebridProvider>(credential);
     if (kind == DebridProviderKind::AllDebrid)
         return std::make_unique<AlldebridProvider>(credential);
+    if (kind == DebridProviderKind::DebridLink)
+        return std::make_unique<DebridlinkProvider>(credential);
+    if (kind == DebridProviderKind::Premiumize)
+        return std::make_unique<PremiumizeProvider>(credential);
     if (kind == DebridProviderKind::UltraNx)
         return std::make_unique<UltraNxProvider>(credential);
     return std::make_unique<TorboxProvider>(credential);
@@ -146,6 +152,8 @@ AddCapabilities debridAddCapabilities(DebridProviderKind kind) {
         case DebridProviderKind::TorrServer:
         case DebridProviderKind::RealDebrid:
         case DebridProviderKind::AllDebrid:
+        case DebridProviderKind::DebridLink:
+        case DebridProviderKind::Premiumize:
         case DebridProviderKind::UltraNx:
             break;
     }
@@ -165,6 +173,10 @@ const char* addSourceProviderName(DebridProviderKind kind) {
             return "Real-Debrid";
         case DebridProviderKind::AllDebrid:
             return "AllDebrid";
+        case DebridProviderKind::DebridLink:
+            return "Debrid-Link";
+        case DebridProviderKind::Premiumize:
+            return "Premiumize";
         case DebridProviderKind::UltraNx:
             return "notUltraNX";
         case DebridProviderKind::TorBox:

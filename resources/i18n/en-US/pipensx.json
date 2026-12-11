@@ -1014,7 +1014,17 @@
     "ultranx_peer": "Works over mobile networks and without a paid debrid subscription. Servers are run by a third party and may not always be available.",
     "ultranx_setup": "Requires signing in with a notUltraNX account in Settings → Source.",
     "ultranx_disclaimer": "notUltraNX servers are operated by an independent third party (just like torrent swarms) and may not always be available or carry every title.",
-    "ultranx_disclaimer_mobile": "Tip: notUltraNX downloads over HTTPS, so it works on mobile networks without buying a debrid subscription."
+    "ultranx_disclaimer_mobile": "Tip: notUltraNX downloads over HTTPS, so it works on mobile networks without buying a debrid subscription.",
+    "diagram_debridlink": "Debrid-Link",
+    "debridlink": "Debrid-Link",
+    "debridlink_how": "A paid cloud service: Debrid-Link downloads the torrents for you, and the console pulls the files from its cloud.",
+    "debridlink_peer": "The swarm sees only Debrid-Link — your IP stays hidden.",
+    "debridlink_setup": "Setup required: enter the API key on the console, or send it from your phone by scanning a QR code.",
+    "diagram_premiumize": "Premiumize",
+    "premiumize": "Premiumize",
+    "premiumize_how": "A paid cloud service: Premiumize downloads the torrents for you, and the console pulls the files from its cloud.",
+    "premiumize_peer": "The swarm sees only Premiumize — your IP stays hidden.",
+    "premiumize_setup": "Setup required: enter the API key on the console, or send it from your phone by scanning a QR code."
   },
   "debrid": {
     "kept_for_caching": "Torrent kept in the debrid service for caching. Try adding it again later.",
