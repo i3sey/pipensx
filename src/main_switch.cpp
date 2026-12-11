@@ -22,6 +22,7 @@
 #include "app/web_server.hpp"
 #include "platform/switch_backlight.hpp"
 #include "platform/switch_crashlog.h"
+#include "install/package_stream.hpp"
 #include "platform/switch_performance.hpp"
 #include "platform/switch_runtime.h"
 
@@ -777,6 +778,12 @@ int main(int argc, char** argv) {
         // CURLOPT_NOSIGNAL — which also stops libcurl asking the system to
         // ignore SIGPIPE. Do it here instead, as main_pc.c already does.
         signal(SIGPIPE, SIG_IGN);
+
+        startupStage("NCZ decode arena");
+        const bool nczArenaOk = pipensx::install::reserveNczDecodeArena();
+        log_msg("[startup] ncz_decode_arena ok=%d bytes=%zu\n",
+                nczArenaOk ? 1 : 0,
+                pipensx::install::nczDecodeArenaCapacity());
 
         startupStage("curl_global_init");
         CURLcode curlResult = curl_global_init(CURL_GLOBAL_DEFAULT);
@@ -2366,6 +2373,7 @@ int main(int argc, char** argv) {
         ncmExit();
     if (curlReady)
         curl_global_cleanup();
+    pipensx::install::releaseNczDecodeArena();
     // Borealis writes into the same handle log_close() owns; drop its pointer
     // before that handle goes away.
     brls::Logger::setLogOutput(nullptr);

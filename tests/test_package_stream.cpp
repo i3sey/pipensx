@@ -850,6 +850,25 @@ void testNszSmallWorkerStack() {
     assert(pthread_join(worker, nullptr) == 0);
 }
 
+void testNszWithReservedArena() {
+    assert(pipensx::install::nczDecodeArenaCapacity() == 0);
+    // 4 MiB arena is ample for test solid NCZ frames.
+    assert(pipensx::install::reserveNczDecodeArena(4u * 1024u * 1024u));
+    assert(pipensx::install::nczDecodeArenaCapacity() == 4u * 1024u * 1024u);
+    testNsz();
+    testMultiFrameSolidNcz();
+    // Second reserve is a no-op if already at or above requested size.
+    assert(pipensx::install::reserveNczDecodeArena(2u * 1024u * 1024u));
+    pipensx::install::releaseNczDecodeArena();
+    assert(pipensx::install::nczDecodeArenaCapacity() == 0);
+
+    // Tiny arena (64 KiB) forces graceful fallback to heap without failing.
+    assert(pipensx::install::reserveNczDecodeArena(64u * 1024u));
+    testNsz();
+    pipensx::install::releaseNczDecodeArena();
+    assert(pipensx::install::nczDecodeArenaCapacity() == 0);
+}
+
 } // namespace
 
 int main() {
@@ -881,6 +900,7 @@ int main() {
     testSolidMidEntryNotCheckpointable();
     testRestoreRejectsInconsistentState();
     testNszSmallWorkerStack();
+    testNszWithReservedArena();
     std::cout << "package stream tests passed\n";
     return 0;
 }

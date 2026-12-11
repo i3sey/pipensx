@@ -3,20 +3,27 @@
 
 #include <algorithm>
 #include <array>
+#include <cstdlib>
 #include <cstring>
 #include <limits>
+#include <mutex>
 #include <utility>
 #include <vector>
 
+#define ZSTD_STATIC_LINKING_ONLY
 #include <zstd.h>
+#include <zstd_errors.h>
 
 extern "C" {
 #include "../core/util.h"
 }
 
 #ifdef __SWITCH__
+#include <malloc.h>
+#include <unistd.h>
 extern "C" {
 #include <switch/crypto/aes_ctr.h>
+extern char* fake_heap_end;
 }
 #else
 #include <openssl/aes.h>
@@ -24,6 +31,184 @@ extern "C" {
 
 namespace pipensx::install {
 namespace {
+
+constexpr size_t kDefaultNczDecodeArenaBytes = 136u * 1024u * 1024u;
+constexpr unsigned kNczZstdWindowLogMax = 27u;
+
+struct NczDecodeArenaState {
+    std::mutex mutex;
+    uint8_t* base = nullptr;
+    size_t capacity = 0;
+    bool leased = false;
+};
+
+NczDecodeArenaState& nczDecodeArenaState() {
+    static NczDecodeArenaState state;
+    return state;
+}
+
+void logHeapDiagnosticsOnZstdAllocFail(size_t requestedBytes,
+                                       size_t arenaCapacity,
+                                       size_t arenaUsed,
+                                       bool arenaLeased) {
+#ifdef __SWITCH__
+    const struct mallinfo info = mallinfo();
+    void* currentBreak = sbrk(0);
+    unsigned long long unclaimed = 0;
+    if (currentBreak != reinterpret_cast<void*>(-1) && fake_heap_end &&
+        reinterpret_cast<uintptr_t>(fake_heap_end) >=
+            reinterpret_cast<uintptr_t>(currentBreak)) {
+        unclaimed = static_cast<unsigned long long>(
+            reinterpret_cast<uintptr_t>(fake_heap_end) -
+            reinterpret_cast<uintptr_t>(currentBreak));
+    }
+    log_msg("[install] NCZ zstd alloc failed bytes=%zu arena=%zu/%zu "
+            "leased=%d heap_free=%llu heap_unclaimed=%llu\n",
+            requestedBytes, arenaUsed, arenaCapacity, arenaLeased ? 1 : 0,
+            static_cast<unsigned long long>(info.fordblks), unclaimed);
+#else
+    log_msg("[install] NCZ zstd alloc failed bytes=%zu arena=%zu/%zu "
+            "leased=%d\n",
+            requestedBytes, arenaUsed, arenaCapacity, arenaLeased ? 1 : 0);
+#endif
+}
+
+class NczArenaLease {
+public:
+    static constexpr size_t kAlign = 64;
+    static constexpr size_t kMaxSlots = 32;
+
+    NczArenaLease() = default;
+    ~NczArenaLease() { release(); }
+
+    NczArenaLease(const NczArenaLease&) = delete;
+    NczArenaLease& operator=(const NczArenaLease&) = delete;
+
+    void acquire() {
+        if (base_)
+            return;
+        auto& state = nczDecodeArenaState();
+        std::lock_guard<std::mutex> lock(state.mutex);
+        if (state.base && state.capacity > 0 && !state.leased) {
+            state.leased = true;
+            base_ = state.base;
+            capacity_ = state.capacity;
+            slotCount_ = 0;
+            usedBytes_ = 0;
+        }
+    }
+
+    void release() {
+        if (!base_)
+            return;
+        auto& state = nczDecodeArenaState();
+        std::lock_guard<std::mutex> lock(state.mutex);
+        if (state.base == base_)
+            state.leased = false;
+        base_ = nullptr;
+        capacity_ = 0;
+        slotCount_ = 0;
+        usedBytes_ = 0;
+    }
+
+    ZSTD_customMem customMem() {
+        return ZSTD_customMem{&NczArenaLease::zstdAlloc,
+                              &NczArenaLease::zstdFree, this};
+    }
+
+    bool active() const { return base_ != nullptr; }
+    size_t capacity() const { return capacity_; }
+    size_t usedBytes() const { return usedBytes_; }
+    size_t lastFailedSize() const { return lastFailedSize_; }
+
+private:
+    struct Slot {
+        size_t offset = 0;
+        size_t size = 0;
+    };
+
+    static size_t alignUp(size_t n) {
+        return (n + (kAlign - 1)) & ~(kAlign - 1);
+    }
+
+    void* alloc(size_t size) {
+        if (size == 0)
+            size = 1;
+        const size_t aligned = alignUp(size);
+        if (base_ && aligned <= capacity_ && slotCount_ < kMaxSlots) {
+            size_t candidate = 0;
+            size_t insertPos = slotCount_;
+            bool found = false;
+            for (size_t i = 0; i < slotCount_; ++i) {
+                if (slots_[i].offset >= candidate &&
+                    slots_[i].offset - candidate >= aligned) {
+                    insertPos = i;
+                    found = true;
+                    break;
+                }
+                candidate = slots_[i].offset + slots_[i].size;
+            }
+            if (!found && capacity_ >= candidate &&
+                capacity_ - candidate >= aligned) {
+                insertPos = slotCount_;
+                found = true;
+            }
+            if (found) {
+                for (size_t i = slotCount_; i > insertPos; --i)
+                    slots_[i] = slots_[i - 1];
+                slots_[insertPos] = Slot{candidate, aligned};
+                ++slotCount_;
+                usedBytes_ += aligned;
+                return base_ + candidate;
+            }
+        }
+        void* ptr = std::malloc(size);
+        if (!ptr) {
+            lastFailedSize_ = size;
+            logHeapDiagnosticsOnZstdAllocFail(size, capacity_, usedBytes_,
+                                              base_ != nullptr);
+        }
+        return ptr;
+    }
+
+    void freePtr(void* ptr) {
+        if (!ptr)
+            return;
+        if (base_) {
+            const auto p = reinterpret_cast<uintptr_t>(ptr);
+            const auto start = reinterpret_cast<uintptr_t>(base_);
+            if (p >= start && p < start + capacity_) {
+                const size_t offset = static_cast<size_t>(p - start);
+                for (size_t i = 0; i < slotCount_; ++i) {
+                    if (slots_[i].offset == offset) {
+                        usedBytes_ -= slots_[i].size;
+                        for (size_t j = i + 1; j < slotCount_; ++j)
+                            slots_[j - 1] = slots_[j];
+                        --slotCount_;
+                        return;
+                    }
+                }
+                return;
+            }
+        }
+        std::free(ptr);
+    }
+
+    static void* zstdAlloc(void* opaque, size_t size) {
+        return static_cast<NczArenaLease*>(opaque)->alloc(size);
+    }
+
+    static void zstdFree(void* opaque, void* address) {
+        static_cast<NczArenaLease*>(opaque)->freePtr(address);
+    }
+
+    uint8_t* base_ = nullptr;
+    size_t capacity_ = 0;
+    Slot slots_[kMaxSlots] {};
+    size_t slotCount_ = 0;
+    size_t usedBytes_ = 0;
+    size_t lastFailedSize_ = 0;
+};
 
 uint32_t read32(const uint8_t* p) {
     return static_cast<uint32_t>(p[0]) |
@@ -205,8 +390,11 @@ public:
 
     ~NczDecoder() {
         emitTelemetry(now_ms(), true, true);
-        if (stream_)
+        if (stream_) {
             ZSTD_freeDStream(stream_);
+            stream_ = nullptr;
+        }
+        arenaLease_.release();
     }
 
     bool write(const uint8_t* data, size_t size, std::string& error) {
@@ -350,11 +538,14 @@ public:
                 error = "NCZ restore solid state is invalid.";
                 return false;
             }
-            stream_ = ZSTD_createDStream();
+            arenaLease_.acquire();
+            stream_ = ZSTD_createDStream_advanced(arenaLease_.customMem());
             if (!stream_ || ZSTD_isError(ZSTD_initDStream(stream_))) {
                 error = "Unable to initialize Zstandard decoder.";
                 return false;
             }
+            ZSTD_DCtx_setParameter(stream_, ZSTD_d_windowLogMax,
+                                   kNczZstdWindowLogMax);
         }
         return true;
     }
@@ -635,11 +826,14 @@ private:
                 blockSizes_.push_back(read32(sizes + i * 4));
             headerSize = static_cast<size_t>(fullHeader);
         } else {
-            stream_ = ZSTD_createDStream();
+            arenaLease_.acquire();
+            stream_ = ZSTD_createDStream_advanced(arenaLease_.customMem());
             if (!stream_ || ZSTD_isError(ZSTD_initDStream(stream_))) {
                 error = "Unable to initialize Zstandard decoder.";
                 return false;
             }
+            ZSTD_DCtx_setParameter(stream_, ZSTD_d_windowLogMax,
+                                   kNczZstdWindowLogMax);
         }
 
         uint64_t readyStartedUs = telemetry_enabled() ? now_us() : 0;
@@ -756,6 +950,21 @@ private:
         }
         if (pending_.empty())
             return true;
+        if (!frameHeaderLogged_ && pending_.size() >= 18) {
+            ZSTD_frameHeader fh {};
+            if (ZSTD_getFrameHeader(&fh, pending_.data(), pending_.size()) == 0) {
+                dbgWindowSize_ = fh.windowSize;
+                frameHeaderLogged_ = true;
+                log_msg("[install] NCZ zstd frame window=%llu (%llu MiB) "
+                        "content=%llu arena=%zu/%zu leased=%d\n",
+                        static_cast<unsigned long long>(fh.windowSize),
+                        static_cast<unsigned long long>(
+                            (fh.windowSize + (1024 * 1024 - 1)) / (1024 * 1024)),
+                        static_cast<unsigned long long>(fh.frameContentSize),
+                        arenaLease_.usedBytes(), arenaLease_.capacity(),
+                        arenaLease_.active() ? 1 : 0);
+            }
+        }
         ZSTD_inBuffer input { pending_.data(), pending_.size(), 0 };
         while (input.pos < input.size) {
             ZSTD_outBuffer out { outputBuffer_.data(), outputBuffer_.size(), 0 };
@@ -767,26 +976,38 @@ private:
                 telemetryTotalZstdUs_ += elapsedUs;
             }
             if (ZSTD_isError(result)) {
-                // Enrich the bare zstd message with decoder state so an
-                // on-device failure is diagnosable from the error alone:
-                // out near outputSize_ means trailing bytes after a finished
-                // frame; out near 0 means the zstd stream started at a
-                // misaligned offset (header misparse). The hex preview shows
-                // the bytes zstd rejected.
                 const uint8_t* src =
                     static_cast<const uint8_t*>(input.src) + input.pos;
                 size_t avail = input.size - input.pos;
+                if (dbgWindowSize_ == 0 && avail >= 4) {
+                    ZSTD_frameHeader fh {};
+                    if (ZSTD_getFrameHeader(&fh, src, avail) == 0)
+                        dbgWindowSize_ = fh.windowSize;
+                }
                 static const uint8_t zstdMagic[4] = {0x28, 0xB5, 0x2F, 0xFD};
                 static const uint8_t blockMagic[8] =
                     {'N', 'C', 'Z', 'B', 'L', 'O', 'C', 'K'};
                 long magicAt = findBytes(src, avail, zstdMagic, 4, 4096);
                 long blockAt = findBytes(src, avail, blockMagic, 8, 4096);
-                error = std::string(ZSTD_getErrorName(result)) +
+                const ZSTD_ErrorCode errCode = ZSTD_getErrorCode(result);
+                std::string headline = ZSTD_getErrorName(result);
+                if (errCode == ZSTD_error_memory_allocation ||
+                    errCode == ZSTD_error_frameParameter_windowTooLarge) {
+                    const unsigned long long winMiB =
+                        (dbgWindowSize_ + (1024 * 1024 - 1)) / (1024 * 1024);
+                    headline += " (solid NSZ window=";
+                    headline += std::to_string(winMiB);
+                    headline += " MiB; use NSP or block-mode NSZ)";
+                }
+                error = headline +
                         " [out " + std::to_string(outputPosition_) + "/" +
                         std::to_string(outputSize_) + " layout=" + dbgLayout_ +
                         " n=" + std::to_string(dbgCount_) +
                         " hdr=" + std::to_string(dbgFinalHeaderSize_) +
                         " blk=" + (blockMode_ ? "1" : "0") +
+                        " win=" + std::to_string(dbgWindowSize_) +
+                        " arena=" + std::to_string(arenaLease_.capacity()) +
+                        " allocFail=" + std::to_string(arenaLease_.lastFailedSize()) +
                         " magicAt=" + std::to_string(magicAt) +
                         " blockAt=" + std::to_string(blockAt) +
                         " H=" + hexCompact(dbgHeader_.data(), dbgHeaderLen_) +
@@ -938,6 +1159,7 @@ private:
     std::vector<uint32_t> blockSizes_;
     std::vector<uint8_t> outputBuffer_ =
         std::vector<uint8_t>(4 * 1024 * 1024);
+    NczArenaLease arenaLease_;
     ZSTD_DStream* stream_ = nullptr;
     uint64_t outputSize_ = 0;
     uint64_t outputPosition_ = 0;
@@ -948,9 +1170,11 @@ private:
     bool headerReady_ = false;
     bool blockMode_ = false;
     bool solidEnded_ = false;
+    bool frameHeaderLogged_ = false;
     // Diagnostics captured at header parse to characterise a decode failure.
     const char* dbgLayout_ = "none";
     uint64_t dbgCount_ = 0;
+    uint64_t dbgWindowSize_ = 0;
     size_t dbgSectionHeaderSize_ = 0;
     size_t dbgFinalHeaderSize_ = 0;
     long dbgZstdAt_ = -1;
@@ -1413,6 +1637,37 @@ bool PackageStream::checkpoint(PackageStreamState& out) const {
 
 bool PackageStream::restore(const PackageStreamState& state) {
     return impl_->restore(state);
+}
+
+bool reserveNczDecodeArena(size_t bytes) {
+    const size_t target = bytes > 0 ? bytes : kDefaultNczDecodeArenaBytes;
+    auto& state = nczDecodeArenaState();
+    std::lock_guard<std::mutex> lock(state.mutex);
+    if (state.base)
+        return state.capacity >= target;
+    void* mem = std::malloc(target);
+    if (!mem)
+        return false;
+    state.base = static_cast<uint8_t*>(mem);
+    state.capacity = target;
+    state.leased = false;
+    return true;
+}
+
+void releaseNczDecodeArena() {
+    auto& state = nczDecodeArenaState();
+    std::lock_guard<std::mutex> lock(state.mutex);
+    if (!state.base || state.leased)
+        return;
+    std::free(state.base);
+    state.base = nullptr;
+    state.capacity = 0;
+}
+
+size_t nczDecodeArenaCapacity() {
+    auto& state = nczDecodeArenaState();
+    std::lock_guard<std::mutex> lock(state.mutex);
+    return state.capacity;
 }
 
 } // namespace pipensx::install

@@ -96,4 +96,13 @@ private:
     std::unique_ptr<Impl> impl_;
 };
 
+// Pre-reserve a dedicated contiguous decode arena for solid NCZ Zstandard
+// streams so heap fragmentation on Switch cannot cause ZSTD_decompressStream
+// to fail with ZSTD_error_memory_allocation on large-window (up to 128 MiB)
+// frames. Pass 0 for the default capacity (~136 MiB, sized for windowLog=27
+// plus stream overhead). Safe to call once early at startup.
+bool reserveNczDecodeArena(size_t bytes = 0);
+void releaseNczDecodeArena();
+size_t nczDecodeArenaCapacity();
+
 } // namespace pipensx::install
