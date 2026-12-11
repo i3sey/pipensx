@@ -190,7 +190,11 @@
     "updated_artwork": "封面元数据已更新：{} 个匹配。",
     "updated_catalog_artwork_failed": "目录已更新；封面刷新失败：{}",
     "updated_artwork_catalog_failed": "封面已更新；目录刷新失败：{}",
-    "updated_both_failed": "{} 封面：{}"
+    "updated_both_failed": "{} 封面：{}",
+    "random_action": "随机",
+    "random_open": "打开",
+    "random_reroll": "换一个",
+    "random_empty": "没有符合当前筛选条件的项目。"
   },
   "health": {
     "stale": "已过时",

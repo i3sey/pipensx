@@ -190,7 +190,11 @@
     "updated_artwork": "Artwork metadata updated: {} matches.",
     "updated_catalog_artwork_failed": "Catalog updated; artwork refresh failed: {}",
     "updated_artwork_catalog_failed": "Artwork updated; catalog refresh failed: {}",
-    "updated_both_failed": "{} Artwork: {}"
+    "updated_both_failed": "{} Artwork: {}",
+    "random_action": "Random",
+    "random_open": "Open",
+    "random_reroll": "Roll again",
+    "random_empty": "No titles match the current filters."
   },
   "health": {
     "stale": "Stale",

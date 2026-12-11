@@ -190,7 +190,11 @@
     "updated_artwork": "Metadatos de carátulas actualizados: {} coincidencias.",
     "updated_catalog_artwork_failed": "Catálogo actualizado; error al actualizar carátulas: {}",
     "updated_artwork_catalog_failed": "Carátulas actualizadas; error al actualizar catálogo: {}",
-    "updated_both_failed": "{} Carátulas: {}"
+    "updated_both_failed": "{} Carátulas: {}",
+    "random_action": "Aleatorio",
+    "random_open": "Abrir",
+    "random_reroll": "Otra",
+    "random_empty": "Ningún título coincide con los filtros actuales."
   },
   "health": {
     "stale": "Desactualizado",

@@ -47,6 +47,7 @@ private:
     static std::string sortLabel(SortMode mode);
     static std::string typeFilterLabel(TypeFilter filter);
     void openRelease(const RetroRelease& release);
+    void pickRandomRelease();
     void openEmulators();
     std::string consoleId() const;
 
@@ -72,8 +73,9 @@ private:
 
     brls::Label* status_ = nullptr;
     theme::Button *consoleBtn_ = nullptr, *sortBtn_ = nullptr, *typeBtn_ = nullptr,
-                  *emuBtn_ = nullptr, *refresh_ = nullptr,
+                  *emuBtn_ = nullptr, *refresh_ = nullptr, *random_ = nullptr,
                   *search_ = nullptr, *reset_ = nullptr;
+    std::optional<size_t> lastRandomIndex_;
     brls::Box* recyclerHost_ = nullptr;
     SmoothRecyclerFrame* recycler_ = nullptr;
     RetroDataSource* data_ = nullptr;

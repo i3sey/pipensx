@@ -1,6 +1,7 @@
 #include "homebrew_view.hpp"
 
 #include "app/catalog_urls.hpp"
+#include "ui/catalog/catalog_randomizer.hpp"
 #include "ui/common/async_image.hpp"
 #include "ui/common/catalog_controls.hpp"
 #include "ui/common/message_cells.hpp"
@@ -503,6 +504,10 @@ HomebrewView::HomebrewView(std::string appRoot, std::string sdRoot, AppSettings*
     reset_ = catalogChip(tr("pipensx/catalog/filter_reset"), [this] { query_.clear(); rebuild(); });
     header->addView(reset_);
     reset_->setVisibility(brls::Visibility::GONE);
+    if (!installedOnly_) {
+        random_ = catalogChip(tr("pipensx/catalog/random_action"), [this] { pickRandomPackage(); });
+        header->addView(random_);
+    }
     search_ = new SearchIconButton();
     search_->setStyle(&brls::BUTTONSTYLE_DEFAULT);
     search_->setWidth(40);
@@ -532,6 +537,10 @@ HomebrewView::HomebrewView(std::string appRoot, std::string sdRoot, AppSettings*
     addView(recyclerHost(recycler_));
     registerAction(tr(installedOnly_ ? "pipensx/common/search" : "pipensx/catalog/search_placeholder"),
                    brls::BUTTON_X, [this](brls::View*) { search(); return true; });
+    if (!installedOnly_) {
+        registerAction(tr("pipensx/catalog/random_action"),
+                       brls::BUTTON_RSB, [this](brls::View*) { pickRandomPackage(); return true; });
+    }
 }
 
 HomebrewView::~HomebrewView() { *alive_ = false; *cancelled_ = true; }
@@ -625,6 +634,47 @@ void HomebrewView::search() {
         rebuild();
     }, tr(installedOnly_ ? "pipensx/common/search" : "pipensx/catalog/search_placeholder"),
        "", 128, query_, brls::KEYBOARD_DISABLE_NONE);
+}
+
+void HomebrewView::pickRandomPackage() {
+    if (!data_ || data_->packages.empty()) {
+        brls::Application::notify(tr("pipensx/catalog/random_empty"));
+        return;
+    }
+    const size_t count = data_->packages.size();
+    const auto pickedOpt = pickRandomCatalogIndex(count, lastRandomIndex_);
+    if (!pickedOpt)
+        return;
+    const size_t idx = *pickedOpt;
+    lastRandomIndex_ = idx;
+    const HomebrewPackage pkg = data_->packages[idx];
+    std::string details;
+    if (!pkg.author.empty())
+        details = pkg.author;
+    if (!pkg.version.empty()) {
+        if (!details.empty())
+            details += " · ";
+        details += "v" + pkg.version;
+    }
+    if (!pkg.description.empty()) {
+        if (!details.empty())
+            details += "\n";
+        details += pkg.description;
+    }
+    auto alive = alive_;
+    showRandomPickDialog(
+        pkg.title.empty() ? pkg.name : pkg.title, details,
+        [this, alive, pkg] {
+            if (!alive->load())
+                return;
+            open(pkg);
+        },
+        [this, alive] {
+            if (!alive->load())
+                return;
+            pickRandomPackage();
+        },
+        count > 1);
 }
 
 void HomebrewView::open(const HomebrewPackage& package) {

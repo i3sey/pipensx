@@ -190,7 +190,11 @@
     "updated_artwork": "아트워크 메타데이터를 업데이트했습니다: {}건 일치.",
     "updated_catalog_artwork_failed": "카탈로그는 업데이트했지만 아트워크 새로고침에 실패했습니다: {}",
     "updated_artwork_catalog_failed": "아트워크는 업데이트했지만 카탈로그 새로고침에 실패했습니다: {}",
-    "updated_both_failed": "{} 아트워크: {}"
+    "updated_both_failed": "{} 아트워크: {}",
+    "random_action": "랜덤",
+    "random_open": "열기",
+    "random_reroll": "다시 뽑기",
+    "random_empty": "현재 필터와 일치하는 타이틀이 없습니다."
   },
   "health": {
     "stale": "오래됨",

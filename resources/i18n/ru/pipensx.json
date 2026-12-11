@@ -190,7 +190,11 @@
     "updated_artwork": "Обложки обновлены. Совпадений: {}",
     "updated_catalog_artwork_failed": "Каталог обновлён, обложки — нет: {}",
     "updated_artwork_catalog_failed": "Обложки обновлены, каталог — нет: {}",
-    "updated_both_failed": "{} Обложки: {}"
+    "updated_both_failed": "{} Обложки: {}",
+    "random_action": "Случайная",
+    "random_open": "Открыть",
+    "random_reroll": "Другая",
+    "random_empty": "Нет игр по текущим фильтрам."
   },
   "health": {
     "stale": "Устарел",

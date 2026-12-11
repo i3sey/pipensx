@@ -27,6 +27,7 @@
 #include "app/installed_title_service.hpp"
 #include "ui/catalog/catalog_grid.hpp"
 #include "ui/catalog/catalog_helpers.hpp"
+#include "ui/catalog/catalog_randomizer.hpp"
 #include "ui/debrid_ui.hpp"
 #include "ui/i18n.hpp"
 #include "ui/common/message_cells.hpp"
@@ -299,6 +300,11 @@ public:
         });
         clearSearch_->setMarginLeft(8);
         header_->addView(clearSearch_);
+        randomButton_ = makeChip(tr("pipensx/catalog/random_action"), [this] {
+            pickRandomEntry();
+        });
+        randomButton_->setMarginLeft(8);
+        header_->addView(randomButton_);
         searchField_ = new SearchIconButton();
         searchField_->setStyle(&brls::BUTTONSTYLE_DEFAULT);
         searchField_->setWidth(44);
@@ -372,6 +378,11 @@ public:
             return true;
         }, /*hidden=*/false);
         registerRefreshAction();
+        registerAction(tr("pipensx/catalog/random_action"), brls::BUTTON_RSB,
+                       [this](brls::View*) {
+            pickRandomEntry();
+            return true;
+        });
         if (favorites_) {
             registerAction(tr("pipensx/catalog/action_favorite"),
                            brls::BUTTON_RT, [this](brls::View*) {
@@ -459,6 +470,49 @@ public:
             },
             tr("pipensx/catalog/search_placeholder"), "", 256, query_,
             brls::KEYBOARD_DISABLE_NONE);
+    }
+
+    void pickRandomEntry() {
+        const size_t count = dataSource_ ? dataSource_->entryCount() : 0;
+        if (count == 0) {
+            brls::Application::notify(tr("pipensx/catalog/random_empty"));
+            return;
+        }
+        const auto pickedOpt = pickRandomCatalogIndex(count, lastRandomRow_);
+        if (!pickedOpt)
+            return;
+        const size_t row = *pickedOpt;
+        lastRandomRow_ = row;
+        const CatalogEntry* entry = dataSource_->entryAt(static_cast<int>(row));
+        if (!entry)
+            return;
+        std::string details;
+        if (entry->size > 0)
+            details = formatBytes(entry->size);
+        if (!entry->year.empty()) {
+            if (!details.empty())
+                details += " · ";
+            details += entry->year;
+        }
+        if (entry->metacritic && *entry->metacritic > 0.0) {
+            if (!details.empty())
+                details += " · ";
+            details += "MC " + std::to_string(static_cast<int>(*entry->metacritic));
+        }
+        auto alive = alive_;
+        showRandomPickDialog(
+            entry->title, details,
+            [this, alive, row] {
+                if (!alive->load())
+                    return;
+                onEntrySelected(static_cast<int>(row));
+            },
+            [this, alive] {
+                if (!alive->load())
+                    return;
+                pickRandomEntry();
+            },
+            count > 1);
     }
 
     void onEntrySelected(int row) {
@@ -2163,6 +2217,8 @@ private:
     StorageSpaceSnapshot storage_;
     uint64_t lastStorageRefreshMs_ = 0;
     bool storageRefreshInFlight_ = false;
+    brls::Button* randomButton_ = nullptr;
+    std::optional<size_t> lastRandomRow_;
 };
 
 }  // namespace pipensx::ui

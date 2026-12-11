@@ -190,7 +190,11 @@
     "updated_artwork": "Metadati copertine aggiornati: {} corrispondenze.",
     "updated_catalog_artwork_failed": "Catalogo aggiornato; aggiornamento copertine fallito: {}",
     "updated_artwork_catalog_failed": "Copertine aggiornate; aggiornamento catalogo fallito: {}",
-    "updated_both_failed": "{} Copertine: {}"
+    "updated_both_failed": "{} Copertine: {}",
+    "random_action": "Casuale",
+    "random_open": "Apri",
+    "random_reroll": "Un altro",
+    "random_empty": "Nessun titolo corrisponde ai filtri attuali."
   },
   "health": {
     "stale": "Stale",

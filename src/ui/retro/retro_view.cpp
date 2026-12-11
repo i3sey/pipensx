@@ -1,6 +1,7 @@
 #include "retro_view.hpp"
 #include "retro_download_view.hpp"
 #include "ui/catalog/catalog_grid.hpp"
+#include "ui/catalog/catalog_randomizer.hpp"
 #include "ui/common/catalog_controls.hpp"
 #include "ui/common/message_cells.hpp"
 #include "ui/common/ui_helpers.hpp"
@@ -166,6 +167,11 @@ RetroView::RetroView(std::string appRoot, std::string sdRoot, AppSettings* setti
     });
     header->addView(refresh_);
 
+    random_ = catalogChip(tr("pipensx/catalog/random_action"), [this] {
+        pickRandomRelease();
+    });
+    header->addView(random_);
+
     search_ = new SearchIconButton();
     search_->setStyle(&brls::BUTTONSTYLE_DEFAULT);
     search_->setWidth(44);
@@ -205,6 +211,10 @@ RetroView::RetroView(std::string appRoot, std::string sdRoot, AppSettings* setti
     }, /*hidden=*/true);
     registerAction(tr("pipensx/retro/select_console"), brls::BUTTON_Y, [this](brls::View*) {
         pickConsole();
+        return true;
+    });
+    registerAction(tr("pipensx/catalog/random_action"), brls::BUTTON_RSB, [this](brls::View*) {
+        pickRandomRelease();
         return true;
     });
 }
@@ -561,6 +571,39 @@ void RetroView::openEmulators() {
             roms_->loadSettings(retroSettings_, err);
         }
     });
+}
+
+void RetroView::pickRandomRelease() {
+    if (!data_ || data_->releases.empty()) {
+        brls::Application::notify(tr("pipensx/catalog/random_empty"));
+        return;
+    }
+    const size_t count = data_->releases.size();
+    const auto pickedOpt = pickRandomCatalogIndex(count, lastRandomIndex_);
+    if (!pickedOpt)
+        return;
+    const size_t idx = *pickedOpt;
+    lastRandomIndex_ = idx;
+    const RetroRelease release = data_->releases[idx];
+    std::string details = resolveConsoleDef(activeConsole_).defaultName;
+    if (!release.size.empty())
+        details += " · " + release.size;
+    if (!release.year.empty())
+        details += " · " + release.year;
+    auto alive = alive_;
+    showRandomPickDialog(
+        release.title, details,
+        [this, alive, release] {
+            if (!alive->load())
+                return;
+            openRelease(release);
+        },
+        [this, alive] {
+            if (!alive->load())
+                return;
+            pickRandomRelease();
+        },
+        count > 1);
 }
 
 void RetroView::openRelease(const RetroRelease& release) {

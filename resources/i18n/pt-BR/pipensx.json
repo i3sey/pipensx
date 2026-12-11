@@ -190,7 +190,11 @@
     "updated_artwork": "Metadados de artes atualizados: {} correspondências.",
     "updated_catalog_artwork_failed": "Catálogo atualizado; falha ao atualizar artes: {}",
     "updated_artwork_catalog_failed": "Artes atualizadas; falha ao atualizar catálogo: {}",
-    "updated_both_failed": "{} Artes: {}"
+    "updated_both_failed": "{} Artes: {}",
+    "random_action": "Aleatório",
+    "random_open": "Abrir",
+    "random_reroll": "Sortear outro",
+    "random_empty": "Nenhum título corresponde aos filtros atuais."
   },
   "health": {
     "stale": "Desatualizado",

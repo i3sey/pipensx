@@ -8,6 +8,7 @@
 #include "ui/theme.hpp"
 #include <functional>
 #include <memory>
+#include <optional>
 
 namespace pipensx::ui {
 
@@ -26,6 +27,7 @@ private:
     void rebuild();
     void search();
     void open(const HomebrewPackage& package);
+    void pickRandomPackage();
     std::shared_ptr<HomebrewCatalog> service_;
     AppSettings* settings_;
     GameMetadataService* metadata_;
@@ -36,7 +38,8 @@ private:
     bool installedOnly_ = false;
     std::function<void()> onOpenSelfUpdate_;
     brls::Label* status_;
-    theme::Button *search_ = nullptr, *reset_ = nullptr;
+    theme::Button *search_ = nullptr, *reset_ = nullptr, *random_ = nullptr;
+    std::optional<size_t> lastRandomIndex_;
     SmoothRecyclerFrame* recycler_;
     HomebrewDataSource* data_;
 };

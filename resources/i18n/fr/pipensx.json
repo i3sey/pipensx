@@ -190,7 +190,11 @@
     "updated_artwork": "Métadonnées de jaquettes mises à jour : {} correspondances.",
     "updated_catalog_artwork_failed": "Catalogue mis à jour ; échec des jaquettes : {}",
     "updated_artwork_catalog_failed": "Jaquettes mises à jour ; échec du catalogue : {}",
-    "updated_both_failed": "{} Jaquettes : {}"
+    "updated_both_failed": "{} Jaquettes : {}",
+    "random_action": "Aléatoire",
+    "random_open": "Ouvrir",
+    "random_reroll": "Autre",
+    "random_empty": "Aucun titre ne correspond aux filtres actuels."
   },
   "health": {
     "stale": "Obsolète",
