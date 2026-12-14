@@ -804,15 +804,20 @@ private:
     std::array<CURL*, kRangeWorkers> idle_{};
 };
 
-RangeFetcher curlRangeFetcher() {
+RangeFetcher curlRangeFetcher(bool allowPlaintext = false) {
     auto pool = std::make_shared<CurlHandlePool>();
-    return [pool](const std::string& url, uint64_t offset, uint64_t endExclusive,
+    return [pool, allowPlaintext](const std::string& url, uint64_t offset,
+                                  uint64_t endExclusive,
               const std::function<bool(const uint8_t*, size_t)>& sink,
               const std::function<bool()>& cancelled,
               std::string& error) -> bool {
         const bool plain = url.compare(0, 7, "http://") == 0;
         if (!plain && url.compare(0, 8, "https://") != 0) {
             error = "Unsupported download URL scheme.";
+            return false;
+        }
+        if (plain && !allowPlaintext) {
+            error = "Refusing plaintext download URL (HTTPS required).";
             return false;
         }
         // Whether plaintext is acceptable at all is the provider's call and
@@ -850,7 +855,10 @@ RangeFetcher curlRangeFetcher() {
         }
         curl_easy_setopt(curl, CURLOPT_FOLLOWLOCATION, 1L);
         curl_easy_setopt(curl, CURLOPT_MAXREDIRS, 10L);
-        curlPinScheme(curl, url);
+        if (allowPlaintext && !urlHasUserinfo(url))
+            curlAllowHttpAndHttps(curl);
+        else
+            curlPinScheme(curl, url);
         curl_easy_setopt(curl, CURLOPT_NOSIGNAL, 1L);
         curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT, 20L);
         curl_easy_setopt(curl, CURLOPT_LOW_SPEED_LIMIT, 1L);
@@ -2724,7 +2732,8 @@ Step transferGroupedFile(RunContext& ctx, const GroupedSource& source,
 
 DebridTransfer::DebridTransfer(DebridProvider& provider, RangeFetcher fetcher)
     : provider_(provider),
-      fetcher_(fetcher ? std::move(fetcher) : curlRangeFetcher()) {}
+      fetcher_(fetcher ? std::move(fetcher)
+                       : curlRangeFetcher(provider_.allowsPlaintextLinks())) {}
 
 DebridRunResult DebridTransfer::run(
     const DebridTaskSpec& spec, const std::function<bool()>& shouldStop,

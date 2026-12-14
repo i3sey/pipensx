@@ -161,10 +161,20 @@ void testParseFiles() {
     assert(files[2].path == "readme.txt");
 }
 
+const char* kUnlockHttpsOk =
+    R"({"status":"success","data":{
+      "link":"https://ombfyx.debrid.it/dl/abcdef/game.nsp",
+      "host":"alldebrid","filename":"game.nsp","filesize":900000000,
+      "id":"abcdef","hostDomain":"alldebrid.com"}})";
+
 void testParseUnrestrict() {
     AdUnrestrict got;
     std::string error;
     assert(AdClient::parseUnrestrict(kUnlockOk, got, error));
+    assert(got.url == "http://ombfyx.debrid.it/dl/abcdef/game.nsp");
+    assert(got.filename == "game.nsp");
+    assert(got.filesize == 900000000);
+    assert(AdClient::parseUnrestrict(kUnlockHttpsOk, got, error));
     assert(got.url == "https://ombfyx.debrid.it/dl/abcdef/game.nsp");
     assert(got.filename == "game.nsp");
     assert(got.filesize == 900000000);

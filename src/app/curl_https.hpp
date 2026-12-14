@@ -82,6 +82,27 @@ inline void curlPinScheme(CURL* curl, const std::string& url) {
     curlPinHttpsOnly(curl);
 }
 
+// Allow both HTTP and HTTPS (including HTTPS->HTTP redirects) for download
+// links from providers whose CDN nodes may serve or redirect to plain HTTP
+// without carrying account API keys. On libcurl < 7.85 (Switch 7.69), leave
+// curl's default allow-list alone to avoid the CURLOPT_PROTOCOLS abort.
+inline void curlAllowHttpAndHttps(CURL* curl) {
+#if LIBCURL_VERSION_NUM >= 0x075500
+    curl_easy_setopt(curl, CURLOPT_PROTOCOLS_STR, "http,https");
+    curl_easy_setopt(curl, CURLOPT_REDIR_PROTOCOLS_STR, "http,https");
+#else
+    (void)curl;
+#endif
+}
+
+inline bool urlHasUserinfo(const std::string& url) {
+    const size_t scheme = url.find("://");
+    const size_t start = scheme == std::string::npos ? 0 : scheme + 3;
+    const size_t end = url.find_first_of("/?#", start);
+    const size_t len = end == std::string::npos ? url.size() - start : end - start;
+    return url.substr(start, len).find('@') != std::string::npos;
+}
+
 // Return only the host[:port] part suitable for logs and user-facing network
 // errors. TorrServer permits http://user:password@host URLs; retaining the
 // userinfo here leaked those credentials into bug-report logs.

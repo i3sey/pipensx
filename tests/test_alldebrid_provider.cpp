@@ -63,9 +63,29 @@ int main() {
     assert(p.selectFiles(id, {"1"}, err));
 
     std::string url;
+    assert(p.allowsPlaintextLinks());
     assert(p.resolveDownloadUrl(id, info, 0, info.files[0], url, err));
     assert(url.find("game.nsp") != std::string::npos);
     assert(url.compare(0, 8, "https://") == 0);
+
+    AdTransport httpUnlockT =
+        [](const AdHttpRequest& r, AdHttpResponse& res, std::string&) {
+            res.status = 200;
+            if (r.url.find("/link/unlock") != std::string::npos)
+                res.body =
+                    "{\"status\":\"success\",\"data\":"
+                    "{\"filename\":\"game.nsp\",\"filesize\":900000,"
+                    "\"link\":\"http://xx.debrid.it/dl/x/game.nsp\"}}";
+            else
+                res.body = "{\"status\":\"success\",\"data\":{}}";
+            return true;
+        };
+    AlldebridProvider httpP("key", httpUnlockT);
+    url.clear();
+    err.clear();
+    assert(httpP.allowsPlaintextLinks());
+    assert(httpP.resolveDownloadUrl(id, info, 0, info.files[0], url, err));
+    assert(url == "http://xx.debrid.it/dl/x/game.nsp");
 
     info.files[0].bytes = 900000;
     AdTransport zipT =

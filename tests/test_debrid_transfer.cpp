@@ -1,3 +1,5 @@
+#include "app/alldebrid_provider.hpp"
+#include "app/curl_https.hpp"
 #include "app/debrid_transfer.hpp"
 #include "zip_fixture.hpp"
 #include <filesystem>
@@ -3153,6 +3155,143 @@ void testMagnetOnlyArchiveTorrentDownloadsInStreamInstallMode() {
     std::puts("testMagnetOnlyArchiveTorrentDownloadsInStreamInstallMode ok");
 }
 
+void testAlldebridPlainHttpAndRedirectDownload() {
+    const std::string root = "/tmp/pipensx-alldebrid-http-redirect-test";
+    std::filesystem::remove_all(root);
+    mkdir(root.c_str(), 0755);
+
+    const std::string payload = "forza-http-payload-" + std::string(16384, 'F');
+    int listener = socket(AF_INET, SOCK_STREAM, 0);
+    assert(listener >= 0);
+    int reuse = 1;
+    setsockopt(listener, SOL_SOCKET, SO_REUSEADDR, &reuse, sizeof(reuse));
+    sockaddr_in address{};
+    address.sin_family = AF_INET;
+    address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    assert(bind(listener, reinterpret_cast<sockaddr*>(&address), sizeof(address)) == 0);
+    assert(listen(listener, 4) == 0);
+    socklen_t addressLength = sizeof(address);
+    assert(getsockname(listener, reinterpret_cast<sockaddr*>(&address),
+                       &addressLength) == 0);
+    const std::string base =
+        "http://127.0.0.1:" + std::to_string(ntohs(address.sin_port));
+
+    bool sawRedirectHop = false;
+    bool sawFinalHop = false;
+    std::thread server([&] {
+        for (int reqIndex = 0; reqIndex < 2; ++reqIndex) {
+            int client = accept(listener, nullptr, nullptr);
+            assert(client >= 0);
+            std::string request;
+            char buffer[4096];
+            while (request.find("\r\n\r\n") == std::string::npos) {
+                ssize_t n = recv(client, buffer, sizeof(buffer), 0);
+                if (n <= 0) break;
+                request.append(buffer, static_cast<size_t>(n));
+            }
+            std::string response;
+            if (request.rfind("GET /unlock ", 0) == 0) {
+                sawRedirectHop = true;
+                response = "HTTP/1.1 302 Found\r\nLocation: " + base +
+                           "/file/forza.bin\r\nContent-Length: 0\r\n"
+                           "Connection: close\r\n\r\n";
+            } else {
+                assert(request.rfind("GET /file/forza.bin ", 0) == 0);
+                sawFinalHop = true;
+                response = "HTTP/1.1 200 OK\r\nContent-Length: " +
+                           std::to_string(payload.size()) +
+                           "\r\nConnection: close\r\n\r\n" + payload;
+            }
+            size_t sent = 0;
+            while (sent < response.size()) {
+                ssize_t count = send(client, response.data() + sent,
+                                     response.size() - sent, MSG_NOSIGNAL);
+                assert(count > 0);
+                sent += static_cast<size_t>(count);
+            }
+            close(client);
+        }
+    });
+
+    AdTransport transport = [&](const AdHttpRequest& req, AdHttpResponse& resp,
+                                std::string&) {
+        resp.status = 200;
+        if (req.url.find("/magnet/status") != std::string::npos) {
+            resp.body = "{\"status\":\"success\",\"data\":{\"magnets\":[{"
+                        "\"id\":777,\"filename\":\"Forza\",\"size\":" +
+                        std::to_string(payload.size()) +
+                        ",\"status\":\"Ready\",\"statusCode\":4,\"downloaded\":" +
+                        std::to_string(payload.size()) + "}]}}";
+        } else if (req.url.find("/magnet/files") != std::string::npos) {
+            resp.body = "{\"status\":\"success\",\"data\":{\"magnets\":[{"
+                        "\"id\":\"777\",\"files\":[{\"n\":\"forza.bin\",\"s\":" +
+                        std::to_string(payload.size()) +
+                        ",\"l\":\"https://alldebrid.com/f/forza\"}]}]}}";
+        } else if (req.url.find("/link/unlock") != std::string::npos) {
+            resp.body = "{\"status\":\"success\",\"data\":{"
+                        "\"filename\":\"forza.bin\",\"filesize\":" +
+                        std::to_string(payload.size()) + ",\"link\":\"" +
+                        base + "/unlock\"}}";
+        } else {
+            resp.body = "{\"status\":\"success\",\"data\":{}}";
+        }
+        return true;
+    };
+
+    AlldebridProvider provider("ad-key", transport);
+    DebridTransfer transfer(provider);
+    DebridTaskSpec spec;
+    spec.taskId = "1122334455667788990011223344556677889900";
+    spec.debridId = "777";
+    spec.dataPath = root;
+    spec.workingRoot = root;
+    std::string id, error;
+    assert(transfer.run(spec, [] { return false; }, [](const DebridProgress&) {},
+                        id, error) == DebridRunResult::Finished);
+    server.join();
+    close(listener);
+    assert(sawRedirectHop && sawFinalHop);
+    std::ifstream out(root + "/forza.bin", std::ios::binary);
+    std::string written((std::istreambuf_iterator<char>(out)), {});
+    assert(written == payload);
+    std::filesystem::remove_all(root);
+    std::puts("testAlldebridPlainHttpAndRedirectDownload ok");
+}
+
+void testHttpsOnlyProviderRejectsPlaintextLink() {
+    assert(urlHasUserinfo("https://user:pass@box:8090/play/abc/1"));
+    assert(!urlHasUserinfo("https://node.debrid.it/dl/abc/game@v2.nsp"));
+    assert(!urlHasUserinfo("http://node.debrid.it/dl/abc/game.nsp"));
+
+    const std::string root = "/tmp/pipensx-https-only-reject-test";
+    std::filesystem::remove_all(root);
+    mkdir(root.c_str(), 0755);
+
+    std::vector<std::pair<std::string, std::string>> script = {
+        {"/torrents/mylist",
+         "{\"success\":true,\"data\":{\"id\":9,\"name\":\"Game\","
+         "\"download_finished\":true,\"download_present\":true,"
+         "\"download_state\":\"cached\",\"progress\":1.0,\"size\":128,"
+         "\"files\":[{\"id\":1,\"name\":\"Game/game.bin\",\"size\":128}]}}"},
+        {"/torrents/requestdl",
+         "{\"success\":true,\"data\":\"http://insecure.example/game.bin\"}"},
+    };
+    TorboxProvider provider("tb-key", scriptedTransport(&script));
+    assert(!provider.allowsPlaintextLinks());
+    DebridTransfer transfer(provider, memoryFetcher(std::string(128, 'x')));
+    DebridTaskSpec spec;
+    spec.taskId = "2233445566778899001122334455667788990011";
+    spec.debridId = "9";
+    spec.dataPath = root;
+    spec.workingRoot = root;
+    std::string id, error;
+    assert(transfer.run(spec, [] { return false; }, [](const DebridProgress&) {},
+                        id, error) == DebridRunResult::Failed);
+    assert(error.find("plaintext") != std::string::npos);
+    std::filesystem::remove_all(root);
+    std::puts("testHttpsOnlyProviderRejectsPlaintextLink ok");
+}
+
 int main() {
     testFourPackagesResumeAfterRepeatedInterruptions();
     assert(curl_global_init(CURL_GLOBAL_DEFAULT) == CURLE_OK);
@@ -3233,6 +3372,8 @@ int main() {
     testRealdebridGroupedRar5StreamInstall();
     testRealdebridSingleLinkArchiveFallback();
     testMagnetOnlyArchiveTorrentDownloadsInStreamInstallMode();
+    testAlldebridPlainHttpAndRedirectDownload();
+    testHttpsOnlyProviderRejectsPlaintextLink();
     std::printf("test_debrid_transfer ok\n");
     curl_global_cleanup();
     return 0;

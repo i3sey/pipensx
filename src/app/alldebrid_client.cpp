@@ -286,11 +286,6 @@ void flattenFiles(const Json& node, const std::string& prefix,
     out.push_back(std::move(file));
 }
 
-void forceHttps(std::string& url) {
-    if (url.compare(0, 7, "http://") == 0)
-        url.replace(0, 7, "https://");
-}
-
 } // namespace
 
 AdClient::AdClient(std::string apiKey, AdTransport transport)
@@ -435,7 +430,6 @@ bool AdClient::parseUnrestrict(const std::string& json, AdUnrestrict& out,
         error = "AllDebrid did not return a download link.";
         return false;
     }
-    forceHttps(out.url);
     readStringField(data, "filename", out.filename);
     readNumberField(data, "filesize", out.filesize);
     return true;

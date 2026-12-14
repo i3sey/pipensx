@@ -28,6 +28,10 @@ public:
                             std::string& e) override;
     bool remove(const std::string& id, std::string& e) override;
     const char* name() const override { return "alldebrid"; }
+    // AllDebrid /v4/link/unlock returns ephemeral CDN URLs without the account
+    // API key, and some download servers only serve plain HTTP. Keep API calls
+    // pinned to HTTPS while honoring HTTP download links returned by unlock.
+    bool allowsPlaintextLinks() const override { return true; }
 
 private:
     AdClient client_;
