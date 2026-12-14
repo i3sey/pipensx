@@ -19,6 +19,19 @@ function initStartGuide() {
     });
   });
 
+  const providers = root.querySelector('.start-providers');
+  const direct = providers.querySelector('[aria-controls="start-providers-0"]');
+  const https = providers.querySelector('[aria-controls="start-providers-1"]');
+  const server = providers.querySelector('[aria-controls="start-providers-3"]');
+  root.querySelector('.start-network').addEventListener('click', event => {
+    const choice = event.target.closest('button');
+    if (!choice) return;
+    const allowed = choice.getAttribute('aria-controls') === 'network-allowed';
+    direct.hidden = !allowed;
+    server.hidden = !allowed;
+    (allowed ? direct : https).click();
+  });
+
   function render() {
     const route = location.hash.match(/^#start(?:\/([1-4]))?$/);
     const step = Number(route?.[1] || 1);

@@ -162,6 +162,14 @@ main > .start-guide { padding: 16px clamp(16px, 3vw, 32px); }
   padding: 8px 18px;
   border-radius: 6px 22px 6px 6px;
 }
+.start-network { margin: 12px 0 16px; }
+.start-advice {
+  padding: 12px 16px;
+  background: var(--sw-card);
+  border-left: 3px solid var(--sw-cyan);
+}
+.start-advice a { display: inline-block; margin-top: 6px; }
+.start-guide .start-rights { margin-top: 16px; color: var(--sw-text-muted); font-size: .9rem; }
 .start-sources { margin-top: 22px; align-items: start; }
 .start-providers { flex-direction: column; align-items: stretch; }
 .start-providers button { text-align: left; }
@@ -192,6 +200,6 @@ main > .start-guide { padding: 16px clamp(16px, 3vw, 32px); }
   .start-launch kbd { padding: 6px 12px; }
   .start-sources { gap: 4px; }
   .start-providers button { padding: 5px 12px; }
-  .start-methods button { flex: auto; padding: 8px; }
+  .start-network button, .start-methods button { flex: auto; padding: 8px; }
   .start-footer a { padding-inline: 12px; }
 }

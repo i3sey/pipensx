@@ -406,14 +406,28 @@
       </div>
       <div class="start-page" hidden>
         <h2 tabindex="-1" data-i18n="startThree"></h2>
-        <p data-i18n="startChoose"></p>
+        <p id="start-question" data-i18n="startChoose"></p>
+        <div class="start-options start-network" role="group" aria-labelledby="start-question">
+          <button aria-pressed="true" aria-controls="network-limited" data-i18n="startLimited"></button>
+          <button aria-pressed="false" aria-controls="network-germany" data-i18n="startGermany"></button>
+          <button aria-pressed="false" aria-controls="network-allowed" data-i18n="startAllowed"></button>
+        </div>
+        <div class="start-advice" aria-live="polite">
+          <p id="network-limited" data-i18n="startLimitedAdvice"></p>
+          <div id="network-germany" hidden>
+            <p data-i18n="startGermanAdvice"></p>
+            <a href="https://www.verbraucherzentrale.de/musterbriefe-und-tools/digitale-welt/musterbrief-fuer-eine-fristverlaengerung-nach-erhalt-einer-abmahnung-wegen-filesharing-3137"
+               target="_blank" rel="noopener" data-i18n="startLaw"></a>
+          </div>
+          <p id="network-allowed" data-i18n="startAllowedAdvice" hidden></p>
+        </div>
         <div class="start-split start-sources">
           <div class="start-options start-providers">
-            <button aria-pressed="true" aria-controls="start-providers-0">
+            <button hidden aria-pressed="false" aria-controls="start-providers-0">
               <span data-i18n="startFree"></span>
               <strong>Direct Swarm</strong>
             </button>
-            <button aria-pressed="false" aria-controls="start-providers-1">
+            <button aria-pressed="true" aria-controls="start-providers-1">
               <span data-i18n="startHttps"></span>
               <strong>notUltraNX</strong>
             </button>
@@ -421,16 +435,16 @@
               <span data-i18n="startCloud"></span>
               <strong>TorBox / Real-Debrid</strong>
             </button>
-            <button aria-pressed="false" aria-controls="start-providers-3">
+            <button hidden aria-pressed="false" aria-controls="start-providers-3">
               <span data-i18n="startOwn"></span>
               <strong>TorrServer</strong>
             </button>
           </div>
-          <div id="start-providers-0" class="start-panel">
+          <div id="start-providers-0" class="start-panel" hidden>
             <h3>Direct Swarm</h3>
             <p data-i18n="startDirect"></p>
           </div>
-          <div id="start-providers-1" class="start-panel" hidden>
+          <div id="start-providers-1" class="start-panel">
             <h3>notUltraNX</h3>
             <p data-i18n="startUltra"></p>
             <a href="https://not.ultranx.ru/" target="_blank" rel="noopener">not.ultranx.ru ↗</a>
@@ -444,6 +458,7 @@
             <p data-i18n="startServer"></p>
           </div>
         </div>
+        <p class="start-rights" data-i18n="startRights"></p>
       </div>
       <div class="start-page" hidden>
         <h2 tabindex="-1" data-i18n="startFour"></h2>
