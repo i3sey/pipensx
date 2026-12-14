@@ -14,16 +14,59 @@ int main() {
     std::string error;
 
     // Account validation.
+    constexpr int64_t kFixedNow = 1750000000;
     assert(PmClient::parseAccountResponse(
         R"({"status":"success","customer_id":"123","premium_until":1900000000})",
         error));
+    assert(PmClient::parseAccountResponse(
+        R"({"status":"success","customer_id":"123","premium_until":1750000000})",
+        error, kFixedNow));
+    assert(PmClient::parseAccountResponse(
+        R"({"status":"success","customer_id":"123","premium_until":1750000001})",
+        error, kFixedNow));
+    assert(PmClient::parseAccountResponse(
+        R"({"status":"success","customer_id":"123","premium_until":4102444800})",
+        error));
+    error.clear();
+    assert(!PmClient::parseAccountResponse(
+        R"({"status":"success","customer_id":"123","premium_until":1749999999})",
+        error, kFixedNow));
+    assert(error.find("premium") != std::string::npos);
+    error.clear();
+    assert(!PmClient::parseAccountResponse(
+        R"({"status":"success","customer_id":"123","premium_until":1000000000})",
+        error));
+    assert(error.find("premium") != std::string::npos);
+    error.clear();
+    assert(!PmClient::parseAccountResponse(
+        R"({"status":"success","premium_until":0})", error, kFixedNow));
+    assert(error.find("premium") != std::string::npos);
+    error.clear();
+    assert(!PmClient::parseAccountResponse(
+        R"({"status":"success","premium_until":null})", error, kFixedNow));
+    assert(error.find("premium") != std::string::npos);
+    error.clear();
     assert(!PmClient::parseAccountResponse(
         R"({"status":"success","premium_until":false})", error));
     assert(error.find("premium") != std::string::npos);
+    error.clear();
     assert(!PmClient::parseAccountResponse(
         R"({"status":"error","message":"Not logged in. Customer not found."})",
         error));
     assert(error.find("rejected") != std::string::npos);
+
+    // validateKey rejects expired premium_until from /account/info.
+    PmClient expiredClient(
+        "pm-key",
+        [](const pipensx::PmHttpRequest&, pipensx::PmHttpResponse& resp,
+           std::string&) {
+            resp.status = 200;
+            resp.body = R"({"status":"success","premium_until":1000000000})";
+            return true;
+        });
+    error.clear();
+    assert(!expiredClient.validateKey(error));
+    assert(error.find("premium") != std::string::npos);
 
     // Create response.
     std::string id;

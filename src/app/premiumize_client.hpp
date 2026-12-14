@@ -58,7 +58,8 @@ public:
     const std::string& apiKey() const;
 
     static bool parseAccountResponse(const std::string& json,
-                                     std::string& error);
+                                     std::string& error,
+                                     int64_t nowUnixSeconds = -1);
     static bool parseCreateResponse(const std::string& json,
                                     std::string& transferId,
                                     std::string& error);

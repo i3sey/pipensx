@@ -8,6 +8,7 @@
 
 #include <cstdint>
 #include <cstring>
+#include <ctime>
 
 extern "C" {
 #include "../core/util.h"
@@ -175,7 +176,8 @@ PmClient::PmClient(std::string apiKey, PmTransport transport)
 const std::string& PmClient::apiKey() const { return apiKey_; }
 
 bool PmClient::parseAccountResponse(const std::string& json,
-                                    std::string& error) {
+                                    std::string& error,
+                                    int64_t nowUnixSeconds) {
     Json root;
     if (!parseJson(json, root, error))
         return false;
@@ -183,8 +185,15 @@ bool PmClient::parseAccountResponse(const std::string& json,
         return false;
     if (root.contains("premium_until")) {
         const Json& pu = root["premium_until"];
+        const int64_t now = nowUnixSeconds >= 0
+            ? nowUnixSeconds
+            : static_cast<int64_t>(std::time(nullptr));
+        const bool expiredNumber =
+            pu.is_number() &&
+            (pu.get<double>() <= 0.0 ||
+             (now > 0 && pu.get<double>() < static_cast<double>(now)));
         if ((pu.is_boolean() && !pu.get<bool>()) || pu.is_null() ||
-            (pu.is_number() && pu.get<double>() <= 0.0)) {
+            expiredNumber) {
             error = "Premiumize premium is required — free accounts cannot add torrents.";
             return false;
         }
