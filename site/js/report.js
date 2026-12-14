@@ -320,7 +320,7 @@ const reportI18n = {
 
 const SOURCE_COMPARISON = {
   ru: {
-    headers: ["Источник", "ЕС / США (P2P)", "Цена", "Скорость", "Сложность"],
+    headers: ["Источник", "Страны со штрафами за P2P", "Цена", "Скорость", "Сложность"],
     rows: [
       ["Direct Swarm", "Опасно (светит IP)", "Бесплатно", "Зависит от сидов", "Из коробки"],
       ["notUltraNX", "Безопасно (HTTPS)", "Бесплатно", "Высокая", "Регистрация + QR"],
@@ -330,7 +330,7 @@ const SOURCE_COMPARISON = {
     ]
   },
   en: {
-    headers: ["Source", "US / EU (P2P)", "Price", "Speed", "Setup"],
+    headers: ["Source", "P2P-restricted countries", "Price", "Speed", "Setup"],
     rows: [
       ["Direct Swarm", "Risky (exposes IP)", "Free", "Depends on seeds", "Out of the box"],
       ["notUltraNX", "Safe (HTTPS)", "Free", "Fast", "Sign up + QR"],
@@ -378,8 +378,8 @@ const WIZARD_TREE = {
       question: "Где вы находитесь и как у вас обстоят дела с торрентами?",
       hint: "От этого зависит, можно ли безопасно качать прямые торренты (Direct Swarm) без риска штрафов или блокировок.",
       options: [
-        { label: "Торренты разрешены и работают (РФ, СНГ и т.д.)", next: "onboard_priority_free_ok" },
-        { label: "Страна со штрафами за P2P (Германия, США, часть ЕС)", next: "onboard_priority_strict" },
+        { label: "Торренты разрешены и работают (РФ, СНГ, США и т.д.)", next: "onboard_priority_free_ok" },
+        { label: "Страна со жёсткими штрафами за P2P (напр. Германия)", next: "onboard_priority_strict" },
         { label: "Провайдер режет P2P или я не уверен, что выбрать", next: "onboard_priority_strict" }
       ]
     },
@@ -1013,8 +1013,8 @@ const WIZARD_TREE = {
       question: "Where are you located and how are torrents treated there?",
       hint: "This determines whether direct BitTorrent (Direct Swarm) is safe to use without P2P fines or ISP throttling.",
       options: [
-        { label: "Torrents are allowed and work fine", next: "onboard_priority_free_ok" },
-        { label: "Country with P2P fines / copyright notices (Germany, US, parts of EU)", next: "onboard_priority_strict" },
+        { label: "Torrents are allowed and work fine (US, CIS, etc.)", next: "onboard_priority_free_ok" },
+        { label: "Country with strict P2P fines / notices (e.g. Germany)", next: "onboard_priority_strict" },
         { label: "ISP blocks/throttles P2P, or I'm not sure", next: "onboard_priority_strict" }
       ]
     },

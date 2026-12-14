@@ -60,6 +60,9 @@
               <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>
               <span data-i18n="btnDownload">Download pipensx.nro</span>
             </a>
+            <a href="#installation" class="btn btn-secondary">
+              <span data-i18n="btnStartGuide">How to start</span>
+            </a>
             <a href="https://gitlab.com/pipensx-group/pipensx" class="btn btn-secondary" target="_blank" rel="noopener">
               <svg width="18" height="18" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M22.65 14.39L12 22.13 1.35 14.39a.84.84 0 0 1-.3-.94l1.22-3.78 2.44-7.51A.42.42 0 0 1 4.82 2a.43.43 0 0 1 .58 0 .42.42 0 0 1 .11.18l2.44 7.49h8.1l2.44-7.49a.42.42 0 0 1 .11-.18.43.43 0 0 1 .58 0 .42.42 0 0 1 .11.18l2.44 7.51L23 13.45a.84.84 0 0 1-.35.94z"/></svg>
               <span data-i18n="btnGitLab">GitLab Repository</span>
@@ -213,6 +216,11 @@
           <h2 class="section-title" data-i18n="installTitle">Installation Guide</h2>
         </div>
 
+        <div class="intro-callout">
+          <h3 data-i18n="whatIsTitle">What is pipensx in plain words?</h3>
+          <p data-i18n="whatIsDesc">pipensx is a standalone homebrew app (a single pipensx.nro file) for Nintendo Switch running Atmosphère. It does not modify system NAND or brick your console — it downloads games, updates, DLCs, fan ports, and Retro GBA directly on your Switch and installs them on the fly without needing twice the free space.</p>
+        </div>
+
         <div class="guide-tabs" role="tablist">
           <button class="tab-btn active" data-tab="tab-dbi" role="tab" aria-selected="true" data-i18n="tabDBI">Method 1: DBI (USB-C)</button>
           <button class="tab-btn" data-tab="tab-sd" role="tab" aria-selected="false" data-i18n="tabSD">Method 2: MicroSD Card</button>
@@ -277,6 +285,64 @@
           <p class="alert-text" data-i18n="alertDesc">
             Do NOT launch pipensx from the Album icon (Applet Mode). Applet mode restricts memory to ~400 MB, causing out-of-memory errors during torrent decompression. Hold [R] while launching any installed game on the Switch home screen to launch the Homebrew Menu in full RAM mode (3.2+ GB).
           </p>
+        </div>
+
+        <!-- After installation: first download & choosing a source -->
+        <div class="after-install-block">
+          <h3 class="after-install-title" data-i18n="afterInstallTitle">After installing: how to download your first game</h3>
+          <p class="after-install-lead" data-i18n="afterInstallLead">Launch pipensx via Title Override (hold R + any game), then follow these steps:</p>
+
+          <div class="visual-guide-grid">
+            <figure class="visual-guide-card">
+              <img src="images/screen_catalog.jpg" alt="Game catalog" loading="lazy">
+              <figcaption>
+                <strong data-i18n="vStep1Title">1. Browse the catalog</strong>
+                <span data-i18n="vStep1Desc">Pick a Switch game, or switch to the Retro GBA / Homebrew tabs.</span>
+              </figcaption>
+            </figure>
+            <figure class="visual-guide-card">
+              <img src="images/screen_detail.jpg" alt="Game details" loading="lazy">
+              <figcaption>
+                <strong data-i18n="vStep2Title">2. Select files &amp; source</strong>
+                <span data-i18n="vStep2Desc">Choose Base, Update, or DLC and pick a download source.</span>
+              </figcaption>
+            </figure>
+            <figure class="visual-guide-card">
+              <img src="images/screen_downloads.jpg" alt="Active downloads" loading="lazy">
+              <figcaption>
+                <strong data-i18n="vStep3Title">3. Track live installation</strong>
+                <span data-i18n="vStep3Desc">Watch download speed and streaming install progress in real time.</span>
+              </figcaption>
+            </figure>
+          </div>
+
+          <h3 class="after-install-title" data-i18n="chooseSourceTitle">Which download source should you choose?</h3>
+          <div class="source-pick-grid">
+            <div class="source-pick-card is-highlight">
+              <span class="source-pick-badge" data-i18n="srcDirectBadge">FREE • OUT OF THE BOX</span>
+              <h4 data-i18n="srcDirectTitle">Direct Swarm (BitTorrent)</h4>
+              <p data-i18n="srcDirectDesc">Works immediately with zero setup. Great for the US, CIS, and countries where torrents work freely. Speed depends on seeds.</p>
+            </div>
+            <div class="source-pick-card">
+              <span class="source-pick-badge" data-i18n="srcNotUltraBadge">FREE • DIRECT HTTPS</span>
+              <h4 data-i18n="srcNotUltraTitle">notUltraNX</h4>
+              <p data-i18n="srcNotUltraDesc">Downloads over HTTPS after signing up and scanning a QR code on not.ultranx.ru. Doesn't depend on seeds and avoids P2P traffic.</p>
+            </div>
+            <div class="source-pick-card">
+              <span class="source-pick-badge" data-i18n="srcDebridBadge">MAX SPEED • ~€3/MO</span>
+              <h4 data-i18n="srcDebridTitle">TorBox / Real-Debrid</h4>
+              <p data-i18n="srcDebridDesc">Caches torrents on remote servers and delivers via HTTPS at full line speed. Ideal for countries with strict P2P fines (e.g. Germany).</p>
+            </div>
+            <div class="source-pick-card">
+              <span class="source-pick-badge" data-i18n="srcTorrBadge">SELF-HOSTED</span>
+              <h4 data-i18n="srcTorrTitle">Own TorrServer</h4>
+              <p data-i18n="srcTorrDesc">If you already host TorrServer on a PC or VPS, enter its URL in pipensx settings.</p>
+            </div>
+          </div>
+
+          <div style="margin-top: 16px;">
+            <a href="report.html" class="btn btn-secondary" data-i18n="btnSourceWizard">Need help choosing? Open the Assistant →</a>
+          </div>
         </div>
       </div>
     </section>
