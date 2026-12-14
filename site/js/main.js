@@ -39,54 +39,53 @@ const i18n = {
     screen3Desc: "Track transfer speed, peer count, ETA, download categories, and installation progress.",
     screen4Title: "Installed Titles & Management",
     screen4Desc: "Direct sidebar actions: view updates, inspect DLC, uninstall files, and launch games.",
-    installLabel: "GETTING STARTED",
-    installTitle: "Installation Guide",
-    tabDBI: "Method 1: DBI (USB-C)",
-    tabSD: "Method 2: MicroSD Card",
-    dbiStep1Title: "Connect your Nintendo Switch",
-    dbiStep1Desc: "Plug your Switch into your computer using a standard USB-C data cable.",
-    dbiStep2Title: "Start MTP Responder in DBI",
-    dbiStep2Desc: "Open DBI from the Homebrew Menu and select \"Run MTP Responder\".",
-    dbiStep3Title: "Open Switch storage on computer",
-    dbiStep3Desc: "Open the mounted \"Switch\" storage drive on your PC and navigate to \"1: External SD Card\" -> \"switch\".",
-    dbiStep4Title: "Copy pipensx.nro",
-    dbiStep4Desc: "Create folder \"pipensx\" and place pipensx.nro into it: /switch/pipensx/pipensx.nro.",
-    dbiStep5Title: "Exit MTP Responder",
-    dbiStep5Desc: "Press [X] on your Nintendo Switch to stop MTP Responder. pipensx will now appear in your Homebrew Menu.",
-    sdStep1Title: "Turn off console or open Hekate UMS",
-    sdStep1Desc: "Safely power off your Nintendo Switch and remove the microSD card, or boot into Hekate and choose Tools -> USB Tools -> SD Card.",
-    sdStep2Title: "Insert card into PC card reader",
-    sdStep2Desc: "Connect the microSD card to your computer via card reader.",
-    sdStep3Title: "Copy executable to SD card",
-    sdStep3Desc: "Copy pipensx.nro into the switch folder: SD:/switch/pipensx/pipensx.nro.",
-    sdStep4Title: "Insert card back and boot CFW",
-    sdStep4Desc: "Reinsert the card into the console and boot into Atmosphère CFW.",
-    alertTitle: "Important: Launch via Title Override (Full RAM Mode)",
-    alertDesc: "Do NOT launch pipensx from the Album icon (Applet Mode). Applet mode restricts memory to ~400 MB, causing out-of-memory errors during torrent decompression. Hold [R] while launching any installed game on the Switch home screen to launch the Homebrew Menu in full RAM mode (3.2+ GB).",
-    whatIsTitle: "What is pipensx in plain words?",
-    whatIsDesc: "pipensx is a standalone homebrew app (a single pipensx.nro file) for Nintendo Switch running Atmosphère. It does not modify system NAND or brick your console — it downloads games, updates, DLCs, fan ports, and Retro GBA directly on your Switch and installs them on the fly without needing twice the free space.",
-    afterInstallTitle: "After installing: how to download your first game",
-    afterInstallLead: "Launch pipensx via Title Override (hold R + any game), then follow these steps:",
-    vStep1Title: "1. Browse the catalog",
-    vStep1Desc: "Pick a Switch game, or switch to the Retro GBA / Homebrew tabs.",
-    vStep2Title: "2. Select files & source",
-    vStep2Desc: "Choose Base, Update, or DLC and pick a download source.",
-    vStep3Title: "3. Track live installation",
-    vStep3Desc: "Watch download speed and streaming install progress in real time.",
-    chooseSourceTitle: "Which download source should you choose?",
-    srcDirectBadge: "FREE • OUT OF THE BOX",
-    srcDirectTitle: "Direct Swarm (BitTorrent)",
-    srcDirectDesc: "Works immediately with zero setup. Great for the US, CIS, and countries where torrents work freely. Speed depends on seeds.",
-    srcNotUltraBadge: "FREE • DIRECT HTTPS",
-    srcNotUltraTitle: "notUltraNX",
-    srcNotUltraDesc: "Downloads over HTTPS after signing up and scanning a QR code on not.ultranx.ru. Doesn't depend on seeds and avoids P2P traffic.",
-    srcDebridBadge: "MAX SPEED • ~€3/MO",
-    srcDebridTitle: "TorBox / Real-Debrid",
-    srcDebridDesc: "Caches torrents on remote servers and delivers via HTTPS at full line speed. Ideal for countries with strict P2P fines (e.g. Germany).",
-    srcTorrBadge: "SELF-HOSTED",
-    srcTorrTitle: "Own TorrServer",
-    srcTorrDesc: "If you already host TorrServer on a PC or VPS, enter its URL in pipensx settings.",
-    btnSourceWizard: "Need help choosing? Open the Assistant →",
+    navStart: "How to start",
+    startCount: "Step % of 4",
+    startHome: "Home",
+    startNext: "Next →",
+    startBack: "← Back",
+    startDone: "Done",
+    startOne: "What is pipensx?",
+    startIntro: "With pipensx you can download games, updates and DLC right on your Nintendo Switch. You’ll need Atmosphère set up first.",
+    startFile: "The pipensx.nro file is the app itself. Copying it to microSD leaves the Switch’s system memory and firmware untouched.",
+    startSpace: "With streaming installation, pipensx installs the game as it downloads. You don’t need space for a second full copy on your card.",
+    startShot: "The pipensx catalog on Switch",
+    startTwo: "Install on Switch",
+    startCable: "USB · DBI",
+    startGet: "Download pipensx.nro",
+    startDbi1: "Connect the Switch to your PC with a USB-C data cable. Open DBI from hbmenu.",
+    startDbi2: "Select Run MTP Responder and press A. In File Explorer, open Switch → 1: External SD Card.",
+    startCopy: "Inside the switch folder, create a pipensx folder and copy the downloaded file into it.",
+    startDbi4: "Once the copy finishes, press X on the Switch to exit MTP mode.",
+    startSd1: "If you have a card reader, power off the console and insert the microSD into the reader.",
+    startSd2: "If you don’t have a reader, leave the card in the console. Connect via USB-C and choose Hekate → Tools → USB Tools → SD Card.",
+    startSd4: "Eject the drive on your PC. Reinsert the card or disconnect USB, then boot Atmosphère.",
+    startLaunch: "Launch through a game · Title Override",
+    startHold: "Hold R while starting any installed game and selecting a profile. Release R when hbmenu appears and choose pipensx. Opening it through Album limits available memory.",
+    startWifi1: "Connect to Wi-Fi. With Ultrahand and Ultra Tuner installed, press L + R + ↑ to open the overlay.",
+    startWifi2: "Press right on the D-pad and select Ultra Tuner under Packages.",
+    startWifi3: "Under Downloads, open Software.",
+    startWifi4: "Choose Homebrews and wait for the list to load.",
+    startWifi5: "Find pipensx marked Latest and press A. Wait for installation to finish.",
+    startThree: "Where should I download from?",
+    startChoose: "Explore the options here. You’ll set the source on your Switch.",
+    startFree: "No account needed",
+    startHttps: "No need for seeders",
+    startCloud: "Fast HTTPS downloads",
+    startOwn: "I have a PC or VPS",
+    startDirect: "Free. Choose the direct swarm option. The Switch exchanges data with other torrent users, so speed depends on seeders. Works in Russia, the CIS, the US and elsewhere on networks that allow P2P.",
+    startUltra: "Free HTTPS downloads straight from the server. Enable notUltraNX in settings, open the notUltraNX account page and scan the QR code to register. Sign in and refresh the catalog index.",
+    startDebrid: "Around €3 a month. The service downloads torrents to its servers and caches the files. Cached downloads start immediately over HTTPS. Useful if you prefer to avoid direct P2P on the console, for example in Germany.",
+    startServer: "Run TorrServer on your PC or VPS. In pipensx choose TorrServer, open source settings and enter the server address and port. Keep the server online during the download.",
+    startFour: "Your first download",
+    startGame1: "In the catalog, press Y to search. Select a game and press A.",
+    startGame2: "Open the file picker. Select the base game, any updates and DLC you want, then choose Install.",
+    startGame3: "If prompted for a download method, select your source and press A to confirm.",
+    startGame4: "Open Downloads. Once your task enters the queue, you’ll see its speed and installation progress here.",
+    startPorts: "Use DBI to extract fan port archives. You’ll find them in",
+    startWeb: "Check progress on your phone",
+    startWebText: "Connect your phone to the same network. Enable the web companion under Settings → Network and open the address shown in your phone’s browser.",
+    startHelp: "Help / Support",
     specsLabel: "TECHNICAL DETAILS",
     specsTitle: "System Requirements",
     specPlatform: "Target Platform",
@@ -144,54 +143,53 @@ const i18n = {
     screen3Desc: "Отображение скорости, количества сидов/пиров, расчет оставшегося времени и категории.",
     screen4Title: "Установленные игры и управление",
     screen4Desc: "Боковая панель действий: проверка обновлений, DLC, удаление и запуск игр.",
-    installLabel: "РУКОВОДСТВО",
-    installTitle: "Инструкция по установке",
-    tabDBI: "Способ 1: Через DBI (USB-C)",
-    tabSD: "Способ 2: Напрямую на MicroSD",
-    dbiStep1Title: "Подключите Nintendo Switch к компьютеру",
-    dbiStep1Desc: "Соедините консоль с компьютером через обычный USB-C кабель передачи данных.",
-    dbiStep2Title: "Запустите MTP Responder в DBI",
-    dbiStep2Desc: "Откройте DBI в Homebrew Menu на Switch и выберите пункт «Run MTP Responder».",
-    dbiStep3Title: "Откройте накопитель Switch на компьютере",
-    dbiStep3Desc: "В проводнике откройте появившийся диск «Switch», перейдите в «1: External SD Card» -> «switch».",
-    dbiStep4Title: "Скопируйте pipensx.nro",
-    dbiStep4Desc: "Создайте папку «pipensx» и скопируйте туда файл: /switch/pipensx/pipensx.nro.",
-    dbiStep5Title: "Завершите сеанс MTP",
-    dbiStep5Desc: "Нажмите кнопку [X] на консоли, чтобы отключить MTP. pipensx появится в вашем Homebrew Menu.",
-    sdStep1Title: "Выключите консоль или откройте Hekate UMS",
-    sdStep1Desc: "Полностью выключите Switch и извлеките карту памяти (либо в Hekate выберите Tools -> USB Tools -> SD Card).",
-    sdStep2Title: "Вставьте карту памяти в кардридер ПК",
-    sdStep2Desc: "Подключите microSD к компьютеру через USB-адаптер или кардридер.",
-    sdStep3Title: "Скопируйте исполняемый файл",
-    sdStep3Desc: "Скопируйте pipensx.nro в каталог switch: SD:/switch/pipensx/pipensx.nro.",
-    sdStep4Title: "Установите карту обратно и запустите CFW",
-    sdStep4Desc: "Вставьте microSD обратно в консоль и запустите прошивку Atmosphère.",
-    alertTitle: "Важно: Запуск через Title Override (Full RAM Mode)",
-    alertDesc: "Не запускайте pipensx через иконку «Альбом» (Applet Mode). В режиме апплета консоль выделяет приложению всего ~400 МБ памяти, что вызывает ошибку нехватки RAM при распаковке торрента. Зажмите клавишу [R] на геймпаде и запустите ЛЮБУЮ установленную игру из главного меню Switch, чтобы войти в Homebrew Menu с доступом ко всей оперативной памяти (3.2+ ГБ).",
-    whatIsTitle: "Что такое pipensx простыми словами?",
-    whatIsDesc: "pipensx — это обычная homebrew-программа (один файл pipensx.nro) для Nintendo Switch с прошивкой Atmosphère. Она не меняет системную память и не «кирпичит» консоль — программа сама скачивает игры, обновления, DLC, фанатские порты и Retro GBA прямо на Switch и ставит их на лету без двойного запаса места на карте.",
-    afterInstallTitle: "Что делать после установки: скачиваем первую игру",
-    afterInstallLead: "Запустите pipensx через Title Override (удерживая R + любая игра), а дальше всё просто:",
-    vStep1Title: "1. Выберите игру в каталоге",
-    vStep1Desc: "Откройте игру для Switch или перейдите во вкладки Retro GBA / Homebrew.",
-    vStep2Title: "2. Выберите файлы и источник",
-    vStep2Desc: "Отметьте Base, Update или DLC и укажите источник загрузки.",
-    vStep3Title: "3. Следите за установкой",
-    vStep3Desc: "На экране загрузок отображаются скорость и прогресс потоковой установки.",
-    chooseSourceTitle: "Какой источник загрузки выбрать?",
-    srcDirectBadge: "БЕСПЛАТНО • ИЗ КОРОБКИ",
-    srcDirectTitle: "Direct Swarm (прямые торренты)",
-    srcDirectDesc: "Работает сразу без регистраций. Отлично подходит для РФ, СНГ, США и любых стран, где торренты работают свободно. Скорость зависит от сидов.",
-    srcNotUltraBadge: "БЕСПЛАТНО • ПРЯМОЙ HTTPS",
-    srcNotUltraTitle: "notUltraNX",
-    srcNotUltraDesc: "Качает по HTTPS после регистрации и привязки QR-кода на not.ultranx.ru. Не зависит от сидов и обходит P2P-ограничения.",
-    srcDebridBadge: "МАКС. СКОРОСТЬ • ~3 €/МЕС",
-    srcDebridTitle: "TorBox / Real-Debrid",
-    srcDebridDesc: "Качают торрент на свои серверы и отдают вам по HTTPS на полной скорости канала. Идеально для стран со строгими штрафами за P2P (например, Германии).",
-    srcTorrBadge: "СВОЙ СЕРВЕР",
-    srcTorrTitle: "Свой TorrServer",
-    srcTorrDesc: "Если у вас уже поднят TorrServer на домашнем ПК или VPS, просто укажите его адрес в настройках pipensx.",
-    btnSourceWizard: "Нужна помощь с выбором? Открыть помощник →",
+    navStart: "Как начать",
+    startCount: "Шаг % из 4",
+    startHome: "На главную",
+    startNext: "Далее →",
+    startBack: "← Назад",
+    startDone: "Готово",
+    startOne: "Что такое pipensx?",
+    startIntro: "С pipensx можно скачивать игры, обновления и DLC прямо на Nintendo Switch. На консоли уже должна стоять Atmosphère.",
+    startFile: "Файл pipensx.nro — это сама программа. Когда вы копируете её на microSD, системная память и прошивка Switch остаются без изменений.",
+    startSpace: "При потоковой установке pipensx ставит игру по мере загрузки. Хранить на карте ещё и полный архив не нужно.",
+    startShot: "Каталог pipensx на Switch",
+    startTwo: "Установка на Switch",
+    startCable: "Кабель · DBI",
+    startGet: "Скачать pipensx.nro",
+    startDbi1: "Подключите Switch к ПК кабелем USB-C с передачей данных. В меню hbmenu запустите DBI.",
+    startDbi2: "Выберите Run MTP Responder и нажмите A. В проводнике ПК откройте Switch → 1: External SD Card.",
+    startCopy: "В папке switch создайте папку pipensx и скопируйте туда скачанный файл.",
+    startDbi4: "Дождитесь конца копирования и нажмите X на Switch, чтобы выйти из режима MTP.",
+    startSd1: "Если есть картридер, выключите консоль и вставьте в него microSD.",
+    startSd2: "Без картридера оставьте карту в консоли. Подключите USB-C и выберите в Hekate → Tools → USB Tools → SD Card.",
+    startSd4: "Безопасно извлеките диск на ПК. Верните карту в консоль или отключите USB, затем запустите Atmosphère.",
+    startLaunch: "Запуск через игру · Title Override",
+    startHold: "Удерживайте R, пока запускаете любую установленную игру и выбираете профиль. Когда откроется hbmenu, отпустите R и выберите pipensx. Через Альбом приложению доступно меньше памяти.",
+    startWifi1: "Подключитесь к Wi-Fi. Если Ultrahand и Ultra Tuner уже установлены, откройте оверлей сочетанием L + R + ↑.",
+    startWifi2: "Нажмите вправо на крестовине и выберите Ultra Tuner на вкладке Packages.",
+    startWifi3: "В разделе Downloads откройте Software.",
+    startWifi4: "Выберите Homebrews и дождитесь загрузки списка.",
+    startWifi5: "Найдите pipensx с пометкой Latest и нажмите A. Дождитесь конца установки.",
+    startThree: "Откуда скачивать?",
+    startChoose: "Выберите подходящий вариант. Сам источник вы укажете на Switch.",
+    startFree: "Хочу начать без регистрации",
+    startHttps: "Хочу скачать без сидов",
+    startCloud: "Мне важна скорость по HTTPS",
+    startOwn: "У меня есть ПК или VPS",
+    startDirect: "Бесплатно. Выберите «Напрямую из раздачи». Консоль обменивается данными с другими участниками торрента. Скорость зависит от тех, кто раздаёт файлы. Подходит в РФ, СНГ, США и других странах, если ваша сеть допускает P2P.",
+    startUltra: "Бесплатная загрузка с сервера по HTTPS. В настройках включите notUltraNX, откройте «Аккаунт notUltraNX» и отсканируйте QR-код для регистрации. Войдите и обновите индекс каталога.",
+    startDebrid: "Около 3 € в месяц. Сервис скачивает торрент на сервер и хранит файлы в кэше. Если они уже там, загрузка по HTTPS начнётся сразу. Удобно, если хотите избежать прямого P2P на консоли, например в Германии.",
+    startServer: "Запустите TorrServer на ПК или VPS. В pipensx выберите «Свой TorrServer» → «Настроить источник» и введите адрес сервера с портом. Сервер должен оставаться доступным во время загрузки.",
+    startFour: "Первая загрузка",
+    startGame1: "В каталоге нажмите Y для поиска. Выберите игру и нажмите A.",
+    startGame2: "Откройте «Выбор файлов». Отметьте основную игру (Base), нужные обновления и DLC. Выберите установку.",
+    startGame3: "Если появится вопрос «Как качать релизы», выберите источник и подтвердите кнопкой A.",
+    startGame4: "Откройте «Загрузки». Когда задача появится в очереди, здесь будут видны скорость и ход установки.",
+    startPorts: "Архивы фанатских портов можно распаковать через DBI. Ищите их в папке",
+    startWeb: "Как следить за загрузкой с телефона",
+    startWebText: "Подключите телефон к той же сети. В разделе «Настройки» → «Сеть» включите веб-компаньон и откройте указанный адрес в браузере телефона.",
+    startHelp: "Помощь / Поддержка",
     specsLabel: "ТЕХНИЧЕСКИЕ ДАННЫЕ",
     specsTitle: "Системные требования",
     specPlatform: "Платформа",
@@ -211,6 +209,7 @@ const i18n = {
   }
 };
 
+let refreshStart;
 let currentLang = "en";
 
 function setLanguage(lang) {
@@ -226,25 +225,13 @@ function setLanguage(lang) {
     }
   });
 
+  document.querySelectorAll("[data-i18n-alt]").forEach(img => {
+    img.alt = i18n[lang][img.dataset.i18nAlt];
+  });
+  document.querySelector(".start-guide").setAttribute("aria-label", i18n[lang].navStart);
+  refreshStart?.();
   document.querySelectorAll(".lang-btn").forEach((btn) => {
     btn.classList.toggle("active", btn.getAttribute("data-lang") === lang);
-  });
-}
-
-function initTabs() {
-  const tabBtns = document.querySelectorAll(".tab-btn");
-  const tabPanels = document.querySelectorAll(".guide-panel");
-
-  tabBtns.forEach((btn) => {
-    btn.addEventListener("click", () => {
-      const targetId = btn.getAttribute("data-tab");
-      tabBtns.forEach((b) => b.classList.remove("active"));
-      tabPanels.forEach((p) => p.classList.remove("active"));
-
-      btn.classList.add("active");
-      const targetPanel = document.getElementById(targetId);
-      if (targetPanel) targetPanel.classList.add("active");
-    });
   });
 }
 
@@ -268,7 +255,7 @@ function initModal() {
   document.querySelectorAll(".zoomable").forEach((el) => {
     el.addEventListener("click", () => {
       const img = el.tagName === "IMG" ? el : el.querySelector("img");
-      if (img) openModal(img.src, img.alt);
+      if (img) openModal(el.dataset.zoom || img.src, img.alt);
     });
   });
 
@@ -295,6 +282,14 @@ document.addEventListener("DOMContentLoaded", () => {
     });
   });
 
-  initTabs();
+  // Keep old installation bookmarks pointing at the installation step.
+  function redirectInstall() {
+    if (location.hash === "#installation" || location.hash === "#install") {
+      history.replaceState(null, "", "#start/2");
+    }
+  }
+  redirectInstall();
+  window.addEventListener("hashchange", redirectInstall);
+  refreshStart = initStartGuide();
   initModal();
 });
