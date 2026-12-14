@@ -66,6 +66,7 @@
     "refresh_preparing": "카탈로그 준비 중…",
     "refresh_applying": "카탈로그 적용 중…",
     "mirrors_unavailable": "모든 카탈로그 미러를 사용할 수 없습니다. 연결을 확인하고 다시 시도하세요.",
+    "tls_cert_hint": "서버 인증서를 확인할 수 없습니다. 본체의 날짜와 시간(설정 → 본체 → 날짜와 시간 / NTP 동기화)을 확인한 뒤 다시 시도하세요.",
     "sort_latest": "최신순",
     "sort_popular": "인기순",
     "sort_alpha": "가나다순",

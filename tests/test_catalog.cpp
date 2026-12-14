@@ -4086,6 +4086,41 @@ void testNormalizeImageUrl() {
     assert(GameMetadataService::normalizeImageUrl("") == "");
 }
 
+void testCatalogTlsCertificateErrorHint() {
+    const std::string peerErr =
+        pipensx::formatCatalogCurlError(CURLE_PEER_FAILED_VERIFICATION);
+    assert(peerErr.find("Catalog network error: ") == 0);
+    assert(peerErr.find(curl_easy_strerror(CURLE_PEER_FAILED_VERIFICATION)) !=
+           std::string::npos);
+    assert(peerErr.find("System Settings -> System -> Date and Time") !=
+           std::string::npos);
+    assert(peerErr.find("NTP") != std::string::npos);
+    assert(pipensx::isCatalogTlsCertificateError(peerErr));
+
+    const std::string cacertErr =
+        pipensx::formatCatalogCurlError(CURLE_SSL_CACERT);
+    assert(cacertErr.find("System Settings -> System -> Date and Time") !=
+           std::string::npos);
+    assert(pipensx::isCatalogTlsCertificateError(cacertErr));
+
+    const std::string dnsErr =
+        pipensx::formatCatalogCurlError(CURLE_COULDNT_RESOLVE_HOST);
+    assert(dnsErr == std::string("Catalog network error: ") +
+                         curl_easy_strerror(CURLE_COULDNT_RESOLVE_HOST));
+    assert(dnsErr.find("Date and Time") == std::string::npos);
+    assert(!pipensx::isCatalogTlsCertificateError(dnsErr));
+
+    assert(pipensx::isCatalogTlsCertificateError(
+        "All catalog mirrors failed. Primary: " + peerErr));
+    assert(pipensx::isCatalogTlsCertificateError(
+        "Catalog network error: Peer certificate cannot be authenticated with "
+        "given CA certificates"));
+    assert(pipensx::isCatalogTlsCertificateError(
+        "couldn't verify server certification"));
+    assert(!pipensx::isCatalogTlsCertificateError(
+        "All catalog mirrors failed. Primary: Catalog server returned HTTP 503."));
+}
+
 void testRussianLanguageFilterAndSort() {
     auto entries = std::make_shared<std::vector<CatalogEntry>>();
 
@@ -4282,6 +4317,7 @@ int main() {
     testImageNetworkThrottledDuringActiveTransfer();
     testLocalImageBypassesBlockedNetworkWorkers();
     testNormalizeImageUrl();
+    testCatalogTlsCertificateErrorHint();
     testTrackerCancellation();
     runLiveResolutionIfRequested();
     dht_engine_shutdown();

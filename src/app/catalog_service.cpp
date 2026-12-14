@@ -280,8 +280,7 @@ bool httpGet(const std::string& url, std::string& body, std::string& error,
         if (buffer.overflow)
             error = "Catalog download exceeded the size limit.";
         else if (result != CURLE_OK)
-            error = std::string("Catalog network error: ") +
-                    curl_easy_strerror(result);
+            error = formatCatalogCurlError(static_cast<int>(result));
         else
             error = "Catalog server returned HTTP " + std::to_string(status) +
                     ".";
@@ -561,6 +560,27 @@ std::string defaultCatalogSourceUrl() {
 
 std::string defaultCatalogManifestUrl() {
     return kDefaultCatalogManifestUrl;
+}
+
+bool isCatalogTlsCertificateError(const std::string& error) {
+    if (isSslCertificateErrorMessage(error))
+        return true;
+    return error.find("Peer certificate cannot be authenticated") !=
+               std::string::npos ||
+           error.find("server certificate") != std::string::npos ||
+           error.find("server certification") != std::string::npos ||
+           error.find("certificate verification") != std::string::npos;
+}
+
+std::string formatCatalogCurlError(int curlCode) {
+    const CURLcode code = static_cast<CURLcode>(curlCode);
+    std::string message = std::string("Catalog network error: ") +
+                          curl_easy_strerror(code);
+    if (code == CURLE_PEER_FAILED_VERIFICATION || code == CURLE_SSL_CACERT) {
+        message += ". Check Switch date and time "
+                   "(System Settings -> System -> Date and Time / NTP sync).";
+    }
+    return message;
 }
 
 namespace {

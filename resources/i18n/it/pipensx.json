@@ -66,6 +66,7 @@
     "refresh_preparing": "Preparazione del catalogo…",
     "refresh_applying": "Applicazione del catalogo…",
     "mirrors_unavailable": "Tutti i mirror del catalogo non sono disponibili. Controlla la connessione e riprova.",
+    "tls_cert_hint": "Impossibile verificare il certificato del server. Controlla data e ora della console (Impostazioni di sistema → Console → Data e ora / sincronizzazione NTP), poi riprova.",
     "sort_latest": "Ultimi",
     "sort_popular": "Popolari",
     "sort_alpha": "A-Z",

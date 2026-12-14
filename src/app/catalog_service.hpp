@@ -146,6 +146,15 @@ struct RetiredCatalogSnapshot {
 std::string defaultCatalogSourceUrl();
 std::string defaultCatalogManifestUrl();
 
+// True when an error string describes a TLS/SSL peer certificate verification
+// failure (from libcurl/OpenSSL/mbedTLS).
+bool isCatalogTlsCertificateError(const std::string& error);
+
+// Format a libcurl failure for catalog/source fetches. When the failure is a
+// TLS certificate verification error (CURLE_PEER_FAILED_VERIFICATION /
+// CURLE_SSL_CACERT), appends an actionable hint to check Switch date/time.
+std::string formatCatalogCurlError(int curlCode);
+
 // Verified manifest of the default release channel (schemaVersion 2:
 // catalog.sha256/bytes/entries checked before adopt).
 struct CatalogManifest {

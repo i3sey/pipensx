@@ -66,6 +66,7 @@
     "refresh_preparing": "Préparation du catalogue…",
     "refresh_applying": "Application du catalogue…",
     "mirrors_unavailable": "Tous les miroirs du catalogue sont indisponibles. Vérifiez votre connexion et réessayez.",
+    "tls_cert_hint": "Impossible de vérifier le certificat du serveur. Vérifiez la date et l'heure de la console (Paramètres de la console → Console → Date et heure / synchronisation NTP), puis réessayez.",
     "sort_latest": "Récents",
     "sort_popular": "Populaires",
     "sort_alpha": "A-Z",

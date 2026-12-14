@@ -66,6 +66,7 @@
     "refresh_preparing": "正在准备目录…",
     "refresh_applying": "正在应用目录…",
     "mirrors_unavailable": "所有目录镜像均不可用。请检查网络连接后重试。",
+    "tls_cert_hint": "无法验证服务器证书。请检查 Switch 日期和时间（设置 → 主机 → 日期与时间 / NTP 同步），然后重试。",
     "sort_latest": "最新",
     "sort_popular": "热门",
     "sort_alpha": "A-Z",

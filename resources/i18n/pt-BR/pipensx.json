@@ -66,6 +66,7 @@
     "refresh_preparing": "Preparando o catálogo…",
     "refresh_applying": "Aplicando o catálogo…",
     "mirrors_unavailable": "Todos os espelhos do catálogo estão indisponíveis. Verifique sua conexão e tente novamente.",
+    "tls_cert_hint": "Não foi possível verificar o certificado do servidor. Confira a data e a hora do console (Configurações do console → Console → Data e hora / sincronização NTP) e tente de novo.",
     "sort_latest": "Recentes",
     "sort_popular": "Populares",
     "sort_alpha": "A-Z",

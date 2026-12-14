@@ -66,6 +66,7 @@
     "refresh_preparing": "Preparing catalog…",
     "refresh_applying": "Applying catalog…",
     "mirrors_unavailable": "All catalog mirrors are unavailable. Check your connection and try again.",
+    "tls_cert_hint": "Could not verify the server certificate. Check Switch date and time (System Settings → System → Date and Time / NTP sync), then try again.",
     "sort_latest": "Latest",
     "sort_popular": "Popular",
     "sort_alpha": "A-Z",
