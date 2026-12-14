@@ -1,0 +1,331 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Help Assistant &amp; Bug Report — pipensx</title>
+  <meta name="description" content="Interactive pipensx troubleshooting assistant, auto-install check request, and anonymous bug report form with automatic log verification.">
+  <link rel="stylesheet" href="css/style.css">
+  <link rel="icon" href="data:image/svg+xml,<svg xmlns=%22http://www.w3.org/2000/svg%22 viewBox=%220 0 100 100%22><rect width=%22100%22 height=%22100%22 rx=%2220%22 fill=%22%23e60012%22/><text y=%2268%22 x=%2250%22 text-anchor=%22middle%22 font-family=%22monospace%22 font-weight=%22bold%22 font-size=%2250%22 fill=%22white%22>P</text></svg>">
+</head>
+<body>
+
+  <!-- Site Header -->
+  <header class="site-header">
+    <div class="header-container">
+      <a href="index.html" class="brand">
+        <span class="brand-badge">NX</span>
+        <span class="brand-title">pipensx</span>
+        <span class="brand-version">v1.8.x</span>
+      </a>
+
+      <nav aria-label="Main Navigation">
+        <ul class="nav-links">
+          <li><a href="index.html#features" class="nav-link" data-i18n="navFeatures">Features</a></li>
+          <li><a href="index.html#screenshots" class="nav-link" data-i18n="navScreenshots">Screenshots</a></li>
+          <li><a href="index.html#installation" class="nav-link" data-i18n="navInstall">Installation</a></li>
+          <li><a href="report.html" class="nav-link active" aria-current="page" data-i18n="navReport">Report a Bug</a></li>
+          <li>
+            <div class="lang-switch" role="group" aria-label="Language selector">
+              <button class="lang-btn active" data-lang="en" type="button" aria-label="English">EN</button>
+              <button class="lang-btn" data-lang="ru" type="button" aria-label="Русский">RU</button>
+            </div>
+          </li>
+        </ul>
+      </nav>
+    </div>
+  </header>
+
+  <main>
+    <section class="report-section">
+      <div class="container">
+        <div class="report-header report-hero-row">
+          <div>
+            <div class="section-label" data-i18n="reportEyebrow">HELP ASSISTANT &amp; FEEDBACK</div>
+            <h1 class="report-title" data-i18n="reportTitle">Troubleshoot an issue or send a report</h1>
+            <p class="report-lead" data-i18n="reportLead">
+              Run through the quick assistant first — most issues are solved in 10 seconds. If it still fails, the survey pre-fills the right fields and verifies your logs before sending.
+            </p>
+          </div>
+          <div class="report-mode-switch" role="tablist" aria-label="Page mode">
+            <button type="button" id="mode-wizard-btn" class="mode-tab active" role="tab" aria-selected="true" data-i18n="tabWizard">Assistant</button>
+            <button type="button" id="mode-form-btn" class="mode-tab" role="tab" aria-selected="false" data-i18n="tabDirectForm">Skip to bug report</button>
+          </div>
+        </div>
+
+        <div class="report-layout">
+          <div class="report-card">
+            <div id="status-banner" class="status-banner" role="status" aria-live="polite"></div>
+
+            <!-- Interactive Troubleshooting Wizard -->
+            <section id="wizard-section" class="wizard-section" aria-label="Troubleshooting assistant">
+              <div class="wizard-header">
+                <div id="wizard-breadcrumbs" class="wizard-breadcrumbs" aria-live="polite"></div>
+                <div class="wizard-nav-actions">
+                  <button type="button" id="wizard-back-btn" class="wizard-btn-secondary" hidden data-i18n="wizardBack">Back</button>
+                  <button type="button" id="wizard-reset-btn" class="wizard-btn-secondary" hidden data-i18n="wizardRestart">Start over</button>
+                </div>
+              </div>
+              <div id="wizard-body" class="wizard-body"></div>
+            </section>
+
+            <!-- Structured Survey & Report Form -->
+            <section id="form-section" class="form-section" hidden>
+              <div id="form-context-bar" class="form-context-bar" hidden>
+                <div class="form-context-text">
+                  <span class="form-context-label" data-i18n="contextPathLabel">Assistant path:</span>
+                  <span id="form-context-path" class="form-context-path"></span>
+                </div>
+                <button type="button" id="back-to-wizard-btn" class="wizard-btn-secondary" data-i18n="btnBackToWizard">← Back to assistant</button>
+              </div>
+
+              <form id="report-form" novalidate>
+                <fieldset class="form-group" style="border: none;">
+                  <legend class="form-label" data-i18n="fieldTypeLabel">Request type</legend>
+                  <div class="radio-group radio-group-4">
+                    <label class="radio-option">
+                      <input type="radio" name="type" value="bug" checked>
+                      <span class="radio-tile" data-i18n="typeBug">Bug / Crash</span>
+                    </label>
+                    <label class="radio-option">
+                      <input type="radio" name="type" value="autodeploy_check">
+                      <span class="radio-tile" data-i18n="typeAutodeploy">Auto-install check</span>
+                    </label>
+                    <label class="radio-option">
+                      <input type="radio" name="type" value="catalog_request">
+                      <span class="radio-tile" data-i18n="typeCatalog">Catalog request</span>
+                    </label>
+                    <label class="radio-option">
+                      <input type="radio" name="type" value="feedback">
+                      <span class="radio-tile" data-i18n="typeFeedback">Feedback / Idea</span>
+                    </label>
+                  </div>
+                </fieldset>
+
+                <div id="survey-fields" class="survey-fields">
+                  <div id="group-game" class="form-group">
+                    <label class="form-label" for="game-name">
+                      <span data-i18n="fieldGameLabel">Game / port / mod (and Title ID if known)</span>
+                      <span id="req-game" class="required-mark" aria-hidden="true" hidden>*</span>
+                    </label>
+                    <input
+                      id="game-name"
+                      name="gameName"
+                      type="text"
+                      class="form-control"
+                      maxlength="160"
+                      data-i18n-placeholder="fieldGamePlaceholder"
+                      placeholder="e.g. GTA Vice City (port) or Zelda TotK [0100F2C0115B6000]"
+                    >
+                  </div>
+
+                  <div id="group-bug-meta" class="survey-row">
+                    <div class="form-group">
+                      <label class="form-label" for="launch-mode">
+                        <span data-i18n="fieldLaunchModeLabel">How do you launch pipensx?</span>
+                        <span id="req-launch" class="required-mark" aria-hidden="true">*</span>
+                      </label>
+                      <select id="launch-mode" name="launchMode" class="form-control">
+                        <option value="" data-i18n="optSelect">Select...</option>
+                        <option value="Title Takeover" data-i18n="optLaunchTakeover">Title Takeover (hold R + any game)</option>
+                        <option value="Applet Mode" data-i18n="optLaunchApplet">Applet Mode (via Album)</option>
+                        <option value="Unknown" data-i18n="optUnknown">Not sure / unknown</option>
+                      </select>
+                    </div>
+
+                    <div class="form-group">
+                      <label class="form-label" for="download-source">
+                        <span data-i18n="fieldSourceLabel">Download source</span>
+                      </label>
+                      <select id="download-source" name="source" class="form-control">
+                        <option value="" data-i18n="optNotApplicable">Not applicable / none</option>
+                        <option value="Direct Swarm">Direct Swarm (P2P)</option>
+                        <option value="notUltraNX">notUltraNX</option>
+                        <option value="TorrServer">TorrServer</option>
+                        <option value="Real-Debrid">Real-Debrid</option>
+                        <option value="TorBox">TorBox</option>
+                        <option value="AllDebrid">AllDebrid</option>
+                        <option value="Other" data-i18n="optOther">Other</option>
+                      </select>
+                    </div>
+                  </div>
+
+                  <div id="group-stage-version" class="survey-row">
+                    <div class="form-group">
+                      <label class="form-label" for="fail-stage" data-i18n="fieldStageLabel">
+                        When does the issue happen?
+                      </label>
+                      <select id="fail-stage" name="stage" class="form-control">
+                        <option value="" data-i18n="optNotApplicable">Not applicable / none</option>
+                        <option value="Peer search / 0%" data-i18n="optStagePeers">Peer search / stuck at 0%</option>
+                        <option value="Downloading" data-i18n="optStageDownload">While downloading</option>
+                        <option value="Installing (start / ~1 MB)" data-i18n="optStageInstallStart">Right at install start (~1 MB)</option>
+                        <option value="Installing (mid / error)" data-i18n="optStageInstallMid">Error mid-installation</option>
+                        <option value="After 100% / missing icon" data-i18n="optStageAfter100">Downloaded 100%, missing on Home</option>
+                        <option value="Crash / UI freeze" data-i18n="optStageCrash">App crash or UI freeze</option>
+                      </select>
+                    </div>
+
+                    <div class="form-group">
+                      <label class="form-label" for="version">
+                        <span data-i18n="fieldVersionLabel">pipensx &amp; Switch firmware version</span>
+                        <span id="req-version" class="required-mark" aria-hidden="true" hidden>*</span>
+                      </label>
+                      <input
+                        id="version"
+                        name="version"
+                        type="text"
+                        class="form-control"
+                        maxlength="120"
+                        data-i18n-placeholder="fieldVersionPlaceholder"
+                        placeholder="e.g. pipensx 1.8.0, HOS 19.0, Atmosphère 1.8"
+                      >
+                    </div>
+                  </div>
+                </div>
+
+                <div class="form-group">
+                  <label class="form-label" for="description">
+                    <span data-i18n="fieldDescLabel">Details</span>
+                    <span class="required-mark" aria-hidden="true">*</span>
+                  </label>
+                  <textarea
+                    id="description"
+                    name="description"
+                    class="form-control"
+                    maxlength="4000"
+                    required
+                    data-i18n-placeholder="fieldDescPlaceholder"
+                    placeholder="Describe what you were doing right before the issue and any error message shown."
+                  ></textarea>
+                </div>
+
+                <div id="files-group" class="form-group">
+                  <label class="form-label" for="file-input">
+                    <span data-i18n="fieldFilesLabel">Logs or 3-QR screen photo</span>
+                    <span id="req-files" class="required-mark" aria-hidden="true">*</span>
+                    <span id="opt-files-tag" class="optional-tag" hidden data-i18n="optionalTag">(optional)</span>
+                  </label>
+
+                  <div id="log-warning-box" class="log-warning-box">
+                    <strong data-i18n="logWarnTitle">Important before attaching:</strong>
+                    <span data-i18n="logWarnBody">
+                      Do not close pipensx after an error before capturing QR codes! We need the 3-QR logs screen (press Minus − 3 times in a row) or /switch/pipensx/pipensx.log. The single Web Companion QR (1× Minus), GitHub QR, and black Atmosphère crash screen will not work.
+                    </span>
+                  </div>
+
+                  <div id="dropzone" class="dropzone">
+                    <input
+                      id="file-input"
+                      class="dropzone-input"
+                      type="file"
+                      multiple
+                      accept=".log,.txt,.zip,.jpg,.jpeg,.png,.webp,image/*,text/plain"
+                    >
+                    <div class="dropzone-actions">
+                      <button id="file-pick-btn" type="button" class="dropzone-btn">
+                        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="17 8 12 3 7 8"/><line x1="12" y1="3" x2="12" y2="15"/></svg>
+                        <span data-i18n="btnChooseFiles">Choose pipensx.log or QR log photo</span>
+                      </button>
+                      <p class="form-hint" data-i18n="dropzoneHint">
+                        Or drag and drop files here. Up to 4 files (.log, .txt, .zip, .jpg, .png, .webp), 10 MB total. Files are verified automatically.
+                      </p>
+                    </div>
+                  </div>
+
+                  <ul id="file-list" class="file-list" aria-live="polite"></ul>
+
+                  <label id="unverified-confirm-wrap" class="confirm-checkbox" hidden>
+                    <input type="checkbox" id="unverified-confirm">
+                    <span data-i18n="confirmUnverifiedPhoto">
+                      I confirm this photo shows the 3× Minus QR logs screen, not the Web Companion QR or Atmosphère crash screen.
+                    </span>
+                  </label>
+                </div>
+
+                <div class="form-group">
+                  <label class="form-label" for="contact" data-i18n="fieldContactLabel">
+                    Contact for reply (optional)
+                  </label>
+                  <input
+                    id="contact"
+                    name="contact"
+                    type="text"
+                    class="form-control"
+                    maxlength="120"
+                    data-i18n-placeholder="fieldContactPlaceholder"
+                    placeholder="Telegram @username, Discord, or email"
+                  >
+                  <p class="form-hint" data-i18n="fieldContactHint">
+                    Leave empty if you want to stay completely anonymous.
+                  </p>
+                </div>
+
+                <div class="submit-row">
+                  <span class="form-hint" style="margin-top: 0;" data-i18n="requiredLegend">* Required fields</span>
+                  <button id="submit-btn" type="submit" class="btn btn-primary">
+                    <span data-i18n="btnSubmit">Send report</span>
+                  </button>
+                </div>
+              </form>
+            </section>
+          </div>
+
+          <aside class="report-aside" aria-label="How to attach logs">
+            <div class="report-aside-card">
+              <h2 class="aside-title" data-i18n="asideHeading">How to get the right logs</h2>
+
+              <div class="aside-step">
+                <span class="aside-step-tag" data-i18n="asideBadgePhoto">FASTEST (3× MINUS)</span>
+                <h3 class="aside-step-title" data-i18n="asidePhotoTitle">Photo of the 3-QR logs screen</h3>
+                <p class="aside-step-desc" data-i18n="asidePhotoDesc">
+                  Right after the error (without closing pipensx), press Minus (−) 3 times in a row or open Help → Report a bug. Make sure all QR codes fit in the frame.
+                </p>
+              </div>
+
+              <div class="aside-step aside-step-warn">
+                <span class="aside-step-tag aside-badge-warn" data-i18n="asideBadgeWrong">DO NOT ATTACH</span>
+                <h3 class="aside-step-title" data-i18n="asideWrongTitle">What will NOT work</h3>
+                <p class="aside-step-desc" data-i18n="asideWrongDesc">
+                  The single Web Companion QR (1× Minus), GitHub link QR, and black Atmosphère crash screen — the form automatically flags or blocks them.
+                </p>
+              </div>
+
+              <div class="aside-step">
+                <span class="aside-step-tag" data-i18n="asideBadgeFile">BEST</span>
+                <h3 class="aside-step-title" data-i18n="asideFileTitle">/switch/pipensx/pipensx.log</h3>
+                <p class="aside-step-desc" data-i18n="asideFileDesc">
+                  Connect your Switch via DBI → Run MTP Responder (or SD reader/FTP) and attach /switch/pipensx/pipensx.log.
+                </p>
+              </div>
+            </div>
+
+            <div class="report-aside-card">
+              <h2 class="aside-title" data-i18n="asideWhereTitle">Where does it go?</h2>
+              <p class="aside-step-desc" data-i18n="asideWhereDesc">
+                Bug reports and auto-install/catalog requests automatically create a labeled GitHub Issue, and logs/photos are sent directly to the developer in Telegram.
+              </p>
+            </div>
+          </aside>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <!-- Footer -->
+  <footer class="site-footer">
+    <div class="container footer-content">
+      <p data-i18n="footerText">pipensx is open-source software built for Nintendo Switch homebrew enthusiasts.</p>
+      <ul class="footer-links">
+        <li><a href="index.html" class="footer-link" data-i18n="footerHome">Home</a></li>
+        <li><a href="https://gitlab.com/pipensx-group/pipensx/-/releases" class="footer-link" target="_blank" rel="noopener" data-i18n="footerReleases">Releases</a></li>
+        <li><a href="https://gitlab.com/pipensx-group/pipensx" class="footer-link" target="_blank" rel="noopener" data-i18n="footerGitLab">GitLab</a></li>
+        <li><a href="report.html" class="footer-link" data-i18n="navReport">Report a Bug</a></li>
+      </ul>
+    </div>
+  </footer>
+
+  <script src="js/jsQR.min.js"></script>
+  <script src="js/report.js"></script>
+</body>
+</html>
