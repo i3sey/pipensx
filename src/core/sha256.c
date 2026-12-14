@@ -1,5 +1,26 @@
 #include "sha256.h"
 
+#ifdef __SWITCH__
+/* Hardware SHA-256 via libnx (ARMv8 Crypto Extensions). */
+
+void sha256_init(sha256_ctx_t *ctx) {
+    sha256ContextCreate(ctx);
+}
+
+void sha256_update(sha256_ctx_t *ctx, const void *data, size_t len) {
+    sha256ContextUpdate(ctx, data, len);
+}
+
+void sha256_final(sha256_ctx_t *ctx, uint8_t digest[32]) {
+    sha256ContextGetHash(ctx, digest);
+}
+
+void sha256(const void *data, size_t len, uint8_t digest[32]) {
+    sha256CalculateHash(digest, data, len);
+}
+
+#else /* !__SWITCH__ */
+
 #include <string.h>
 
 static const uint32_t k[64] = {
@@ -92,13 +113,29 @@ void sha256_init(sha256_ctx_t *ctx) {
 
 void sha256_update(sha256_ctx_t *ctx, const void *input, size_t len) {
     const uint8_t *data = (const uint8_t *)input;
-    for (size_t i = 0; i < len; ++i) {
-        ctx->data[ctx->data_len++] = data[i];
-        if (ctx->data_len == sizeof(ctx->data)) {
-            transform(ctx, ctx->data);
-            ctx->bit_len += 512;
-            ctx->data_len = 0;
+    if (ctx->data_len > 0) {
+        size_t need = sizeof(ctx->data) - ctx->data_len;
+        if (len < need) {
+            memcpy(ctx->data + ctx->data_len, data, len);
+            ctx->data_len += len;
+            return;
         }
+        memcpy(ctx->data + ctx->data_len, data, need);
+        transform(ctx, ctx->data);
+        ctx->bit_len += 512;
+        ctx->data_len = 0;
+        data += need;
+        len -= need;
+    }
+    while (len >= 64) {
+        transform(ctx, data);
+        ctx->bit_len += 512;
+        data += 64;
+        len -= 64;
+    }
+    if (len > 0) {
+        memcpy(ctx->data, data, len);
+        ctx->data_len = len;
     }
 }
 
@@ -131,3 +168,5 @@ void sha256(const void *data, size_t len, uint8_t digest[32]) {
     sha256_update(&ctx, data, len);
     sha256_final(&ctx, digest);
 }
+
+#endif /* !__SWITCH__ */

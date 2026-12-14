@@ -27,7 +27,7 @@ static ssize_t transport_write(peer_t *p, const uint8_t *data, uint32_t len) {
  * drained by peer_flush() — on POLLOUT for TCP, on UTP_STATE_WRITABLE for μTP.
  * MSE encryption is layered above this by peer_send_raw. */
 static int peer_send_plain(peer_t *p, const uint8_t *data, uint32_t len) {
-    if (p->sbuf_len == 0 && len > 0) {
+    if (p->sbuf_len == 0 && !p->sbuf_corked && len > 0) {
         ssize_t n = transport_write(p, data, len);
         if (n < 0) return 0;
         data += (size_t)n;
@@ -35,8 +35,10 @@ static int peer_send_plain(peer_t *p, const uint8_t *data, uint32_t len) {
     }
     if (len == 0) return 1;
     if ((size_t)p->sbuf_len + len > sizeof(p->sbuf)) {
-        log_msg("[peer] send queue overflow (%u+%u)\n", p->sbuf_len, len);
-        return 0;
+        if (!peer_flush(p) || (size_t)p->sbuf_len + len > sizeof(p->sbuf)) {
+            log_msg("[peer] send queue overflow (%u+%u)\n", p->sbuf_len, len);
+            return 0;
+        }
     }
     memcpy(p->sbuf + p->sbuf_len, data, len);
     p->sbuf_len += len;
@@ -85,6 +87,18 @@ int peer_flush(peer_t *p) {
     return 1;
 }
 
+void peer_cork(peer_t *p) {
+    p->sbuf_corked++;
+}
+
+int peer_uncork(peer_t *p) {
+    if (p->sbuf_corked > 0)
+        p->sbuf_corked--;
+    if (p->sbuf_corked == 0 && p->sbuf_len > 0)
+        return peer_flush(p);
+    return 1;
+}
+
 /* --- message framing --- */
 static int send_msg(peer_t *p, const uint8_t *payload, uint32_t plen) {
     uint8_t hdr[4];
@@ -103,9 +117,14 @@ static int send_msg(peer_t *p, const uint8_t *payload, uint32_t plen) {
             return 0;
         }
     }
-    if (!peer_send_raw(p, hdr, 4)) return 0;
-    if (plen > 0) return peer_send_raw(p, payload, plen);
-    return 1;
+    /* Queue header + payload together so a single send() syscall covers both. */
+    peer_cork(p);
+    int ok = peer_send_raw(p, hdr, 4);
+    if (ok && plen > 0)
+        ok = peer_send_raw(p, payload, plen);
+    if (!peer_uncork(p))
+        return 0;
+    return ok;
 }
 
 static int send_byte_msg(peer_t *p, uint8_t id) {
@@ -304,13 +323,29 @@ int peer_send_pex(peer_t *p, const uint8_t *compact6, uint32_t cnt) {
 
 /* --- bitfield / interested --- */
 int peer_send_bitfield(peer_t *p, const uint8_t *bf, uint32_t bf_bytes) {
-    uint8_t *buf = (uint8_t*)malloc(1 + bf_bytes);
-    if (!buf) return 0;
-    buf[0] = MSG_BITFIELD;
-    memcpy(buf+1, bf, bf_bytes);
-    int r = send_msg(p, buf, 1 + bf_bytes);
-    free(buf);
-    return r;
+    uint32_t plen = 1 + bf_bytes;
+    if ((size_t)p->sbuf_len + 4 + plen > sizeof(p->sbuf)) {
+        if (!peer_flush(p) ||
+            (size_t)p->sbuf_len + 4 + plen > sizeof(p->sbuf)) {
+            log_msg("[peer] send queue full, dropping bitfield (%u+%u)\n",
+                    p->sbuf_len, 4 + plen);
+            p->state = PS_DEAD;
+            return 0;
+        }
+    }
+    uint8_t hdr[5];
+    hdr[0] = (plen >> 24) & 0xFF;
+    hdr[1] = (plen >> 16) & 0xFF;
+    hdr[2] = (plen >>  8) & 0xFF;
+    hdr[3] = (plen      ) & 0xFF;
+    hdr[4] = MSG_BITFIELD;
+    peer_cork(p);
+    int ok = peer_send_raw(p, hdr, 5);
+    if (ok && bf_bytes > 0)
+        ok = peer_send_raw(p, bf, bf_bytes);
+    if (!peer_uncork(p))
+        return 0;
+    return ok;
 }
 
 int peer_send_interested(peer_t *p) {
@@ -514,9 +549,7 @@ static uint64_t remove_pipeline(peer_t *p, int piece, int offset) {
     for (int i = 0; i < p->pipeline_len; i++) {
         if (p->pipeline[i].index == piece && p->pipeline[i].offset == offset) {
             uint64_t requested_ms = p->pipeline[i].requested_ms;
-            memmove(&p->pipeline[i], &p->pipeline[i+1],
-                    (p->pipeline_len - i - 1) * sizeof(block_req_t));
-            p->pipeline_len--;
+            p->pipeline[i] = p->pipeline[--p->pipeline_len];
             return requested_ms;
         }
     }
@@ -532,9 +565,7 @@ static int take_pipeline_request(peer_t *p, int piece, int offset, int length,
             p->pipeline[i].offset == offset &&
             p->pipeline[i].length == length) {
             *requested_ms = p->pipeline[i].requested_ms;
-            memmove(&p->pipeline[i], &p->pipeline[i+1],
-                    (p->pipeline_len - i - 1) * sizeof(block_req_t));
-            p->pipeline_len--;
+            p->pipeline[i] = p->pipeline[--p->pipeline_len];
             return 1;
         }
     }
@@ -543,15 +574,15 @@ static int take_pipeline_request(peer_t *p, int piece, int offset, int length,
 
 int peer_cancel_block(peer_t *p, uint32_t piece, uint32_t offset,
                       uint32_t len) {
-    int found = 0;
+    int idx = -1;
     for (int i = 0; i < p->pipeline_len; ++i) {
         if (p->pipeline[i].index == (int)piece &&
             p->pipeline[i].offset == (int)offset) {
-            found = 1;
+            idx = i;
             break;
         }
     }
-    if (!found)
+    if (idx < 0)
         return 0;
 
     uint8_t buf[13];
@@ -565,7 +596,7 @@ int peer_cancel_block(peer_t *p, uint32_t piece, uint32_t offset,
     if (!send_msg(p, buf, sizeof(buf)))
         return 0;
     remember_dropped(p, (int)piece, (int)offset, (int)len);
-    remove_pipeline(p, (int)piece, (int)offset);
+    p->pipeline[idx] = p->pipeline[--p->pipeline_len];
     return 1;
 }
 

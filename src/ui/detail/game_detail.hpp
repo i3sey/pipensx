@@ -228,10 +228,8 @@ public:
             lastTimerTickMs_ = nowMs;
             if (manager_) {
                 const uint64_t gen = manager_->pendingDebrid().generation();
-                if (gen != observedPendingGeneration_) {
+                if (gen != observedPendingGeneration_)
                     observedPendingGeneration_ = gen;
-                    refreshButtons();
-                }
             }
             refreshButtons();
             if (!busy_ && !currentTask()) {

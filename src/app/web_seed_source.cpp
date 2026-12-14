@@ -1,5 +1,7 @@
 #include "../core/client_identity.h"
 #include "web_seed_source.hpp"
+#include "curl_https.hpp"
+#include "../platform/thread_affinity.hpp"
 
 #include <cstdio>
 #include <mutex>
@@ -66,7 +68,10 @@ WebSeedSource::WebSeedSource(const std::string& baseUrl, const std::string& name
     if (threads < 1)
         threads = 1;
     for (unsigned i = 0; i < threads; ++i)
-        workers_.emplace_back([this] { workerMain(); });
+        workers_.emplace_back([this] {
+            configureBackgroundThread(1, 0x34);
+            workerMain();
+        });
     log_msg("[webseed] source %s pieces=%u plen=%llu threads=%u\n",
             url_.c_str(), numPieces_, (unsigned long long)pieceLength_, threads);
 }
@@ -178,20 +183,39 @@ void WebSeedSource::recordSuccess(uint32_t piece) {
 }
 
 void WebSeedSource::workerMain() {
+    CURL* curl = curl_easy_init();
+    if (curl) {
+        curl_easy_setopt(curl, CURLOPT_URL, url_.c_str());
+        curl_easy_setopt(curl, CURLOPT_FOLLOWLOCATION, 1L);
+        curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT, 10L);
+        /* Every handle here runs on a background thread; without this
+           libcurl installs signal handlers to time out DNS, which is not
+           thread-safe (libcurl-thread(3)). */
+        curl_easy_setopt(curl, CURLOPT_NOSIGNAL, 1L);
+        curl_easy_setopt(curl, CURLOPT_TIMEOUT, 60L);
+        curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, writeRange);
+        curl_easy_setopt(curl, CURLOPT_SSL_VERIFYPEER, 0L);
+        curl_easy_setopt(curl, CURLOPT_SSL_VERIFYHOST, 0L);
+        curl_easy_setopt(curl, CURLOPT_USERAGENT, PIPENSX_USER_AGENT);
+        curlTuneDownloadSocket(curl);
+    }
     for (;;) {
         uint32_t piece;
         {
             std::unique_lock<std::mutex> lock(mutex_);
             cv_.wait(lock,
                      [this] { return stop_.load() || !pending_.empty(); });
-            if (stop_.load())
+            if (stop_.load()) {
+                if (curl)
+                    curl_easy_cleanup(curl);
                 return;
+            }
             piece = pending_.front();
             pending_.pop_front();
         }
         Completed done;
         done.piece = piece;
-        done.ok = fetchPiece(piece, done.data);
+        done.ok = fetchPiece(curl, piece, done.data);
         {
             std::lock_guard<std::mutex> lock(mutex_);
             if (!done.ok)
@@ -203,14 +227,15 @@ void WebSeedSource::workerMain() {
     }
 }
 
-bool WebSeedSource::fetchPiece(uint32_t piece, std::vector<uint8_t>& out) {
+bool WebSeedSource::fetchPiece(void* curlHandle, uint32_t piece,
+                               std::vector<uint8_t>& out) {
     uint64_t plen = pieceLen(piece);
     if (!plen)
         return false;
     uint64_t start = static_cast<uint64_t>(piece) * pieceLength_;
     uint64_t end = start + plen - 1;
 
-    CURL* curl = curl_easy_init();
+    CURL* curl = static_cast<CURL*>(curlHandle);
     if (!curl)
         return false;
 
@@ -222,25 +247,12 @@ bool WebSeedSource::fetchPiece(uint32_t piece, std::vector<uint8_t>& out) {
     std::snprintf(range, sizeof(range), "%llu-%llu",
                   (unsigned long long)start, (unsigned long long)end);
 
-    curl_easy_setopt(curl, CURLOPT_URL, url_.c_str());
     curl_easy_setopt(curl, CURLOPT_RANGE, range);
-    curl_easy_setopt(curl, CURLOPT_FOLLOWLOCATION, 1L);
-    curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT, 10L);
-    /* Every handle here runs on a background thread; without this
-       libcurl installs signal handlers to time out DNS, which is not
-       thread-safe (libcurl-thread(3)). */
-    curl_easy_setopt(curl, CURLOPT_NOSIGNAL, 1L);
-    curl_easy_setopt(curl, CURLOPT_TIMEOUT, 60L);
-    curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, writeRange);
     curl_easy_setopt(curl, CURLOPT_WRITEDATA, &buf);
-    curl_easy_setopt(curl, CURLOPT_SSL_VERIFYPEER, 0L);
-    curl_easy_setopt(curl, CURLOPT_SSL_VERIFYHOST, 0L);
-    curl_easy_setopt(curl, CURLOPT_USERAGENT, PIPENSX_USER_AGENT);
 
     CURLcode rc = curl_easy_perform(curl);
     long status = 0;
     curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &status);
-    curl_easy_cleanup(curl);
 
     if (rc != CURLE_OK || buf.overflow)
         return false;

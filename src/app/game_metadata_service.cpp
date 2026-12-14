@@ -1,7 +1,9 @@
 #include "../core/client_identity.h"
+#include "binary_codec.hpp"
 #include "game_metadata_service.hpp"
 #include "curl_https.hpp"
 #include "snapshot_zstd.hpp"
+#include "../platform/thread_affinity.hpp"
 
 extern "C" {
 #include "../core/sha1.h"
@@ -901,6 +903,105 @@ bool GameMetadataService::prepareSnapshot(const std::string& manifestJson,
     return true;
 }
 
+namespace {
+
+constexpr char kMetaBinMagic[8] = {'P','N','X','M','E','T','A','1'};
+constexpr uint32_t kMetaBinVersion = 1;
+
+bool saveMetadataBinaryCache(const std::string& binPath,
+                             const std::string& manifestJson,
+                             const MetadataManifest& manifest,
+                             const std::vector<GameMetadata>& items) {
+    BinaryWriter w(binPath);
+    if (!w.ok())
+        return false;
+    w.writeRaw(kMetaBinMagic, sizeof(kMetaBinMagic));
+    w.writePod(kMetaBinVersion);
+    w.writeStr(manifestJson);
+    w.writePod(manifest.schemaVersion);
+    w.writeStr(manifest.generatedAt);
+    w.writeStr(manifest.catalogCommit);
+    w.writeStr(manifest.titledbCommit);
+    w.writeStr(manifest.indexUrl);
+    w.writeStr(manifest.indexSha256);
+    w.writePod<uint64_t>(static_cast<uint64_t>(manifest.indexBytes));
+    w.writePod<uint64_t>(static_cast<uint64_t>(manifest.entryCount));
+    w.writePod<uint32_t>(static_cast<uint32_t>(items.size()));
+    for (const auto& m : items) {
+        w.writeStr(m.infoHash);
+        w.writeStr(m.titleId);
+        w.writeStr(m.match);
+        w.writeStr(m.name);
+        w.writeStr(m.intro);
+        w.writeStr(m.description);
+        w.writeStr(m.publisher);
+        w.writeStr(m.releaseDate);
+        w.writeStr(m.iconUrl);
+        w.writeStr(m.bannerUrl);
+        w.writeStrVec(m.screenshots);
+        w.writeStrVec(m.categories);
+        w.writeStr(m.latestVersion);
+        w.writePod(m.players);
+        w.writePod(m.modes);
+        w.writeBool(m.hasModes);
+    }
+    return w.commit();
+}
+
+bool loadMetadataBinaryCache(const std::string& binPath,
+                             const std::string& expectedManifestJson,
+                             const std::string& expectedSha,
+                             uint64_t expectedJsonSize,
+                             MetadataManifest& manifest,
+                             std::vector<GameMetadata>& items) {
+    BinaryReader r(binPath);
+    if (!r.ok())
+        return false;
+    char magic[8] {};
+    uint32_t version = 0;
+    std::string cachedManifestJson;
+    uint64_t indexBytes = 0;
+    uint64_t entryCount = 0;
+    uint32_t count = 0;
+    if (!r.readRaw(magic, sizeof(magic)) ||
+        std::memcmp(magic, kMetaBinMagic, sizeof(magic)) != 0 ||
+        !r.readPod(version) || version != kMetaBinVersion ||
+        !r.readStr(cachedManifestJson) ||
+        cachedManifestJson != expectedManifestJson ||
+        !r.readPod(manifest.schemaVersion) ||
+        !r.readStr(manifest.generatedAt) ||
+        !r.readStr(manifest.catalogCommit) ||
+        !r.readStr(manifest.titledbCommit) ||
+        !r.readStr(manifest.indexUrl) ||
+        !r.readStr(manifest.indexSha256) ||
+        manifest.indexSha256 != expectedSha ||
+        !r.readPod(indexBytes) || indexBytes != expectedJsonSize ||
+        !r.readPod(entryCount) ||
+        !r.readPod(count) || count != entryCount || count > 100000u)
+        return false;
+
+    manifest.indexBytes = static_cast<size_t>(indexBytes);
+    manifest.entryCount = static_cast<size_t>(entryCount);
+    items.clear();
+    items.reserve(count);
+    for (uint32_t i = 0; i < count; ++i) {
+        GameMetadata m;
+        if (!r.readStr(m.infoHash) || !r.readStr(m.titleId) ||
+            !r.readStr(m.match) || !r.readStr(m.name) ||
+            !r.readStr(m.intro) || !r.readStr(m.description) ||
+            !r.readStr(m.publisher) || !r.readStr(m.releaseDate) ||
+            !r.readStr(m.iconUrl) || !r.readStr(m.bannerUrl) ||
+            !r.readStrVec(m.screenshots) || !r.readStrVec(m.categories) ||
+            !r.readStr(m.latestVersion) || !r.readPod(m.players) ||
+            !r.readPod(m.modes) || !r.readBool(m.hasModes))
+            return false;
+        items.push_back(std::move(m));
+    }
+    return r.verifyEof();
+}
+
+} // namespace
+
 bool GameMetadataService::loadCachedSnapshot(MetadataSnapshot& snapshot,
                                              std::string& error,
                                              const std::atomic<bool>* cancelled) const {
@@ -916,14 +1017,38 @@ bool GameMetadataService::loadCachedSnapshot(MetadataSnapshot& snapshot,
         error = "Cached metadata manifest is invalid.";
         return false;
     }
+    const std::string jsonPath = cacheRoot_ + "/" + sha + ".json";
+    const std::string binPath = cacheRoot_ + "/" + sha + ".bin";
+    struct stat jsonSt {};
+    if (stat(jsonPath.c_str(), &jsonSt) == 0 && jsonSt.st_size > 0) {
+        MetadataManifest cachedManifest;
+        std::vector<GameMetadata> cachedItems;
+        if (loadMetadataBinaryCache(binPath, manifestJson, sha,
+                                    static_cast<uint64_t>(jsonSt.st_size),
+                                    cachedManifest, cachedItems)) {
+            snapshot = {};
+            snapshot.manifest = std::move(cachedManifest);
+            snapshot.manifestJson = manifestJson;
+            snapshot.preparedIndex = buildIndex(std::move(cachedItems));
+            error.clear();
+            log_msg("[metadata] loaded %zu entries from binary cache %s\n",
+                    snapshot.preparedIndex->items.size(), binPath.c_str());
+            return true;
+        }
+    }
+
     std::vector<uint8_t> indexBytes;
-    if (!readFile(cacheRoot_ + "/" + sha + ".json", indexBytes,
-                  kMaxIndexBytes, error))
+    if (!readFile(jsonPath, indexBytes, kMaxIndexBytes, error))
         return false;
     const std::string indexJson(
         reinterpret_cast<const char*>(indexBytes.data()), indexBytes.size());
-    return prepareSnapshot(manifestJson, indexJson, snapshot, error,
-                           cancelled);
+    if (!prepareSnapshot(manifestJson, indexJson, snapshot, error, cancelled))
+        return false;
+    if (snapshot.preparedIndex) {
+        saveMetadataBinaryCache(binPath, manifestJson, snapshot.manifest,
+                                snapshot.preparedIndex->items);
+    }
+    return true;
 }
 
 std::shared_ptr<GameMetadataIndexSnapshot> GameMetadataService::buildIndex(
@@ -2038,6 +2163,7 @@ void GameMetadataService::finishImageJob(
 }
 
 void GameMetadataService::imageLocalWorkerMain() const {
+    configureBackgroundThread(2, 0x36);
     while (true) {
         ImageJob job;
         std::unordered_map<std::string, CachedImage> retiredCache;
@@ -2185,6 +2311,7 @@ void GameMetadataService::imageLocalWorkerMain() const {
 }
 
 void GameMetadataService::imageNetworkWorkerMain() const {
+    configureBackgroundThread(1, 0x38);
     while (true) {
         ImageJob job;
         {

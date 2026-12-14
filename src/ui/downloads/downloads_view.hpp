@@ -748,30 +748,41 @@ private:
             selectedFilter_ = 0;
             pendingReload_ = true;
         }
-        for (size_t i = 0; i < filterButtons_.size(); ++i) {
-            auto* button = filterButtons_[i];
-            const bool visible = filterCounts[i] > 0;
-            // Move focus before hiding its owner, including the last filter.
-            if (!visible && viewContains(button, filterFocus))
-                brls::Application::giveFocus(filterCounts[0] > 0
-                    ? static_cast<brls::View*>(filterButtons_[0])
-                    : static_cast<brls::View*>(addButton_));
-            button->setVisibility(visible ? brls::Visibility::VISIBLE
-                                          : brls::Visibility::GONE);
-            button->setMarginRight(i == lastVisibleFilter ? 0 : 12);
-            button->setText(tr(filterKeys_[i].c_str()) + "  " +
-                            std::to_string(filterCounts[i]));
-            button->setStyle(static_cast<int>(i) == selectedFilter_
-                ? &brls::BUTTONSTYLE_BORDERED : &brls::BUTTONSTYLE_BORDERLESS);
-            button->setTextColor(static_cast<int>(i) == selectedFilter_
-                ? theme::textPrimary() : theme::textSecondary());
+        const bool filtersBarChanged =
+            !filterStateInitialized_ ||
+            lastSelectedFilter_ != selectedFilter_ ||
+            lastFilterCounts_ != filterCounts;
+        if (filtersBarChanged) {
+            filterStateInitialized_ = true;
+            lastSelectedFilter_ = selectedFilter_;
+            lastFilterCounts_ = filterCounts;
+            for (size_t i = 0; i < filterButtons_.size(); ++i) {
+                auto* button = filterButtons_[i];
+                const bool visible = filterCounts[i] > 0;
+                // Move focus before hiding its owner, including the last filter.
+                if (!visible && viewContains(button, filterFocus))
+                    brls::Application::giveFocus(filterCounts[0] > 0
+                        ? static_cast<brls::View*>(filterButtons_[0])
+                        : static_cast<brls::View*>(addButton_));
+                button->setVisibility(visible ? brls::Visibility::VISIBLE
+                                              : brls::Visibility::GONE);
+                button->setMarginRight(i == lastVisibleFilter ? 0 : 12);
+                button->setText(tr(filterKeys_[i].c_str()) + "  " +
+                                std::to_string(filterCounts[i]));
+                button->setStyle(static_cast<int>(i) == selectedFilter_
+                    ? &brls::BUTTONSTYLE_BORDERED : &brls::BUTTONSTYLE_BORDERLESS);
+                button->setTextColor(static_cast<int>(i) == selectedFilter_
+                    ? theme::textPrimary() : theme::textSecondary());
+            }
+            filters_->setVisibility(filterCounts[0] > 0
+                ? brls::Visibility::VISIBLE : brls::Visibility::GONE);
         }
-        filters_->setVisibility(filterCounts[0] > 0
-            ? brls::Visibility::VISIBLE : brls::Visibility::GONE);
         const std::string summary = summaryText(next);
         setTextIfChanged(summary_, summary);
-        summary_->setVisibility(summary.empty() ? brls::Visibility::GONE
-                                                : brls::Visibility::VISIBLE);
+        const auto wantSummaryVis = summary.empty()
+            ? brls::Visibility::GONE : brls::Visibility::VISIBLE;
+        if (summary_->getVisibility() != wantSummaryVis)
+            summary_->setVisibility(wantSummaryVis);
         next.erase(std::remove_if(next.begin(), next.end(),
             [this, &activeDeployTask](const DownloadTask& task) {
                 return !matchesFilter(task, activeDeployTask, selectedFilter_);
@@ -911,6 +922,9 @@ private:
     int selectedFilter_ = 0;
     std::vector<brls::Button*> filterButtons_;
     std::vector<std::string> filterKeys_;
+    bool filterStateInitialized_ = false;
+    int lastSelectedFilter_ = -1;
+    std::vector<size_t> lastFilterCounts_;
 };
 
 }  // namespace pipensx::ui

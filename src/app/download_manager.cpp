@@ -22,6 +22,7 @@
 #include "../install/system_cleanup.hpp"
 #include "../install/package_stream.hpp"
 #include "../platform/storage.h"
+#include "../platform/thread_affinity.hpp"
 
 extern "C" {
 #include "../core/bencode.h"
@@ -1549,6 +1550,7 @@ void DownloadManager::removeFromDebridAsync(DebridProviderKind provider,
 }
 
 void DownloadManager::debridCleanupMain() {
+    configureBackgroundThread(2, 0x3A);
     while (true) {
         DebridCleanup cleanup;
         {
@@ -2337,6 +2339,7 @@ void DownloadManager::persistPackageCheckpoint(
 }
 
 void DownloadManager::persistenceMain() {
+    configureBackgroundThread(2, 0x38);
     for (;;) {
         {
             std::unique_lock<std::mutex> persistenceLock(persistenceMutex_);
@@ -2849,6 +2852,7 @@ void DownloadManager::reapRunnersLocked(std::unique_lock<std::mutex>& lock) {
 }
 
 void DownloadManager::schedulerMain() {
+    configureBackgroundThread(2, 0x38);
     std::unique_lock<std::mutex> lock(mutex_);
     while (true) {
         condition_.wait(lock, [this] {
@@ -2930,6 +2934,7 @@ void DownloadManager::schedulerMain() {
                 // losing the state file and the log along the way. A failed
                 // task is a failed task — report it and let the slot unwind.
                 const std::string id = moved.id;
+                configureBackgroundThread(1, 0x32);
                 try {
                     runTask(raw, std::move(moved));
                 } catch (const std::exception& e) {

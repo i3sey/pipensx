@@ -132,6 +132,7 @@ static void reset_piece(piece_mgr_t *pm, uint32_t idx) {
     memset(sl->have_blocks, 0, block_bitmap_size(sl->num_blocks));
     memset(sl->request_counts, 0, sl->num_blocks);
     sl->num_blocks_done = 0;
+    sl->num_blocks_requestable = sl->num_blocks;
     slot_set_state(pm, sl, PS_EMPTY);
     order_cursor_rewind(pm, idx);
 }
@@ -359,15 +360,31 @@ piece_mgr_t *piece_mgr_create_ex(const metainfo_t *mi, storage_t *store,
         free(pm->piece_order); free(pm->order_pos); free(pm);
         return NULL;
     }
+    size_t total_bitmap_bytes = 0;
+    size_t total_req_bytes = 0;
     for (uint32_t i = 0; i < mi->num_pieces; i++) {
-        pm->slots[i].num_blocks = piece_num_blocks(pm, i);
-        size_t bitmap_size = block_bitmap_size(pm->slots[i].num_blocks);
-        pm->slots[i].have_blocks = (uint8_t*)calloc(bitmap_size, 1);
-        pm->slots[i].request_counts = (uint8_t*)calloc(
-            pm->slots[i].num_blocks, 1);
-        if (!pm->slots[i].have_blocks || !pm->slots[i].request_counts) {
+        uint32_t nb = piece_num_blocks(pm, i);
+        pm->slots[i].num_blocks = nb;
+        pm->slots[i].num_blocks_requestable = nb;
+        total_bitmap_bytes += block_bitmap_size(nb);
+        total_req_bytes += nb;
+    }
+    if (total_bitmap_bytes > 0) {
+        pm->have_blocks_slab = (uint8_t*)calloc(total_bitmap_bytes, 1);
+        pm->request_counts_slab = (uint8_t*)calloc(total_req_bytes, 1);
+        if (!pm->have_blocks_slab || !pm->request_counts_slab) {
             piece_mgr_destroy(pm);
             return NULL;
+        }
+        uint8_t *hb_ptr = pm->have_blocks_slab;
+        uint8_t *rc_ptr = pm->request_counts_slab;
+        for (uint32_t i = 0; i < mi->num_pieces; i++) {
+            uint32_t nb = pm->slots[i].num_blocks;
+            size_t bitmap_size = block_bitmap_size(nb);
+            pm->slots[i].have_blocks = hb_ptr;
+            pm->slots[i].request_counts = rc_ptr;
+            hb_ptr += bitmap_size;
+            rc_ptr += nb;
         }
     }
     return pm;
@@ -400,9 +417,9 @@ void piece_mgr_destroy(piece_mgr_t *pm) {
         free(pm->hash_q[(pm->hash_q_head + i) % PIECE_HASH_QUEUE_MAX].buf);
     for (uint32_t i = 0; i < pm->num_pieces; i++) {
         free(pm->slots[i].buf);
-        free(pm->slots[i].have_blocks);
-        free(pm->slots[i].request_counts);
     }
+    free(pm->have_blocks_slab);
+    free(pm->request_counts_slab);
     free(pm->slots);
     free(pm->have_bf);
     free(pm->available_bf);
@@ -491,6 +508,8 @@ int piece_mgr_got_block(piece_mgr_t *pm, uint32_t idx, uint32_t offset,
     memcpy(sl->buf + offset, data, len);
 
     if (!block_is_set(sl, blk)) {
+        if (sl->request_counts[blk] == 0 && sl->num_blocks_requestable > 0)
+            sl->num_blocks_requestable--;
         block_set(sl, blk);
         sl->num_blocks_done++;
     }
@@ -575,6 +594,7 @@ static void mark_done_unhashed(piece_mgr_t *pm, uint32_t idx, int readable) {
     piece_slot_t *sl = &pm->slots[idx];
     slot_set_state(pm, sl, PS_DONE);
     sl->num_blocks_done = sl->num_blocks;
+    sl->num_blocks_requestable = 0;
     memset(sl->have_blocks, 0xff, block_bitmap_size(sl->num_blocks));
     bf_set(pm->have_bf, idx);
     if (readable)
@@ -672,6 +692,9 @@ void piece_mgr_mark_block_requested(piece_mgr_t *pm, uint32_t idx,
     if (!pm || idx >= pm->num_pieces) return;
     piece_slot_t *sl = &pm->slots[idx];
     if (!sl->request_counts || block >= sl->num_blocks) return;
+    if (sl->request_counts[block] == 0 && !block_is_set(sl, block) &&
+        sl->num_blocks_requestable > 0)
+        sl->num_blocks_requestable--;
     if (sl->request_counts[block] != UINT8_MAX)
         sl->request_counts[block]++;
 }
@@ -681,8 +704,11 @@ void piece_mgr_clear_block_requested(piece_mgr_t *pm, uint32_t idx,
     if (!pm || idx >= pm->num_pieces) return;
     piece_slot_t *sl = &pm->slots[idx];
     if (!sl->request_counts || block >= sl->num_blocks) return;
-    if (sl->request_counts[block] > 0)
+    if (sl->request_counts[block] > 0) {
         sl->request_counts[block]--;
+        if (sl->request_counts[block] == 0 && !block_is_set(sl, block))
+            sl->num_blocks_requestable++;
+    }
 }
 
 void piece_mgr_clear_all_block_requests(piece_mgr_t *pm, uint32_t idx,
@@ -690,7 +716,11 @@ void piece_mgr_clear_all_block_requests(piece_mgr_t *pm, uint32_t idx,
     if (!pm || idx >= pm->num_pieces) return;
     piece_slot_t *sl = &pm->slots[idx];
     if (!sl->request_counts || block >= sl->num_blocks) return;
-    sl->request_counts[block] = 0;
+    if (sl->request_counts[block] > 0) {
+        sl->request_counts[block] = 0;
+        if (!block_is_set(sl, block))
+            sl->num_blocks_requestable++;
+    }
 }
 
 static int at_buf_cap(const piece_mgr_t *pm) {
@@ -699,13 +729,7 @@ static int at_buf_cap(const piece_mgr_t *pm) {
 }
 
 static int slot_has_requestable_block(const piece_slot_t *slot) {
-    if (!slot || !slot->request_counts)
-        return 0;
-    for (uint32_t block = 0; block < slot->num_blocks; ++block) {
-        if (!block_is_set(slot, block) && slot->request_counts[block] == 0)
-            return 1;
-    }
-    return 0;
+    return slot && slot->num_blocks_requestable > 0;
 }
 
 uint32_t piece_mgr_pick_excluding(const piece_mgr_t *pm,
@@ -761,14 +785,15 @@ uint32_t piece_mgr_pick_excluding(const piece_mgr_t *pm,
 
     /* Rarest-first would be ideal, but for minimality we do sequential:
        find the first piece the peer has and we don't (not DONE, not PENDING). */
-    for (uint32_t i = 0; i < pm->num_pieces; i++) {
-        if (i == exclude) continue;
-        if (!request_allowed(pm, i)) continue;
-        if (pm->slots[i].state != PS_EMPTY) continue;
-        if (at_buf_cap(pm)) continue;
-        if (!bf_has(pm->have_bf, i)) {
-            if (i / 8 < bf_bytes && bf_has(peer_bf, i))
-                return i;
+    if (!at_buf_cap(pm)) {
+        for (uint32_t i = 0; i < pm->num_pieces; i++) {
+            if (i == exclude) continue;
+            if (!request_allowed(pm, i)) continue;
+            if (pm->slots[i].state != PS_EMPTY) continue;
+            if (!bf_has(pm->have_bf, i)) {
+                if (i / 8 < bf_bytes && bf_has(peer_bf, i))
+                    return i;
+            }
         }
     }
     /* Second pass: fill remaining blocks of PENDING pieces. Skip a piece

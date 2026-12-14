@@ -88,6 +88,7 @@ typedef struct peer {
     uint32_t rbuf_len;
     uint8_t  sbuf[64 * 1024];
     uint32_t sbuf_len;
+    int      sbuf_corked;
     uint32_t upload_start, upload_end;
     block_req_t uploads[64];
     uint32_t upload_count;
@@ -249,6 +250,10 @@ uint32_t peer_rbuf_space(const peer_t *p);
  * Returns 0 on failure.
  */
 int peer_send_handshake(peer_t *p, const peer_ctx_t *ctx);
+
+/* Batch multiple outgoing messages into sbuf and flush once on uncork. */
+void peer_cork(peer_t *p);
+int peer_uncork(peer_t *p);
 
 /*
  * Queue a block request.  Returns 0 if pipeline full.

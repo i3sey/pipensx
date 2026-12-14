@@ -277,6 +277,23 @@ public:
     void refreshArtwork(const DownloadTask& task, GameMetadataService* service,
                         const std::string& appRoot,
                         CatalogService* catalog) {
+        const uint64_t metaGen = service ? service->generation() : 0;
+        const auto catalogEntries = catalog ? catalog->sharedEntries() : nullptr;
+        if (artworkLookupCached_ &&
+            artworkTaskId_ == task.id &&
+            artworkPackage_ == task.currentPackage &&
+            artworkName_ == task.name &&
+            artworkMetaGen_ == metaGen &&
+            artworkCatalogPtr_ == catalogEntries.get()) {
+            return;
+        }
+        artworkLookupCached_ = true;
+        artworkTaskId_ = task.id;
+        artworkPackage_ = task.currentPackage;
+        artworkName_ = task.name;
+        artworkMetaGen_ = metaGen;
+        artworkCatalogPtr_ = catalogEntries.get();
+
         const GameMetadata* metadata = service
             ? service->findByInfoHash(task.id) : nullptr;
         const CatalogEntry* entry = catalog
@@ -359,6 +376,12 @@ private:
     DownloadRowPaint painted_;
     uint64_t paintedDeployGen_ = 0;
     uint64_t paintedDeployBytes_ = 0;
+    bool artworkLookupCached_ = false;
+    std::string artworkTaskId_;
+    std::string artworkPackage_;
+    std::string artworkName_;
+    uint64_t artworkMetaGen_ = 0;
+    const void* artworkCatalogPtr_ = nullptr;
 };
 
 }  // namespace pipensx::ui

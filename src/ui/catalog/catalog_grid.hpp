@@ -123,12 +123,18 @@ public:
         if (text_ == text)
             return;
         text_ = text;
+        layoutDirty_ = true;
         invalidate();
     }
 
     const std::string& getFullText() const { return text_; }
 
-    void setFontSize(float size) { fontSize_ = size; }
+    void setFontSize(float size) {
+        if (fontSize_ == size)
+            return;
+        fontSize_ = size;
+        layoutDirty_ = true;
+    }
     void setTextColor(NVGcolor color) { textColor_ = color; }
 
     void draw(NVGcontext* vg, float x, float y, float width, float height,
@@ -143,42 +149,63 @@ public:
         nvgTextAlign(vg, NVG_ALIGN_LEFT | NVG_ALIGN_TOP);
         nvgFillColor(vg, a(textColor_));
 
-        NVGtextRow rows[3];
-        const int nrows = nvgTextBreakLines(
-            vg, text_.c_str(), nullptr, width, rows, 3);
-        const float lineStep = fontSize_ * kLineHeight;
-        if (nrows >= 1)
-            nvgText(vg, x, y, rows[0].start, rows[0].end);
-        if (nrows >= 2) {
-            const float y2 = y + lineStep;
-            const char* tail = rows[1].end;
-            while (*tail == ' ' || *tail == '\t' || *tail == '\n' || *tail == '\r')
-                ++tail;
-            const bool truncated = (nrows > 2) || (*tail != '\0');
-            if (!truncated) {
-                nvgText(vg, x, y2, rows[1].start, rows[1].end);
-            } else {
-                std::string line(rows[1].start, rows[1].end);
-                while (!line.empty() &&
-                       (line.back() == ' ' || line.back() == '\t' ||
-                        line.back() == '\n' || line.back() == '\r'))
-                    line.pop_back();
-                static constexpr const char* kEllipsis = "\xE2\x80\xA6";
-                float bounds[4] = {};
-                nvgTextBounds(vg, 0, 0, (line + kEllipsis).c_str(), nullptr, bounds);
-                while (!line.empty() && (bounds[2] - bounds[0]) > width) {
-                    do {
+        if (layoutDirty_ || std::abs(width - cachedWidth_) > 0.5f ||
+            fontSize_ != cachedFontSize_) {
+            cachedWidth_ = width;
+            cachedFontSize_ = fontSize_;
+            layoutDirty_ = false;
+            cachedLine1_.clear();
+            cachedLine2_.clear();
+            cachedLineCount_ = 0;
+
+            NVGtextRow rows[3];
+            const int nrows = nvgTextBreakLines(
+                vg, text_.c_str(), nullptr, width, rows, 3);
+            if (nrows >= 1) {
+                cachedLine1_.assign(rows[0].start, rows[0].end);
+                cachedLineCount_ = 1;
+            }
+            if (nrows >= 2) {
+                cachedLineCount_ = 2;
+                const char* tail = rows[1].end;
+                while (*tail == ' ' || *tail == '\t' || *tail == '\n' || *tail == '\r')
+                    ++tail;
+                const bool truncated = (nrows > 2) || (*tail != '\0');
+                if (!truncated) {
+                    cachedLine2_.assign(rows[1].start, rows[1].end);
+                } else {
+                    std::string line(rows[1].start, rows[1].end);
+                    while (!line.empty() &&
+                           (line.back() == ' ' || line.back() == '\t' ||
+                            line.back() == '\n' || line.back() == '\r'))
                         line.pop_back();
-                    } while (!line.empty() &&
-                             (static_cast<unsigned char>(line.back()) & 0xC0) == 0x80);
-                    while (!line.empty() && line.back() == ' ')
-                        line.pop_back();
-                    nvgTextBounds(vg, 0, 0, (line + kEllipsis).c_str(), nullptr, bounds);
+                    static constexpr const char* kEllipsis = "\xE2\x80\xA6";
+                    std::string candidate = line + kEllipsis;
+                    float bounds[4] = {};
+                    nvgTextBounds(vg, 0, 0, candidate.c_str(), nullptr, bounds);
+                    while (!line.empty() && (bounds[2] - bounds[0]) > width) {
+                        do {
+                            line.pop_back();
+                        } while (!line.empty() &&
+                                 (static_cast<unsigned char>(line.back()) & 0xC0) == 0x80);
+                        while (!line.empty() && line.back() == ' ')
+                            line.pop_back();
+                        candidate = line;
+                        candidate += kEllipsis;
+                        nvgTextBounds(vg, 0, 0, candidate.c_str(), nullptr, bounds);
+                    }
+                    cachedLine2_ = std::move(candidate);
                 }
-                line += kEllipsis;
-                nvgText(vg, x, y2, line.c_str(), nullptr);
             }
         }
+
+        const float lineStep = fontSize_ * kLineHeight;
+        if (cachedLineCount_ >= 1)
+            nvgText(vg, x, y, cachedLine1_.c_str(),
+                    cachedLine1_.c_str() + cachedLine1_.size());
+        if (cachedLineCount_ >= 2)
+            nvgText(vg, x, y + lineStep, cachedLine2_.c_str(),
+                    cachedLine2_.c_str() + cachedLine2_.size());
         nvgRestore(vg);
     }
 
@@ -187,6 +214,12 @@ private:
     std::string text_;
     float fontSize_ = 16.0f;
     NVGcolor textColor_ = theme::textPrimary();
+    std::string cachedLine1_;
+    std::string cachedLine2_;
+    int cachedLineCount_ = 0;
+    float cachedWidth_ = -1.0f;
+    float cachedFontSize_ = -1.0f;
+    bool layoutDirty_ = true;
 };
 
 class GameCard : public brls::Box {

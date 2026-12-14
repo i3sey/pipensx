@@ -42,6 +42,8 @@ check source and tests to establish what has shipped.
 ## Historical material
 
 - [Dated audits and bug investigations](archive/README.md).
+- [Performance audit (2026-10-26)](audit_performance.md): static snapshot from
+  `perf/overnight-optimizations`.
 - [Earlier implementation plans](plans/README.md).
 - [Catalog UI prototype](mockups/catalog-next/README.md).
 

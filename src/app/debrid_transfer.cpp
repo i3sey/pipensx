@@ -10,6 +10,7 @@
 #include "../install/install_backend.hpp"
 #include "../install/install_journal.hpp"
 #include "../install/package_stream.hpp"
+#include "../platform/thread_affinity.hpp"
 
 #include <curl/curl.h>
 
@@ -103,50 +104,80 @@ public:
 
     bool push(const uint8_t* data, size_t size) {
         pacer_.observeSource(size, now_ms());
-        std::unique_lock<std::mutex> lock(mutex_);
-        const uint64_t waitStarted = telemetry_enabled() ? now_us() : 0;
-        bool measurementPaused = false;
-        while (!stopped_ && !cancelled_() && !queue_.empty() &&
-               bufferedBytes_ + size > maximumBytes_) {
-            if (!measurementPaused) {
-                pacer_.setSourceMeasurementEnabled(false, now_ms());
-                measurementPaused = true;
+        size_t bufferedSnapshot = 0;
+        {
+            std::unique_lock<std::mutex> lock(mutex_);
+            const uint64_t waitStarted = telemetry_enabled() ? now_us() : 0;
+            bool measurementPaused = false;
+            while (!stopped_ && !cancelled_() && !queue_.empty() &&
+                   bufferedBytes_ + size > maximumBytes_) {
+                if (!measurementPaused) {
+                    pacer_.setSourceMeasurementEnabled(false, now_ms());
+                    measurementPaused = true;
+                }
+                ready_.wait_for(lock, std::chrono::milliseconds(50));
             }
-            ready_.wait_for(lock, std::chrono::milliseconds(50));
+            if (measurementPaused)
+                pacer_.setSourceMeasurementEnabled(true, now_ms());
+            if (waitStarted && measurementPaused)
+                producerWaitUs_ += now_us() - waitStarted;
+            if (stopped_ || cancelled_())
+                return false;
+            // Coalesce small curl TLS chunks (~16 KiB) into 256 KiB slabs to
+            // avoid thousands of tiny heap allocations and Switch heap
+            // fragmentation.
+            static constexpr size_t kSlabBytes = 256 * 1024;
+            if (!queue_.empty() && queue_.back().size() + size <= kSlabBytes) {
+                auto& back = queue_.back();
+                back.insert(back.end(), data, data + size);
+            } else {
+                std::vector<uint8_t> slab;
+                if (!freeSlabs_.empty() && size <= kSlabBytes) {
+                    slab = std::move(freeSlabs_.back());
+                    freeSlabs_.pop_back();
+                    slab.clear();
+                } else {
+                    slab.reserve(std::max(size, kSlabBytes));
+                }
+                slab.insert(slab.end(), data, data + size);
+                queue_.push_back(std::move(slab));
+            }
+            bufferedBytes_ += size;
+            bufferedSnapshot = bufferedBytes_;
+            peakBytes_ = std::max(peakBytes_, bufferedBytes_);
+            sourceBytes_ += size;
+            reportTelemetry();
         }
-        if (measurementPaused)
-            pacer_.setSourceMeasurementEnabled(true, now_ms());
-        if (waitStarted && measurementPaused)
-            producerWaitUs_ += now_us() - waitStarted;
-        if (stopped_ || cancelled_())
-            return false;
-        queue_.emplace_back(data, data + size);
-        bufferedBytes_ += size;
-        peakBytes_ = std::max(peakBytes_, bufferedBytes_);
-        sourceBytes_ += size;
-        reportTelemetry();
-        pacer_.setBufferedBytes(bufferedBytes_);
-        ready_.notify_all();
+        pacer_.setBufferedBytes(bufferedSnapshot);
+        ready_.notify_one();
         return true;
     }
 
     bool pop(std::vector<uint8_t>& chunk) {
-        std::unique_lock<std::mutex> lock(mutex_);
-        while (queue_.empty() && !finished_ && !stopped_ && !cancelled_()) {
-            const uint64_t started = telemetry_enabled() ? now_us() : 0;
-            ready_.wait_for(lock, std::chrono::milliseconds(50));
-            if (started) consumerWaitUs_ += now_us() - started;
+        size_t bufferedSnapshot = 0;
+        {
+            std::unique_lock<std::mutex> lock(mutex_);
+            while (queue_.empty() && !finished_ && !stopped_ && !cancelled_()) {
+                const uint64_t started = telemetry_enabled() ? now_us() : 0;
+                ready_.wait_for(lock, std::chrono::milliseconds(50));
+                if (started) consumerWaitUs_ += now_us() - started;
+                reportTelemetry();
+            }
+            if (queue_.empty())
+                return false;
+            if (chunk.capacity() >= 256 * 1024 && freeSlabs_.size() < 4) {
+                chunk.clear();
+                freeSlabs_.push_back(std::move(chunk));
+            }
+            chunk = std::move(queue_.front());
+            queue_.pop_front();
+            bufferedBytes_ -= chunk.size();
+            bufferedSnapshot = bufferedBytes_;
+            consumedBytes_ += chunk.size();
             reportTelemetry();
         }
-        if (queue_.empty())
-            return false;
-        chunk = std::move(queue_.front());
-        queue_.pop_front();
-        bufferedBytes_ -= chunk.size();
-        consumedBytes_ += chunk.size();
-        reportTelemetry();
-        pacer_.setBufferedBytes(bufferedBytes_);
-        ready_.notify_all();
+        pacer_.setBufferedBytes(bufferedSnapshot);
+        ready_.notify_one();
         return true;
     }
 
@@ -205,6 +236,7 @@ private:
     mutable std::mutex mutex_;
     std::condition_variable ready_;
     std::deque<std::vector<uint8_t>> queue_;
+    std::vector<std::vector<uint8_t>> freeSlabs_;
     size_t bufferedBytes_ = 0;
     bool finished_ = false;
     bool stopped_ = false;
@@ -694,7 +726,7 @@ size_t curlWrite(char* ptr, size_t size, size_t nmemb, void* userdata) {
     CurlSink* c = static_cast<CurlSink*>(userdata);
     size_t total = size * nmemb;
     try {
-        if (c->ranged && c->curl) {
+        if (c->ranged && c->curl && c->received == 0) {
             long status = 0;
             curl_easy_getinfo(c->curl, CURLINFO_RESPONSE_CODE, &status);
             if (status == 200) {
@@ -1329,12 +1361,15 @@ bool fetchOrdered(const RangeFetcher& fetcher, const std::string& url,
         return false;
     }
     const uint64_t remaining = totalBytes - offset;
-    size_t maxInFlight = kRangeSegmentBytes
+    const size_t budgetSegments = kRangeSegmentBytes
         ? std::max<size_t>(1, maxInFlightBytes / kRangeSegmentBytes)
         : 1;
-    if (maxInFlight > kRangeWorkers)
-        maxInFlight = kRangeWorkers;
-    if (remaining < 2 * kRangeSegmentBytes || maxInFlight < 2)
+    const size_t workerCount = std::min<size_t>(budgetSegments, kRangeWorkers);
+    // Allow up to 2x workerCount segments in-flight+ready (within budget) so
+    // one slow worker does not stall the other workers on head-of-line reorder.
+    const size_t maxBuffered = std::min<size_t>(
+        budgetSegments, workerCount * 2);
+    if (remaining < 2 * kRangeSegmentBytes || workerCount < 2)
         return fetcher(url, offset, 0, sink, cancelled, error);
 
     std::mutex mu;
@@ -1355,7 +1390,7 @@ bool fetchOrdered(const RangeFetcher& fetcher, const std::string& url,
                 return true;
             if (nextToAssign >= totalBytes)
                 return true;
-            return (inFlight + ready.size()) < maxInFlight;
+            return (inFlight + ready.size()) < maxBuffered;
         });
         if (stopWorkers || cancelled() || nextToAssign >= totalBytes)
             return false;
@@ -1367,9 +1402,10 @@ bool fetchOrdered(const RangeFetcher& fetcher, const std::string& url,
     };
 
     std::vector<std::thread> workers;
-    workers.reserve(maxInFlight);
-    for (size_t i = 0; i < maxInFlight; ++i) {
+    workers.reserve(workerCount);
+    for (size_t i = 0; i < workerCount; ++i) {
         workers.emplace_back([&] {
+            configureBackgroundThread(1, 0x34);
             try {
                 uint64_t start = 0;
                 uint64_t end = 0;
@@ -1502,6 +1538,7 @@ bool fetchToDiskBuffered(RunContext& ctx, const std::string& url,
     std::thread producer;
     try {
         producer = std::thread([&] {
+            configureBackgroundThread(1, 0x32);
             try {
                 sourceOk = fetch([&](const uint8_t* data, size_t size) {
                     while (size) {
@@ -2145,6 +2182,7 @@ Step attemptStreamInstall(
     const uint64_t producerOffset = fetchOffset;
     const bool isUltraNx = std::strcmp(ctx.provider.name(), "notUltraNX") == 0;
     std::thread producer([&] {
+        configureBackgroundThread(1, 0x32);
         uint64_t rateStartedMs = now_ms();
         uint64_t rateBytes = 0;
         uint64_t nextOffset = producerOffset;

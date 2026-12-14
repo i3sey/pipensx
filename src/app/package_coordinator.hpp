@@ -10,6 +10,7 @@
 #include "../install/install_backend.hpp"
 #include "../install/install_journal.hpp"
 #include "../install/package_stream.hpp"
+#include "../platform/thread_affinity.hpp"
 
 extern "C" {
 #include "../core/metainfo.h"
@@ -676,10 +677,17 @@ private:
             bool ok = backend_->writeFile(bytes, byteCount);
             if (ok) {
                 if (progress_) {
-                    progress_(completedPackages_, currentPackage_,
-                              backend_->installedBytes(),
-                              backend_->expectedBytes(),
-                              DownloadStatus::Installing);
+                    const uint64_t installed = backend_->installedBytes();
+                    const uint64_t expected = backend_->expectedBytes();
+                    const uint64_t now = now_ms();
+                    if (lastWriteProgressMs_ == 0 ||
+                        now - lastWriteProgressMs_ >= 200 ||
+                        (expected > 0 && installed >= expected)) {
+                        lastWriteProgressMs_ = now;
+                        progress_(completedPackages_, currentPackage_,
+                                  installed, expected,
+                                  DownloadStatus::Installing);
+                    }
                 }
             } else {
                 setError(backend_->error());
@@ -1012,6 +1020,7 @@ private:
     }
 
     void installMain() {
+        configureBackgroundThread(2, 0x30);
         StreamInstallWorkerGuard streamGuard;
         log_msg("[install] worker started queue=%zu buffer=%zu window=%llu bytes\n",
                 maxQueuedBytes_, maxBufferedBytes_,
@@ -1341,6 +1350,7 @@ private:
     uint32_t telemetryProcessedChunks_ = 0;
     uint32_t telemetryPauseCount_ = 0;
     uint32_t telemetryThrottleCount_ = 0;
+    uint64_t lastWriteProgressMs_ = 0;
     std::atomic<bool> cancelRequested_ {false};
     std::string error_;
     Progress progress_;

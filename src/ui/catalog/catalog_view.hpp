@@ -410,8 +410,9 @@ public:
         if (deferredBrowse_ && !activityStackHasOverlay()) {
             auto ready = std::move(deferredBrowse_);
             const bool preserve = deferredPreserveViewport_;
+            const uint64_t instGen = deferredInstalledGen_;
             deferredPreserveViewport_ = false;
-            applyBrowseResult(std::move(ready), preserve);
+            applyBrowseResult(std::move(ready), preserve, instGen);
         }
         syncSettingsAndUltraNx();
     }
@@ -643,6 +644,7 @@ private:
     struct BrowseJob {
         CatalogBrowseRequest request;
         bool preserveViewport = false;
+        uint64_t installedGeneration = 0;
     };
 
     void rebuildEntries(bool preserveViewport = false) {
@@ -713,8 +715,10 @@ private:
         job.request.diffUpdateLabel = tr("pipensx/catalog/diff_update");
         job.request.diffTextLabel = tr("pipensx/catalog/diff_text");
         job.request.diffVoiceLabel = tr("pipensx/catalog/diff_voice");
-        if (installed_)
+        if (installed_) {
+            job.installedGeneration = installed_->generation();
             job.request.installedTitleIds = installed_->titleIds();
+        }
         favoriteHashes_.clear();
         if (favorites_) {
             for (const FavoriteEntry& favorite : favorites_->items())
@@ -765,6 +769,7 @@ private:
                 });
             brls::sync([this, alive, generation, completed,
                         preserveViewport = job.preserveViewport,
+                        installedGen = job.installedGeneration,
                         result = std::move(result)]() mutable {
                 if (!alive->load())
                     return;
@@ -773,8 +778,10 @@ private:
                     if (activityStackHasOverlay() && !viewOwnsFocus()) {
                         deferredBrowse_ = std::move(result);
                         deferredPreserveViewport_ = preserveViewport;
+                        deferredInstalledGen_ = installedGen;
                     } else {
-                        applyBrowseResult(std::move(result), preserveViewport);
+                        applyBrowseResult(std::move(result), preserveViewport,
+                                          installedGen);
                     }
                 }
                 if (startPending && pendingBrowse_) {
@@ -796,7 +803,8 @@ private:
     }
 
     void applyBrowseResult(std::shared_ptr<CatalogBrowseResult> result,
-                           bool preserveViewport) {
+                           bool preserveViewport,
+                           uint64_t builtInstalledGeneration = 0) {
         if (!result || !browseQueue_.isCurrent(result->generation))
             return;
         brls::View* focus = brls::Application::getCurrentFocus();
@@ -839,20 +847,29 @@ private:
         for (const auto& task : taskStatuses_)
             patchCatalogTaskBadge(*result, task.first, true,
                                   badgeForStatus(task.second));
-        if (installed_) {
+        if (installed_ &&
+            installed_->generation() != builtInstalledGeneration) {
             const auto installedIds = installed_->titleIds();
+            const std::string installedBadge =
+                tr("pipensx/catalog/badge_installed");
             for (const auto& rows : result->rowsByInfoHash)
                 patchCatalogInstalledBadge(
-                    *result, rows.first, installedIds,
-                    tr("pipensx/catalog/badge_installed"));
+                    *result, rows.first, installedIds, installedBadge);
         }
         selectedHashes_ = result->selectedHashes;
-        genreSheetGenres_ = result->genres;
-        std::sort(genreSheetGenres_.begin(), genreSheetGenres_.end(),
-                  [](const std::string& a, const std::string& b) {
-                      return catalogFoldForSearch(ui::catalogGenreLabel(a)) <
-                             catalogFoldForSearch(ui::catalogGenreLabel(b));
+        std::vector<std::pair<std::string, std::string>> sortedGenres;
+        sortedGenres.reserve(result->genres.size());
+        for (const std::string& g : result->genres)
+            sortedGenres.emplace_back(
+                catalogFoldForSearch(ui::catalogGenreLabel(g)), g);
+        std::sort(sortedGenres.begin(), sortedGenres.end(),
+                  [](const auto& a, const auto& b) {
+                      return a.first < b.first;
                   });
+        genreSheetGenres_.clear();
+        genreSheetGenres_.reserve(sortedGenres.size());
+        for (auto& pair : sortedGenres)
+            genreSheetGenres_.push_back(std::move(pair.second));
         publishedBrowse_ = result;
         dataSource_->setEntries(result, metadata_);
         const bool catalogEmpty = result->catalog->empty();
@@ -1595,8 +1612,9 @@ private:
         if (deferredBrowse_ && !activityStackHasOverlay()) {
             auto ready = std::move(deferredBrowse_);
             const bool preserve = deferredPreserveViewport_;
+            const uint64_t instGen = deferredInstalledGen_;
             deferredPreserveViewport_ = false;
-            applyBrowseResult(std::move(ready), preserve);
+            applyBrowseResult(std::move(ready), preserve, instGen);
         }
         const bool inFlight = catalogRefreshInFlight();
         if (inFlight && !refreshInFlight_)
@@ -2144,6 +2162,7 @@ private:
     std::unique_ptr<BrowseJob> pendingBrowse_;
     std::shared_ptr<CatalogBrowseResult> deferredBrowse_;
     bool deferredPreserveViewport_ = false;
+    uint64_t deferredInstalledGen_ = 0;
     std::shared_ptr<CatalogBrowseResult> publishedBrowse_;
     // Session-only view filters: deliberately not persisted, so a relaunch
     // always comes back to the full catalog.

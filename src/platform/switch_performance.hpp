@@ -17,6 +17,9 @@ public:
         const SwitchPerformanceController&) = delete;
 
     void setActive(bool active);
+    // Boost CPU clocks (FastLoad) during startup catalog/metadata/title loading
+    // without altering auto-sleep policy.
+    void setStartupBoost(bool enabled);
     // Reassert automatic-sleep protection before the display is switched off.
     // Returns false if an active transfer could not be protected.
     bool ensureAwake();
@@ -26,8 +29,10 @@ public:
 private:
     void activate();
     void deactivate();
+    void updateCpuBoost();
 
     bool active_ = false;
+    bool startupBoost_ = false;
     bool cpuBoostApplied_ = false;
     bool autoSleepChanged_ = false;
     bool previousAutoSleepDisabled_ = false;

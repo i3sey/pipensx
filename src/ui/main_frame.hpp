@@ -624,6 +624,15 @@ public:
                 break;
             }
         }
+        if (footerStorage_ && manager_) {
+            queryTimer_.start(2000);
+            scheduleRefresh();
+        }
+    }
+
+    void willDisappear(bool resetState) override {
+        queryTimer_.stop();
+        brls::Box::willDisappear(resetState);
     }
 
     ~MainFrame() override {

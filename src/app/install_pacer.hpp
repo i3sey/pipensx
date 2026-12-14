@@ -1,5 +1,6 @@
 #pragma once
 
+#include <condition_variable>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
@@ -50,7 +51,9 @@ private:
     static constexpr uint64_t kWaitSliceMs = 50;
 
     Clock clock_;
+    bool customSleep_ = false;
     mutable std::mutex mutex_;
+    std::condition_variable wakeCv_;
     size_t maximumBufferedBytes_ = 0;
     uint64_t bufferedBytes_ = 0;
     uint64_t sourceRateBps_ = 0;

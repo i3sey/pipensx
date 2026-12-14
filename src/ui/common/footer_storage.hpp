@@ -41,12 +41,20 @@ public:
             return;
         }
         bar_->setData(total, free);
-        label_->setText(storageLabel + ": " + formatShort(free));
+        const std::string text = storageLabel + ": " + formatShort(free);
+        if (text != lastLabelText_) {
+            lastLabelText_ = text;
+            label_->setText(text);
+        }
     }
 
     void setUnavailable(const std::string& storageLabel) {
         bar_->setData(0, 0);
-        label_->setText(storageLabel + ": --");
+        const std::string text = storageLabel + ": --";
+        if (text != lastLabelText_) {
+            lastLabelText_ = text;
+            label_->setText(text);
+        }
     }
 
 private:
@@ -130,6 +138,7 @@ private:
 
     MiniBar* bar_ = nullptr;
     brls::Label* label_ = nullptr;
+    std::string lastLabelText_;
 };
 
 }  // namespace pipensx::ui

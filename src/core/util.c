@@ -36,28 +36,66 @@ time_t now_sec(void) {
 
 static FILE *g_logfile = NULL;
 static pthread_mutex_t g_log_mutex = PTHREAD_MUTEX_INITIALIZER;
+static pthread_mutex_t g_log_file_mutex = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t g_log_cond = PTHREAD_COND_INITIALIZER;
 static pthread_t g_log_thread;
 static int g_log_thread_started = 0;
 static int g_log_stop = 0;
-static int g_log_dirty = 0;
+static int g_log_open = 0;
 static atomic_int g_telemetry_enabled = 0;
 static atomic_uint g_telemetry_generation = 1;
 
 #define LOG_ROTATE_BYTES (32ULL * 1024ULL * 1024ULL)
-#define LOG_FLUSH_INTERVAL_MS 1000ULL
+#define LOG_FLUSH_INTERVAL_MS 500ULL
+#define LOG_RING_BUF_SIZE (64u * 1024u)
+#define LOG_WAKE_THRESHOLD (48u * 1024u)
 
-static void flush_log_locked(void) {
-    if (!g_logfile)
-        return;
-    flockfile(g_logfile);
-    fflush(g_logfile);
-    funlockfile(g_logfile);
-    g_log_dirty = 0;
+static char g_log_bufs[2][LOG_RING_BUF_SIZE];
+static int g_log_active = 0;
+static size_t g_log_len = 0;
+
+/* Swap the active memory buffer under g_log_mutex, then write+flush to SD
+ * under g_log_file_mutex without holding g_log_mutex across file I/O. */
+static void drain_log_to_file(void) {
+    pthread_mutex_lock(&g_log_file_mutex);
+    int idx = 0;
+    size_t len = 0;
+    pthread_mutex_lock(&g_log_mutex);
+    if (g_log_len > 0) {
+        idx = g_log_active;
+        len = g_log_len;
+        g_log_active ^= 1;
+        g_log_len = 0;
+    }
+    pthread_mutex_unlock(&g_log_mutex);
+
+    if (g_logfile && len > 0) {
+        flockfile(g_logfile);
+        (void)fwrite(g_log_bufs[idx], 1, len, g_logfile);
+        fflush(g_logfile);
+        funlockfile(g_logfile);
+    }
+    pthread_mutex_unlock(&g_log_file_mutex);
 }
 
 static void *log_flush_worker(void *unused) {
     (void)unused;
+#ifdef __SWITCH__
+    s32 preferred = -1;
+    u64 mask = 0;
+    if (R_SUCCEEDED(svcGetThreadCoreMask(&preferred, &mask, CUR_THREAD_HANDLE))) {
+        s32 target = -1;
+        int rem = 2;
+        for (s32 core = 0; core < 4; ++core) {
+            if ((mask & (1ULL << core)) == 0) continue;
+            target = core;
+            if (rem-- == 0) break;
+        }
+        if (target >= 0 && target != preferred)
+            svcSetThreadCoreMask(CUR_THREAD_HANDLE, target, (u32)mask);
+    }
+    svcSetThreadPriority(CUR_THREAD_HANDLE, 0x3A);
+#endif
     pthread_mutex_lock(&g_log_mutex);
     while (!g_log_stop) {
         struct timespec deadline;
@@ -68,14 +106,15 @@ static void *log_flush_worker(void *unused) {
             deadline.tv_sec++;
             deadline.tv_nsec -= 1000000000L;
         }
-        while (!g_log_stop &&
+        while (!g_log_stop && g_log_len < LOG_WAKE_THRESHOLD &&
                pthread_cond_timedwait(&g_log_cond, &g_log_mutex,
                                       &deadline) == 0) {
-            /* Only shutdown signals this condition. Spurious wakeups retain
-             * the original deadline instead of accelerating file I/O. */
         }
-        if (!g_log_stop && g_log_dirty)
-            flush_log_locked();
+        int should_drain = (!g_log_stop && g_log_len > 0);
+        pthread_mutex_unlock(&g_log_mutex);
+        if (should_drain)
+            drain_log_to_file();
+        pthread_mutex_lock(&g_log_mutex);
     }
     pthread_mutex_unlock(&g_log_mutex);
     return NULL;
@@ -106,19 +145,23 @@ void log_init(const char *path) {
         setvbuf(file, NULL, _IOFBF, 64 * 1024);
         fprintf(file, "=== pipensx log started ===\n");
         fflush(file);
+        pthread_mutex_lock(&g_log_file_mutex);
         pthread_mutex_lock(&g_log_mutex);
         g_logfile = file;
-        g_log_dirty = 0;
+        g_log_open = 1;
+        g_log_len = 0;
+        g_log_active = 0;
         g_log_stop = 0;
         g_log_thread_started =
             pthread_create(&g_log_thread, NULL, log_flush_worker, NULL) == 0;
         pthread_mutex_unlock(&g_log_mutex);
+        pthread_mutex_unlock(&g_log_file_mutex);
     }
 }
 
 void log_close(void) {
     pthread_mutex_lock(&g_log_mutex);
-    if (!g_logfile) {
+    if (!g_log_open) {
         pthread_mutex_unlock(&g_log_mutex);
         return;
     }
@@ -131,19 +174,23 @@ void log_close(void) {
     if (join_worker)
         pthread_join(g_log_thread, NULL);
 
+    drain_log_to_file();
+    pthread_mutex_lock(&g_log_file_mutex);
     pthread_mutex_lock(&g_log_mutex);
-    flush_log_locked();
-    fclose(g_logfile);
-    g_logfile = NULL;
+    if (g_logfile) {
+        fflush(g_logfile);
+        fclose(g_logfile);
+        g_logfile = NULL;
+    }
+    g_log_open = 0;
     g_log_thread_started = 0;
     g_log_stop = 0;
     pthread_mutex_unlock(&g_log_mutex);
+    pthread_mutex_unlock(&g_log_file_mutex);
 }
 
 void log_flush(void) {
-    pthread_mutex_lock(&g_log_mutex);
-    flush_log_locked();
-    pthread_mutex_unlock(&g_log_mutex);
+    drain_log_to_file();
 }
 
 FILE *log_file(void) {
@@ -163,10 +210,11 @@ void log_emergency(const char *text) {
 
 size_t log_read_tail(char *buf, size_t max) {
     if (!buf || max == 0) return 0;
+    drain_log_to_file();
     size_t got = 0;
-    pthread_mutex_lock(&g_log_mutex);
+    pthread_mutex_lock(&g_log_file_mutex);
     if (!g_logfile) {
-        pthread_mutex_unlock(&g_log_mutex);
+        pthread_mutex_unlock(&g_log_file_mutex);
         return 0;
     }
     flockfile(g_logfile);
@@ -184,15 +232,15 @@ size_t log_read_tail(char *buf, size_t max) {
      * mid-file position would make the next ftell()/log_clear() lie. */
     fseek(g_logfile, 0, SEEK_END);
     funlockfile(g_logfile);
-    g_log_dirty = 0;
-    pthread_mutex_unlock(&g_log_mutex);
+    pthread_mutex_unlock(&g_log_file_mutex);
     return got;
 }
 
 int log_clear(void) {
-    pthread_mutex_lock(&g_log_mutex);
+    drain_log_to_file();
+    pthread_mutex_lock(&g_log_file_mutex);
     if (!g_logfile) {
-        pthread_mutex_unlock(&g_log_mutex);
+        pthread_mutex_unlock(&g_log_file_mutex);
         return 0;
     }
     flockfile(g_logfile);
@@ -202,10 +250,9 @@ int log_clear(void) {
         rewind(g_logfile);
         ok = fprintf(g_logfile, "=== pipensx log cleared ===\n") > 0 &&
              fflush(g_logfile) == 0;
-        g_log_dirty = 0;
     }
     funlockfile(g_logfile);
-    pthread_mutex_unlock(&g_log_mutex);
+    pthread_mutex_unlock(&g_log_file_mutex);
     return ok;
 }
 
@@ -219,19 +266,35 @@ void log_msg(const char *fmt, ...) {
     fflush(stdout);
 #endif
 
-    pthread_mutex_lock(&g_log_mutex);
-    if (g_logfile) {
-        flockfile(g_logfile);
-        /* Prefix every line with elapsed ms */
-        struct timespec ts;
-        clock_gettime(CLOCK_ID, &ts);
-        uint64_t ms = (uint64_t)ts.tv_sec * 1000u + ts.tv_nsec / 1000000u;
-        fprintf(g_logfile, "[%7llu] ", (unsigned long long)ms % 10000000ULL);
-        vfprintf(g_logfile, fmt, ap2);
-        g_log_dirty = 1;
-        funlockfile(g_logfile);
+    char line[1024];
+    struct timespec ts;
+    clock_gettime(CLOCK_ID, &ts);
+    uint64_t ms = (uint64_t)ts.tv_sec * 1000u + ts.tv_nsec / 1000000u;
+    int prefix = snprintf(line, sizeof(line), "[%7llu] ",
+                          (unsigned long long)ms % 10000000ULL);
+    int body = 0;
+    if (prefix > 0 && (size_t)prefix < sizeof(line)) {
+        body = vsnprintf(line + prefix, sizeof(line) - (size_t)prefix, fmt, ap2);
     }
-    pthread_mutex_unlock(&g_log_mutex);
+    size_t total = 0;
+    if (prefix > 0) {
+        total = (size_t)prefix + (body > 0 ? (size_t)body : 0);
+        if (total >= sizeof(line))
+            total = sizeof(line) - 1;
+    }
+
+    if (total > 0) {
+        pthread_mutex_lock(&g_log_mutex);
+        if (g_log_open) {
+            if (g_log_len + total <= LOG_RING_BUF_SIZE) {
+                memcpy(g_log_bufs[g_log_active] + g_log_len, line, total);
+                g_log_len += total;
+            }
+            if (g_log_len >= LOG_WAKE_THRESHOLD)
+                pthread_cond_signal(&g_log_cond);
+        }
+        pthread_mutex_unlock(&g_log_mutex);
+    }
 
     va_end(ap2);
     va_end(ap);

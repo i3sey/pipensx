@@ -78,7 +78,7 @@ private:
     };
 
     void workerMain();
-    bool fetchPiece(uint32_t piece, std::vector<uint8_t>& out);
+    bool fetchPiece(void* curlHandle, uint32_t piece, std::vector<uint8_t>& out);
     uint64_t pieceLen(uint32_t piece) const;
     void recordFailure(uint32_t piece);
     void recordSuccess(uint32_t piece);

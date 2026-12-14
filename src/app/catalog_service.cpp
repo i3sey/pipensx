@@ -1,4 +1,5 @@
 #include "../core/client_identity.h"
+#include "binary_codec.hpp"
 #include "catalog_service.hpp"
 #include "catalog_urls.hpp"
 #include "curl_https.hpp"
@@ -857,23 +858,231 @@ bool CatalogService::parseJson(const std::string& json,
     return true;
 }
 
+namespace {
+
+constexpr char kCatalogBinMagic[8] = {'P','N','X','C','A','T','0','1'};
+constexpr uint32_t kCatalogBinVersion = 1;
+
+bool saveCatalogBinaryCache(const std::string& binPath,
+                            uint64_t sourceSize, int64_t sourceMtime,
+                            const std::vector<CatalogEntry>& entries) {
+    BinaryWriter w(binPath);
+    if (!w.ok())
+        return false;
+    w.writeRaw(kCatalogBinMagic, sizeof(kCatalogBinMagic));
+    w.writePod(kCatalogBinVersion);
+    w.writePod(sourceSize);
+    w.writePod(sourceMtime);
+    w.writePod<uint32_t>(static_cast<uint32_t>(entries.size()));
+    for (const auto& e : entries) {
+        w.writeStrVec(e.collections);
+        w.writeBool(e.metacritic.has_value());
+        if (e.metacritic.has_value())
+            w.writePod<double>(*e.metacritic);
+        w.writeStr(e.infoHash);
+        w.writeStr(e.title);
+        w.writeStr(e.magnetUri);
+        w.writeStr(e.trackerUrl);
+        w.writeStr(e.posterUrl);
+        w.writeStrVec(e.screenshots);
+        w.writeStr(e.healthReason);
+        w.writeStr(e.year);
+        w.writeStr(e.genre);
+        w.writeStr(e.developer);
+        w.writeStr(e.publisher);
+        w.writeStr(e.description);
+        w.writeStr(e.titleId);
+        w.writePod<uint32_t>(static_cast<uint32_t>(e.titles.size()));
+        for (const auto& t : e.titles) {
+            w.writeStr(t.titleId);
+            w.writeStr(t.updateVersion);
+            w.writeStr(t.version);
+        }
+        w.writeBool(e.hasTitlesField);
+        w.writeStr(e.performance);
+        w.writeStr(e.multiplayer);
+        w.writeStr(e.interfaceLang);
+        w.writeStr(e.voiceLang);
+        w.writeStr(e.imageFormat);
+        w.writeStr(e.packageType);
+        w.writeStr(e.version);
+        w.writeStr(e.updateVersion);
+        w.writeStrVec(e.languagesInterface);
+        w.writeStrVec(e.languagesVoice);
+        w.writeStr(e.languageNote);
+        w.writePod(e.playersMin);
+        w.writePod(e.playersMax);
+        w.writeBool(e.playersOnline);
+        w.writeStr(e.performanceNote);
+        w.writeStr(e.topicUrl);
+        w.writeBytes(e.infoDict);
+        w.writePod(e.topicId);
+        w.writePod(e.size);
+        w.writePod(e.publishedAt);
+        w.writePod(e.sourceUpdatedAt);
+        w.writePod(e.catalogGeneratedAt);
+        w.writePod(e.lastCheckedAt);
+        w.writePod(e.forumId);
+        w.writePod(e.trackerId);
+        w.writePod(e.peerCount);
+        w.writeBool(e.hasPeerCount);
+        w.writePod<uint8_t>(static_cast<uint8_t>(e.health));
+        w.writeBool(e.metadataOk);
+        w.writeStr(e.type);
+        w.writeBool(e.autorun.has_value());
+        if (e.autorun.has_value()) {
+            const auto& a = *e.autorun;
+            w.writeStr(a.title);
+            w.writeStr(a.coverUrl);
+            w.writeStr(a.executable);
+            w.writeStr(a.targetFolder);
+            w.writeStr(a.status);
+            w.writeStr(a.fps);
+            w.writeStr(a.overclock);
+            w.writeStr(a.translator);
+            w.writeStr(a.renderer);
+            w.writeStr(a.notes);
+            w.writeStr(a.dxvkConf);
+            w.writeStr(a.box64Conf);
+            w.writeStr(a.registry);
+        }
+    }
+    return w.commit();
+}
+
+bool loadCatalogBinaryCache(const std::string& binPath,
+                            uint64_t expectedSize, int64_t expectedMtime,
+                            std::vector<CatalogEntry>& entries) {
+    BinaryReader r(binPath);
+    if (!r.ok())
+        return false;
+    char magic[8] {};
+    uint32_t version = 0;
+    uint64_t sourceSize = 0;
+    int64_t sourceMtime = 0;
+    uint32_t count = 0;
+    if (!r.readRaw(magic, sizeof(magic)) ||
+        std::memcmp(magic, kCatalogBinMagic, sizeof(magic)) != 0 ||
+        !r.readPod(version) || version != kCatalogBinVersion ||
+        !r.readPod(sourceSize) || sourceSize != expectedSize ||
+        !r.readPod(sourceMtime) || sourceMtime != expectedMtime ||
+        !r.readPod(count) || count > kMaxCatalogEntries)
+        return false;
+
+    entries.clear();
+    entries.reserve(count);
+    for (uint32_t i = 0; i < count; ++i) {
+        CatalogEntry e;
+        bool hasMeta = false;
+        if (!r.readStrVec(e.collections) || !r.readBool(hasMeta))
+            return false;
+        if (hasMeta) {
+            double mc = 0.0;
+            if (!r.readPod(mc))
+                return false;
+            e.metacritic = mc;
+        }
+        uint32_t titlesCount = 0;
+        if (!r.readStr(e.infoHash) || !r.readStr(e.title) ||
+            !r.readStr(e.magnetUri) || !r.readStr(e.trackerUrl) ||
+            !r.readStr(e.posterUrl) || !r.readStrVec(e.screenshots) ||
+            !r.readStr(e.healthReason) || !r.readStr(e.year) ||
+            !r.readStr(e.genre) || !r.readStr(e.developer) ||
+            !r.readStr(e.publisher) || !r.readStr(e.description) ||
+            !r.readStr(e.titleId) || !r.readPod(titlesCount) ||
+            titlesCount > 1024u)
+            return false;
+        e.titles.reserve(titlesCount);
+        for (uint32_t t = 0; t < titlesCount; ++t) {
+            CatalogTitle ct;
+            if (!r.readStr(ct.titleId) || !r.readStr(ct.updateVersion) ||
+                !r.readStr(ct.version))
+                return false;
+            e.titles.push_back(std::move(ct));
+        }
+        uint8_t healthByte = 0;
+        bool hasAutorun = false;
+        if (!r.readBool(e.hasTitlesField) || !r.readStr(e.performance) ||
+            !r.readStr(e.multiplayer) || !r.readStr(e.interfaceLang) ||
+            !r.readStr(e.voiceLang) || !r.readStr(e.imageFormat) ||
+            !r.readStr(e.packageType) || !r.readStr(e.version) ||
+            !r.readStr(e.updateVersion) ||
+            !r.readStrVec(e.languagesInterface) ||
+            !r.readStrVec(e.languagesVoice) || !r.readStr(e.languageNote) ||
+            !r.readPod(e.playersMin) || !r.readPod(e.playersMax) ||
+            !r.readBool(e.playersOnline) || !r.readStr(e.performanceNote) ||
+            !r.readStr(e.topicUrl) || !r.readBytes(e.infoDict) ||
+            !r.readPod(e.topicId) || !r.readPod(e.size) ||
+            !r.readPod(e.publishedAt) || !r.readPod(e.sourceUpdatedAt) ||
+            !r.readPod(e.catalogGeneratedAt) || !r.readPod(e.lastCheckedAt) ||
+            !r.readPod(e.forumId) || !r.readPod(e.trackerId) ||
+            !r.readPod(e.peerCount) || !r.readBool(e.hasPeerCount) ||
+            !r.readPod(healthByte) ||
+            healthByte > static_cast<uint8_t>(CatalogHealth::Dead) ||
+            !r.readBool(e.metadataOk) || !r.readStr(e.type) ||
+            !r.readBool(hasAutorun))
+            return false;
+        e.health = static_cast<CatalogHealth>(healthByte);
+        if (hasAutorun) {
+            AutorunProfile a;
+            if (!r.readStr(a.title) || !r.readStr(a.coverUrl) ||
+                !r.readStr(a.executable) || !r.readStr(a.targetFolder) ||
+                !r.readStr(a.status) || !r.readStr(a.fps) ||
+                !r.readStr(a.overclock) || !r.readStr(a.translator) ||
+                !r.readStr(a.renderer) || !r.readStr(a.notes) ||
+                !r.readStr(a.dxvkConf) || !r.readStr(a.box64Conf) ||
+                !r.readStr(a.registry))
+                return false;
+            e.autorun = std::move(a);
+        }
+        entries.push_back(std::move(e));
+    }
+    return r.verifyEof();
+}
+
+} // namespace
+
 bool CatalogService::loadFileSnapshot(const std::string& path,
                                       const std::string& label,
                                       CatalogSnapshot& snapshot,
                                       std::string& error) const {
+    struct stat st {};
+    const bool haveStat = (stat(path.c_str(), &st) == 0 && st.st_size > 0);
+    const bool useBinCache = (path == cachePath_ && haveStat);
+    const std::string binPath = path + ".bin";
+    if (useBinCache) {
+        snapshot = {};
+        if (loadCatalogBinaryCache(
+                binPath, static_cast<uint64_t>(st.st_size),
+                static_cast<int64_t>(st.st_mtime), snapshot.entries)) {
+            buildIndex(snapshot);
+            snapshot.sourceLabel = label;
+            snapshot.snapshotEpochSec = st.st_mtime > 0
+                ? static_cast<int64_t>(st.st_mtime)
+                : static_cast<int64_t>(time(nullptr));
+            log_msg("[catalog] loaded %zu entries from binary cache %s\n",
+                    snapshot.entries.size(), binPath.c_str());
+            return true;
+        }
+    }
+
     std::string data;
     if (!readFile(path, data, error))
         return false;
     snapshot = {};
     if (!parseJson(data, snapshot.entries, error))
         return false;
+    if (useBinCache) {
+        saveCatalogBinaryCache(binPath, static_cast<uint64_t>(st.st_size),
+                               static_cast<int64_t>(st.st_mtime),
+                               snapshot.entries);
+    }
     buildIndex(snapshot);
     snapshot.sourceLabel = label;
-    struct stat st {};
     // Wall-clock only: now_sec() is monotonic (boot-relative), useless for
     // "was this snapshot taken today?" checks in the UI.
     snapshot.snapshotEpochSec =
-        (stat(path.c_str(), &st) == 0 && st.st_mtime > 0)
+        (haveStat && st.st_mtime > 0)
             ? static_cast<int64_t>(st.st_mtime)
             : static_cast<int64_t>(time(nullptr));
     log_msg("[catalog] prepared %zu entries from %s\n",

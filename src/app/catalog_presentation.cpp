@@ -904,9 +904,11 @@ bool buildCatalogBrowse(const CatalogBrowseRequest& request,
         result.hasRegularEntries = true;
         const GameMetadata* meta =
             result.metadata->findByInfoHash(entry.infoHash);
-        if (catalogEntryInSection(entry, meta, request.section)) {
-            const std::vector<std::string> entryGenres =
-                catalogEntryGenres(entry, meta);
+        const bool inSection =
+            catalogEntryInSection(entry, meta, request.section);
+        std::vector<std::string> entryGenres;
+        if (inSection) {
+            entryGenres = catalogEntryGenres(entry, meta);
             for (const std::string& g : entryGenres)
                 genres.insert(g);
         }
@@ -932,15 +934,23 @@ bool buildCatalogBrowse(const CatalogBrowseRequest& request,
             if (!matched)
                 continue;
         }
-        if (!catalogEntryInSection(entry, meta, request.section))
+        if (!inSection)
             continue;
         if (!catalogEntryMatchesPlayerFilter(meta, entry, request.playerFilter))
             continue;
         if (!catalogEntryMatchesLanguageFilter(entry, request.languageFilter))
             continue;
-        if (!request.genreFilters.empty() &&
-            !catalogEntryMatchesGenreFilter(entry, meta, request.genreFilters))
-            continue;
+        if (!request.genreFilters.empty()) {
+            bool genreMatch = false;
+            for (const std::string& g : entryGenres) {
+                if (request.genreFilters.count(g) != 0) {
+                    genreMatch = true;
+                    break;
+                }
+            }
+            if (!genreMatch)
+                continue;
+        }
         searchRanks[i] = needle.empty() ? 0 : entrySearchRank(entry, meta, needle, queryWords);
         if (searchRanks[i] < 0)
             continue;
@@ -960,16 +970,19 @@ bool buildCatalogBrowse(const CatalogBrowseRequest& request,
         return all[static_cast<size_t>(index)];
     };
     if (request.sort == CatalogSortMode::Alphabetical) {
-        std::unordered_map<int, std::string> keys;
-        keys.reserve(result.indices.size());
+        std::vector<std::string> keys(all.size());
         size_t keyIndex = 0;
         for (int index : result.indices) {
             if ((keyIndex++ & 127u) == 0 && isCancelled())
                 return false;
-            keys.emplace(index, catalogFoldForSearch(entryAt(index).title));
+            keys[static_cast<size_t>(index)] =
+                catalogFoldForSearch(entryAt(index).title);
         }
         if (!stableSortCancelled(result.indices,
-                [&](int a, int b) { return keys[a] < keys[b]; }, cancelled))
+                [&](int a, int b) {
+                    return keys[static_cast<size_t>(a)] <
+                           keys[static_cast<size_t>(b)];
+                }, cancelled))
             return false;
     } else if (request.sort == CatalogSortMode::Metacritic) {
         if (!stableSortCancelled(result.indices, [&](int a, int b) {

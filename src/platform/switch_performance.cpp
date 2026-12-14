@@ -39,6 +39,7 @@ bool switchRequestSystemSleep() {
 }
 
 SwitchPerformanceController::~SwitchPerformanceController() {
+    startupBoost_ = false;
     deactivate();
 }
 
@@ -52,14 +53,32 @@ void SwitchPerformanceController::setActive(bool active) {
         deactivate();
 }
 
-void SwitchPerformanceController::activate() {
-    if (!cpuBoostApplied_ && hosversionAtLeast(7, 0, 0)) {
+void SwitchPerformanceController::setStartupBoost(bool enabled) {
+    if (enabled == startupBoost_)
+        return;
+    startupBoost_ = enabled;
+    updateCpuBoost();
+}
+
+void SwitchPerformanceController::updateCpuBoost() {
+    const bool wantBoost = active_ || startupBoost_;
+    if (wantBoost && !cpuBoostApplied_ && hosversionAtLeast(7, 0, 0)) {
         Result result = appletSetCpuBoostMode(ApmCpuBoostMode_FastLoad);
         if (R_SUCCEEDED(result))
             cpuBoostApplied_ = true;
         else
             logFailure("enable CPU boost", result);
+    } else if (!wantBoost && cpuBoostApplied_) {
+        Result result = appletSetCpuBoostMode(ApmCpuBoostMode_Normal);
+        if (R_SUCCEEDED(result))
+            cpuBoostApplied_ = false;
+        else
+            logFailure("disable CPU boost", result);
     }
+}
+
+void SwitchPerformanceController::activate() {
+    updateCpuBoost();
 
     if (!autoSleepChanged_ && hosversionAtLeast(5, 0, 0)) {
         ensureAwake();
@@ -103,13 +122,7 @@ void SwitchPerformanceController::keepDisplayOn(uint64_t nowMs) {
 
 void SwitchPerformanceController::deactivate() {
     lastDisplayActivityMs_ = 0;
-    if (cpuBoostApplied_) {
-        Result result = appletSetCpuBoostMode(ApmCpuBoostMode_Normal);
-        if (R_SUCCEEDED(result))
-            cpuBoostApplied_ = false;
-        else
-            logFailure("disable CPU boost", result);
-    }
+    updateCpuBoost();
 
     if (autoSleepChanged_) {
         Result result =

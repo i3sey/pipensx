@@ -73,6 +73,11 @@ void logHeapDiagnosticsOnZstdAllocFail(size_t requestedBytes,
 #endif
 }
 
+// Exclusive lease on the pre-reserved contiguous NCZ decode arena for one
+// active ZSTD_DStream. Satisfies zstd's allocations (DCtx + ring buffer up to
+// ~128.4 MiB) out of the unfragmented arena using a tiny first-fit block
+// table, and falls back to std::malloc/std::free if the arena was not
+// reserved, is held by another stream, or is too small.
 class NczArenaLease {
 public:
     static constexpr size_t kAlign = 64;
@@ -322,6 +327,13 @@ struct NczSection {
     uint64_t cryptoType = 0;
     std::array<uint8_t, 16> key {};
     std::array<uint8_t, 16> counter {};
+#ifdef __SWITCH__
+    mutable Aes128CtrContext aesCtx {};
+    mutable bool aesInit = false;
+#else
+    mutable AES_KEY aesKey {};
+    mutable bool aesInit = false;
+#endif
 };
 
 class AesCtr {
@@ -338,22 +350,28 @@ public:
         for (unsigned i = 0; i < 8; ++i)
             counter[15 - i] = static_cast<uint8_t>(block >> (i * 8));
 
-        Aes128CtrContext aes;
-        aes128CtrContextCreate(&aes, section.key.data(), counter);
+        if (!section.aesInit) {
+            aes128CtrContextCreate(&section.aesCtx, section.key.data(), counter);
+            section.aesInit = true;
+        } else {
+            aes128CtrContextResetCtr(&section.aesCtx, counter);
+        }
 
         // Keystream starts at the block boundary; burn the intra-block
         // prefix so it lines up with absoluteOffset.
         size_t skip = static_cast<size_t>(absoluteOffset & 15);
         if (skip) {
             uint8_t scratch[16] {};
-            aes128CtrCrypt(&aes, scratch, scratch, skip);
+            aes128CtrCrypt(&section.aesCtx, scratch, scratch, skip);
         }
-        aes128CtrCrypt(&aes, data, data, size);
+        aes128CtrCrypt(&section.aesCtx, data, data, size);
         return true;
 #else
-        AES_KEY aes;
-        if (AES_set_encrypt_key(section.key.data(), 128, &aes) != 0)
-            return false;
+        if (!section.aesInit) {
+            if (AES_set_encrypt_key(section.key.data(), 128, &section.aesKey) != 0)
+                return false;
+            section.aesInit = true;
+        }
         size_t done = 0;
         while (done < size) {
             uint64_t position = absoluteOffset + done;
@@ -364,7 +382,7 @@ public:
             for (unsigned i = 0; i < 8; ++i)
                 counter[15 - i] = static_cast<uint8_t>(block >> (i * 8));
             uint8_t stream[16];
-            AES_encrypt(counter, stream, &aes);
+            AES_encrypt(counter, stream, &section.aesKey);
             size_t count = std::min<size_t>(16 - skip, size - done);
             for (size_t i = 0; i < count; ++i)
                 data[done + i] ^= stream[skip + i];
@@ -395,6 +413,8 @@ public:
             stream_ = nullptr;
         }
         arenaLease_.release();
+        if (blockDctx_)
+            ZSTD_freeDCtx(blockDctx_);
     }
 
     bool write(const uint8_t* data, size_t size, std::string& error) {
@@ -785,15 +805,15 @@ private:
         std::memcpy(dbgHeader_.data(), pending_.data() + ncaHeaderSize,
                     dbgHeaderLen_);
         {
-            // Scan the entire buffered NCZ region (not just the snapshot) so
-            // the real stream start is found even behind a long section table.
             static const uint8_t zstdMagic[4] = {0x28, 0xB5, 0x2F, 0xFD};
             static const uint8_t blockMagic[8] =
                 {'N', 'C', 'Z', 'B', 'L', 'O', 'C', 'K'};
             const uint8_t* region = pending_.data() + ncaHeaderSize;
             size_t regionLen = pending_.size() - ncaHeaderSize;
-            dbgZstdAt_ = findBytes(region, regionLen, zstdMagic, 4, 1u << 20);
-            dbgBlockAt_ = findBytes(region, regionLen, blockMagic, 8, 1u << 20);
+            size_t scanLimit = std::min<size_t>(
+                regionLen, (headerSize - ncaHeaderSize) + 64);
+            dbgZstdAt_ = findBytes(region, regionLen, zstdMagic, 4, scanLimit);
+            dbgBlockAt_ = findBytes(region, regionLen, blockMagic, 8, scanLimit);
         }
 
         blockMode_ = std::memcmp(pending_.data() + headerSize,
@@ -950,6 +970,8 @@ private:
         }
         if (pending_.empty())
             return true;
+        if (outputBuffer_.empty())
+            outputBuffer_.resize(4 * 1024 * 1024);
         if (!frameHeaderLogged_ && pending_.size() >= 18) {
             ZSTD_frameHeader fh {};
             if (ZSTD_getFrameHeader(&fh, pending_.data(), pending_.size()) == 0) {
@@ -976,6 +998,12 @@ private:
                 telemetryTotalZstdUs_ += elapsedUs;
             }
             if (ZSTD_isError(result)) {
+                // Enrich the bare zstd message with decoder state so an
+                // on-device failure is diagnosable from the error alone:
+                // out near outputSize_ means trailing bytes after a finished
+                // frame; out near 0 means the zstd stream started at a
+                // misaligned offset (header misparse). The hex preview shows
+                // the bytes zstd rejected.
                 const uint8_t* src =
                     static_cast<const uint8_t*>(input.src) + input.pos;
                 size_t avail = input.size - input.pos;
@@ -1051,13 +1079,23 @@ private:
             uint64_t remaining = outputSize_ - outputPosition_;
             size_t expected = static_cast<size_t>(
                 std::min<uint64_t>(blockSize_, remaining));
-            std::vector<uint8_t> output(expected);
+            if (blockOutBuf_.size() < expected)
+                blockOutBuf_.resize(expected);
             if (compressed == expected) {
-                std::memcpy(output.data(), pending_.data(), expected);
+                std::memcpy(blockOutBuf_.data(), pending_.data(), expected);
             } else {
+                if (!blockDctx_) {
+                    blockDctx_ = ZSTD_createDCtx();
+                    if (!blockDctx_) {
+                        error = "Unable to allocate zstd block decoder.";
+                        return false;
+                    }
+                    ZSTD_DCtx_setParameter(blockDctx_, ZSTD_d_windowLogMax, 27);
+                }
                 uint64_t zstdStartedUs = telemetry_enabled() ? now_us() : 0;
-                size_t result = ZSTD_decompress(output.data(), output.size(),
-                                                pending_.data(), compressed);
+                size_t result = ZSTD_decompressDCtx(
+                    blockDctx_, blockOutBuf_.data(), expected,
+                    pending_.data(), compressed);
                 if (zstdStartedUs) {
                     uint64_t elapsedUs = now_us() - zstdStartedUs;
                     telemetryZstdUs_ += elapsedUs;
@@ -1068,7 +1106,7 @@ private:
                     return false;
                 }
             }
-            if (!emit(output.data(), output.size(), error))
+            if (!emit(blockOutBuf_.data(), expected, error))
                 return false;
             pending_.consume(compressed);
             ++nextBlock_;
@@ -1157,10 +1195,11 @@ private:
     ByteQueue pending_;
     std::vector<NczSection> sections_;
     std::vector<uint32_t> blockSizes_;
-    std::vector<uint8_t> outputBuffer_ =
-        std::vector<uint8_t>(4 * 1024 * 1024);
+    std::vector<uint8_t> outputBuffer_;
+    std::vector<uint8_t> blockOutBuf_;
     NczArenaLease arenaLease_;
     ZSTD_DStream* stream_ = nullptr;
+    ZSTD_DCtx* blockDctx_ = nullptr;
     uint64_t outputSize_ = 0;
     uint64_t outputPosition_ = 0;
     uint64_t blockSize_ = 0;
@@ -1215,6 +1254,9 @@ public:
             if (error_.empty())
                 error_ = "Invalid package stream state.";
             return false;
+        }
+        if (headerReady_ && pending_.empty()) {
+            return processSpan(data, size);
         }
         consumed_ += size;
         pending_.append(data, size);
@@ -1541,6 +1583,58 @@ private:
         fileOpen_ = false;
         currentName_.clear();
         ++entryIndex_;
+        return true;
+    }
+
+    bool processSpan(const uint8_t* data, size_t size) {
+        size_t offset = 0;
+        while (entryIndex_ < entries_.size()) {
+            const PfsEntry& entry = entries_[entryIndex_];
+            if (!fileOpen_) {
+                if (dataPosition_ < entry.offset) {
+                    uint64_t skip64 = entry.offset - dataPosition_;
+                    size_t skip = static_cast<size_t>(
+                        std::min<uint64_t>(skip64, size - offset));
+                    offset += skip;
+                    consumed_ += skip;
+                    dataPosition_ += skip;
+                    if (dataPosition_ < entry.offset)
+                        return true;
+                }
+                if (!beginCurrentFile())
+                    return false;
+                if (currentInputRemaining_ == 0 && !endCurrentFile())
+                    return false;
+            }
+            if (offset == size)
+                return true;
+            size_t count = static_cast<size_t>(
+                std::min<uint64_t>(currentInputRemaining_, size - offset));
+            bool ok;
+            if (currentSkipped_)
+                ok = true;
+            else if (currentDecoder_)
+                ok = currentDecoder_->write(data + offset, count, error_);
+            else
+                ok = callbacks_.writeFile &&
+                     callbacks_.writeFile(data + offset, count);
+            if (!ok) {
+                if (error_.empty())
+                    error_ = "Installer failed while consuming " + currentName_;
+                return fail();
+            }
+            offset += count;
+            consumed_ += count;
+            dataPosition_ += count;
+            currentInputRemaining_ -= count;
+            if (currentInputRemaining_ == 0 && !endCurrentFile())
+                return false;
+        }
+        if (offset < size) {
+            size_t tail = size - offset;
+            consumed_ += tail;
+            pending_.append(data + offset, tail);
+        }
         return true;
     }
 

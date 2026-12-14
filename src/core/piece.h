@@ -28,6 +28,7 @@ typedef struct {
     uint8_t      *request_counts; /* number of peers requesting each block */
     uint32_t      num_blocks;
     uint32_t      num_blocks_done;
+    uint32_t      num_blocks_requestable; /* !have && request_counts == 0 */
 } piece_slot_t;
 
 /* Async hash pipeline: one FIFO ring shared as job queue and result queue.
@@ -53,6 +54,8 @@ typedef struct {
     const metainfo_t *mi;
     storage_t        *store;
     piece_slot_t     *slots;  /* [num_pieces] */
+    uint8_t          *have_blocks_slab;
+    uint8_t          *request_counts_slab;
     uint32_t          num_done;
     uint32_t          num_pieces;
     uint64_t          completed_bytes;

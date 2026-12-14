@@ -28,6 +28,11 @@
    512-entry cluster if the dir cannot grow. */
 #define FLAT_FILE_SUBDIR_SIZE 64
 
+/* Keep at most 8 disk FILE* handles open at once (LRU eviction) so we avoid
+   per-piece fopen/fflush/fclose/mkdirs overhead without exhausting Switch FDs
+   on multi-file torrents. */
+#define STORAGE_MAX_OPEN_HANDLES 8
+
 static int use_flat_file_layout(const metainfo_t *mi);
 
 struct file_handle {
@@ -42,6 +47,8 @@ struct file_handle {
     uint32_t part_size;
     FILE    *part_fp;
     uint32_t part_fp_index;
+    int      dirs_created;
+    uint64_t last_used;
 };
 
 struct storage {
@@ -49,6 +56,8 @@ struct storage {
     uint32_t num_files;
     const metainfo_t *mi;
     const char *outdir;
+    uint32_t open_handles;
+    uint64_t use_clock;
     char error[256];
 };
 
@@ -399,9 +408,10 @@ static int use_flat_file_layout(const metainfo_t *mi) {
     return mi && mi->num_files > FLAT_FILE_LAYOUT_THRESHOLD;
 }
 
-static void close_disk_handle(struct file_handle *fh) {
+static void close_disk_handle(struct file_handle *fh, storage_t *s) {
     if (!fh)
         return;
+    int was_open = (fh->fp != NULL || fh->part_fp != NULL);
     if (fh->part_fp) {
         fflush(fh->part_fp);
         fclose(fh->part_fp);
@@ -413,6 +423,23 @@ static void close_disk_handle(struct file_handle *fh) {
         fclose(fh->fp);
         fh->fp = NULL;
     }
+    if (was_open && s && s->open_handles > 0)
+        s->open_handles--;
+}
+
+static void evict_lru_disk_handle(storage_t *s, const struct file_handle *keep) {
+    if (!s || s->open_handles < STORAGE_MAX_OPEN_HANDLES)
+        return;
+    struct file_handle *victim = NULL;
+    for (uint32_t i = 0; i < s->num_files; i++) {
+        struct file_handle *cand = &s->files[i];
+        if (cand == keep || (!cand->fp && !cand->part_fp))
+            continue;
+        if (!victim || cand->last_used < victim->last_used)
+            victim = cand;
+    }
+    if (victim)
+        close_disk_handle(victim, s);
 }
 
 static void release_disk_handles(storage_t *s) {
@@ -421,8 +448,9 @@ static void release_disk_handles(storage_t *s) {
     for (uint32_t i = 0; i < s->num_files; i++) {
         if (s->files[i].config.mode != STORAGE_FILE_DISK)
             continue;
-        close_disk_handle(&s->files[i]);
+        close_disk_handle(&s->files[i], s);
     }
+    s->open_handles = 0;
 }
 
 static int assign_disk_path(struct file_handle *fh, const metainfo_t *mi,
@@ -452,15 +480,27 @@ static int assign_disk_path(struct file_handle *fh, const metainfo_t *mi,
 }
 
 static int ensure_disk_file_open(struct file_handle *fh, storage_t *s) {
-    if (fh->fp || fh->split)
+    if (fh->fp || fh->split) {
+        if (s)
+            fh->last_used = ++s->use_clock;
         return 1;
+    }
+
+    evict_lru_disk_handle(s, fh);
 
     // A nested original path can fail mkdirs on the target FS (Switch path
     // limits, a file holding a directory's name) while the short sanitized
     // _files/ fallback below still fits — try it before giving up (B2).
-    if (mkdirs_parent(fh->path)) {
-        if (open_disk_file(fh, s))
+    if (fh->dirs_created || mkdirs_parent(fh->path)) {
+        fh->dirs_created = 1;
+        if (open_disk_file(fh, s)) {
+            if (s) {
+                fh->last_used = ++s->use_clock;
+                if (fh->fp || fh->part_fp)
+                    s->open_handles++;
+            }
             return 1;
+        }
     } else if (s) {
         set_path_errno(s, fh->path, "cannot mkdir for");
     }
@@ -477,14 +517,21 @@ static int ensure_disk_file_open(struct file_handle *fh, storage_t *s) {
 
     memcpy(fh->path, fallback, sizeof(fh->path));
     fh->path[sizeof(fh->path) - 1] = '\0';
+    fh->dirs_created = 0;
     s->error[0] = '\0';
     if (!mkdirs_parent(fh->path)) {
         if (s)
             set_path_errno(s, fh->path, "cannot mkdir for");
         return 0;
     }
+    fh->dirs_created = 1;
     if (!open_disk_file(fh, s))
         return 0;
+    if (s) {
+        fh->last_used = ++s->use_clock;
+        if (fh->fp || fh->part_fp)
+            s->open_handles++;
+    }
 
     log_msg("[storage] open failed, remapped to '%s'\n", fh->path);
     return 1;
@@ -654,7 +701,6 @@ int storage_write(storage_t *s, int64_t offset, const uint8_t *data, size_t len)
                 pos += (int64_t)w;
                 written += w;
             }
-            close_disk_handle(fh);
             continue;
         }
         if (!ensure_disk_file_open(fh, s)) {
@@ -673,7 +719,6 @@ int storage_write(storage_t *s, int64_t offset, const uint8_t *data, size_t len)
             goto write_fail;
         }
         written += w;
-        close_disk_handle(fh);
     }
     return 1;
 
@@ -760,7 +805,6 @@ int storage_read(storage_t *s, int64_t offset, uint8_t *data, size_t len) {
             }
             pos += (int64_t)r;
         }
-        close_disk_handle(fh);
     }
     return (int)done;
 }

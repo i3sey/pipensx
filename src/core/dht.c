@@ -141,7 +141,7 @@ struct dht_session {
     /* Mailbox ring; guarded by g_dht.jech_mu. */
     uint8_t  peers[DHT_SESSION_MAILBOX][6];
     int      head;
-    int      count;
+    atomic_int count;
     struct dht_session *next;
 };
 
@@ -206,11 +206,13 @@ static void dht_callback(void *closure, int event,
         for (struct dht_session *s = g_dht.sessions; s; s = s->next) {
             if (memcmp(s->info_hash, info_hash, 20) != 0)
                 continue;
-            for (int i = 0; i < count && s->count < DHT_SESSION_MAILBOX; i++) {
-                int tail = (s->head + s->count) % DHT_SESSION_MAILBOX;
+            int cur = atomic_load_explicit(&s->count, memory_order_relaxed);
+            for (int i = 0; i < count && cur < DHT_SESSION_MAILBOX; i++) {
+                int tail = (s->head + cur) % DHT_SESSION_MAILBOX;
                 memcpy(s->peers[tail], p + i * 6, 6);
-                s->count++;
+                cur++;
             }
+            atomic_store_explicit(&s->count, cur, memory_order_release);
         }
     } else if (event == DHT_EVENT_SEARCH_DONE) {
         log_msg("[dht] search done\n");
@@ -566,14 +568,18 @@ void dht_detach(dht_session_t *s) {
 int dht_session_poll(dht_session_t *s, uint8_t (*out)[6], int max) {
     if (!s || max <= 0)
         return 0;
+    if (atomic_load_explicit(&s->count, memory_order_acquire) == 0)
+        return 0;
     pthread_mutex_lock(&g_dht.jech_mu);
     int n = 0;
-    while (n < max && s->count > 0) {
+    int cur = atomic_load_explicit(&s->count, memory_order_relaxed);
+    while (n < max && cur > 0) {
         memcpy(out[n], s->peers[s->head], 6);
         s->head = (s->head + 1) % DHT_SESSION_MAILBOX;
-        s->count--;
+        cur--;
         n++;
     }
+    atomic_store_explicit(&s->count, cur, memory_order_release);
     pthread_mutex_unlock(&g_dht.jech_mu);
     return n;
 }

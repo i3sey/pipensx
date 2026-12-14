@@ -30,7 +30,9 @@ uint64_t scaledRate(uint64_t rate, double multiplier) {
 } // namespace
 
 InstallPacer::InstallPacer(size_t maximumBufferedBytes, Clock clock)
-    : clock_(std::move(clock)), maximumBufferedBytes_(maximumBufferedBytes) {
+    : clock_(std::move(clock)),
+      customSleep_(static_cast<bool>(clock_.sleepMs)),
+      maximumBufferedBytes_(maximumBufferedBytes) {
     if (!clock_.nowMs)
         clock_.nowMs = systemNowMs;
     if (!clock_.sleepMs)
@@ -147,17 +149,25 @@ void InstallPacer::observeConsumed(uint64_t sourceConsumed,
 }
 
 void InstallPacer::setBufferedBytes(uint64_t bytes) {
-    std::lock_guard<std::mutex> lock(mutex_);
-    bufferedBytes_ = bytes;
-    if (packageActive_ && state_ != State::Prebuffering)
-        updateControlLocked(clock_.nowMs());
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        bufferedBytes_ = bytes;
+        if (packageActive_ && state_ != State::Prebuffering)
+            updateControlLocked(clock_.nowMs());
+    }
+    if (!customSleep_)
+        wakeCv_.notify_one();
 }
 
 void InstallPacer::setSourceComplete(bool complete) {
-    std::lock_guard<std::mutex> lock(mutex_);
-    sourceComplete_ = complete;
-    if (complete && packageActive_)
-        state_ = State::Disabled;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        sourceComplete_ = complete;
+        if (complete && packageActive_)
+            state_ = State::Disabled;
+    }
+    if (!customSleep_)
+        wakeCv_.notify_one();
 }
 
 uint64_t InstallPacer::targetLocked() const {
@@ -233,7 +243,7 @@ bool InstallPacer::waitForWrite(
             return false;
         uint64_t sleepMs = kWaitSliceMs;
         {
-            std::lock_guard<std::mutex> lock(mutex_);
+            std::unique_lock<std::mutex> lock(mutex_);
             const uint64_t now = clock_.nowMs();
             if (!packageActive_ || sourceComplete_ ||
                 state_ == State::Disabled)
@@ -277,19 +287,27 @@ bool InstallPacer::waitForWrite(
                         std::min<uint64_t>(kWaitSliceMs, deficitMs));
                 }
             }
+            if (!customSleep_) {
+                wakeCv_.wait_for(lock, std::chrono::milliseconds(sleepMs));
+                continue;
+            }
         }
         clock_.sleepMs(sleepMs);
     }
 }
 
 void InstallPacer::endPackage() {
-    std::lock_guard<std::mutex> lock(mutex_);
-    packageActive_ = false;
-    sourceComplete_ = false;
-    limitBps_ = 0;
-    tokens_ = 0.0;
-    tokensInitialized_ = false;
-    state_ = State::Disabled;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        packageActive_ = false;
+        sourceComplete_ = false;
+        limitBps_ = 0;
+        tokens_ = 0.0;
+        tokensInitialized_ = false;
+        state_ = State::Disabled;
+    }
+    if (!customSleep_)
+        wakeCv_.notify_all();
 }
 
 uint64_t InstallPacer::sourceRateBytesPerSecond() const {

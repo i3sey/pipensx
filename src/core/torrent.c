@@ -17,6 +17,7 @@
 #include <pthread.h>
 
 #ifdef __SWITCH__
+#  include <switch.h>
 #  include <miniupnpc/miniupnpc.h>
 #  include <miniupnpc/upnpcommands.h>
 #endif
@@ -973,9 +974,15 @@ void torrent_set_seed_cache_limit(torrent_t *t, uint64_t bytes) {
         }
         seed_cache_destroy(t->seed_cache);
         t->seed_cache = NULL;
-        t->available_pieces = 0;
-        for (uint32_t i = 0; i < t->pm->num_pieces; ++i)
-            if (bf_has(t->pm->available_bf, i)) ++t->available_pieces;
+        {
+            uint32_t avail = 0;
+            uint32_t full_bytes = t->pm->num_pieces / 8;
+            for (uint32_t i = 0; i < full_bytes; ++i)
+                avail += (uint32_t)__builtin_popcount((unsigned)t->pm->available_bf[i]);
+            for (uint32_t i = full_bytes * 8; i < t->pm->num_pieces; ++i)
+                if (bf_has(t->pm->available_bf, i)) ++avail;
+            t->available_pieces = avail;
+        }
     }
     if (slots)
         t->seed_cache = seed_cache_create(slots, (uint32_t)t->mi.piece_length);
@@ -1734,6 +1741,7 @@ static void schedule_requests(torrent_t *t, peer_t *p, uint64_t now) {
         if (head != UINT32_MAX)
             exclude = head;
     }
+    peer_cork(p);
     while ((uint32_t)p->pipeline_len < limit) {
         uint32_t pidx = piece_mgr_pick_excluding(
             t->pm, p->bitfield, p->bf_bytes, exclude);
@@ -1748,19 +1756,12 @@ static void schedule_requests(torrent_t *t, peer_t *p, uint64_t now) {
 
         for (uint32_t b = 0; b < nb &&
                            (uint32_t)p->pipeline_len < limit; b++) {
-            /* Skip blocks already received */
+            /* Skip blocks already received or requested by any peer */
             if (piece_mgr_has_block(t->pm, pidx, b)) continue;
             if (piece_mgr_block_requested(t->pm, pidx, b)) continue;
-            /* Skip blocks already in this peer's pipeline */
             uint32_t off  = b * BLOCK_SIZE;
             uint32_t blen = ((int64_t)off + BLOCK_SIZE <= plen)
                             ? BLOCK_SIZE : (uint32_t)(plen - off);
-            int in_pipe = 0;
-            for (int j = 0; j < p->pipeline_len; j++) {
-                if (p->pipeline[j].index == (int)pidx &&
-                    p->pipeline[j].offset == (int)off) { in_pipe = 1; break; }
-            }
-            if (in_pipe) continue;
             if (peer_request_block(p, pidx, off, blen)) {
                 piece_mgr_mark_block_requested(t->pm, pidx, b);
                 queued++;
@@ -1772,6 +1773,7 @@ static void schedule_requests(torrent_t *t, peer_t *p, uint64_t now) {
         }
         stalled = (uint32_t)-1;
     }
+    peer_uncork(p);
 }
 
 static void schedule_all_peers(torrent_t *t, uint64_t now) {
@@ -1907,11 +1909,23 @@ static void schedule_hedged_requests(torrent_t *t, uint64_t now) {
         peer_t *primary = t->peers[i];
         if (!primary || primary->state != PS_ACTIVE)
             continue;
+        /* If this peer is actively delivering pieces at a healthy rate, allow
+         * its queued pipeline time to drain before duplicating requests. */
+        uint64_t peer_grace_ms = hedge_after_ms;
+        if (!endgame && primary->dl_rate_bps > 0 &&
+            primary->last_piece_ms > 0 && primary->last_piece_ms <= now &&
+            (now - primary->last_piece_ms) < hedge_after_ms) {
+            uint64_t drain_ms = ((uint64_t)primary->pipeline_len * BLOCK_SIZE * 1000ULL) /
+                                primary->dl_rate_bps;
+            uint64_t on_schedule_ms = drain_ms + (drain_ms / 2) + 500ULL;
+            if (on_schedule_ms > peer_grace_ms)
+                peer_grace_ms = on_schedule_ms;
+        }
         for (int j = 0; j < primary->pipeline_len && hedged < budget; ++j) {
             block_req_t request = primary->pipeline[j];
             if (request.index != (int)head || request.offset < 0 ||
                 request.requested_ms > now ||
-                now - request.requested_ms < hedge_after_ms)
+                now - request.requested_ms < peer_grace_ms)
                 continue;
             uint32_t block = (uint32_t)request.offset / BLOCK_SIZE;
             if (piece_mgr_has_block(t->pm, head, block))
@@ -2537,9 +2551,15 @@ int torrent_tick(torrent_t *t) {
         t->speed_time_ms  = now;
         t->upload_bps = (t->uploaded - t->last_uploaded) * 1000 / (elapsed_ms + 1);
         t->last_uploaded = t->uploaded;
-        t->available_pieces = 0;
-        for (uint32_t i = 0; i < t->pm->num_pieces; ++i)
-            if (bf_has(t->pm->available_bf, i)) ++t->available_pieces;
+        {
+            uint32_t avail = 0;
+            uint32_t full_bytes = t->pm->num_pieces / 8;
+            for (uint32_t i = 0; i < full_bytes; ++i)
+                avail += (uint32_t)__builtin_popcount((unsigned)t->pm->available_bf[i]);
+            for (uint32_t i = full_bytes * 8; i < t->pm->num_pieces; ++i)
+                if (bf_has(t->pm->available_bf, i)) ++avail;
+            t->available_pieces = avail;
+        }
         if (t->dht) {
             int good = 0, dubious = 0;
             dht_shared_nodes(&good, &dubious);
@@ -2718,6 +2738,28 @@ int torrent_tick(torrent_t *t) {
         npfd++;
     }
 
+#ifdef __SWITCH__
+    {
+        /* Pace poll() on Horizon OS to at most ~500 Hz when no outgoing writes
+         * are queued so trickle sockets do not saturate the bsd sysmodule. */
+        static uint64_t s_last_poll_us = 0;
+        int has_pending_tx = 0;
+        for (int pi = 0; pi < npfd; pi++) {
+            if (pfds[pi].events & POLLOUT) {
+                has_pending_tx = 1;
+                break;
+            }
+        }
+        if (!has_pending_tx) {
+            uint64_t cur_us = now_us();
+            if (s_last_poll_us && cur_us > s_last_poll_us &&
+                cur_us - s_last_poll_us < 2000ULL) {
+                svcSleepThread((s64)(2000ULL - (cur_us - s_last_poll_us)) * 1000LL);
+            }
+            s_last_poll_us = now_us();
+        }
+    }
+#endif
     int r = poll(pfds, npfd, 10);
     if (r < 0) return 1;
 
@@ -2952,6 +2994,9 @@ uint32_t torrent_copy_have_bitfield(torrent_t *t, uint8_t *out,
                                     uint32_t out_len) {
     if (!t || !t->pm)
         return 0;
+    uint32_t need = (t->pm->num_pieces + 7) / 8;
+    if (!out)
+        return t->startup_verifying ? 0 : need;
     /* Finish and apply in-flight background hashes so a verified piece is
        never dropped from the snapshot at pause/teardown. */
     piece_mgr_hash_flush(t->pm);
@@ -2962,9 +3007,6 @@ uint32_t torrent_copy_have_bitfield(torrent_t *t, uint8_t *out,
        rediscover missing bytes that were still sitting in stdio buffers. */
     if (t->store)
         storage_flush(t->store);
-    uint32_t need = (t->pm->num_pieces + 7) / 8;
-    if (!out)
-        return need;
     if (out_len < need)
         return 0;
     memcpy(out, t->pm->have_bf, need);

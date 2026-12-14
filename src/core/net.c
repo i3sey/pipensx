@@ -61,6 +61,7 @@ socket_t net_tcp_connect(const struct sockaddr_in *addr) {
     net_set_nonblock(fd);
     int opt = 1;
     setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));
+    setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &opt, sizeof(opt));
     int r = connect(fd, (struct sockaddr*)addr, sizeof(*addr));
     if (r < 0 && errno != EINPROGRESS) {
         close(fd);

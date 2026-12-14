@@ -122,6 +122,19 @@ python3 "$CLI" sleep
   Terminate the process first (with authorization) if you must read it.
 - **Horizon OS Auto-Sleep**: virtual `/input/*` calls do **not** reset the
   Switch idle sleep timer; keep automated runs brisk.
+- **Post-restart manual wake**: `POST /power/restart` reboots into
+  bootloader/lock-sleep where the console stays unreachable (`100% packet loss`)
+  until physically woken by the operator. Notify the operator right after
+  calling `/power/restart` instead of running repeated polling loops.
+- **Avoid rapid back-to-back `curl` calls**: `sys-autopilot-plus` (port `4150`)
+  has a small HTTP accept queue; chaining multiple `curl` commands in a single
+  shell loop (`for ...; do curl ...; done` or `curl ... && curl ...`) frequently
+  triggers `curl: (56) Recv failure: Connection reset by peer`. Send one request
+  at a time, or prefer native MCP tools (`tap_sequence`) / `switch_autopilot.py`.
+- **Sysmodule `exefs.nsp` deploy**: Atmosphère loads
+  `/atmosphere/contents/<tid>/exefs.nsp` into RAM at boot and closes the file,
+  so uploading a new `exefs.nsp` via `curl -T` succeeds while the sysmodule is
+  running (unlike foreground `.nro` apps); a reboot is then required to load it.
 
 ## Visual Test Loop
 

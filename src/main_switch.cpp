@@ -24,6 +24,7 @@
 #include "platform/switch_crashlog.h"
 #include "install/package_stream.hpp"
 #include "platform/switch_performance.hpp"
+#include "platform/thread_affinity.hpp"
 #include "platform/switch_runtime.h"
 
 extern "C" {
@@ -159,26 +160,7 @@ struct ThreadJoiner {
 // and below UI priority (0x2C) so Horizon OS does not starve rendering or
 // input while catalog/metadata parsing and installed-title IPC run.
 void configureStartupWorkerThread(int preferredCoreOrdinal, u32 priority) {
-    s32 preferredCore = -1;
-    u64 affinityMask = 0;
-    if (R_SUCCEEDED(svcGetThreadCoreMask(&preferredCore, &affinityMask,
-                                         CUR_THREAD_HANDLE))) {
-        s32 targetCore = -1;
-        int remaining = preferredCoreOrdinal;
-        for (s32 core = 0; core < 4; ++core) {
-            if ((affinityMask & (1ULL << core)) == 0)
-                continue;
-            targetCore = core;
-            if (remaining == 0)
-                break;
-            --remaining;
-        }
-        if (targetCore >= 0 && targetCore != preferredCore) {
-            svcSetThreadCoreMask(CUR_THREAD_HANDLE, targetCore,
-                                 static_cast<u32>(affinityMask));
-        }
-    }
-    svcSetThreadPriority(CUR_THREAD_HANDLE, priority);
+    pipensx::configureBackgroundThread(preferredCoreOrdinal, priority);
 }
 
 const std::string& borealisLocaleFor(const std::string& language) {
@@ -816,6 +798,11 @@ int main(int argc, char** argv) {
             borealisLocaleFor(settings.get().language);
         if (!brls::Application::init())
             throw std::runtime_error("Borealis Application::init failed");
+        {
+            brls::Style style = brls::Application::getStyle();
+            style.addMetric("brls/animations/highlight", 100.0f);
+            style.addMetric("brls/animations/show", 140.0f);
+        }
         pipensx::ui::theme::registerColors(settings.get().theme, settings.get().themeAccent);
         pipensx::ui::installSidebarStyle();
 
@@ -860,6 +847,8 @@ int main(int argc, char** argv) {
                     applicationMode ? 1 : 0, installActive ? 1 : 0);
         };
         configureImageCache(false);
+        SwitchPerformanceController performance;
+        performance.setStartupBoost(true);
         struct InitialDataLoad {
             CatalogSnapshot catalog;
             MetadataSnapshot metadata;
@@ -910,7 +899,6 @@ int main(int argc, char** argv) {
         })};
 
         startupStage("DownloadManager construction");
-        SwitchPerformanceController performance;
         dht_engine_set_cache_path("sdmc:/switch/pipensx/dht.cache");
         DownloadManager manager("sdmc:/switch/pipensx");
         SwitchDeployService deploy(manager, "sdmc:/switch/pipensx",
@@ -1758,6 +1746,7 @@ int main(int argc, char** argv) {
         uint64_t lastPerfMs = 0;
         pipensx::SwitchDeploySnapshot deployState{};
         bool activeTransfer = false;
+        bool managerActiveTransfer = false;
         bool previousTransferActive = false;
         bool imageInstallActive = false;
         bool updateBadgeApplied = false;
@@ -1796,7 +1785,9 @@ int main(int argc, char** argv) {
             if (lastPerfMs == 0 || nowPerf - lastPerfMs >= 250) {
                 lastPerfMs = nowPerf;
                 deployState = deploy.snapshot();
-                activeTransfer = manager.hasActiveTransfer() ||
+                const bool managerActive = manager.hasActiveTransfer();
+                managerActiveTransfer = managerActive;
+                activeTransfer = managerActive ||
                                   webServer.benchmarkActive() ||
                                   deployState.active();
                 if (activeTransfer && !previousTransferActive)
@@ -1835,6 +1826,16 @@ int main(int argc, char** argv) {
             beginImageUploadFrame();
             if (!brls::Application::mainLoop())
                 break;
+            // Safety net: if a view hid or detached the focused control,
+            // restore focus to the top activity's default focusable view.
+            if (brls::Application::getCurrentFocus() == nullptr &&
+                !pipensx::ui::burnInSaverIsTop()) {
+                const auto& stack = brls::Application::getActivitiesStack();
+                if (!stack.empty() && stack.back()) {
+                    if (brls::View* fallback = stack.back()->getDefaultFocus())
+                        brls::Application::giveFocus(fallback);
+                }
+            }
             const uint64_t remoteQuitAt =
                 remoteUpdateQuitAtMs.load(std::memory_order_relaxed);
             if (remoteQuitAt != 0 && now_ms() >= remoteQuitAt) {
@@ -1845,6 +1846,9 @@ int main(int argc, char** argv) {
             if (!updateBadgeApplied && installedScanDone.load()) {
                 updateBadgeApplied = true;
                 activity->refreshUpdateBadge();
+            }
+            if (initialDataPublished && installedScanDone.load()) {
+                performance.setStartupBoost(false);
             }
             if (deployState.phase != lastDeployPhase) {
                 if (deployState.phase == pipensx::SwitchDeployPhase::Completed) {
@@ -2117,7 +2121,7 @@ int main(int argc, char** argv) {
             bool saverOpen = pipensx::ui::burnInSaverIsTop();
             const uint64_t displayNowMs = now_ms();
             if (displayNowMs < lastInputMs) lastInputMs = displayNowMs;
-            const bool transferDisplayActive = manager.hasActiveTransfer() ||
+            const bool transferDisplayActive = managerActiveTransfer ||
                                                deployState.active();
             const bool transferWantsDark = transferScreenTimer.update(
                 transferDisplayActive, settings.get().blankScreenDuringTransfers,
