@@ -78,14 +78,13 @@ static void drain_log_to_file(void) {
     pthread_mutex_unlock(&g_log_file_mutex);
 }
 
-static void *log_flush_worker(void *unused) {
-    (void)unused;
+void thread_pin_background(int preferred_core_ordinal, uint32_t priority) {
 #ifdef __SWITCH__
     s32 preferred = -1;
     u64 mask = 0;
     if (R_SUCCEEDED(svcGetThreadCoreMask(&preferred, &mask, CUR_THREAD_HANDLE))) {
         s32 target = -1;
-        int rem = 2;
+        int rem = preferred_core_ordinal;
         for (s32 core = 0; core < 4; ++core) {
             if ((mask & (1ULL << core)) == 0) continue;
             target = core;
@@ -94,8 +93,16 @@ static void *log_flush_worker(void *unused) {
         if (target >= 0 && target != preferred)
             svcSetThreadCoreMask(CUR_THREAD_HANDLE, target, (u32)mask);
     }
-    svcSetThreadPriority(CUR_THREAD_HANDLE, 0x3A);
+    svcSetThreadPriority(CUR_THREAD_HANDLE, priority);
+#else
+    (void)preferred_core_ordinal;
+    (void)priority;
 #endif
+}
+
+static void *log_flush_worker(void *unused) {
+    (void)unused;
+    thread_pin_background(2, 0x3A);
     pthread_mutex_lock(&g_log_mutex);
     while (!g_log_stop) {
         struct timespec deadline;

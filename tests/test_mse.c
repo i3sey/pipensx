@@ -4,25 +4,99 @@
 #include "../src/core/mse.h"
 
 #include <assert.h>
+#include <pthread.h>
 #include <stdio.h>
 #include <string.h>
 
 static void test_rc4_known_answer(void) {
-    // Classic RC4 vector: key "Key", plaintext "Plaintext".
-    const uint8_t expected[] = {0xBB, 0xF3, 0x16, 0xE8,
-                                0xD9, 0x40, 0xAF, 0x0A, 0xD3};
-    rc4_t rc4;
-    rc4_init(&rc4, (const uint8_t *)"Key", 3);
-    uint8_t out[9];
-    rc4_crypt(&rc4, (const uint8_t *)"Plaintext", out, 9);
-    assert(memcmp(out, expected, sizeof(expected)) == 0);
+    // Standard RC4 test vectors (Wikipedia / RFC 6229 style).
+    struct {
+        const char *key;
+        const char *plain;
+        uint8_t expected[16];
+        size_t len;
+    } vectors[] = {
+        {"Key", "Plaintext",
+         {0xBB, 0xF3, 0x16, 0xE8, 0xD9, 0x40, 0xAF, 0x0A, 0xD3}, 9},
+        {"Wiki", "pedia",
+         {0x10, 0x21, 0xBF, 0x04, 0x20}, 5},
+        {"Secret", "Attack at dawn",
+         {0x45, 0xA0, 0x1F, 0x64, 0x5F, 0xC3, 0x5B, 0x38,
+          0x35, 0x52, 0x54, 0x4B, 0x9B, 0xF5}, 14},
+    };
+    for (size_t v = 0; v < sizeof(vectors) / sizeof(vectors[0]); ++v) {
+        rc4_t rc4;
+        rc4_init(&rc4, (const uint8_t *)vectors[v].key, strlen(vectors[v].key));
+        uint8_t out[16];
+        rc4_crypt(&rc4, (const uint8_t *)vectors[v].plain, out, vectors[v].len);
+        assert(memcmp(out, vectors[v].expected, vectors[v].len) == 0);
 
-    // Decrypt path: fresh keystream over the ciphertext restores plaintext.
-    rc4_t dec;
-    rc4_init(&dec, (const uint8_t *)"Key", 3);
-    uint8_t back[9];
-    rc4_crypt(&dec, out, back, 9);
-    assert(memcmp(back, "Plaintext", 9) == 0);
+        // In-place decrypt (in == out) must restore the exact plaintext.
+        rc4_t dec;
+        rc4_init(&dec, (const uint8_t *)vectors[v].key, strlen(vectors[v].key));
+        rc4_crypt(&dec, out, out, vectors[v].len);
+        assert(memcmp(out, vectors[v].plain, vectors[v].len) == 0);
+    }
+
+    // Streaming equivalence across 4x-unroll boundaries and large buffers.
+    const size_t total = 4099;
+    uint8_t plain[4099], bulk[4099], streamed[4099];
+    for (size_t i = 0; i < total; ++i)
+        plain[i] = (uint8_t)(i * 37u + 13u);
+
+    rc4_t a, b;
+    rc4_init(&a, (const uint8_t *)"UnrollTestKey", 13);
+    rc4_init(&b, (const uint8_t *)"UnrollTestKey", 13);
+    rc4_crypt(&a, plain, bulk, total);
+
+    const size_t chunks[] = {0, 1, 2, 3, 4, 5, 7, 8, 15, 16, 17, 255, 256, 257};
+    size_t pos = 0, ci = 0;
+    while (pos < total) {
+        size_t step = chunks[ci % (sizeof(chunks) / sizeof(chunks[0]))];
+        if (step > total - pos)
+            step = total - pos;
+        rc4_crypt(&b, plain + pos, streamed + pos, step);
+        pos += step;
+        ci++;
+    }
+    assert(memcmp(bulk, streamed, total) == 0);
+    assert(a.i == b.i && a.j == b.j && memcmp(a.s, b.s, 256) == 0);
+}
+
+typedef struct {
+    uint8_t priv[MSE_DH_LEN];
+    uint8_t peer_pub[MSE_DH_LEN];
+    uint8_t expected_pub[MSE_DH_LEN];
+    uint8_t expected_secret[MSE_DH_LEN];
+} dh_thread_arg_t;
+
+static void *dh_cache_worker(void *arg) {
+    const dh_thread_arg_t *a = (const dh_thread_arg_t *)arg;
+    for (int iter = 0; iter < 8; ++iter) {
+        uint8_t pub[MSE_DH_LEN], secret[MSE_DH_LEN];
+        mse_dh_public(a->priv, pub);
+        mse_dh_secret(a->priv, a->peer_pub, secret);
+        assert(memcmp(pub, a->expected_pub, MSE_DH_LEN) == 0);
+        assert(memcmp(secret, a->expected_secret, MSE_DH_LEN) == 0);
+    }
+    return NULL;
+}
+
+static void test_dh_modexp_cache_concurrent(void) {
+    dh_thread_arg_t arg;
+    for (int i = 0; i < MSE_DH_LEN; ++i) {
+        arg.priv[i] = i < MSE_DH_LEN - 20 ? 0 : (uint8_t)(i * 11 + 7);
+        arg.peer_pub[i] = (uint8_t)(i * 17 + 23);
+    }
+    arg.peer_pub[0] &= 0x7F; /* keep < MSE_PRIME */
+    mse_dh_public(arg.priv, arg.expected_pub);
+    mse_dh_secret(arg.priv, arg.peer_pub, arg.expected_secret);
+
+    pthread_t threads[4];
+    for (int t = 0; t < 4; ++t)
+        assert(pthread_create(&threads[t], NULL, dh_cache_worker, &arg) == 0);
+    for (int t = 0; t < 4; ++t)
+        assert(pthread_join(threads[t], NULL) == 0);
 }
 
 static void test_dh_shared_secret_matches(void) {
@@ -254,6 +328,7 @@ int main(void) {
     test_rc4_known_answer();
     test_dh_shared_secret_matches();
     test_dh_private_is_160_bit();
+    test_dh_modexp_cache_concurrent();
     test_stream_key_roundtrip();
     test_handshake_loopback();
     puts("mse tests passed");

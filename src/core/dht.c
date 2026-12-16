@@ -262,6 +262,7 @@ static void dht_bootstrap_ping(void) {
 
 static void *dht_thread_main(void *arg) {
     (void)arg;
+    thread_pin_background(2, 0x36);
     time_t tosleep = 0;
     while (!atomic_load(&g_dht.stop)) {
         if (!g_dht.bootstrapped) {

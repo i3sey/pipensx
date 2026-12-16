@@ -1456,6 +1456,118 @@ static void test_enter_upload_only_cancel_failure_no_double_decrement(void) {
     rmdir(dir);
 }
 
+static void test_enter_upload_only_joins_hash_and_frees_buffers(void) {
+    char dir[] = "/tmp/pipensx-upload-free-XXXXXX";
+    assert(mkdtemp(dir));
+
+    uint8_t piece_data[2 * BLOCK_SIZE];
+    memset(piece_data, 0x5A, sizeof(piece_data));
+    uint8_t hashes[20];
+    sha1(piece_data, sizeof(piece_data), hashes);
+
+    mi_file_t file = {0};
+    snprintf(file.path, sizeof(file.path), "a.bin");
+    file.length = sizeof(piece_data);
+    metainfo_t mi = {0};
+    snprintf(mi.name, sizeof(mi.name), "a.bin");
+    mi.piece_length = sizeof(piece_data);
+    mi.total_length = sizeof(piece_data);
+    mi.num_pieces = 1;
+    mi.piece_hashes = hashes;
+    mi.num_files = 1;
+    mi.files = &file;
+
+    torrent_t t = {0};
+    t.mi = mi;
+    t.store = storage_open(&mi, dir);
+    assert(t.store);
+    t.pm = piece_mgr_create(&mi, t.store);
+    assert(t.pm);
+
+    assert(piece_mgr_got_block(t.pm, 0, 0, piece_data, BLOCK_SIZE) == 1);
+    assert(piece_mgr_got_block(t.pm, 0, BLOCK_SIZE,
+                               piece_data + BLOCK_SIZE, BLOCK_SIZE) == 1);
+    piece_mgr_hash_flush(t.pm);
+    assert(t.pm->hash_started == 1);
+    assert(t.pm->buf_pool_count == 1);
+    assert(piece_mgr_verify_piece(t.pm, 0) == 1);
+    assert(t.pm->verify_buf != NULL);
+
+    torrent_enter_upload_only(&t, 1);
+    assert(t.pm->hash_started == 0);
+    assert(t.pm->buf_pool_count == 0);
+    assert(t.pm->verify_buf == NULL);
+
+    piece_mgr_destroy(t.pm);
+    storage_close(t.store);
+    char path[256];
+    snprintf(path, sizeof(path), "%s/a.bin", dir);
+    unlink(path);
+    rmdir(dir);
+}
+
+static void test_schedule_requests_uses_first_requestable_block(void) {
+    uint8_t hashes[20] = {0};
+    mi_file_t file = {0};
+    snprintf(file.path, sizeof(file.path), "sched.bin");
+    file.length = 24 * BLOCK_SIZE;
+    metainfo_t mi = {0};
+    snprintf(mi.name, sizeof(mi.name), "sched.bin");
+    mi.piece_length = 24 * BLOCK_SIZE;
+    mi.total_length = 24 * BLOCK_SIZE;
+    mi.num_pieces = 1;
+    mi.piece_hashes = hashes;
+    mi.num_files = 1;
+    mi.files = &file;
+
+    torrent_t t = {0};
+    t.mi = mi;
+    t.pm = piece_mgr_create(&mi, NULL);
+    t.request_pipeline_limit = 8;
+    assert(t.pm);
+
+    int fds1[2], fds2[2];
+    assert(socketpair(AF_UNIX, SOCK_STREAM, 0, fds1) == 0);
+    assert(socketpair(AF_UNIX, SOCK_STREAM, 0, fds2) == 0);
+    assert(net_set_nonblock(fds1[0]) && net_set_nonblock(fds2[0]));
+
+    peer_ctx_t ctx;
+    fill_ctx(&t, &ctx);
+    struct sockaddr_in addr = {0};
+    peer_t *p1 = peer_create(fds1[0], addr, &ctx);
+    peer_t *p2 = peer_create(fds2[0], addr, &ctx);
+    assert(p1 && p2);
+    p1->state = p2->state = PS_ACTIVE;
+    p1->am_choked = p2->am_choked = 0;
+    p1->last_piece_ms = p2->last_piece_ms = 1;
+    p1->dl_rate_bps = p2->dl_rate_bps = 1024ULL * 1024ULL;
+    bf_set(p1->bitfield, 0);
+    bf_set(p2->bitfield, 0);
+
+    schedule_requests(&t, p1, 1000);
+    assert(p1->pipeline_len == 8);
+    assert(t.pm->slots[0].first_requestable_block == 8);
+
+    schedule_requests(&t, p2, 1000);
+    assert(p2->pipeline_len == 8);
+    assert(p2->pipeline[0].offset == 8 * BLOCK_SIZE);
+    assert(t.pm->slots[0].first_requestable_block == 16);
+
+    /* Releasing block 2 rewinds the cursor; next schedule picks block 2 first. */
+    piece_mgr_clear_block_requested(t.pm, 0, 2);
+    assert(t.pm->slots[0].first_requestable_block == 2);
+    t.request_pipeline_limit = 9;
+    schedule_requests(&t, p2, 1000);
+    assert(p2->pipeline_len == 9);
+    assert(p2->pipeline[8].offset == 2 * BLOCK_SIZE);
+
+    peer_destroy(p1);
+    peer_destroy(p2);
+    close(fds1[1]);
+    close(fds2[1]);
+    piece_mgr_destroy(t.pm);
+}
+
 int main(void) {
     test_pex_routes_holepunch_to_source();
     test_utp_bind_failure_preserves_transport();
@@ -1467,6 +1579,8 @@ int main(void) {
     test_utp_mse_fallback_and_choke_release();
     test_submit_web_piece_hashing_oom_and_cancel();
     test_enter_upload_only_cancel_failure_no_double_decrement();
+    test_enter_upload_only_joins_hash_and_frees_buffers();
+    test_schedule_requests_uses_first_requestable_block();
     test_accept_incoming_utp_on_advertised_port();
     test_holepunch_promotes_coordinated_endpoint();
     test_holepunch_relays_only_connected_peers();

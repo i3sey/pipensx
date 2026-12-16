@@ -61,6 +61,9 @@ void hex20(char buf[41], const uint8_t hash[20]);
 /* Random bytes — implemented differently per platform */
 void rand_bytes(uint8_t *buf, size_t n);
 
+/* Pin the calling background worker off Core 0 on Switch (no-op on PC). */
+void thread_pin_background(int preferred_core_ordinal, uint32_t priority);
+
 /* Bitfield helpers (pieces/have bitfield: MSB first per BT spec) */
 static inline int bf_has(const uint8_t *bf, uint32_t idx) {
     return (bf[idx/8] >> (7 - idx%8)) & 1;

@@ -603,20 +603,24 @@ int peer_expire_requests(peer_t *p, uint64_t now, uint64_t timeout_ms,
     int kept = 0;
     int expired = 0;
     for (int i = 0; i < p->pipeline_len; i++) {
-        block_req_t req = p->pipeline[i];
-        if (req.requested_ms <= now &&
-            now - req.requested_ms >= timeout_ms) {
+        const block_req_t *slot = &p->pipeline[i];
+        if (slot->requested_ms <= now &&
+            now - slot->requested_ms >= timeout_ms) {
+            block_req_t req = *slot;
             remember_dropped(p, req.index, req.offset, req.length);
             if (on_expired)
                 on_expired(ud, &req);
             expired++;
             continue;
         }
-        p->pipeline[kept++] = req;
+        if (kept != i)
+            p->pipeline[kept] = p->pipeline[i];
+        kept++;
     }
-    p->pipeline_len = kept;
-    if (expired > 0)
+    if (expired > 0) {
+        p->pipeline_len = kept;
         p->last_expiry_ms = now;
+    }
     return expired;
 }
 
@@ -657,7 +661,8 @@ static uint64_t remove_pipeline(peer_t *p, int piece, int offset) {
 }
 
 /* Exact pipeline admission for MSG_PIECE: index, offset, and length must
-   match an outstanding request. Removes the entry only on a full match. */
+   match an outstanding request. Removes the entry in FIFO order so peers that
+   reply sequentially hit slot 0 instead of scrambling the pipeline. */
 static int take_pipeline_request(peer_t *p, int piece, int offset, int length,
                                  uint64_t *requested_ms) {
     for (int i = 0; i < p->pipeline_len; i++) {
@@ -665,7 +670,11 @@ static int take_pipeline_request(peer_t *p, int piece, int offset, int length,
             p->pipeline[i].offset == offset &&
             p->pipeline[i].length == length) {
             *requested_ms = p->pipeline[i].requested_ms;
-            p->pipeline[i] = p->pipeline[--p->pipeline_len];
+            p->pipeline_len--;
+            if (i < p->pipeline_len) {
+                memmove(&p->pipeline[i], &p->pipeline[i + 1],
+                        (size_t)(p->pipeline_len - i) * sizeof(p->pipeline[0]));
+            }
             return 1;
         }
     }
@@ -696,7 +705,11 @@ int peer_cancel_block(peer_t *p, uint32_t piece, uint32_t offset,
     if (!send_msg(p, buf, sizeof(buf)))
         return 0;
     remember_dropped(p, (int)piece, (int)offset, (int)len);
-    p->pipeline[idx] = p->pipeline[--p->pipeline_len];
+    p->pipeline_len--;
+    if (idx < p->pipeline_len) {
+        memmove(&p->pipeline[idx], &p->pipeline[idx + 1],
+                (size_t)(p->pipeline_len - idx) * sizeof(p->pipeline[0]));
+    }
     return 1;
 }
 
@@ -1048,6 +1061,9 @@ int peer_rbuf_append(peer_t *p, const uint8_t *data, uint32_t len) {
     return 0;
 }
 
+#define PEER_RECV_MAX_DRAIN_PER_TICK (512u * 1024u)
+#define PEER_RECV_COMPACT_THRESHOLD  (32u * 1024u)
+
 int peer_recv(peer_t *p, const peer_ctx_t *ctx,
               peer_on_block_fn on_block, peer_on_have_fn on_have,
               peer_on_peers_fn on_peers, void *ud) {
@@ -1067,22 +1083,29 @@ int peer_recv(peer_t *p, const peer_ctx_t *ctx,
 
     if (!peer_rbuf_ensure(p)) return -1;
 
+    size_t drained = 0;
     for (;;) {
         if (peer_process(p, ctx, on_block, on_have, on_peers, ud) < 0)
             return -1;
+        if (drained >= PEER_RECV_MAX_DRAIN_PER_TICK)
+            return 0;
 
         size_t space = p->rbuf_cap - p->rbuf_len;
+        size_t compact_thresh = p->rbuf_cap > PEER_RECV_COMPACT_THRESHOLD
+                              ? PEER_RECV_COMPACT_THRESHOLD : 1u;
+        if (space < compact_thresh && p->rbuf_head > 0) {
+            /* Reclaim consumed prefix before tail room drops below 32 KiB
+               on the 256 KiB download buffer (or at space == 0 on the 16 KiB
+               initial buffer) so net_recv avoids tiny trailing reads. */
+            uint32_t active = p->rbuf_len - p->rbuf_head;
+            if (active > 0)
+                memmove(p->rbuf, p->rbuf + p->rbuf_head, active);
+            p->rbuf_len = active;
+            p->rbuf_head = 0;
+            space = p->rbuf_cap - p->rbuf_len;
+        }
         if (space == 0) {
-            /* Tail is full but a partial message sits past rbuf_head; slide it
-               to the front to reclaim the consumed prefix, then retry. */
-            if (p->rbuf_head > 0) {
-                memmove(p->rbuf, p->rbuf + p->rbuf_head,
-                        p->rbuf_len - p->rbuf_head);
-                p->rbuf_len -= p->rbuf_head;
-                p->rbuf_head = 0;
-                space = p->rbuf_cap - p->rbuf_len;
-            }
-            if (space == 0 && p->rbuf_cap < PEER_RECV_BUFFER_SIZE) {
+            if (p->rbuf_cap < PEER_RECV_BUFFER_SIZE) {
                 if (!peer_rbuf_grow(p, p->rbuf_cap + 1u)) {
                     log_msg("[peer] recv buffer full\n");
                     return -1;
@@ -1094,7 +1117,9 @@ int peer_recv(peer_t *p, const peer_ctx_t *ctx,
                 return -1;
             }
         }
-        int n = net_recv(p->fd, p->rbuf + p->rbuf_len, space);
+        size_t budget = PEER_RECV_MAX_DRAIN_PER_TICK - drained;
+        size_t want = space < budget ? space : budget;
+        int n = net_recv(p->fd, p->rbuf + p->rbuf_len, want);
         if (n < 0) {
             if (errno == EAGAIN || errno == EWOULDBLOCK) return 0;
             return -1;
@@ -1106,5 +1131,6 @@ int peer_recv(peer_t *p, const peer_ctx_t *ctx,
             rc4_crypt(&p->mse.recv_rc4, p->rbuf + p->rbuf_len,
                       p->rbuf + p->rbuf_len, (uint32_t)n);
         p->rbuf_len += (uint32_t)n;
+        drained += (size_t)n;
     }
 }

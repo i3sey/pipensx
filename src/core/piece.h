@@ -29,6 +29,7 @@ typedef struct {
     uint32_t      num_blocks;
     uint32_t      num_blocks_done;
     uint32_t      num_blocks_requestable; /* !have && request_counts == 0 */
+    uint32_t      first_requestable_block; /* lower bound on next requestable block */
 } piece_slot_t;
 
 /* Async hash pipeline: one FIFO ring shared as job queue and result queue.
@@ -80,6 +81,12 @@ typedef struct {
        instead of rescanning every completed piece. */
     uint32_t          order_cursor;
     uint32_t         *order_pos;  /* piece index -> piece_order position */
+    /* Active PS_PENDING piece indices, maintained by slot_set_state so the
+       non-strict picker at buf cap scans only in-flight slots. */
+    uint32_t         *pending_pieces;
+    uint32_t          pending_count;
+    uint32_t          pending_cap;
+    int               pending_overflow;
     int             (*request_allowed)(void *user, uint32_t piece);
     void             *request_allowed_user;
     /* ---- async hash worker ----
@@ -160,6 +167,13 @@ void piece_mgr_drain_hash_results(piece_mgr_t *pm);
    Used before the fast-resume have_bf snapshot, by piece_mgr_destroy and
    piece_mgr_verify_all, and by tests. Torrent thread only. */
 void piece_mgr_hash_flush(piece_mgr_t *pm);
+
+/* Free the lazily-allocated verification scratch buffer. */
+void piece_mgr_release_verify_buf(piece_mgr_t *pm);
+
+/* Flush and join the async hash worker and free all download/verification
+   buffers (slot bufs, buf_pool, verify_buf) when entering upload-only mode. */
+void piece_mgr_enter_upload_only(piece_mgr_t *pm);
 
 /* Verify one completed piece by reading it from storage. */
 int piece_mgr_verify_piece(piece_mgr_t *pm, uint32_t idx);

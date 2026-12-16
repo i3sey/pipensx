@@ -2,6 +2,7 @@
 #include "sha1.h"
 #include "util.h" /* rand_bytes */
 
+#include <pthread.h>
 #include <string.h>
 
 /* Canonical MSE/PE 768-bit prime (Vuze/libtorrent), big-endian, g = 2. */
@@ -33,28 +34,81 @@ void rc4_init(rc4_t *rc4, const uint8_t *key, size_t key_len) {
 }
 
 void rc4_crypt(rc4_t *rc4, const uint8_t *in, uint8_t *out, size_t len) {
+    if (len == 0)
+        return;
+    /* Copy the S-box to a non-escaping local array so the compiler knows
+       writes to `out` cannot alias `s`, and keep `si`/`sj` in registers so
+       `si + sj` never reloads `s[i]`/`s[j]` right after storing them. */
+    uint8_t s[256];
+    memcpy(s, rc4->s, sizeof(s));
     uint8_t i = rc4->i, j = rc4->j;
-    for (size_t n = 0; n < len; ++n) {
+    size_t n = 0;
+    for (; n + 4 <= len; n += 4) {
+        uint8_t si, sj, k0, k1, k2, k3;
+
         i = (uint8_t)(i + 1);
-        j = (uint8_t)(j + rc4->s[i]);
-        uint8_t t = rc4->s[i];
-        rc4->s[i] = rc4->s[j];
-        rc4->s[j] = t;
-        uint8_t k = rc4->s[(uint8_t)(rc4->s[i] + rc4->s[j])];
-        out[n] = (uint8_t)(in[n] ^ k);
+        si = s[i];
+        j = (uint8_t)(j + si);
+        sj = s[j];
+        s[i] = sj;
+        s[j] = si;
+        k0 = s[(uint8_t)(si + sj)];
+
+        i = (uint8_t)(i + 1);
+        si = s[i];
+        j = (uint8_t)(j + si);
+        sj = s[j];
+        s[i] = sj;
+        s[j] = si;
+        k1 = s[(uint8_t)(si + sj)];
+
+        i = (uint8_t)(i + 1);
+        si = s[i];
+        j = (uint8_t)(j + si);
+        sj = s[j];
+        s[i] = sj;
+        s[j] = si;
+        k2 = s[(uint8_t)(si + sj)];
+
+        i = (uint8_t)(i + 1);
+        si = s[i];
+        j = (uint8_t)(j + si);
+        sj = s[j];
+        s[i] = sj;
+        s[j] = si;
+        k3 = s[(uint8_t)(si + sj)];
+
+        out[n]     = (uint8_t)(in[n]     ^ k0);
+        out[n + 1] = (uint8_t)(in[n + 1] ^ k1);
+        out[n + 2] = (uint8_t)(in[n + 2] ^ k2);
+        out[n + 3] = (uint8_t)(in[n + 3] ^ k3);
     }
+    for (; n < len; ++n) {
+        i = (uint8_t)(i + 1);
+        uint8_t si = s[i];
+        j = (uint8_t)(j + si);
+        uint8_t sj = s[j];
+        s[i] = sj;
+        s[j] = si;
+        out[n] = (uint8_t)(in[n] ^ s[(uint8_t)(si + sj)]);
+    }
+    memcpy(rc4->s, s, sizeof(s));
     rc4->i = i;
     rc4->j = j;
 }
 
 void rc4_discard(rc4_t *rc4, size_t n) {
+    if (n == 0)
+        return;
+    uint8_t *s = rc4->s;
     uint8_t i = rc4->i, j = rc4->j;
     for (size_t k = 0; k < n; ++k) {
         i = (uint8_t)(i + 1);
-        j = (uint8_t)(j + rc4->s[i]);
-        uint8_t t = rc4->s[i];
-        rc4->s[i] = rc4->s[j];
-        rc4->s[j] = t;
+        uint8_t si = s[i];
+        j = (uint8_t)(j + si);
+        uint8_t sj = s[j];
+        s[i] = sj;
+        s[j] = si;
     }
     rc4->i = i;
     rc4->j = j;
@@ -65,40 +119,97 @@ void rc4_discard(rc4_t *rc4, size_t n) {
 #ifdef USE_MBEDTLS
 #include <mbedtls/bignum.h>
 
+static pthread_once_t g_dh_once = PTHREAD_ONCE_INIT;
+static mbedtls_mpi g_dh_p;
+static mbedtls_mpi g_dh_rr;
+static int g_dh_ready = 0;
+
+static void dh_init_once(void) {
+    mbedtls_mpi_init(&g_dh_p);
+    mbedtls_mpi_init(&g_dh_rr);
+    if (mbedtls_mpi_read_binary(&g_dh_p, MSE_PRIME, MSE_DH_LEN) == 0) {
+        mbedtls_mpi b, e, r;
+        mbedtls_mpi_init(&b);
+        mbedtls_mpi_init(&e);
+        mbedtls_mpi_init(&r);
+        /* Precompute Montgomery R^2 mod P once under pthread_once so all
+           subsequent modexps only read g_dh_p and g_dh_rr. */
+        if (mbedtls_mpi_lset(&b, 2) == 0 &&
+            mbedtls_mpi_lset(&e, 3) == 0 &&
+            mbedtls_mpi_exp_mod(&r, &b, &e, &g_dh_p, &g_dh_rr) == 0) {
+            g_dh_ready = 1;
+        }
+        mbedtls_mpi_free(&b);
+        mbedtls_mpi_free(&e);
+        mbedtls_mpi_free(&r);
+    }
+}
+
 static void dh_modexp(const uint8_t *base, size_t base_len,
                       const uint8_t exp[MSE_DH_LEN],
                       uint8_t out[MSE_DH_LEN]) {
-    mbedtls_mpi b, e, p, r;
+    pthread_once(&g_dh_once, dh_init_once);
+    mbedtls_mpi b, e, r;
     mbedtls_mpi_init(&b);
     mbedtls_mpi_init(&e);
-    mbedtls_mpi_init(&p);
     mbedtls_mpi_init(&r);
     mbedtls_mpi_read_binary(&b, base, base_len);
     mbedtls_mpi_read_binary(&e, exp, MSE_DH_LEN);
-    mbedtls_mpi_read_binary(&p, MSE_PRIME, MSE_DH_LEN);
-    mbedtls_mpi_exp_mod(&r, &b, &e, &p, NULL);
+    if (g_dh_ready) {
+        mbedtls_mpi_exp_mod(&r, &b, &e, &g_dh_p, &g_dh_rr);
+    } else {
+        mbedtls_mpi p;
+        mbedtls_mpi_init(&p);
+        mbedtls_mpi_read_binary(&p, MSE_PRIME, MSE_DH_LEN);
+        mbedtls_mpi_exp_mod(&r, &b, &e, &p, NULL);
+        mbedtls_mpi_free(&p);
+    }
     mbedtls_mpi_write_binary(&r, out, MSE_DH_LEN);
     mbedtls_mpi_free(&b);
     mbedtls_mpi_free(&e);
-    mbedtls_mpi_free(&p);
     mbedtls_mpi_free(&r);
 }
 #else
 #include <openssl/bn.h>
 
+static pthread_once_t g_dh_once = PTHREAD_ONCE_INIT;
+static BIGNUM *g_dh_p = NULL;
+static BN_MONT_CTX *g_dh_mont = NULL;
+
+static void dh_init_once(void) {
+    BN_CTX *ctx = BN_CTX_new();
+    if (!ctx)
+        return;
+    BIGNUM *p = BN_bin2bn(MSE_PRIME, MSE_DH_LEN, NULL);
+    BN_MONT_CTX *mont = BN_MONT_CTX_new();
+    if (p && mont && BN_MONT_CTX_set(mont, p, ctx)) {
+        g_dh_p = p;
+        g_dh_mont = mont;
+    } else {
+        BN_free(p);
+        BN_MONT_CTX_free(mont);
+    }
+    BN_CTX_free(ctx);
+}
+
 static void dh_modexp(const uint8_t *base, size_t base_len,
                       const uint8_t exp[MSE_DH_LEN],
                       uint8_t out[MSE_DH_LEN]) {
+    pthread_once(&g_dh_once, dh_init_once);
     BN_CTX *ctx = BN_CTX_new();
     BIGNUM *b = BN_bin2bn(base, (int)base_len, NULL);
     BIGNUM *e = BN_bin2bn(exp, MSE_DH_LEN, NULL);
-    BIGNUM *p = BN_bin2bn(MSE_PRIME, MSE_DH_LEN, NULL);
     BIGNUM *r = BN_new();
-    BN_mod_exp(r, b, e, p, ctx);
+    if (g_dh_p && g_dh_mont) {
+        BN_mod_exp_mont(r, b, e, g_dh_p, ctx, g_dh_mont);
+    } else {
+        BIGNUM *p = BN_bin2bn(MSE_PRIME, MSE_DH_LEN, NULL);
+        BN_mod_exp(r, b, e, p, ctx);
+        BN_free(p);
+    }
     BN_bn2binpad(r, out, MSE_DH_LEN);
     BN_free(b);
     BN_free(e);
-    BN_free(p);
     BN_free(r);
     BN_CTX_free(ctx);
 }

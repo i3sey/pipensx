@@ -7,6 +7,7 @@
 
 #include <assert.h>
 #include <errno.h>
+#include <pthread.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -1188,6 +1189,85 @@ static void test_peer_send_pex_bounds(void) {
     close(fds[1]);
 }
 
+typedef struct {
+    int fd;
+    uint32_t count;
+} burst_writer_arg_t;
+
+static void *burst_piece_writer(void *arg) {
+    const burst_writer_arg_t *w = (const burst_writer_arg_t *)arg;
+    uint8_t msg[4 + 1 + 8 + 8192];
+    for (uint32_t i = 0; i < w->count; ++i) {
+        fill_piece(msg, i);
+        send_all(w->fd, msg, sizeof(msg));
+    }
+    return NULL;
+}
+
+static void test_recv_drain_cap_and_fifo_pipeline(void) {
+    /* 80 x 8205-byte PIECE frames (~656 KiB) exceeds the 512 KiB per-tick cap. */
+    const uint32_t total_frames = 80;
+    int fds[2];
+    assert(socketpair(AF_UNIX, SOCK_STREAM, 0, fds) == 0);
+    assert(net_set_nonblock(fds[0]));
+
+    peer_t peer = {0};
+    peer.fd = fds[0];
+    peer.state = PS_ACTIVE;
+    peer_ctx_t ctx = {0};
+    ctx.num_pieces = total_frames;
+    for (uint32_t i = 0; i < total_frames; ++i)
+        peer.pipeline[peer.pipeline_len++] = (block_req_t){(int)i, 0, 8192, 100 + i};
+
+    burst_writer_arg_t warg = {fds[1], total_frames};
+    pthread_t writer;
+    assert(pthread_create(&writer, NULL, burst_piece_writer, &warg) == 0);
+
+    block_capture_t capture = {0};
+    /* Wait until at least one byte is readable, then verify one peer_recv caps
+       at 512 KiB (leaving frames for the next tick) and preserves FIFO order. */
+    struct pollfd pfd = {fds[0], POLLIN, 0};
+    assert(poll(&pfd, 1, 2000) > 0);
+    assert(peer_recv(&peer, &ctx, capture_block, NULL, NULL, &capture) == 0);
+    assert(capture.count > 0 && capture.count < (int)total_frames);
+    /* Remaining pipeline entries must stay strictly FIFO-ordered. */
+    for (int i = 1; i < peer.pipeline_len; ++i)
+        assert(peer.pipeline[i].index == peer.pipeline[i - 1].index + 1);
+
+    /* Drain the remainder across subsequent ticks until all frames arrive. */
+    int ticks = 0;
+    while (capture.count < (int)total_frames && ticks++ < 20) {
+        assert(poll(&pfd, 1, 2000) > 0);
+        assert(peer_recv(&peer, &ctx, capture_block, NULL, NULL, &capture) == 0);
+    }
+    assert(pthread_join(writer, NULL) == 0);
+    assert(capture.count == (int)total_frames);
+    assert(peer.pipeline_len == 0);
+
+    /* Test 32 KiB compaction threshold: seed a partial frame near rbuf_cap
+       with space < 32 KiB and rbuf_head > 0, then send the tail. */
+    uint8_t frame[4 + 1 + 8 + 8192];
+    fill_piece(frame, 0);
+    peer.pipeline[0] = (block_req_t){0, 0, 8192, 500};
+    peer.pipeline_len = 1;
+    free(peer.rbuf);
+    peer.rbuf_cap = PEER_RECV_BUFFER_SIZE;
+    peer.rbuf = (uint8_t *)calloc(1, peer.rbuf_cap);
+    assert(peer.rbuf);
+    peer.rbuf_head = peer.rbuf_cap - 1024;
+    peer.rbuf_len = peer.rbuf_head + 16;
+    memcpy(peer.rbuf + peer.rbuf_head, frame, 16);
+    send_all(fds[1], frame + 16, sizeof(frame) - 16);
+    capture.count = 0;
+    assert(peer_recv(&peer, &ctx, capture_block, NULL, NULL, &capture) == 0);
+    assert(capture.count == 1);
+    assert(peer.rbuf_head == 0 && peer.rbuf_len == 0);
+
+    peer_fini(&peer);
+    close(fds[0]);
+    close(fds[1]);
+}
+
 int main(void) {
     test_holepunch_extension_wire();
     test_peer_exchange_uses_receiver_extension_id();
@@ -1224,6 +1304,7 @@ int main(void) {
     test_recv_drains_socket_until_would_block();
     test_receive_buffer_holds_256_kib();
     test_recv_reassembles_message_split_across_reads();
+    test_recv_drain_cap_and_fifo_pipeline();
     test_piece_receipt_samples_block_latency();
     test_late_piece_after_expire_is_not_a_strike();
     test_late_piece_after_mass_expire_is_not_a_strike();
