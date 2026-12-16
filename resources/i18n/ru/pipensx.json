@@ -933,7 +933,12 @@
     "screen_on_60": "60 минут",
     "screen_on_duration_note": "Время отсчитывается без ввода. Кнопка или касание сбрасывает таймер. По истечении времени заставка может выключить экран.",
     "catalog_ultranx_only": "Только notUltraNX",
-    "catalog_ultranx_only_hint": "Показывать в каталоге только игры с notUltraNX. Удобно на мобильной сети без оплаты debrid."
+    "catalog_ultranx_only_hint": "Показывать в каталоге только игры с notUltraNX. Удобно на мобильной сети без оплаты debrid.",
+    "nca_verification": "Проверка подписей NCA",
+    "nca_verification_off": "Выкл",
+    "nca_verification_warn": "Предупреждать",
+    "nca_verification_block": "Блокировать",
+    "nca_verification_note": "Проверяет подпись заголовка каждого NCA (нужен header_key в sdmc:/switch/prod.keys) и хэш content-ID до фиксации установки. Локальные форвардеры исключены."
   },
   "about": {
     "version": "Версия {}",
@@ -1450,5 +1455,12 @@
     "pref_torrent": "Всегда торрент, если доступен",
     "choose_source_question": "Откуда скачать игру?",
     "source_torrent": "Торрент"
+  },
+  "install": {
+    "nca_warn_reason_sig": "неверная фиксированная подпись заголовка",
+    "nca_warn_reason_hash": "несовпадение SHA-256 с content-ID",
+    "nca_warn_body": "Обнаружен изменённый или неподписанный NCA в {}:\n{}\nПричина: {}.\n\nМоды и фанатские переводы часто не проходят эту проверку. Всё равно установить?",
+    "nca_warn_cancel": "Отменить установку",
+    "nca_warn_continue": "Всё равно установить"
   }
 }

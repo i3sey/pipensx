@@ -519,6 +519,24 @@ public:
         return installTarget_.load(std::memory_order_relaxed);
     }
 
+    void setNcaVerifyMode(install::NcaVerifyMode mode) {
+        ncaVerifyMode_.store(mode, std::memory_order_relaxed);
+    }
+
+    install::NcaVerifyMode ncaVerifyMode() const {
+        return ncaVerifyMode_.load(std::memory_order_relaxed);
+    }
+
+    void setNcaVerifyWarnCallback(install::NcaVerifyWarnCallback callback) {
+        std::lock_guard<std::mutex> lock(verifyCallbackMutex_);
+        ncaVerifyWarnCallback_ = std::move(callback);
+    }
+
+    install::NcaVerifyWarnCallback ncaVerifyWarnCallback() const {
+        std::lock_guard<std::mutex> lock(verifyCallbackMutex_);
+        return ncaVerifyWarnCallback_;
+    }
+
     bool hasActiveTransfer() const;
     std::vector<DownloadPowerTask> powerSnapshot() const;
     // Cheap status probe for consumers that need to shed optional memory
@@ -709,6 +727,10 @@ private:
     std::atomic<bool> stopping_{false};
     std::atomic<install::InstallStorageTarget> installTarget_{
         install::InstallStorageTarget::SdCard};
+    std::atomic<install::NcaVerifyMode> ncaVerifyMode_{
+        install::NcaVerifyMode::Warn};
+    mutable std::mutex verifyCallbackMutex_;
+    install::NcaVerifyWarnCallback ncaVerifyWarnCallback_;
     bool workerStarted_ = false;
 
     // One writer owns queue.bencode. Producers only advance the requested

@@ -917,6 +917,76 @@ int main(int argc, char** argv) {
                              : std::string(InstalledNroPath));
         manager.setInstallTarget(
             installTargetFor(settings.get().installLocation));
+        manager.setNcaVerifyMode(
+            ncaVerifyModeFor(settings.get().ncaVerification));
+        struct NcaVerifyPromptGate {
+            std::mutex mutex;
+            std::condition_variable cv;
+            bool shuttingDown = false;
+            bool answered = false;
+            bool allow = false;
+
+            void cancelAll() {
+                std::lock_guard<std::mutex> lock(mutex);
+                shuttingDown = true;
+                answered = true;
+                allow = false;
+                cv.notify_all();
+            }
+        };
+        auto ncaVerifyGate = std::make_shared<NcaVerifyPromptGate>();
+        manager.setNcaVerifyWarnCallback(
+            [ncaVerifyGate](const pipensx::install::NcaVerifyFailure& failure) -> bool {
+                std::unique_lock<std::mutex> lock(ncaVerifyGate->mutex);
+                if (ncaVerifyGate->shuttingDown || gUiShuttingDown.load())
+                    return false;
+                ncaVerifyGate->answered = false;
+                ncaVerifyGate->allow = false;
+                const std::string pkg = failure.packageName.empty()
+                                            ? tr("pipensx/common/unknown")
+                                            : failure.packageName;
+                const std::string nca = failure.ncaName.empty()
+                                            ? tr("pipensx/common/unknown")
+                                            : failure.ncaName;
+                const std::string reason =
+                    failure.kind == pipensx::install::NcaVerifyFailureKind::ContentHashMismatch
+                        ? tr("pipensx/install/nca_warn_reason_hash")
+                        : tr("pipensx/install/nca_warn_reason_sig");
+                const std::string body =
+                    tr("pipensx/install/nca_warn_body", pkg, nca, reason);
+                brls::sync([ncaVerifyGate, body] {
+                    if (gUiShuttingDown.load()) {
+                        std::lock_guard<std::mutex> l(ncaVerifyGate->mutex);
+                        ncaVerifyGate->answered = true;
+                        ncaVerifyGate->allow = false;
+                        ncaVerifyGate->cv.notify_all();
+                        return;
+                    }
+                    auto* dialog = new brls::Dialog(body);
+                    dialog->setCancelable(false);
+                    dialog->addButton(
+                        tr("pipensx/install/nca_warn_cancel"),
+                        [ncaVerifyGate] {
+                            std::lock_guard<std::mutex> l(ncaVerifyGate->mutex);
+                            ncaVerifyGate->answered = true;
+                            ncaVerifyGate->allow = false;
+                            ncaVerifyGate->cv.notify_all();
+                        });
+                    dialog->addButton(
+                        tr("pipensx/install/nca_warn_continue"),
+                        [ncaVerifyGate] {
+                            std::lock_guard<std::mutex> l(ncaVerifyGate->mutex);
+                            ncaVerifyGate->answered = true;
+                            ncaVerifyGate->allow = true;
+                            ncaVerifyGate->cv.notify_all();
+                        });
+                    dialog->open();
+                });
+                ncaVerifyGate->cv.wait(lock, [&] {
+                    return ncaVerifyGate->answered || ncaVerifyGate->shuttingDown;
+                });
+                return !ncaVerifyGate->shuttingDown && ncaVerifyGate->allow;
+            });
         manager.setMaxActiveDownloads(settings.get().maxActiveDownloads);
         manager.setTorboxApiKey(settings.get().torboxApiKey);
         manager.setTorrserverUrl(settings.get().torrserverUrl);
@@ -2332,6 +2402,7 @@ int main(int argc, char** argv) {
         startupStage("manager shutdown");
         uiAlive.store(false);
         gUiShuttingDown.store(true, std::memory_order_relaxed);
+        ncaVerifyGate->cancelAll();
         joinArchiveWorker();
         if (initialDataLoader.thread.joinable())
             initialDataLoader.thread.join();

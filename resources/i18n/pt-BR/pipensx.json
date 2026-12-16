@@ -933,7 +933,12 @@
     "screen_on_60": "60 minutos",
     "screen_on_duration_note": "Os tempos contam a inatividade. Um botão ou toque reinicia a contagem. Ao acabar o tempo, o protetor pode apagar a tela.",
     "catalog_ultranx_only": "Apenas notUltraNX",
-    "catalog_ultranx_only_hint": "Mostrar apenas jogos disponíveis no notUltraNX. Útil em redes móveis sem debrid pago."
+    "catalog_ultranx_only_hint": "Mostrar apenas jogos disponíveis no notUltraNX. Útil em redes móveis sem debrid pago.",
+    "nca_verification": "Verificação de assinaturas NCA",
+    "nca_verification_off": "Desativada",
+    "nca_verification_warn": "Avisar",
+    "nca_verification_block": "Bloquear",
+    "nca_verification_note": "Verifica a assinatura do cabeçalho de cada NCA (requer header_key em sdmc:/switch/prod.keys) e o hash content-ID antes de confirmar. Forwarders locais são isentos."
   },
   "about": {
     "version": "Versão {}",
@@ -1450,5 +1455,12 @@
     "pref_torrent": "Sempre torrent se disponível",
     "choose_source_question": "Escolher fonte de download",
     "source_torrent": "Torrent"
+  },
+  "install": {
+    "nca_warn_reason_sig": "assinatura de cabeçalho de chave fixa inválida",
+    "nca_warn_reason_hash": "hash SHA-256 não corresponde ao content-ID",
+    "nca_warn_body": "NCA modificado ou sem assinatura detectado em {}:\n{}\nMotivo: {}.\n\nMods e traduções costumam falhar nessa verificação. Instalar mesmo assim?",
+    "nca_warn_cancel": "Cancelar instalação",
+    "nca_warn_continue": "Instalar mesmo assim"
   }
 }

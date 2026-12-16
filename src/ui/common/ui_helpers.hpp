@@ -35,6 +35,18 @@ inline pipensx::install::InstallStorageTarget installTargetFor(InstallLocation v
                : pipensx::install::InstallStorageTarget::SdCard;
 }
 
+inline pipensx::install::NcaVerifyMode ncaVerifyModeFor(NcaVerificationMode value) {
+    switch (value) {
+        case NcaVerificationMode::Off:
+            return pipensx::install::NcaVerifyMode::Off;
+        case NcaVerificationMode::Warn:
+            return pipensx::install::NcaVerifyMode::Warn;
+        case NcaVerificationMode::Block:
+            return pipensx::install::NcaVerifyMode::Block;
+    }
+    return pipensx::install::NcaVerifyMode::Warn;
+}
+
 inline std::string installDestinationLabel(
     pipensx::install::InstallStorageTarget target) {
     return target == pipensx::install::InstallStorageTarget::Nand

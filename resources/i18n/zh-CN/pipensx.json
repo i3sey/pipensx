@@ -933,7 +933,12 @@
     "screen_on_60": "60 分钟",
     "screen_on_duration_note": "计时从无操作开始。按钮或触摸会重新计时。时间到后，屏幕保护可关闭屏幕。",
     "catalog_ultranx_only": "仅显示 notUltraNX",
-    "catalog_ultranx_only_hint": "目录中仅显示 notUltraNX 可用的游戏，适合移动网络且不购买 debrid 的场景。"
+    "catalog_ultranx_only_hint": "目录中仅显示 notUltraNX 可用的游戏，适合移动网络且不购买 debrid 的场景。",
+    "nca_verification": "NCA 签名验证",
+    "nca_verification_off": "关闭",
+    "nca_verification_warn": "警告",
+    "nca_verification_block": "阻止",
+    "nca_verification_note": "在提交安装前校验每个 NCA 文件头签名（需要 sdmc:/switch/prod.keys 中的 header_key）和 content-ID 哈希。本地生成的快捷方式不受影响。"
   },
   "about": {
     "version": "版本 {}",
@@ -1450,5 +1455,12 @@
     "pref_torrent": "可用时始终使用种子",
     "choose_source_question": "选择下载来源",
     "source_torrent": "种子"
+  },
+  "install": {
+    "nca_warn_reason_sig": "固定密钥文件头签名无效",
+    "nca_warn_reason_hash": "SHA-256 与 content-ID 哈希不匹配",
+    "nca_warn_body": "在 {} 中检测到已修改或未签名的 NCA：\n{}\n原因：{}。\n\n模组和汉化补丁通常会触发此提示。仍要继续安装吗？",
+    "nca_warn_cancel": "取消安装",
+    "nca_warn_continue": "仍要安装"
   }
 }

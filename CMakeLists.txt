@@ -219,6 +219,7 @@ set(APP_SERVICE_SOURCES
     src/app/debrid_transfer.cpp
     src/app/remote_archive.cpp
     src/install/install_journal.cpp
+    src/install/nca_verifier.cpp
     src/install/system_cleanup.cpp
     src/install/package_stream.cpp
 )

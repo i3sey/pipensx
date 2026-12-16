@@ -43,7 +43,10 @@ public:
                        uint32_t completedPackages,
                        install::InstallStorageTarget installTarget,
                        StreamBudgetArbiter& arbiter,
-                       Progress progress)
+                       Progress progress,
+                       install::NcaVerifyMode ncaVerifyMode =
+                           install::NcaVerifyMode::Off,
+                       install::NcaVerifyWarnCallback ncaVerifyWarnCallback = {})
         : metainfo_(metainfo), taskId_(std::move(taskId)),
           backend_(streamInstall
                        ? install::createInstallBackend(workingRoot, installTarget)
@@ -56,6 +59,10 @@ public:
           producerOrdinal_(completedPackages),
           pacer_(64 * 1024 * 1024),
           progress_(std::move(progress)) {
+        if (backend_ && ncaVerifyMode != install::NcaVerifyMode::Off) {
+            backend_->setNcaVerification(ncaVerifyMode,
+                                         std::move(ncaVerifyWarnCallback));
+        }
         arbiter_ = &arbiter;
         bool useSelection = !fileSelection.empty();
         if (useSelection && fileSelection.size() != metainfo_.num_files) {

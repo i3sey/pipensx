@@ -933,7 +933,12 @@
     "screen_on_60": "60 minuti",
     "screen_on_duration_note": "Il tempo conta l’inattività. Un pulsante o tocco riavvia il timer. Alla scadenza, il salvaschermo può spegnere lo schermo.",
     "catalog_ultranx_only": "Solo notUltraNX",
-    "catalog_ultranx_only_hint": "Mostra solo i giochi disponibili su notUltraNX. Utile su rete mobile senza debrid a pagamento."
+    "catalog_ultranx_only_hint": "Mostra solo i giochi disponibili su notUltraNX. Utile su rete mobile senza debrid a pagamento.",
+    "nca_verification": "Verifica firme NCA",
+    "nca_verification_off": "Disattivata",
+    "nca_verification_warn": "Avvisa",
+    "nca_verification_block": "Blocca",
+    "nca_verification_note": "Verifica la firma dell'intestazione di ogni NCA (richiede header_key in sdmc:/switch/prod.keys) e l'hash content-ID prima del commit. I forwarder locali sono esclusi."
   },
   "about": {
     "version": "Versione {}",
@@ -1450,5 +1455,12 @@
     "pref_torrent": "Sempre torrent se disponibile",
     "choose_source_question": "Scegli sorgente di download",
     "source_torrent": "Torrent"
+  },
+  "install": {
+    "nca_warn_reason_sig": "firma dell'intestazione a chiave fissa non valida",
+    "nca_warn_reason_hash": "hash SHA-256 diverso dal content-ID",
+    "nca_warn_body": "Rilevato NCA modificato o non firmato in {}:\n{}\nMotivo: {}.\n\nMod e traduzioni falliscono spesso questo controllo. Installare comunque?",
+    "nca_warn_cancel": "Annulla installazione",
+    "nca_warn_continue": "Installa comunque"
   }
 }

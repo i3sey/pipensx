@@ -525,6 +525,28 @@ public:
         return true;
     }
 
+    void setNcaVerification(
+        NcaVerifyMode mode,
+        NcaVerifyWarnCallback onWarn = {},
+        const NcaHeaderKey* headerKeyOverride = nullptr,
+        const uint8_t* rsaModulusOverride = nullptr) override {
+        verifyMode_ = mode;
+        verifyWarnCallback_ = std::move(onWarn);
+        if (headerKeyOverride) {
+            headerKey_ = *headerKeyOverride;
+            headerKeyLoaded_ = true;
+            headerKeyOverrideSet_ = true;
+        } else {
+            headerKeyOverrideSet_ = false;
+        }
+        if (rsaModulusOverride) {
+            std::memcpy(rsaModulusOverride_.data(), rsaModulusOverride, 256);
+            rsaModulusOverrideSet_ = true;
+        } else {
+            rsaModulusOverrideSet_ = false;
+        }
+    }
+
     bool beginPackage(const std::string& taskId,
                       const std::string& packageName) override {
         rollbackPackage();
@@ -592,6 +614,8 @@ public:
         current_->name = name;
         current_->id = id;
         current_->meta = isMeta;
+        headerBufFilled_ = 0;
+        headerChecked_ = false;
         resetFileTelemetry(now_ms());
         if (size == 0) {
             log_msg("[install] NCA begin '%s' size=pending id=%s meta=%d\n",
@@ -720,6 +744,19 @@ public:
             error_ = "NCA data exceeds declared size.";
             return false;
         }
+        if (verifyMode_ != NcaVerifyMode::Off && !verifyOverrideApproved_ &&
+            !headerChecked_ && current_->written == headerBufFilled_ &&
+            headerBufFilled_ < kNcaHeaderVerifyBytes) {
+            const size_t take = std::min(size,
+                                         kNcaHeaderVerifyBytes - headerBufFilled_);
+            std::memcpy(headerBuf_.data() + headerBufFilled_, data, take);
+            headerBufFilled_ += take;
+            if (headerBufFilled_ == kNcaHeaderVerifyBytes) {
+                headerChecked_ = true;
+                if (!verifyBufferedNcaHeader())
+                    return false;
+            }
+        }
         prepareFileTelemetry();
         bool track = telemetry_enabled();
         uint64_t ncmUs = 0;
@@ -819,6 +856,16 @@ public:
                     current_->name.c_str(),
                     hexBytes(current_->id.c, sizeof(current_->id.c)).c_str(),
                     hexBytes(digest.data(), sizeof(current_->id.c)).c_str());
+            if (verifyMode_ != NcaVerifyMode::Off && !verifyOverrideApproved_) {
+                NcaVerifyFailure failure;
+                failure.kind = NcaVerifyFailureKind::ContentHashMismatch;
+                failure.packageName = packageName_;
+                failure.ncaName = current_->name;
+                failure.detail = "Modified NCA detected: '" + current_->name +
+                                 "' SHA-256 does not match its content ID.";
+                if (!handleVerificationFailure(failure))
+                    return false;
+            }
         }
         log_msg("[install] NCA complete '%s' bytes=%llu\n",
                 current_->name.c_str(),
@@ -1323,6 +1370,11 @@ public:
                       "Sha256Context must be raw-serializable");
         if (!active_)
             return {};
+        // Never checkpoint mid-header before the first 0x400 bytes of an NCA
+        // have been buffered and verified; NXB1 does not persist headerBuf_.
+        if (current_ && current_->written > 0 &&
+            current_->written < kNcaHeaderVerifyBytes)
+            return {};
         std::string blob("NXB1");
         putU64(blob, static_cast<uint64_t>(storageId_));
         putStr(blob, taskId_);
@@ -1500,6 +1552,18 @@ public:
                 log_msg("[install] resume rejected: '%s' is missing\n",
                         content.name.c_str());
                 break;
+            }
+        }
+        if (valid && verifyMode_ != NcaVerifyMode::Off &&
+            currentIndexPlusOne != 0) {
+            const Content& activeContent = contents[currentIndexPlusOne - 1];
+            if (activeContent.written > 0 &&
+                activeContent.written < kNcaHeaderVerifyBytes) {
+                log_msg("[install] resume rejected: '%s' checkpointed mid-NCA "
+                        "header (%llu bytes)\n",
+                        activeContent.name.c_str(),
+                        static_cast<unsigned long long>(activeContent.written));
+                valid = false;
             }
         }
         if (!valid) {
@@ -1861,6 +1925,75 @@ private:
         applicationId_ = 0;
         previousRecords_.clear();
         ncmDiagnosticSent_ = false;
+        verifyOverrideApproved_ = false;
+        missingKeyLogged_ = false;
+        headerBufFilled_ = 0;
+        headerChecked_ = false;
+    }
+
+    bool handleVerificationFailure(const NcaVerifyFailure& failure) {
+        log_msg("[install] NCA verification failed mode=%s pkg='%s' nca='%s': %s\n",
+                ncaVerifyModeName(verifyMode_), failure.packageName.c_str(),
+                failure.ncaName.c_str(), failure.detail.c_str());
+        if (verifyMode_ == NcaVerifyMode::Off || verifyOverrideApproved_)
+            return true;
+        if (verifyMode_ == NcaVerifyMode::Block) {
+            error_ = failure.detail;
+            return false;
+        }
+        if (verifyWarnCallback_) {
+            if (verifyWarnCallback_(failure)) {
+                verifyOverrideApproved_ = true;
+                log_msg("[install] user approved unverified NCA override for '%s'\n",
+                        packageName_.c_str());
+                return true;
+            }
+            error_ = failure.detail;
+            return false;
+        }
+        return true;
+    }
+
+    bool verifyBufferedNcaHeader() {
+        if (!headerKeyLoaded_ && !headerKeyOverrideSet_) {
+            std::string keyErr;
+            headerKeyLoaded_ = true;
+            if (loadDefaultHeaderKey(headerKey_, keyErr)) {
+                log_msg("[install] loaded NCA header_key from %s\n",
+                        headerKey_.sourcePath.c_str());
+            } else {
+                log_msg("[install] NCA header_key not loaded: %s\n",
+                        keyErr.c_str());
+            }
+        }
+        if (!headerKey_.valid) {
+            if (verifyMode_ == NcaVerifyMode::Block) {
+                NcaVerifyFailure failure;
+                failure.kind = NcaVerifyFailureKind::MissingHeaderKey;
+                failure.packageName = packageName_;
+                failure.ncaName = current_ ? current_->name : currentName_;
+                failure.detail =
+                    "NCA header signature verification requires header_key in "
+                    "sdmc:/switch/prod.keys.";
+                return handleVerificationFailure(failure);
+            }
+            if (!missingKeyLogged_) {
+                missingKeyLogged_ = true;
+                log_msg("[install] warning: header_key unavailable in "
+                        "sdmc:/switch/prod.keys — skipping NCA header "
+                        "signature check (content-ID hash check active)\n");
+            }
+            return true;
+        }
+        const NcaVerifyFailure failure = verifyEncryptedNcaHeader(
+            headerBuf_.data(), headerKey_, packageName_,
+            current_ ? current_->name : currentName_,
+            rsaModulusOverrideSet_ ? rsaModulusOverride_.data() : nullptr);
+        if (failure.failed())
+            return handleVerificationFailure(failure);
+        log_msg("[install] NCA header signature OK '%s'\n",
+                current_ ? current_->name.c_str() : currentName_.c_str());
+        return true;
     }
 
     std::string root_;
@@ -1917,6 +2050,18 @@ private:
     bool applicationRecordTouched_ = false;
     // F5: only the first NCM failure of a package becomes a [diagnostic].
     bool ncmDiagnosticSent_ = false;
+    NcaVerifyMode verifyMode_ = NcaVerifyMode::Off;
+    NcaVerifyWarnCallback verifyWarnCallback_;
+    NcaHeaderKey headerKey_;
+    bool headerKeyLoaded_ = false;
+    bool headerKeyOverrideSet_ = false;
+    std::array<uint8_t, 256> rsaModulusOverride_ {};
+    bool rsaModulusOverrideSet_ = false;
+    bool verifyOverrideApproved_ = false;
+    bool missingKeyLogged_ = false;
+    std::array<uint8_t, kNcaHeaderVerifyBytes> headerBuf_ {};
+    size_t headerBufFilled_ = 0;
+    bool headerChecked_ = false;
 };
 
 } // namespace

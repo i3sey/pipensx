@@ -1,7 +1,12 @@
+#include "content_meta.hpp"
 #include "install_backend.hpp"
 
 #ifndef __SWITCH__
 
+#include <openssl/evp.h>
+
+#include <algorithm>
+#include <array>
 #include <cctype>
 #include <cerrno>
 #include <cstdio>
@@ -156,9 +161,32 @@ public:
         return true;
     }
 
+    void setNcaVerification(
+        NcaVerifyMode mode,
+        NcaVerifyWarnCallback onWarn = {},
+        const NcaHeaderKey* headerKeyOverride = nullptr,
+        const uint8_t* rsaModulusOverride = nullptr) override {
+        verifyMode_ = mode;
+        verifyWarnCallback_ = std::move(onWarn);
+        if (headerKeyOverride) {
+            headerKey_ = *headerKeyOverride;
+            headerKeyLoaded_ = true;
+            headerKeyOverrideSet_ = true;
+        } else {
+            headerKeyOverrideSet_ = false;
+        }
+        if (rsaModulusOverride) {
+            std::memcpy(rsaModulusOverride_.data(), rsaModulusOverride, 256);
+            rsaModulusOverrideSet_ = true;
+        } else {
+            rsaModulusOverrideSet_ = false;
+        }
+    }
+
     bool beginPackage(const std::string& taskId,
                       const std::string& packageName) override {
         rollbackPackage();
+        packageName_ = packageName;
         packageApplicationId_ = titleIdInName(packageName);
         directory_ = root_ + "/install-sim/" + taskId + "-" +
                      safeName(packageName);
@@ -177,6 +205,17 @@ public:
         }
         expectedFile_ = size;
         writtenFile_ = 0;
+        currentName_ = name;
+        bool isMeta = false;
+        currentIsNca_ = parseNcaContentId(name, currentNcaId_.data(), isMeta);
+        headerBufFilled_ = 0;
+        headerChecked_ = false;
+        resetSha();
+        if (currentIsNca_ && verifyMode_ != NcaVerifyMode::Off) {
+            shaCtx_ = EVP_MD_CTX_new();
+            if (shaCtx_ && EVP_DigestInit_ex(shaCtx_, EVP_sha256(), nullptr) != 1)
+                resetSha();
+        }
         filePath_ = directory_ + "/" + safeName(name);
         file_ = std::fopen(filePath_.c_str(), "w+b");
         if (!file_) {
@@ -199,11 +238,30 @@ public:
     }
 
     bool writeFile(const uint8_t* data, size_t size) override {
-        if (!file_ || writtenFile_ + size > expectedFile_ ||
-            std::fwrite(data, 1, size, file_) != size) {
+        if (!file_ || writtenFile_ + size > expectedFile_) {
             error_ = "Unable to write PC installation file.";
             return false;
         }
+        if (currentIsNca_ && verifyMode_ != NcaVerifyMode::Off &&
+            !verifyOverrideApproved_ && !headerChecked_ &&
+            writtenFile_ == headerBufFilled_ &&
+            headerBufFilled_ < kNcaHeaderVerifyBytes) {
+            const size_t take = std::min(size,
+                                         kNcaHeaderVerifyBytes - headerBufFilled_);
+            std::memcpy(headerBuf_.data() + headerBufFilled_, data, take);
+            headerBufFilled_ += take;
+            if (headerBufFilled_ == kNcaHeaderVerifyBytes) {
+                headerChecked_ = true;
+                if (!verifyBufferedNcaHeader())
+                    return false;
+            }
+        }
+        if (std::fwrite(data, 1, size, file_) != size) {
+            error_ = "Unable to write PC installation file.";
+            return false;
+        }
+        if (shaCtx_)
+            EVP_DigestUpdate(shaCtx_, data, size);
         writtenFile_ += size;
         installed_ += size;
         return true;
@@ -211,14 +269,39 @@ public:
 
     bool endFile() override {
         if (!file_ || writtenFile_ != expectedFile_) {
+            resetSha();
             error_ = "PC installation file size mismatch.";
             return false;
         }
         bool ok = std::fflush(file_) == 0 && std::fclose(file_) == 0;
         file_ = nullptr;
-        if (!ok)
+        if (!ok) {
+            resetSha();
             error_ = "Unable to flush PC installation file.";
-        return ok;
+            return false;
+        }
+        if (currentIsNca_ && shaCtx_ && verifyMode_ != NcaVerifyMode::Off &&
+            !verifyOverrideApproved_) {
+            unsigned char digest[32] {};
+            unsigned int digestLen = 0;
+            if (EVP_DigestFinal_ex(shaCtx_, digest, &digestLen) == 1 &&
+                digestLen == 32 &&
+                std::memcmp(digest, currentNcaId_.data(), 16) != 0) {
+                NcaVerifyFailure failure;
+                failure.kind = NcaVerifyFailureKind::ContentHashMismatch;
+                failure.packageName = packageName_;
+                failure.ncaName = currentName_;
+                failure.detail = "Modified NCA detected: '" + currentName_ +
+                                 "' SHA-256 does not match its content ID.";
+                resetSha();
+                if (!handleVerificationFailure(failure))
+                    return false;
+            }
+        }
+        resetSha();
+        currentIsNca_ = false;
+        currentName_.clear();
+        return true;
     }
 
     bool commitPackage(bool& alreadyInstalled) override {
@@ -257,10 +340,22 @@ public:
         expected_ = 0;
         installed_ = 0;
         packageApplicationId_ = 0;
+        packageName_.clear();
+        currentName_.clear();
+        currentIsNca_ = false;
+        verifyOverrideApproved_ = false;
+        headerBufFilled_ = 0;
+        headerChecked_ = false;
+        resetSha();
     }
 
     std::string checkpointPackage() override {
         if (!active_)
+            return {};
+        // Never checkpoint mid-header before the first 0x400 bytes of an NCA
+        // have been buffered and verified; PCB1 does not persist headerBuf_.
+        if (file_ && currentIsNca_ && writtenFile_ > 0 &&
+            writtenFile_ < kNcaHeaderVerifyBytes)
             return {};
         // Flush so the on-disk file matches the snapshot after a crash.
         if (file_ && std::fflush(file_) != 0)
@@ -300,7 +395,6 @@ public:
                        const std::string& packageName,
                        const std::string& state) override {
         (void)taskId;
-        (void)packageName;
         rollbackPackage();
         BlobReader in { state.data(), state.size(), 0 };
         char magic[4] = {};
@@ -319,6 +413,21 @@ public:
             fileOpen > 1 || writtenFile > expectedFile) {
             error_ = "Install journal backend state is malformed.";
             return false;
+        }
+        std::string resumedName;
+        bool resumedIsNca = false;
+        std::array<uint8_t, 16> resumedNcaId {};
+        if (fileOpen) {
+            const size_t slash = filePath.rfind('/');
+            resumedName = slash == std::string::npos ? filePath
+                                                     : filePath.substr(slash + 1);
+            bool isMeta = false;
+            resumedIsNca = parseNcaContentId(resumedName, resumedNcaId.data(), isMeta);
+            if (resumedIsNca && verifyMode_ != NcaVerifyMode::Off &&
+                writtenFile > 0 && writtenFile < kNcaHeaderVerifyBytes) {
+                error_ = "Checkpointed install cannot verify partial NCA header.";
+                return false;
+            }
         }
         struct stat st {};
         if (stat(directory.c_str(), &st) != 0 || !S_ISDIR(st.st_mode)) {
@@ -344,8 +453,19 @@ public:
             }
             file_ = file;
         }
+        packageName_ = packageName;
+        packageApplicationId_ = titleIdInName(packageName);
         directory_ = std::move(directory);
         filePath_ = std::move(filePath);
+        currentName_ = std::move(resumedName);
+        currentIsNca_ = resumedIsNca;
+        currentNcaId_ = resumedNcaId;
+        if (currentIsNca_ && verifyMode_ != NcaVerifyMode::Off &&
+            writtenFile == 0) {
+            shaCtx_ = EVP_MD_CTX_new();
+            if (shaCtx_ && EVP_DigestInit_ex(shaCtx_, EVP_sha256(), nullptr) != 1)
+                resetSha();
+        }
         expectedFile_ = expectedFile;
         writtenFile_ = writtenFile;
         expected_ = expected;
@@ -368,6 +488,58 @@ public:
     }
 
 private:
+    void resetSha() {
+        if (shaCtx_) {
+            EVP_MD_CTX_free(shaCtx_);
+            shaCtx_ = nullptr;
+        }
+    }
+
+    bool handleVerificationFailure(const NcaVerifyFailure& failure) {
+        if (verifyMode_ == NcaVerifyMode::Off || verifyOverrideApproved_)
+            return true;
+        if (verifyMode_ == NcaVerifyMode::Block) {
+            error_ = failure.detail;
+            return false;
+        }
+        if (verifyWarnCallback_) {
+            if (verifyWarnCallback_(failure)) {
+                verifyOverrideApproved_ = true;
+                return true;
+            }
+            error_ = failure.detail;
+            return false;
+        }
+        return true;
+    }
+
+    bool verifyBufferedNcaHeader() {
+        if (!headerKeyLoaded_ && !headerKeyOverrideSet_) {
+            std::string keyErr;
+            headerKeyLoaded_ = true;
+            loadDefaultHeaderKey(headerKey_, keyErr);
+        }
+        if (!headerKey_.valid) {
+            if (verifyMode_ == NcaVerifyMode::Block) {
+                NcaVerifyFailure failure;
+                failure.kind = NcaVerifyFailureKind::MissingHeaderKey;
+                failure.packageName = packageName_;
+                failure.ncaName = currentName_;
+                failure.detail =
+                    "NCA header signature verification requires header_key in "
+                    "sdmc:/switch/prod.keys.";
+                return handleVerificationFailure(failure);
+            }
+            return true;
+        }
+        const NcaVerifyFailure failure = verifyEncryptedNcaHeader(
+            headerBuf_.data(), headerKey_, packageName_, currentName_,
+            rsaModulusOverrideSet_ ? rsaModulusOverride_.data() : nullptr);
+        if (failure.failed())
+            return handleVerificationFailure(failure);
+        return true;
+    }
+
     bool benchmarkMode_ = false;
     std::vector<std::string> benchmarkFiles_;
     void cleanBenchmarkFiles() {
@@ -378,6 +550,8 @@ private:
     }
     std::string root_;
     std::string directory_;
+    std::string packageName_;
+    std::string currentName_;
     std::string filePath_;
     std::string error_;
     FILE* file_ = nullptr;
@@ -387,6 +561,20 @@ private:
     uint64_t installed_ = 0;
     uint64_t packageApplicationId_ = 0;
     bool active_ = false;
+    bool currentIsNca_ = false;
+    std::array<uint8_t, 16> currentNcaId_ {};
+    EVP_MD_CTX* shaCtx_ = nullptr;
+    NcaVerifyMode verifyMode_ = NcaVerifyMode::Off;
+    NcaVerifyWarnCallback verifyWarnCallback_;
+    NcaHeaderKey headerKey_;
+    bool headerKeyLoaded_ = false;
+    bool headerKeyOverrideSet_ = false;
+    std::array<uint8_t, 256> rsaModulusOverride_ {};
+    bool rsaModulusOverrideSet_ = false;
+    bool verifyOverrideApproved_ = false;
+    std::array<uint8_t, kNcaHeaderVerifyBytes> headerBuf_ {};
+    size_t headerBufFilled_ = 0;
+    bool headerChecked_ = false;
 };
 
 } // namespace

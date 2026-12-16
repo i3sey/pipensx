@@ -1,5 +1,7 @@
 #pragma once
 
+#include "nca_verifier.hpp"
+
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -85,6 +87,20 @@ public:
     // whether the target was running out of space. Declared last for the
     // same vtable reason as packageApplicationId().
     virtual uint64_t freeSpaceBytes() const { return 0; }
+
+    // Optional NCA header signature & content-ID hash verification (#129).
+    // Default is Off so locally built forwarder NSPs (ports/autorun) and
+    // benchmarks are exempt unless enabled by package installers.
+    virtual void setNcaVerification(
+        NcaVerifyMode mode,
+        NcaVerifyWarnCallback onWarn = {},
+        const NcaHeaderKey* headerKeyOverride = nullptr,
+        const uint8_t* rsaModulusOverride = nullptr) {
+        (void)mode;
+        (void)onWarn;
+        (void)headerKeyOverride;
+        (void)rsaModulusOverride;
+    }
 };
 
 struct TitleStorageFootprint {
