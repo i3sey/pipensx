@@ -46,6 +46,27 @@ void torrent_stash_peer(const uint8_t info_hash[20],
                         const torrent_peer_handoff_t *in) {
     if (!info_hash || !in || in->fd == INVALID_SOCK)
         return;
+    if (in->pending_len > PEER_HANDOFF_PENDING_MAX ||
+        (in->pending_len > 0 && !in->pending)) {
+        log_msg("[torrent] reject stash peer fd=%d: pending_len=%u exceeds max\n",
+                in->fd, in->pending_len);
+        net_close(in->fd);
+        return;
+    }
+    uint8_t *pending_copy = NULL;
+    uint32_t pending_len = 0;
+    if (in->pending_len > 0) {
+        pending_copy = (uint8_t*)malloc(in->pending_len);
+        if (!pending_copy) {
+            log_msg("[torrent] reject stash peer fd=%d: OOM for pending=%u\n",
+                    in->fd, in->pending_len);
+            net_close(in->fd);
+            return;
+        }
+        memcpy(pending_copy, in->pending, in->pending_len);
+        pending_len = in->pending_len;
+    }
+
     pthread_mutex_lock(&g_handoff_mu);
     uint64_t now = now_ms();
     handoff_sweep_locked(now);
@@ -79,6 +100,7 @@ void torrent_stash_peer(const uint8_t info_hash[20],
     }
     if (slot < 0) {
         pthread_mutex_unlock(&g_handoff_mu);
+        free(pending_copy);
         net_close(in->fd);
         return;
     }
@@ -93,22 +115,13 @@ void torrent_stash_peer(const uint8_t info_hash[20],
     h->mse_active = in->mse_active;
     h->send_rc4 = in->send_rc4;
     h->recv_rc4 = in->recv_rc4;
-    h->pending = NULL;
-    h->pending_len = 0;
-    if (in->pending && in->pending_len) {
-        uint32_t n = in->pending_len;
-        if (n > PEER_HANDOFF_PENDING_MAX)
-            n = PEER_HANDOFF_PENDING_MAX;
-        h->pending = (uint8_t*)malloc(n);
-        if (h->pending) {
-            memcpy(h->pending, in->pending, n);
-            h->pending_len = n;
-        }
-    }
+    h->pending = pending_copy;
+    h->pending_len = pending_len;
     h->stashed_ms = now;
+    uint32_t logged_pending_len = h->pending_len;
     pthread_mutex_unlock(&g_handoff_mu);
     log_msg("[torrent] stash peer fd=%d mse=%d pending=%u\n",
-            in->fd, in->mse_active, h->pending_len);
+            in->fd, in->mse_active, logged_pending_len);
 }
 
 void torrent_drop_stashed_peers(const uint8_t info_hash[20]) {

@@ -251,6 +251,7 @@ struct torrent {
 
     uint64_t last_tracker_ms;
     uint64_t last_connect_ms;
+    uint64_t last_poll_us;
 
     socket_t listen_fd;
 
@@ -301,6 +302,7 @@ struct torrent {
     char            upnp_lanaddr[64];
     char            upnp_port_str[16];
     int             upnp_mapped;
+    int             upnp_urls_valid;
 #endif
 };
 
@@ -791,8 +793,10 @@ static void cb_have(void *ud, uint32_t idx) {
 static void cb_peers(void *ud, const uint8_t *compact, uint32_t cnt) {
     torrent_t *t = (torrent_t*)ud;
     for (uint32_t i = 0; i < cnt; i++) {
-        uint32_t ip   = *(uint32_t*)(compact + i*6);
-        uint16_t port = *(uint16_t*)(compact + i*6 + 4);
+        uint32_t ip;
+        uint16_t port;
+        memcpy(&ip, compact + (size_t)i * 6, sizeof(ip));
+        memcpy(&port, compact + (size_t)i * 6 + 4, sizeof(port));
         queue_push(t, ip, port);
     }
 }
@@ -2009,8 +2013,13 @@ static int check_completion(torrent_t *t) {
 /* ---- async tracker announce ---- */
 static void announce_push_results(torrent_t *t, const uint8_t *compact,
                                   uint32_t n) {
-    for (uint32_t i = 0; i < n; i++)
-        queue_push(t, *(uint32_t*)(compact+i*6), *(uint16_t*)(compact+i*6+4));
+    for (uint32_t i = 0; i < n; i++) {
+        uint32_t ip;
+        uint16_t port;
+        memcpy(&ip, compact + (size_t)i * 6, sizeof(ip));
+        memcpy(&port, compact + (size_t)i * 6 + 4, sizeof(port));
+        queue_push(t, ip, port);
+    }
 }
 
 static int announce_cancelled(void *user) {
@@ -2098,20 +2107,48 @@ struct stopped_announce {
     int64_t left;
 };
 
+static atomic_uint g_stopped_announces = 0;
+static atomic_int  g_stopped_announce_cancel = 0;
+static pthread_once_t g_stopped_atexit_once = PTHREAD_ONCE_INIT;
+
+static int stopped_announce_cancelled(void *user) {
+    (void)user;
+    return atomic_load(&g_stopped_announce_cancel);
+}
+
 static void *stopped_announce_worker(void *arg) {
     struct stopped_announce *job = arg;
     uint8_t compact[6];
     tracker_announce_url_stats(
         job->url, job->info_hash, job->peer_id, job->listen_port,
-        job->downloaded, job->left, job->uploaded, compact, 1, NULL, TRACKER_EVENT_STOPPED,
-        NULL, NULL);
+        job->downloaded, job->left, job->uploaded, compact, 1, NULL,
+        TRACKER_EVENT_STOPPED, stopped_announce_cancelled, NULL);
     free(job);
+    atomic_fetch_sub(&g_stopped_announces, 1);
     return NULL;
 }
 
-/* Best-effort event=stopped: destroy must not wait on a dead tracker. */
+void torrent_wait_stopped_announces(void) {
+    atomic_store(&g_stopped_announce_cancel, 1);
+    while (atomic_load(&g_stopped_announces) != 0) {
+        struct timespec ts = {0, 1000000L}; /* 1 ms */
+        nanosleep(&ts, NULL);
+    }
+    atomic_store(&g_stopped_announce_cancel, 0);
+}
+
+static void register_stopped_shutdown(void) {
+    dht_engine_set_shutdown_hook(torrent_wait_stopped_announces);
+    atexit(torrent_wait_stopped_announces);
+}
+
+/* Best-effort event=stopped: destroy must not wait on a dead tracker,
+   but active workers are tracked so process shutdown can drain them before
+   curl_global_cleanup()/socketExit(). */
 static void announce_stopped_async(torrent_t *t) {
     if (t->mi.num_trackers == 0)
+        return;
+    if (atomic_load(&g_stopped_announce_cancel))
         return;
     struct stopped_announce *job = calloc(1, sizeof(*job));
     if (!job)
@@ -2122,8 +2159,16 @@ static void announce_stopped_async(torrent_t *t) {
     job->listen_port = t->listen_port;
     job->uploaded = (int64_t)t->uploaded;
     torrent_announce_totals(t, &job->downloaded, &job->left);
+    pthread_once(&g_stopped_atexit_once, register_stopped_shutdown);
+    atomic_fetch_add(&g_stopped_announces, 1);
+    if (atomic_load(&g_stopped_announce_cancel)) {
+        atomic_fetch_sub(&g_stopped_announces, 1);
+        free(job);
+        return;
+    }
     pthread_t thread;
     if (pthread_create(&thread, NULL, stopped_announce_worker, job) != 0) {
+        atomic_fetch_sub(&g_stopped_announces, 1);
         free(job);
         return;
     }
@@ -2170,7 +2215,13 @@ static void *upnp_worker(void *arg) {
             log_msg("[upnp] port %u: TCP=%s UDP=%s\n", (unsigned)t->listen_port,
                     r1 == UPNPCOMMAND_SUCCESS ? "ok" : "fail",
                     r2 == UPNPCOMMAND_SUCCESS ? "ok" : "fail");
+            if (t->upnp_mapped)
+                t->upnp_urls_valid = 1;
+            else
+                FreeUPNPUrls(&t->upnp_urls);
         } else {
+            if (ret > 0)
+                FreeUPNPUrls(&t->upnp_urls);
             log_msg("[upnp] no IGD found (ret=%d)\n", ret);
         }
         freeUPNPDevlist(devlist);
@@ -2364,7 +2415,11 @@ void torrent_destroy(torrent_t *t) {
         UPNP_DeletePortMapping(t->upnp_urls.controlURL,
             t->upnp_data.first.servicetype,
             t->upnp_port_str, "UDP", NULL);
+        t->upnp_mapped = 0;
+    }
+    if (t->upnp_urls_valid) {
         FreeUPNPUrls(&t->upnp_urls);
+        t->upnp_urls_valid = 0;
     }
 #endif
     if (t->dht) {
@@ -2742,7 +2797,6 @@ int torrent_tick(torrent_t *t) {
     {
         /* Pace poll() on Horizon OS to at most ~500 Hz when no outgoing writes
          * are queued so trickle sockets do not saturate the bsd sysmodule. */
-        static uint64_t s_last_poll_us = 0;
         int has_pending_tx = 0;
         for (int pi = 0; pi < npfd; pi++) {
             if (pfds[pi].events & POLLOUT) {
@@ -2752,11 +2806,11 @@ int torrent_tick(torrent_t *t) {
         }
         if (!has_pending_tx) {
             uint64_t cur_us = now_us();
-            if (s_last_poll_us && cur_us > s_last_poll_us &&
-                cur_us - s_last_poll_us < 2000ULL) {
-                svcSleepThread((s64)(2000ULL - (cur_us - s_last_poll_us)) * 1000LL);
+            if (t->last_poll_us && cur_us > t->last_poll_us &&
+                cur_us - t->last_poll_us < 2000ULL) {
+                svcSleepThread((s64)(2000ULL - (cur_us - t->last_poll_us)) * 1000LL);
             }
-            s_last_poll_us = now_us();
+            t->last_poll_us = now_us();
         }
     }
 #endif
@@ -2783,7 +2837,9 @@ int torrent_tick(torrent_t *t) {
         if (p->state != PS_CONNECTING && (pfds[pi].revents & POLLOUT) &&
             !peer_flush(p))
             err = -1;
-        if (err == 0)
+        if (err == 0 &&
+            (p->state == PS_CONNECTING ||
+             (pfds[pi].revents & (POLLIN | POLLERR | POLLHUP))))
             err = peer_recv(p, &ctx, cb_block, cb_have, cb_peers, t);
         if (err < 0) {
             log_msg("[torrent] peer connection closed\n");

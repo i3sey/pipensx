@@ -3,6 +3,7 @@
 #include "bencode.h"
 #include "util.h"
 #include "net.h"
+#include <errno.h>
 #include <string.h>
 #include <stdlib.h>
 #include <stdio.h>
@@ -98,14 +99,40 @@ static int http_build_announce_url(char *out, size_t outsz, const char *url,
     return n >= 0 && (size_t)n < outsz;
 }
 
+#ifndef TRACKER_HTTP_MAX_RESPONSE_BYTES
+#define TRACKER_HTTP_MAX_RESPONSE_BYTES (256u * 1024u)
+#endif
+
 static size_t curl_write_cb(void *ptr, size_t sz, size_t nmemb, void *ud) {
     curl_buf_t *b = (curl_buf_t*)ud;
+    if (sz != 0 && nmemb > SIZE_MAX / sz)
+        return 0;
     size_t total = sz * nmemb;
-    uint8_t *newbuf = (uint8_t*)realloc(b->data, b->len + total + 1);
-    if (!newbuf) return 0;
-    b->data = newbuf;
+    if (total == 0)
+        return 0;
+    if (total > TRACKER_HTTP_MAX_RESPONSE_BYTES ||
+        b->len > TRACKER_HTTP_MAX_RESPONSE_BYTES - total)
+        return 0;
+    size_t need = b->len + total + 1;
+    if (need > b->cap) {
+        size_t new_cap = b->cap ? b->cap : 4096u;
+        while (new_cap < need) {
+            if (new_cap >= (TRACKER_HTTP_MAX_RESPONSE_BYTES + 1u) / 2u) {
+                new_cap = TRACKER_HTTP_MAX_RESPONSE_BYTES + 1u;
+                break;
+            }
+            new_cap *= 2u;
+        }
+        if (new_cap > TRACKER_HTTP_MAX_RESPONSE_BYTES + 1u)
+            new_cap = TRACKER_HTTP_MAX_RESPONSE_BYTES + 1u;
+        uint8_t *newbuf = (uint8_t*)realloc(b->data, new_cap);
+        if (!newbuf) return 0;
+        b->data = newbuf;
+        b->cap = new_cap;
+    }
     memcpy(b->data + b->len, ptr, total);
     b->len += total;
+    b->data[b->len] = '\0';
     return total;
 }
 
@@ -145,6 +172,7 @@ static uint32_t http_announce_once(const char *url,
     curl_easy_setopt(curl, CURLOPT_TIMEOUT,
                      event == TRACKER_EVENT_STOPPED ? 1L : 5L);
     curl_easy_setopt(curl, CURLOPT_FOLLOWLOCATION, 1L);
+    curl_easy_setopt(curl, CURLOPT_MAXREDIRS, 5L);
     curl_easy_setopt(curl, CURLOPT_SSL_VERIFYPEER, 0L);
     curl_easy_setopt(curl, CURLOPT_SSL_VERIFYHOST, 0L);
     long tls12_only = (long)CURL_SSLVERSION_TLSv1_2 |
@@ -240,6 +268,9 @@ static uint32_t http_announce(const char *url,
 #ifndef UDP_RETRY_TIMEOUT_MS
 #define UDP_RETRY_TIMEOUT_MS 2500
 #endif
+#ifndef UDP_STOPPED_TIMEOUT_MS
+#define UDP_STOPPED_TIMEOUT_MS 1000
+#endif
 
 static void wr64be(uint8_t *p, uint64_t v) {
     p[0]=(v>>56)&0xFF; p[1]=(v>>48)&0xFF;
@@ -277,20 +308,23 @@ static void udp_build_announce_packet(uint8_t ann[98], uint64_t conn_id,
 
 static int udp_poll_read(socket_t fd, int timeout_ms,
                          const tracker_cancel_t *cancel) {
-    int waited = 0;
-    while (waited < timeout_ms) {
+    uint64_t deadline = now_ms() + (uint64_t)(timeout_ms > 0 ? timeout_ms : 0);
+    for (;;) {
         if (tracker_cancelled(cancel))
             return -1;
-        int slice = timeout_ms - waited;
+        uint64_t now = now_ms();
+        if (now >= deadline)
+            return 0;
+        int slice = (int)(deadline - now);
         if (slice > 100)
             slice = 100;
         struct pollfd pfd = { fd, POLLIN, 0 };
         int rc = poll(&pfd, 1, slice);
-        if (rc != 0)
+        if (rc > 0)
             return rc;
-        waited += slice;
+        if (rc < 0 && errno != EINTR)
+            return -1;
     }
-    return 0;
 }
 
 /* BEP-15: every reply repeats the action and transaction_id of the request.
@@ -310,6 +344,58 @@ static int udp_reply_matches(const uint8_t *resp, uint32_t action,
     return got_action == action && got_txid == txid;
 }
 
+/* Wait up to timeout_ms for a BEP-15 reply matching (expect_action, expect_txid,
+   expect_addr). Stale, retransmitted, or short datagrams are discarded while
+   continuing to wait inside the remaining timeout window.
+   Returns >0 (packet length >= min_len) on match, 0 on timeout, -2 on cancel,
+   -1 on socket error. */
+static ssize_t udp_wait_reply(socket_t fd, uint32_t expect_action,
+                              uint32_t expect_txid,
+                              const struct sockaddr_in *expect_addr,
+                              uint8_t *buf, size_t buf_sz,
+                              size_t min_len, int timeout_ms,
+                              const tracker_cancel_t *cancel,
+                              const char *host, uint16_t tport,
+                              const char *phase) {
+    uint64_t deadline = now_ms() + (uint64_t)(timeout_ms > 0 ? timeout_ms : 0);
+    int ignored = 0;
+    for (;;) {
+        if (tracker_cancelled(cancel))
+            return -2;
+        uint64_t now = now_ms();
+        if (now >= deadline)
+            return 0;
+        int remaining = (int)(deadline - now);
+        int poll_rc = udp_poll_read(fd, remaining, cancel);
+        if (poll_rc < 0)
+            return tracker_cancelled(cancel) ? -2 : -1;
+        if (poll_rc == 0)
+            return 0;
+
+        /* Read into a scratch address: passing &addr here let whoever answered
+           first replace the tracker we resolved, and the announce below then
+           went to them. */
+        struct sockaddr_in from;
+        socklen_t alen = sizeof(from);
+        ssize_t n = recvfrom(fd, buf, buf_sz, 0,
+                             (struct sockaddr*)&from, &alen);
+        if (n < 0) {
+            if (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR)
+                continue;
+            return -1;
+        }
+        if ((size_t)n < min_len ||
+            !udp_reply_matches(buf, expect_action, expect_txid, expect_addr, &from)) {
+            log_msg("[tracker] UDP %s:%u: ignoring stale/mismatched %s reply (%zd bytes)\n",
+                    host, tport, phase, n);
+            if (++ignored >= 64)
+                return 0;
+            continue;
+        }
+        return n;
+    }
+}
+
 static uint32_t udp_announce(const char *host, uint16_t tport,
                              const uint8_t *info_hash,
                              const uint8_t *peer_id,
@@ -325,6 +411,11 @@ static uint32_t udp_announce(const char *host, uint16_t tport,
 
     socket_t fd = net_udp_socket(0);
     if (fd == INVALID_SOCK) return 0;
+
+    int max_retries = (event == TRACKER_EVENT_STOPPED) ? 1 : UDP_RETRIES;
+    int retry_timeout_ms = UDP_RETRY_TIMEOUT_MS;
+    if (event == TRACKER_EVENT_STOPPED && retry_timeout_ms > UDP_STOPPED_TIMEOUT_MS)
+        retry_timeout_ms = UDP_STOPPED_TIMEOUT_MS;
 
     /* Connect phase */
     uint8_t con_req[16];
@@ -343,41 +434,28 @@ static uint32_t udp_announce(const char *host, uint16_t tport,
     con_req[14]=(txid>> 8)&0xFF; con_req[15]=(txid    )&0xFF;
 
     uint8_t con_resp[16];
-    struct sockaddr_in from;
-    socklen_t alen = sizeof(from);
-
     int connected = 0;
-    for (int attempt = 1; attempt <= UDP_RETRIES; ++attempt) {
+    for (int attempt = 1; attempt <= max_retries; ++attempt) {
         if (tracker_cancelled(cancel)) {
             log_msg("[tracker] UDP %s:%u: cancelled during connect\n",
                     host, tport);
             net_close(fd); return 0;
         }
         sendto(fd, con_req, 16, 0, (struct sockaddr*)&addr, sizeof(addr));
-        int poll_rc = udp_poll_read(fd, UDP_RETRY_TIMEOUT_MS, cancel);
-        if (poll_rc <= 0) {
-            if (poll_rc < 0) {
+        ssize_t n = udp_wait_reply(fd, UDP_CONNECT, txid, &addr,
+                                   con_resp, sizeof(con_resp), 16,
+                                   retry_timeout_ms, cancel,
+                                   host, tport, "connect");
+        if (n < 0) {
+            if (n == -2)
                 log_msg("[tracker] UDP %s:%u: cancelled during connect\n",
                         host, tport);
-                net_close(fd); return 0;
-            }
-            log_msg("[tracker] UDP %s:%u: connect timeout (%d/%d)\n",
-                    host, tport, attempt, UDP_RETRIES);
-            continue;
-        }
-
-        /* Read into a scratch address: passing &addr here let whoever answered
-           first replace the tracker we resolved, and the announce below then
-           went to them. */
-        alen = sizeof(from);
-        if (recvfrom(fd, con_resp, 16, 0, (struct sockaddr*)&from, &alen) < 16) {
-            log_msg("[tracker] UDP %s:%u: short connect reply (%d/%d)\n",
-                    host, tport, attempt, UDP_RETRIES);
-            continue;
-        }
-        if (!udp_reply_matches(con_resp, UDP_CONNECT, txid, &addr, &from)) {
-            log_msg("[tracker] UDP %s:%u: bogus connect reply\n", host, tport);
             net_close(fd); return 0;
+        }
+        if (n == 0) {
+            log_msg("[tracker] UDP %s:%u: connect timeout (%d/%d)\n",
+                    host, tport, attempt, max_retries);
+            continue;
         }
         connected = 1;
         break;
@@ -399,36 +477,27 @@ static uint32_t udp_announce(const char *host, uint16_t tport,
     uint8_t resp[1500];
     ssize_t rlen = 0;
     int announced = 0;
-    for (int attempt = 1; attempt <= UDP_RETRIES; ++attempt) {
+    for (int attempt = 1; attempt <= max_retries; ++attempt) {
         if (tracker_cancelled(cancel)) {
             log_msg("[tracker] UDP %s:%u: cancelled during announce\n",
                     host, tport);
             net_close(fd); return 0;
         }
         sendto(fd, ann, 98, 0, (struct sockaddr*)&addr, sizeof(addr));
-        int poll_rc = udp_poll_read(fd, UDP_RETRY_TIMEOUT_MS, cancel);
-        if (poll_rc <= 0) {
-            if (poll_rc < 0) {
+        rlen = udp_wait_reply(fd, UDP_ANNOUNCE, txid, &addr,
+                              resp, sizeof(resp), 20,
+                              retry_timeout_ms, cancel,
+                              host, tport, "announce");
+        if (rlen < 0) {
+            if (rlen == -2)
                 log_msg("[tracker] UDP %s:%u: cancelled during announce\n",
                         host, tport);
-                net_close(fd); return 0;
-            }
-            log_msg("[tracker] UDP %s:%u: announce timeout (%d/%d)\n",
-                    host, tport, attempt, UDP_RETRIES);
-            continue;
-        }
-
-        alen = sizeof(from);
-        rlen = recvfrom(fd, resp, sizeof(resp), 0,
-                        (struct sockaddr*)&from, &alen);
-        if (rlen < 20) {
-            log_msg("[tracker] UDP %s:%u: short announce reply (%d/%d)\n",
-                    host, tport, attempt, UDP_RETRIES);
-            continue;
-        }
-        if (!udp_reply_matches(resp, UDP_ANNOUNCE, txid, &addr, &from)) {
-            log_msg("[tracker] UDP %s:%u: bogus announce reply\n", host, tport);
             net_close(fd); return 0;
+        }
+        if (rlen == 0) {
+            log_msg("[tracker] UDP %s:%u: announce timeout (%d/%d)\n",
+                    host, tport, attempt, max_retries);
+            continue;
         }
         announced = 1;
         break;

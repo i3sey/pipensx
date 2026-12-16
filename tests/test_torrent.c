@@ -987,9 +987,186 @@ static void test_utp_bind_failure_preserves_transport(void) {
     net_close(t.utp_fd); net_close(occupied);
 }
 
+static void test_metainfo_overflow_and_validation(void) {
+    metainfo_t mi;
+
+    /* C1: 64-bit piece-count quotient truncation attack.
+       total_length = (1LL << 46) + 16384 + 1 (< MAX_TOTAL_LENGTH = 1LL << 50),
+       piece_length = 16384 -> expected_pieces = 0x100000002ULL, which used to
+       truncate via (uint32_t) to 2 and match a 40-byte "pieces" string. */
+    assert(!parse_single(16384, (1LL << 46) + 16384 + 1, 2, &mi));
+
+    /* Zero pieces / zero total length must be rejected. */
+    assert(!parse_single(16384, 0, 0, &mi));
+    assert(!parse_single(16384, 0, 1, &mi));
+    {
+        const char no_len[] =
+            "d4:infod4:name4:test12:piece lengthi16384e6:pieces20:"
+            "HHHHHHHHHHHHHHHHHHHHee";
+        assert(!metainfo_parse((const uint8_t *)no_len, sizeof(no_len) - 1, &mi));
+    }
+    {
+        const char empty_files[] =
+            "d4:infod5:filesle4:name4:test12:piece lengthi16384e6:pieces0:ee";
+        assert(!metainfo_parse((const uint8_t *)empty_files,
+                               sizeof(empty_files) - 1, &mi));
+    }
+    {
+        const char zero_total_multi[] =
+            "d4:infod5:filesld6:lengthi0e4:pathl5:a.txteed6:lengthi0e4:pathl5:b.txteee"
+            "4:name4:test12:piece lengthi16384e6:pieces0:ee";
+        assert(!metainfo_parse((const uint8_t *)zero_total_multi,
+                               sizeof(zero_total_multi) - 1, &mi));
+    }
+    {
+        /* Multi-file with a 0-byte file alongside a non-empty file is valid. */
+        const char mixed_multi[] =
+            "d4:infod5:filesld6:lengthi0e4:pathl5:a.txteed6:lengthi100e4:pathl5:b.txteee"
+            "4:name4:test12:piece lengthi16384e6:pieces20:HHHHHHHHHHHHHHHHHHHHee";
+        assert(metainfo_parse((const uint8_t *)mixed_multi,
+                              sizeof(mixed_multi) - 1, &mi) == 1);
+        assert(mi.num_files == 2 && mi.total_length == 100);
+        metainfo_free(&mi);
+    }
+
+    /* Multi-file running-total overflow past MAX_TOTAL_LENGTH (each file <= cap). */
+    {
+        char buf[1024];
+        long long half_plus = (MAX_TOTAL_LENGTH / 2) + 1;
+        size_t n = (size_t)snprintf(
+            buf, sizeof(buf),
+            "d4:infod5:filesld6:lengthi%llde4:pathl5:a.binee"
+            "d6:lengthi%llde4:pathl5:b.bineee"
+            "4:name4:test12:piece lengthi%llde6:pieces20:",
+            half_plus, half_plus, (long long)MAX_PIECE_LENGTH);
+        memcpy(buf + n, "HHHHHHHHHHHHHHHHHHHHee", 22);
+        n += 22;
+        assert(!metainfo_parse((const uint8_t *)buf, n, &mi));
+    }
+
+    /* Non-dict entry in files list must be rejected (not skipped). */
+    {
+        const char non_dict_file[] =
+            "d4:infod5:filesli42ed6:lengthi100e4:pathl5:a.txteee"
+            "4:name4:test12:piece lengthi16384e6:pieces20:HHHHHHHHHHHHHHHHHHHHee";
+        assert(!metainfo_parse((const uint8_t *)non_dict_file,
+                               sizeof(non_dict_file) - 1, &mi));
+    }
+
+    /* Multi-file dict missing "length" key must be rejected. */
+    {
+        const char missing_file_len[] =
+            "d4:infod5:filesld4:pathl5:a.txteed6:lengthi100e4:pathl5:b.txteee"
+            "4:name4:test12:piece lengthi16384e6:pieces20:HHHHHHHHHHHHHHHHHHHHee";
+        assert(!metainfo_parse((const uint8_t *)missing_file_len,
+                               sizeof(missing_file_len) - 1, &mi));
+    }
+}
+
+static void test_peer_handoff_rejects_oversized_pending(void) {
+    uint8_t hash[20];
+    memset(hash, 0xcd, sizeof(hash));
+    torrent_drop_stashed_peers(hash);
+
+    const uint32_t max_pending = (256u * 1024u) + 4u;
+    uint8_t *big = malloc(max_pending + 1u);
+    assert(big != NULL);
+    memset(big, 0x5a, max_pending + 1u);
+
+    /* Oversized pending buffer must be rejected (never truncated) and fd closed. */
+    int sv[2];
+    assert(socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0);
+    torrent_peer_handoff_t in = {0};
+    in.fd = sv[0];
+    in.addr.sin_family = AF_INET;
+    in.addr.sin_addr.s_addr = htonl(0x01020304u);
+    in.addr.sin_port = htons(6881);
+    in.pending = big;
+    in.pending_len = max_pending + 1u;
+    torrent_stash_peer(hash, &in);
+
+    torrent_peer_handoff_t out[PEER_HANDOFF_MAX];
+    assert(torrent_take_stashed_peers(hash, out, PEER_HANDOFF_MAX) == 0);
+    /* sv[0] must have been closed, so reading sv[1] sees EOF. */
+    uint8_t dummy = 0;
+    assert(recv(sv[1], &dummy, 1, 0) == 0);
+    close(sv[1]);
+
+    /* Non-zero pending_len with NULL pending pointer must also be rejected. */
+    assert(socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0);
+    in.fd = sv[0];
+    in.pending = NULL;
+    in.pending_len = 16;
+    torrent_stash_peer(hash, &in);
+    assert(torrent_take_stashed_peers(hash, out, PEER_HANDOFF_MAX) == 0);
+    assert(recv(sv[1], &dummy, 1, 0) == 0);
+    close(sv[1]);
+
+    /* Exact PEER_HANDOFF_PENDING_MAX is still accepted intact. */
+    assert(socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0);
+    in.fd = sv[0];
+    in.pending = big;
+    in.pending_len = max_pending;
+    torrent_stash_peer(hash, &in);
+    assert(torrent_take_stashed_peers(hash, out, PEER_HANDOFF_MAX) == 1);
+    assert(out[0].fd == sv[0]);
+    assert(out[0].pending_len == max_pending);
+    assert(out[0].pending != NULL && memcmp(out[0].pending, big, max_pending) == 0);
+    free((void *)out[0].pending);
+    close(sv[0]);
+    close(sv[1]);
+    free(big);
+    torrent_drop_stashed_peers(hash);
+}
+
+static void test_compact_peer_unaligned_decode(void) {
+    torrent_t t = {0};
+    /* Offset by +1 to ensure 4-byte/2-byte unaligned source addresses. */
+    uint8_t raw[1 + 12] = {
+        0xFF,
+        8, 8, 4, 4, 0x1A, 0xE1,
+        1, 1, 1, 1, 0x1A, 0xE2,
+    };
+    cb_peers(&t, raw + 1, 1);
+    announce_push_results(&t, raw + 7, 1);
+    assert(t.qsize == 2);
+    assert(t.queue[0].ip == htonl(0x08080404u));
+    assert(t.queue[0].port == htons(6881));
+    assert(t.queue[1].ip == htonl(0x01010101u));
+    assert(t.queue[1].port == htons(6882));
+}
+
+static void test_stopped_announce_tracked_drain(void) {
+    int silent = socket(AF_INET, SOCK_DGRAM, 0);
+    assert(silent >= 0);
+    struct sockaddr_in addr = {0};
+    addr.sin_family = AF_INET;
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    assert(bind(silent, (struct sockaddr *)&addr, sizeof(addr)) == 0);
+    socklen_t alen = sizeof(addr);
+    assert(getsockname(silent, (struct sockaddr *)&addr, &alen) == 0);
+
+    torrent_t t = {0};
+    t.mi.num_trackers = 1;
+    snprintf(t.mi.trackers[0], sizeof(t.mi.trackers[0]),
+             "udp://127.0.0.1:%u", (unsigned)ntohs(addr.sin_port));
+    t.listen_port = 51413;
+    announce_stopped_async(&t);
+    uint64_t t0 = now_ms();
+    torrent_wait_stopped_announces();
+    uint64_t dt = now_ms() - t0;
+    assert(atomic_load(&g_stopped_announces) == 0);
+    assert(dt < 1000);
+    close(silent);
+}
+
 int main(void) {
     test_pex_routes_holepunch_to_source();
     test_utp_bind_failure_preserves_transport();
+    test_metainfo_overflow_and_validation();
+    test_peer_handoff_rejects_oversized_pending();
+    test_compact_peer_unaligned_decode();
+    test_stopped_announce_tracked_drain();
     test_accept_incoming_utp_on_advertised_port();
     test_holepunch_promotes_coordinated_endpoint();
     test_holepunch_relays_only_connected_peers();

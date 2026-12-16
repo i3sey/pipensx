@@ -305,17 +305,24 @@ int peer_send_pex(peer_t *p, const uint8_t *compact6, uint32_t cnt) {
     if (p->private_torrent || !p->peer_ext_pex || cnt == 0) return 1;
     /* Build extended msg: [MSG_EXTENDED][peer_ext_pex id][bencode] */
     uint8_t buf[512];
+    if (!compact6 || cnt > sizeof(buf) / 7u) return 0;
     size_t off = 0;
     buf[off++] = MSG_EXTENDED;
     buf[off++] = p->peer_ext_pex;
     /* d5:added<6*cnt>:...7:added.f<cnt>:...e */
-    off += snprintf((char*)buf+off, sizeof(buf)-off, "d5:added%u:", cnt*6);
-    if (off + cnt*6 + 64 > sizeof(buf)) return 0;
-    memcpy(buf+off, compact6, cnt*6);
-    off += cnt*6;
+    size_t added_bytes = (size_t)cnt * 6u;
+    int n = snprintf((char*)buf + off, sizeof(buf) - off, "d5:added%zu:", added_bytes);
+    if (n < 0 || (size_t)n >= sizeof(buf) - off) return 0;
+    off += (size_t)n;
+    if (off + (size_t)cnt * 7u + 16u > sizeof(buf)) return 0;
+    memcpy(buf + off, compact6, added_bytes);
+    off += added_bytes;
     /* added.f — flags bytes, all 0 */
-    off += snprintf((char*)buf+off, sizeof(buf)-off, "7:added.f%u:", cnt);
-    memset(buf+off, 0, cnt);
+    n = snprintf((char*)buf + off, sizeof(buf) - off, "7:added.f%u:", cnt);
+    if (n < 0 || (size_t)n >= sizeof(buf) - off) return 0;
+    off += (size_t)n;
+    if (off + (size_t)cnt + 1u > sizeof(buf)) return 0;
+    memset(buf + off, 0, cnt);
     off += cnt;
     buf[off++] = 'e';
     return send_msg(p, buf, (uint32_t)off);

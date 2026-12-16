@@ -1015,9 +1015,50 @@ static void test_remote_upload_only_updates(void) {
     close(fds[0]); close(fds[1]);
 }
 
+static void test_peer_send_pex_bounds(void) {
+    int fds[2];
+    assert(socketpair(AF_UNIX, SOCK_STREAM, 0, fds) == 0);
+    assert(net_set_nonblock(fds[0]));
+    assert(net_set_nonblock(fds[1]));
+
+    peer_t peer = {0};
+    peer.fd = fds[0];
+    peer.state = PS_ACTIVE;
+    peer.peer_ext_pex = 7;
+
+    uint8_t peers[80 * 6];
+    for (size_t i = 0; i < sizeof(peers); ++i)
+        peers[i] = (uint8_t)(i + 1);
+
+    /* cnt >= 69 fails exact off + cnt*7 + 16 <= 512 (cnt = 70 used to overflow buf[512]). */
+    assert(peer_send_pex(&peer, peers, 70) == 0);
+    assert(peer_send_pex(&peer, peers, 69) == 0);
+    assert(peer_send_pex(&peer, peers, 0x40000000u) == 0);
+    assert(peer_send_pex(&peer, NULL, 1) == 0);
+    uint8_t wire[600];
+    assert(recv(fds[1], wire, sizeof(wire), MSG_DONTWAIT) == -1);
+
+    /* Largest cnt that satisfies off + cnt*7 + 16 <= 512 (cnt = 68) succeeds. */
+    assert(peer_send_pex(&peer, peers, 68) == 1);
+    ssize_t n = recv(fds[1], wire, sizeof(wire), 0);
+    assert(n > 6 && n <= 512 + 4);
+    assert(wire[4] == MSG_EXTENDED && wire[5] == 7);
+    be_node_t added, flags;
+    assert(be_dict_get((const char *)wire + 6, (const char *)wire + n, "added", 5, &added));
+    assert(added.type == BE_STR && added.slen == 68 * 6);
+    assert(memcmp(added.sval, peers, 68 * 6) == 0);
+    assert(be_dict_get((const char *)wire + 6, (const char *)wire + n, "added.f", 7, &flags));
+    assert(flags.type == BE_STR && flags.slen == 68);
+
+    peer_fini(&peer);
+    close(fds[0]);
+    close(fds[1]);
+}
+
 int main(void) {
     test_holepunch_extension_wire();
     test_peer_exchange_uses_receiver_extension_id();
+    test_peer_send_pex_bounds();
     test_remote_upload_only_updates();
     for (int seed = 0; seed < 2; ++seed) {
         int fds[2];
