@@ -1160,6 +1160,302 @@ static void test_stopped_announce_tracked_drain(void) {
     close(silent);
 }
 
+static void test_rate_freeze_resume_guard_protects_all_peers(void) {
+    torrent_t torrent = {0};
+    peer_t peers[4];
+    memset(peers, 0, sizeof(peers));
+    for (int i = 0; i < 4; ++i) {
+        peers[i].state = PS_ACTIVE;
+        peers[i].dl_rate_bps = 4 * 1024 * 1024;
+        torrent.peers[i] = &peers[i];
+    }
+
+    torrent_set_rate_freeze(&torrent, 1);
+    sample_peer_rates(&torrent, 1000, 0);
+    torrent_set_rate_freeze(&torrent, 0);
+    assert(torrent.rate_resume_guard_ms == RATE_FREEZE_RESUME_GUARD_MS);
+
+    /* First 1 s post-resume interval: guard decrements ONCE (2000 -> 1000),
+       so all 4 peers keep their EMA untouched. */
+    for (int i = 0; i < 4; ++i)
+        peers[i].downloaded += 16 * 1024;
+    sample_peer_rates(&torrent, 1000, 0);
+    assert(torrent.rate_resume_guard_ms == RATE_FREEZE_RESUME_GUARD_MS - 1000);
+    for (int i = 0; i < 4; ++i)
+        assert(peers[i].dl_rate_bps == 4 * 1024 * 1024);
+
+    /* Second 1 s post-resume interval: guard expires (1000 -> 0), all 4 still held. */
+    for (int i = 0; i < 4; ++i)
+        peers[i].downloaded += 16 * 1024;
+    sample_peer_rates(&torrent, 1000, 0);
+    assert(torrent.rate_resume_guard_ms == 0);
+    for (int i = 0; i < 4; ++i)
+        assert(peers[i].dl_rate_bps == 4 * 1024 * 1024);
+
+    /* Third 1 s interval: guard is 0, all 4 peers sample normally now. */
+    for (int i = 0; i < 4; ++i)
+        peers[i].downloaded += 8 * 1024 * 1024;
+    sample_peer_rates(&torrent, 1000, 0);
+    for (int i = 0; i < 4; ++i)
+        assert(peers[i].dl_rate_bps > 4 * 1024 * 1024);
+}
+
+static void test_utp_mse_fallback_and_choke_release(void) {
+    char dir[] = "/tmp/pipensx-utp-fb-XXXXXX";
+    assert(mkdtemp(dir));
+    uint8_t data[16384], hash[20];
+    memset(data, 0x33, sizeof(data));
+    sha1(data, sizeof(data), hash);
+    mi_file_t file = {0};
+    strcpy(file.path, "a.bin");
+    file.length = sizeof(data);
+    metainfo_t mi = {0};
+    strcpy(mi.name, "a.bin");
+    mi.piece_length = sizeof(data);
+    mi.total_length = sizeof(data);
+    mi.num_pieces = 1;
+    mi.num_files = 1;
+    mi.files = &file;
+    mi.piece_hashes = hash;
+
+    size_t consumed = 0;
+    storage_file_config_t cfg = {0};
+    cfg.mode = STORAGE_FILE_SINK;
+    cfg.sink = accept_sink;
+    cfg.user = &consumed;
+
+    torrent_t t = {0};
+    t.mi = mi;
+    t.listen_fd = INVALID_SOCK;
+    t.utp_fd = INVALID_SOCK;
+    t.store = storage_open_ex(&mi, dir, &cfg);
+    assert(t.store);
+    t.pm = piece_mgr_create(&mi, t.store);
+    assert(t.pm);
+    t.startup_verifying = 0;
+    t.utp = (utp_context *)(uintptr_t)1;
+
+    /* 1. μTP peer failing during PS_MSE must preserve state across utp_mark_dead
+          and requeue as μTP-plaintext (no_mse=1, use_utp=1) instead of blocklisting. */
+    peer_ctx_t ctx;
+    fill_ctx(&t, &ctx);
+    struct sockaddr_in addr = {0};
+    addr.sin_family = AF_INET;
+    addr.sin_addr.s_addr = htonl(0x08080404u);
+    addr.sin_port = htons(6881);
+    peer_t *mse_peer = peer_create_utp(NULL, addr, &ctx);
+    assert(mse_peer);
+    mse_peer->state = PS_MSE;
+    utp_mark_dead(mse_peer);
+    assert(mse_peer->state == PS_DEAD && mse_peer->dead_during_mse == 1);
+    /* Second utp_mark_dead (e.g. DESTROYING after EOF) must keep dead_during_mse. */
+    utp_mark_dead(mse_peer);
+    assert(mse_peer->dead_during_mse == 1);
+
+    t.peers[0] = mse_peer;
+    t.num_peers = 1;
+    t.last_tracker_ms = now_ms();
+    t.speed_time_ms = now_ms();
+    t.last_connect_ms = now_ms();
+    /* Reap PS_DEAD directly through the torrent_tick reaper path (note:
+       t.utp_fd == INVALID_SOCK so poll/utp_drain_socket skip the sentinel). */
+    t.utp = NULL;
+    torrent_tick(&t);
+    assert(t.peers[0] == NULL && t.num_peers == 0);
+    assert(t.qsize == 1);
+    assert(t.queue[t.qhead].ip == addr.sin_addr.s_addr);
+    assert(t.queue[t.qhead].port == addr.sin_port);
+    assert(t.queue[t.qhead].no_mse == 1 && t.queue[t.qhead].use_utp == 1);
+    assert(!blocklist_blocked(&t, addr.sin_addr.s_addr, addr.sin_port, now_ms()));
+
+    /* 2. μTP non-FAST peer sending MSG_CHOKE must release queued requests immediately. */
+    peer_t *utp_peer = peer_create_utp(NULL, addr, &ctx);
+    assert(utp_peer);
+    utp_peer->state = PS_ACTIVE;
+    utp_peer->am_choked = 0;
+    utp_peer->supports_fast = 0;
+    utp_peer->last_recv_ms = now_ms();
+    utp_peer->pipeline[0] = (block_req_t){0, 0, BLOCK_SIZE, now_ms()};
+    utp_peer->pipeline_len = 1;
+    piece_mgr_mark_block_requested(t.pm, 0, 0);
+    assert(piece_mgr_block_request_count(t.pm, 0, 0) == 1);
+
+    uint8_t choke_frame[5] = {0, 0, 0, 1, MSG_CHOKE};
+    assert(peer_rbuf_append(utp_peer, choke_frame, sizeof(choke_frame)) == 0);
+    assert(peer_process(utp_peer, &ctx, cb_block, cb_have, cb_peers, &t) == 0);
+    assert(utp_peer->am_choked == 1);
+    t.peers[0] = utp_peer;
+    t.num_peers = 1;
+    torrent_tick(&t);
+    assert(utp_peer->pipeline_len == 0);
+    assert(piece_mgr_block_request_count(t.pm, 0, 0) == 0);
+    assert(utp_peer->telemetry_released_requests == 1);
+
+    peer_destroy(utp_peer);
+    t.peers[0] = NULL;
+    piece_mgr_destroy(t.pm);
+    storage_close(t.store);
+    rmdir(dir);
+}
+
+static void test_submit_web_piece_hashing_oom_and_cancel(void) {
+    char dir[] = "/tmp/pipensx-web-piece-XXXXXX";
+    assert(mkdtemp(dir));
+    uint8_t p0[32768], p1[32768], hashes[40];
+    memset(p0, 0x11, sizeof(p0));
+    memset(p1, 0x22, sizeof(p1));
+    sha1(p0, sizeof(p0), hashes);
+    sha1(p1, sizeof(p1), hashes + 20);
+
+    mi_file_t file = {0};
+    strcpy(file.path, "w.bin");
+    file.length = sizeof(p0) + sizeof(p1);
+    metainfo_t mi = {0};
+    strcpy(mi.name, "w.bin");
+    mi.piece_length = sizeof(p0);
+    mi.total_length = file.length;
+    mi.num_pieces = 2;
+    mi.num_files = 1;
+    mi.files = &file;
+    mi.piece_hashes = hashes;
+
+    size_t consumed = 0;
+    storage_file_config_t cfg = {0};
+    cfg.mode = STORAGE_FILE_SINK;
+    cfg.sink = accept_sink;
+    cfg.user = &consumed;
+
+    torrent_t t = {0};
+    t.mi = mi;
+    t.listen_fd = INVALID_SOCK;
+    t.utp_fd = INVALID_SOCK;
+    t.store = storage_open_ex(&mi, dir, &cfg);
+    assert(t.store);
+    t.pm = piece_mgr_create(&mi, t.store);
+    assert(t.pm);
+
+    /* 1. Piece already in PS_HASHING returns 0 immediately (not 1). */
+    t.pm->slots[0].state = PS_HASHING;
+    assert(torrent_submit_web_piece(&t, 0, p0, sizeof(p0)) == 0);
+    t.pm->slots[0].state = PS_EMPTY;
+
+    /* 2. Attach an active peer with in-flight requests for piece 1's 2 blocks. */
+    int fds[2];
+    assert(socketpair(AF_UNIX, SOCK_STREAM, 0, fds) == 0);
+    assert(net_set_nonblock(fds[0]) && net_set_nonblock(fds[1]));
+    peer_ctx_t ctx;
+    fill_ctx(&t, &ctx);
+    struct sockaddr_in addr = {0};
+    addr.sin_family = AF_INET;
+    addr.sin_addr.s_addr = htonl(0x08080404u);
+    addr.sin_port = htons(6881);
+    peer_t *peer = peer_create(fds[0], addr, &ctx);
+    assert(peer);
+    peer->state = PS_ACTIVE;
+    peer->pipeline[0] = (block_req_t){1, 0, BLOCK_SIZE, now_ms()};
+    peer->pipeline[1] = (block_req_t){1, BLOCK_SIZE, BLOCK_SIZE, now_ms()};
+    peer->pipeline_len = 2;
+    piece_mgr_mark_block_requested(t.pm, 1, 0);
+    piece_mgr_mark_block_requested(t.pm, 1, 1);
+    t.peers[0] = peer;
+    t.num_peers = 1;
+
+    /* 3. Transient piece-buffer OOM returns 0 immediately without marking PS_PENDING
+          or cancelling peer requests. piece_mgr_got_block calls piece_buf_get twice
+          (once before and once after draining hash results), so fail 2 allocs. */
+    piece_mgr_debug_fail_next_allocs(2);
+    assert(torrent_submit_web_piece(&t, 1, p1, sizeof(p1)) == 0);
+    assert(t.pm->slots[1].state == PS_EMPTY);
+    assert(t.downloaded == 0);
+    assert(peer->pipeline_len == 2);
+    uint8_t wire[64];
+    assert(recv(fds[1], wire, sizeof(wire), MSG_DONTWAIT) == -1);
+
+    /* 4. Normal submit stores piece 1 and cancels both in-flight peer requests. */
+    int r = torrent_submit_web_piece(&t, 1, p1, sizeof(p1));
+    assert(r == 1 || r == 2);
+    piece_mgr_hash_flush(t.pm);
+    assert(bf_has(t.pm->have_bf, 1));
+    assert(peer->pipeline_len == 0);
+    assert(peer->telemetry_cancelled_requests == 2);
+    ssize_t n = recv(fds[1], wire, sizeof(wire), MSG_DONTWAIT);
+    assert(n >= 34); /* 2 x 17-byte MSG_CANCEL (plus optional 9-byte MSG_HAVE) */
+    assert(wire[4] == MSG_CANCEL && wire[17 + 4] == MSG_CANCEL);
+
+    peer_destroy(peer);
+    t.peers[0] = NULL;
+    close(fds[1]);
+    piece_mgr_destroy(t.pm);
+    storage_close(t.store);
+    rmdir(dir);
+}
+
+static void test_enter_upload_only_cancel_failure_no_double_decrement(void) {
+    char dir[] = "/tmp/pipensx-uo-cancel-XXXXXX";
+    assert(mkdtemp(dir));
+    uint8_t p0[32768], hash[20];
+    memset(p0, 0x44, sizeof(p0));
+    sha1(p0, sizeof(p0), hash);
+    mi_file_t file = {0};
+    strcpy(file.path, "u.bin");
+    file.length = sizeof(p0);
+    metainfo_t mi = {0};
+    strcpy(mi.name, "u.bin");
+    mi.piece_length = sizeof(p0);
+    mi.total_length = sizeof(p0);
+    mi.num_pieces = 1;
+    mi.num_files = 1;
+    mi.files = &file;
+    mi.piece_hashes = hash;
+
+    size_t consumed = 0;
+    storage_file_config_t cfg = {0};
+    cfg.mode = STORAGE_FILE_SINK;
+    cfg.sink = accept_sink;
+    cfg.user = &consumed;
+
+    torrent_t t = {0};
+    t.mi = mi;
+    t.store = storage_open_ex(&mi, dir, &cfg);
+    assert(t.store);
+    t.pm = piece_mgr_create(&mi, t.store);
+    assert(t.pm);
+
+    /* Peer with broken fd + full send buffer so peer_cancel_block fails on first cancel. */
+    peer_ctx_t ctx;
+    fill_ctx(&t, &ctx);
+    struct sockaddr_in addr = {0};
+    peer_t *p = peer_create(INVALID_SOCK, addr, &ctx);
+    assert(p);
+    p->state = PS_ACTIVE;
+    p->sbuf_heap = calloc(1, PEER_SBUF_MAX_SIZE);
+    assert(p->sbuf_heap);
+    p->sbuf_cap = PEER_SBUF_MAX_SIZE;
+    p->sbuf_len = PEER_SBUF_MAX_SIZE;
+    p->pipeline[0] = (block_req_t){0, 0, BLOCK_SIZE, now_ms()};
+    p->pipeline[1] = (block_req_t){0, BLOCK_SIZE, BLOCK_SIZE, now_ms()};
+    p->pipeline_len = 2;
+    /* Add a second peer's request count on block 1 so a double decrement would
+       drop request_counts[1] from 2 -> 0 instead of 2 -> 1. */
+    piece_mgr_mark_block_requested(t.pm, 0, 0);
+    piece_mgr_mark_block_requested(t.pm, 0, 1);
+    piece_mgr_mark_block_requested(t.pm, 0, 1);
+    t.peers[0] = p;
+    t.num_peers = 1;
+
+    torrent_enter_upload_only(&t, 1);
+    assert(p->pipeline_len == 0);
+    assert(piece_mgr_block_request_count(t.pm, 0, 0) == 0);
+    /* Must be 1 (decremented once), NOT 0 (double-decremented). */
+    assert(piece_mgr_block_request_count(t.pm, 0, 1) == 1);
+
+    peer_destroy(p);
+    t.peers[0] = NULL;
+    piece_mgr_destroy(t.pm);
+    storage_close(t.store);
+    rmdir(dir);
+}
+
 int main(void) {
     test_pex_routes_holepunch_to_source();
     test_utp_bind_failure_preserves_transport();
@@ -1167,6 +1463,10 @@ int main(void) {
     test_peer_handoff_rejects_oversized_pending();
     test_compact_peer_unaligned_decode();
     test_stopped_announce_tracked_drain();
+    test_rate_freeze_resume_guard_protects_all_peers();
+    test_utp_mse_fallback_and_choke_release();
+    test_submit_web_piece_hashing_oom_and_cancel();
+    test_enter_upload_only_cancel_failure_no_double_decrement();
     test_accept_incoming_utp_on_advertised_port();
     test_holepunch_promotes_coordinated_endpoint();
     test_holepunch_relays_only_connected_peers();

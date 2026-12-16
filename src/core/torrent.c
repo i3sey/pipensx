@@ -585,12 +585,28 @@ int torrent_submit_web_piece(torrent_t *t, uint32_t piece,
                              const uint8_t *data, uint32_t len) {
     if (!t || !t->pm || !data || piece >= t->pm->num_pieces)
         return 0;
-    if (bf_has(t->pm->have_bf, piece))
+    if (bf_has(t->pm->have_bf, piece) ||
+        t->pm->slots[piece].state == PS_HASHING)
         return 0; /* a peer already finished it */
     if (len != (uint32_t)piece_len(t->pm, piece))
         return 0;
 
-    piece_mgr_mark_pending(t->pm, piece);
+    uint8_t has_piece_req[MAX_ACTIVE_PEERS] = {0};
+    int any_piece_req = 0;
+    for (int i = 0; i < MAX_ACTIVE_PEERS; ++i) {
+        peer_t *peer = t->peers[i];
+        if (!peer || peer->state != PS_ACTIVE)
+            continue;
+        for (int j = 0; j < peer->pipeline_len; ++j) {
+            if (peer->pipeline[j].index == (int)piece) {
+                has_piece_req[i] = 1;
+                any_piece_req = 1;
+                break;
+            }
+        }
+    }
+
+    uint8_t corked[MAX_ACTIVE_PEERS] = {0};
     int result = 1;
     uint64_t received = 0;
     for (uint32_t off = 0; off < len; off += BLOCK_SIZE) {
@@ -600,6 +616,8 @@ int torrent_submit_web_piece(torrent_t *t, uint32_t piece,
         uint32_t blen = (off + BLOCK_SIZE <= len) ? BLOCK_SIZE : (len - off);
         int r = piece_mgr_got_block(t->pm, piece, off, data + off, blen);
         if (r < 0) {
+            for (int i = 0; i < MAX_ACTIVE_PEERS; ++i)
+                if (corked[i] && t->peers[i]) peer_uncork(t->peers[i]);
             t->fatal_error = 1;
             snprintf(t->error, sizeof(t->error), "%s",
                      storage_error(t->store)[0]
@@ -607,15 +625,39 @@ int torrent_submit_web_piece(torrent_t *t, uint32_t piece,
                         : "web-seed piece processing failed");
             return -1;
         }
-        if (r != 3) {
-            /* A transient piece-buffer drop must not count as payload —
-               the block was discarded and a later submit re-fills it. */
-            t->downloaded  += blen;
-            t->speed_bytes += blen;
-            received += blen;
-            result = r;
+        if (r == 3) {
+            /* Transient piece-buffer OOM: stop immediately instead of spamming
+               OOM logs for every remaining block and falsely returning 1. */
+            for (int i = 0; i < MAX_ACTIVE_PEERS; ++i)
+                if (corked[i] && t->peers[i]) peer_uncork(t->peers[i]);
+            if (received)
+                t->last_payload_ms = now_ms();
+            return 0;
         }
+        t->downloaded  += blen;
+        t->speed_bytes += blen;
+        received += blen;
+        if (any_piece_req) {
+            for (int i = 0; i < MAX_ACTIVE_PEERS; ++i) {
+                if (!has_piece_req[i])
+                    continue;
+                peer_t *peer = t->peers[i];
+                if (!peer || peer->state != PS_ACTIVE)
+                    continue;
+                if (!corked[i]) {
+                    peer_cork(peer);
+                    corked[i] = 1;
+                }
+                if (peer_cancel_block(peer, piece, off, blen)) {
+                    peer->telemetry_cancelled_requests++;
+                    t->telemetry_cancelled_requests++;
+                }
+            }
+        }
+        result = r;
     }
+    for (int i = 0; i < MAX_ACTIVE_PEERS; ++i)
+        if (corked[i] && t->peers[i]) peer_uncork(t->peers[i]);
     if (received)
         t->last_payload_ms = now_ms();
     if (result == 2)
@@ -890,13 +932,16 @@ uint32_t torrent_adopt_stashed_peers(torrent_t *t) {
         p->state = PS_ACTIVE;
         p->last_recv_ms = now_ms();
         p->last_send_ms = p->last_recv_ms;
+        peer_cork(p);
         int ok = 1;
         if (!peer_send_ext_handshake(p, ctx.listen_port))
             ok = 0;
         if (ok && ctx.our_bf && ctx.bf_bytes &&
             !peer_send_bitfield(p, ctx.our_bf, ctx.bf_bytes))
             ok = 0;
-        if (ok && !peer_send_interested(p))
+        if (ok && !peer_set_interested(p, !ctx.upload_only))
+            ok = 0;
+        if (!peer_uncork(p))
             ok = 0;
         if (ok && peer_process(p, &ctx, cb_block, cb_have, cb_peers, t) < 0)
             ok = 0;
@@ -1356,8 +1401,21 @@ static int count_connecting(const torrent_t *t) {
  * dies inside a callback is only flagged PS_DEAD — destroying it inline is
  * unsafe while libutp still holds the socket — and reclaimed by the per-tick
  * eviction sweep in torrent_tick. */
+static void release_choked_requests(torrent_t *t, peer_t *p, uint64_t now) {
+    if (!p->am_choked || p->supports_fast || p->pipeline_len <= 0)
+        return;
+    uint32_t released = (uint32_t)p->pipeline_len;
+    clear_peer_requests(t, p);
+    p->telemetry_released_requests += released;
+    t->telemetry_released_requests += released;
+    p->request_cooldown_until_ms = now + TIMEOUT_COOLDOWN_BASE_MS;
+}
+
 static void utp_mark_dead(peer_t *p) {
-    if (p) p->state = PS_DEAD;
+    if (!p) return;
+    if (p->state == PS_MSE)
+        p->dead_during_mse = 1;
+    p->state = PS_DEAD;
 }
 
 static uint64 utp_cb_sendto(utp_callback_arguments *a) {
@@ -1376,8 +1434,11 @@ static uint64 utp_cb_on_read(utp_callback_arguments *a) {
         } else {
             peer_ctx_t ctx; fill_ctx(t, &ctx);
             if (peer_process(p, &ctx, cb_block, cb_have, cb_peers, t) < 0 ||
-                !peer_flush(p))
+                !peer_flush(p)) {
                 utp_mark_dead(p);
+            } else {
+                release_choked_requests(t, p, now_ms());
+            }
         }
     }
     /* Always ack the read to libutp so its receive window reopens. */
@@ -1506,6 +1567,7 @@ static void utp_setup(torrent_t *t) {
         log_msg("[utp] UDP socket create failed; μTP disabled\n");
         return;
     }
+    net_set_udp_buffers(t->utp_fd);
     t->utp = utp_init(2);
     if (!t->utp) {
         log_msg("[utp] context init failed; μTP disabled\n");
@@ -1909,6 +1971,7 @@ static void schedule_hedged_requests(torrent_t *t, uint64_t now) {
     if (budget > tick_cap)
         budget = tick_cap;
     uint32_t hedged = 0;
+    uint8_t corked[MAX_ACTIVE_PEERS] = {0};
     for (int i = 0; i < MAX_ACTIVE_PEERS && hedged < budget; ++i) {
         peer_t *primary = t->peers[i];
         if (!primary || primary->state != PS_ACTIVE)
@@ -1941,6 +2004,15 @@ static void schedule_hedged_requests(torrent_t *t, uint64_t now) {
                     t, primary, head, (uint32_t)request.offset, now);
                 if (!candidate)
                     break;
+                for (int k = 0; k < MAX_ACTIVE_PEERS; ++k) {
+                    if (t->peers[k] == candidate) {
+                        if (!corked[k]) {
+                            peer_cork(candidate);
+                            corked[k] = 1;
+                        }
+                        break;
+                    }
+                }
                 if (!peer_request_block(candidate, head,
                                         (uint32_t)request.offset,
                                         (uint32_t)request.length))
@@ -1952,6 +2024,8 @@ static void schedule_hedged_requests(torrent_t *t, uint64_t now) {
             }
         }
     }
+    for (int k = 0; k < MAX_ACTIVE_PEERS; ++k)
+        if (corked[k] && t->peers[k]) peer_uncork(t->peers[k]);
 }
 
 static int check_completion(torrent_t *t) {
@@ -2474,18 +2548,20 @@ void torrent_destroy(torrent_t *t) {
    half-empty pipeline would ratchet the EMA and the pipeline depth down on
    every throttle cycle until the swarm crawled to a stop (F1). */
 static void sample_peer_rates(torrent_t *t, uint64_t elapsed_ms, uint64_t now) {
+    int discard = 0;
+    if (t->rate_freeze) {
+        t->rate_resume_guard_ms = 0;
+        discard = 1;
+    } else if (t->rate_resume_guard_ms) {
+        uint64_t consumed = elapsed_ms > t->rate_resume_guard_ms
+                          ? t->rate_resume_guard_ms : elapsed_ms;
+        t->rate_resume_guard_ms -= consumed;
+        discard = 1;
+    }
     for (int i = 0; i < MAX_ACTIVE_PEERS; i++) {
         peer_t *p = t->peers[i];
         if (!p) continue;
-        if (t->rate_freeze) {
-            t->rate_resume_guard_ms = 0;
-            p->rate_last_downloaded = p->downloaded;
-            continue;
-        }
-        if (t->rate_resume_guard_ms) {
-            uint64_t consumed = elapsed_ms > t->rate_resume_guard_ms
-                              ? t->rate_resume_guard_ms : elapsed_ms;
-            t->rate_resume_guard_ms -= consumed;
+        if (discard) {
             p->rate_last_downloaded = p->downloaded;
             continue;
         }
@@ -2855,14 +2931,7 @@ int torrent_tick(torrent_t *t) {
             handle_dial_failure(t, ip, port, mse_hs, can_utp, use_utp, now);
             continue;
         }
-        if (p->am_choked && !p->supports_fast && p->pipeline_len > 0) {
-            uint32_t released = (uint32_t)p->pipeline_len;
-            clear_peer_requests(t, p);
-            p->telemetry_released_requests += released;
-            t->telemetry_released_requests += released;
-            p->request_cooldown_until_ms = now_ms() +
-                                           TIMEOUT_COOLDOWN_BASE_MS;
-        }
+        release_choked_requests(t, p, now_ms());
     }
 
     /* Timeout sweep — separate pass after poll so last_recv_ms is fully updated */
@@ -2872,13 +2941,18 @@ int torrent_tick(torrent_t *t) {
         if (!p) continue;
         /* Reclaim peers a libutp callback flagged dead (μTP error/EOF/destroy).
            Inline destruction from the callback is unsafe, so it deferred to
-           here. */
+           here. Preserve dead_during_mse so μTP+MSE rejection/EOF triggers the
+           μTP-plaintext fallback via handle_dial_failure(). */
         if (p->state == PS_DEAD) {
-            blocklist_add(t, p->addr.sin_addr.s_addr, p->addr.sin_port, now2);
+            uint32_t ip = p->addr.sin_addr.s_addr;
+            uint16_t port = p->addr.sin_port;
+            int mse_hs = p->dead_during_mse;
+            uint8_t use_utp = (p->transport == TRANSPORT_UTP) ? 1 : 0;
             clear_peer_requests(t, p);
             peer_destroy(p);
             t->peers[i] = NULL;
             t->num_peers--;
+            handle_dial_failure(t, ip, port, mse_hs, 0, use_utp, now2);
             continue;
         }
         /* Replace unreachable peers quickly so they do not occupy every slot. */
@@ -2902,6 +2976,7 @@ int torrent_tick(torrent_t *t) {
             continue;
         }
         if (p->state != PS_ACTIVE) continue;
+        release_choked_requests(t, p, now2);
         /* Evict dead-weight peers that keep us choked and idle: they occupy a
            slot a reachable, productive peer could use. */
         if (!t->upload_only && p->am_choked) {
@@ -2993,20 +3068,22 @@ void torrent_enter_upload_only(torrent_t *t, int committed) {
     for (int i = 0; i < MAX_ACTIVE_PEERS; ++i) {
         peer_t *p = t->peers[i];
         if (!p) continue;
+        peer_cork(p);
         while (p->pipeline_len) {
             block_req_t req = p->pipeline[p->pipeline_len - 1];
-            clear_request(t, &req);
             if (!peer_cancel_block(p, (uint32_t)req.index, (uint32_t)req.offset,
-                                    (uint32_t)req.length)) {
+                                   (uint32_t)req.length)) {
                 clear_peer_requests(t, p);
                 break;
             }
+            clear_request(t, &req);
         }
         p->upload_only = 1;
         if (p->state == PS_ACTIVE) {
             peer_set_interested(p, 0);
             if (p->supports_ext) peer_send_ext_handshake(p, t->listen_port);
         }
+        peer_uncork(p);
     }
 }
 

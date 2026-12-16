@@ -18,7 +18,10 @@
 #define LATE_PIECE_GRACE_MS 15000
 #define BT_HANDSHAKE_LEN 68
 #define PEER_BUF_SIZE (4 + 1 + (1<<14) + 9)  /* enough for one piece msg */
-#define PEER_RECV_BUFFER_SIZE ((256 * 1024) + 4) /* max payload + length */
+#define PEER_RECV_INITIAL_SIZE (16 * 1024)        /* handshake / choked / upload-only */
+#define PEER_RECV_BUFFER_SIZE  ((256 * 1024) + 4) /* max payload + length */
+#define PEER_SBUF_INLINE_SIZE  (4 * 1024)         /* inline control/request send buf */
+#define PEER_SBUF_MAX_SIZE     (64 * 1024)        /* max queued send buffer */
 
 /* BT message IDs */
 #define MSG_CHOKE        0
@@ -80,13 +83,18 @@ typedef struct peer {
        advances rbuf_head instead of memmoving the tail to the front, so the
        common case costs no copy. The tail is compacted to the front only when
        it runs out of room (see peer_recv).
-       Heap-allocated (PEER_RECV_BUFFER_SIZE) on first receive rather than
-       embedded: at 256 KiB × MAX_PEERS slots, embedding would cost ~24 MiB
-       up front and re-zero it on every dial, including the many that fail. */
+       rbuf starts small (PEER_RECV_INITIAL_SIZE) on first use and grows up to
+       PEER_RECV_BUFFER_SIZE on unchoke in download mode or oversized frames.
+       sbuf uses a small inline buffer for control/request traffic and lazily
+       allocates sbuf_heap up to PEER_SBUF_MAX_SIZE for large bitfields/uploads. */
     uint8_t *rbuf;
     uint32_t rbuf_head;
     uint32_t rbuf_len;
-    uint8_t  sbuf[64 * 1024];
+    uint32_t rbuf_cap;
+    int      rx_buf_enlarged;
+    uint8_t  sbuf_inline[PEER_SBUF_INLINE_SIZE];
+    uint8_t *sbuf_heap;
+    uint32_t sbuf_cap;
     uint32_t sbuf_len;
     int      sbuf_corked;
     uint32_t upload_start, upload_end;
@@ -168,9 +176,12 @@ typedef struct peer {
     uint32_t pex_len;
 
     /* MSE/PE encryption. mse_enabled: attempt the encrypted handshake on
-       connect. mse_active: handshake done, wrap all traffic in RC4. */
+       connect. mse_active: handshake done, wrap all traffic in RC4.
+       dead_during_mse: preserves PS_MSE across utp_mark_dead -> PS_DEAD so
+       the tick reaper can trigger the μTP plaintext fallback. */
     int          mse_enabled;
     int          mse_active;
+    int          dead_during_mse;
     mse_client_t mse;
 } peer_t;
 
