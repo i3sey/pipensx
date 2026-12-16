@@ -440,13 +440,17 @@ public:
     // back), at block-mode block boundaries (blocks are compressed
     // independently), or before a solid Zstandard stream consumed its first
     // byte. Mid-frame solid state lives inside ZSTD_DStream and cannot be
-    // serialized, so a solid entry in flight is not checkpointable.
+    // serialized, so a solid entry in flight is not checkpointable. Partial
+    // header/block/solid emits set emitDirty_ so an interrupted write never
+    // produces a corrupt checkpoint.
     bool checkpointable() const {
+        if (emitDirty_)
+            return false;
         if (!headerReady_)
             return true;
         if (blockMode_)
             return true;
-        return solidConsumed_ == 0;
+        return solidConsumed_ == 0 && outputPosition_ == 0x4000;
     }
 
     size_t pendingSize() const { return pending_.size(); }
@@ -867,6 +871,7 @@ private:
             error = "Installer rejected the NCZ output size.";
             return false;
         }
+        emitDirty_ = true;
         uint64_t headerWriterStartedUs = telemetry_enabled() ? now_us() : 0;
         bool headerWritten = writer_(pending_.data(), ncaHeaderSize);
         if (headerWriterStartedUs) {
@@ -890,6 +895,7 @@ private:
         dbgFinalHeaderSize_ = headerSize;
         pending_.consume(headerSize);
         headerReady_ = true;
+        emitDirty_ = false;
         telemetry_log("decode", telemetryTag_.c_str(),
             "event=header mode=%s output_bytes=%llu block_bytes=%llu blocks=%zu",
             blockMode_ ? "block" : "solid",
@@ -953,6 +959,7 @@ private:
                 error = "Installer rejected decompressed NCZ data.";
                 return false;
             }
+            emitDirty_ = true;
             outputPosition_ += count;
             telemetryOutputBytes_ += count;
             telemetryTotalOutputBytes_ += count;
@@ -990,6 +997,7 @@ private:
         ZSTD_inBuffer input { pending_.data(), pending_.size(), 0 };
         while (input.pos < input.size) {
             ZSTD_outBuffer out { outputBuffer_.data(), outputBuffer_.size(), 0 };
+            const size_t prevPos = input.pos;
             uint64_t zstdStartedUs = telemetry_enabled() ? now_us() : 0;
             size_t result = ZSTD_decompressStream(stream_, &out, &input);
             if (zstdStartedUs) {
@@ -1043,6 +1051,10 @@ private:
                         "]";
                 return false;
             }
+            if (input.pos > prevPos || out.pos > 0) {
+                solidConsumed_ += (input.pos - prevPos);
+                emitDirty_ = true;
+            }
             if (out.pos && !emit(outputBuffer_.data(), out.pos, error))
                 return false;
             if (result == 0) {
@@ -1066,7 +1078,6 @@ private:
             if (out.pos == 0 && input.pos == input.size)
                 break;
         }
-        solidConsumed_ += input.pos;
         pending_.consume(input.pos);
         return true;
     }
@@ -1110,6 +1121,7 @@ private:
                 return false;
             pending_.consume(compressed);
             ++nextBlock_;
+            emitDirty_ = false;
         }
         return true;
     }
@@ -1209,6 +1221,7 @@ private:
     bool headerReady_ = false;
     bool blockMode_ = false;
     bool solidEnded_ = false;
+    bool emitDirty_ = false;
     bool frameHeaderLogged_ = false;
     // Diagnostics captured at header parse to characterise a decode failure.
     const char* dbgLayout_ = "none";
@@ -1603,8 +1616,11 @@ private:
                 }
                 if (!beginCurrentFile())
                     return false;
-                if (currentInputRemaining_ == 0 && !endCurrentFile())
-                    return false;
+                if (currentInputRemaining_ == 0) {
+                    if (!endCurrentFile())
+                        return false;
+                    continue;
+                }
             }
             if (offset == size)
                 return true;
@@ -1653,8 +1669,11 @@ private:
                 }
                 if (!beginCurrentFile())
                     return false;
-                if (currentInputRemaining_ == 0 && !endCurrentFile())
-                    return false;
+                if (currentInputRemaining_ == 0) {
+                    if (!endCurrentFile())
+                        return false;
+                    continue;
+                }
             }
             if (pending_.empty())
                 return true;

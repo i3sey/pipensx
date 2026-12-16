@@ -291,6 +291,30 @@ int main() {
         assert(sharedMismatch.actualSize == 65536 && sharedMismatch.expectedSize == 32768);
     }
 
+    // Patch CNMT extended_data_size & uint16_t content_count bounds (BUG-073 H7).
+    {
+        using pipensx::install::validateCnmtInstallMetaBounds;
+        std::string err;
+
+        assert(validateCnmtInstallMetaBounds(65534, false, 0, 0, err));
+        assert(!validateCnmtInstallMetaBounds(65535, false, 0, 0, err));
+        assert(!err.empty());
+
+        err.clear();
+        assert(validateCnmtInstallMetaBounds(4, true, 128, 128, err));
+        assert(validateCnmtInstallMetaBounds(4, true, 0, 64, err));
+        assert(!validateCnmtInstallMetaBounds(4, true, 129, 128, err));
+        assert(!err.empty());
+
+        err.clear();
+        assert(!validateCnmtInstallMetaBounds(4, true, 0xFFFFFFFFu, 1024, err));
+        assert(!err.empty());
+
+        // Non-patch metas ignore patchExtendedDataSize.
+        err.clear();
+        assert(validateCnmtInstallMetaBounds(4, false, 0xFFFFFFFFu, 0, err));
+    }
+
     std::printf("test_content_meta: all ok\n");
     return 0;
 }

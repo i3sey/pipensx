@@ -341,6 +341,47 @@ int main() {
         assert(checkWithMargin.shortfallBytes == 0);
     }
 
+    // Explicit samePool / StoragePoolKind handling (BUG-073 M6):
+    // Concurrent SD writes shifting freeBytes by 1 cluster between two queries
+    // must NOT break shared-pool accounting, and separate SD/NAND pools with
+    // coincidentally equal sizes must NOT be falsely combined.
+    {
+        InstallSpaceEstimate estimate;
+        estimate.downloadBytes = 10ULL << 30;
+        estimate.packageBytes = 15ULL << 30;
+        estimate.requiredBytes = 25ULL << 30;
+
+        StorageSpaceSnapshot sd1;
+        sd1.available = true;
+        sd1.pool = StoragePoolKind::SdCard;
+        sd1.totalBytes = 128ULL << 30;
+        sd1.freeBytes = 20ULL << 30;
+
+        StorageSpaceSnapshot sd2 = sd1;
+        sd2.freeBytes = (20ULL << 30) - 32768; // 1 FAT32 cluster drift
+
+        InstallSpaceCheck sharedDrift = assessTransferSpace(estimate, sd1, sd2);
+        assert(sharedDrift.status == InstallSpaceCheckStatus::Insufficient);
+        assert(sharedDrift.shortfallBytes == (5ULL << 30) + 32768);
+
+        // Separate pools with identical totalBytes & freeBytes fit independently.
+        StorageSpaceSnapshot nand = sd1;
+        nand.pool = StoragePoolKind::Nand;
+        InstallSpaceCheck distinctEqual = assessTransferSpace(estimate, sd1, nand);
+        assert(distinctEqual.status == InstallSpaceCheckStatus::Enough);
+        assert(distinctEqual.shortfallBytes == 0);
+
+        // Explicit 5-argument samePool parameter overrides pool tags.
+        InstallSpaceCheck forcedSame =
+            assessTransferSpace(estimate, sd1, nand, 0, true);
+        assert(forcedSame.status == InstallSpaceCheckStatus::Insufficient);
+        assert(forcedSame.shortfallBytes == 5ULL << 30);
+
+        InstallSpaceCheck forcedDistinct =
+            assessTransferSpace(estimate, sd1, sd2, 0, false);
+        assert(forcedDistinct.status == InstallSpaceCheckStatus::Enough);
+    }
+
     // catalogEntryFitsFreeSpace: the catalog "fits on SD" filter must never
     // hide an entry it cannot judge.
     {

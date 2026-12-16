@@ -10,6 +10,7 @@
 #include <cstdint>
 #include <cstring>
 #include <algorithm>
+#include <limits>
 #include <string>
 #include <vector>
 
@@ -225,6 +226,25 @@ inline CnmtContentCheck verifyCnmtContentEntry(
     }
     result.status = CnmtContentStatus::Missing;
     return result;
+}
+
+// Validates CNMT content count (+1 for self meta fits in uint16_t) and
+// optional Patch CNMT extended_data_size against the remaining CNMT bytes so a
+// corrupt/malformed CNMT cannot wrap content_count or trigger a 4 GiB alloc.
+inline bool validateCnmtInstallMetaBounds(size_t nonMetaContentCount,
+                                          bool isPatch,
+                                          uint32_t patchExtendedDataSize,
+                                          uint64_t remainingBytes,
+                                          std::string& error) {
+    if (nonMetaContentCount >= std::numeric_limits<uint16_t>::max()) {
+        error = "CNMT content count exceeds maximum.";
+        return false;
+    }
+    if (isPatch && patchExtendedDataSize > remainingBytes) {
+        error = "Patch CNMT extended data size exceeds file size.";
+        return false;
+    }
+    return true;
 }
 
 } // namespace pipensx::install

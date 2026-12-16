@@ -17,6 +17,7 @@ extern "C" {
 #include <cstdlib>
 #include <cstdio>
 #include <cstring>
+#include <limits>
 #include <type_traits>
 #include <utility>
 #include <vector>
@@ -446,13 +447,22 @@ bool readPackagedMeta(const std::string& ncaPath, ParsedMeta& out,
     // A patch meta carries delta history as extended data after the records.
     // The installed meta reserves the same space (zero-filled) so ns accepts
     // it, even though we drop the deltas themselves.
-    if (type == NcmContentMetaType_Patch &&
+    const bool isPatch = (type == NcmContentMetaType_Patch);
+    uint32_t patchExtendedDataSize = 0;
+    if (isPatch &&
         out.extendedHeader.size() >= sizeof(NcmPatchMetaExtendedHeader)) {
         NcmPatchMetaExtendedHeader patchHeader {};
         std::memcpy(&patchHeader, out.extendedHeader.data(),
                     sizeof(patchHeader));
-        out.extendedDataSize = patchHeader.extended_data_size;
+        patchExtendedDataSize = patchHeader.extended_data_size;
     }
+    const uint64_t remaining = data.size() - required;
+    if (!validateCnmtInstallMetaBounds(out.contents.size(), isPatch,
+                                       patchExtendedDataSize, remaining,
+                                       error)) {
+        return false;
+    }
+    out.extendedDataSize = patchExtendedDataSize;
     return true;
 }
 
@@ -575,13 +585,17 @@ public:
                 storageId_ == NcmStorageId_BuiltInUser
                     ? kNandSafetyMarginBytes
                     : 0;
+            // Every prior placeholder was already pre-allocated at its full
+            // size by ncmContentStorageCreatePlaceHolder(), so freeSpace
+            // already reflects all earlier placeholders.
+            const uint64_t totalNeed =
+                size > std::numeric_limits<uint64_t>::max() - safetyMargin
+                    ? std::numeric_limits<uint64_t>::max()
+                    : size + safetyMargin;
             if (freeSpace < 0 ||
-                static_cast<uint64_t>(freeSpace) <
-                    size + pendingPlaceholderBytes_ + safetyMargin) {
+                static_cast<uint64_t>(freeSpace) < totalNeed) {
                 char required[32];
                 char available[32];
-                const uint64_t totalNeed =
-                    size + pendingPlaceholderBytes_ + safetyMargin;
                 fmt_bytes(required, sizeof(required), totalNeed);
                 fmt_bytes(available, sizeof(available),
                           freeSpace > 0 ? static_cast<uint64_t>(freeSpace) : 0);
@@ -597,11 +611,9 @@ public:
                              available + ".";
                 }
                 log_msg("[install] insufficient space name='%s' need=%llu "
-                        "pending=%llu margin=%llu free=%lld\n",
+                        "margin=%llu free=%lld\n",
                         current_->name.c_str(),
                         static_cast<unsigned long long>(size),
-                        static_cast<unsigned long long>(
-                            pendingPlaceholderBytes_),
                         static_cast<unsigned long long>(safetyMargin),
                         static_cast<long long>(freeSpace));
                 return false;
@@ -618,7 +630,6 @@ public:
                 return false;
             }
             current_->allocated = size;
-            pendingPlaceholderBytes_ += size;
         } else {
             current_->allocated = size;
         }
@@ -661,49 +672,27 @@ public:
         }
         prepareFileTelemetry();
         bool track = telemetry_enabled();
-        uint64_t ncmUs = 0;
         if (!current_->existing) {
-            uint64_t ncmStartedUs = track ? now_us() : 0;
-            Result rc = ncmContentStorageWritePlaceHolder(
-                &storage_, &current_->placeholder, current_->written,
-                data, size);
-            if (ncmStartedUs)
-                ncmUs = now_us() - ncmStartedUs;
-            if (R_FAILED(rc)) {
-                placeholderErrorResult("Unable to write content placeholder", rc,
-                                       current_->written, size);
+            if (!stageAndWritePlaceHolder(current_->written, data, size))
                 return false;
-            }
         }
         uint64_t shaStartedUs = track ? now_us() : 0;
         sha256ContextUpdate(&sha_, data, size);
         uint64_t shaUs = shaStartedUs ? now_us() - shaStartedUs : 0;
         current_->written += size;
         installed_ += size;
+        if (!current_->existing && current_->written == current_->size) {
+            if (!flushWriteStage())
+                return false;
+        }
         if (track) {
             telemetryWriteBytes_ += size;
-            telemetryNcmUs_ += ncmUs;
             telemetryShaUs_ += shaUs;
-            telemetryWriteCalls_++;
-            telemetryNcmMaxUs_ = std::max(telemetryNcmMaxUs_, ncmUs);
             telemetryTotalWriteBytes_ += size;
-            telemetryTotalNcmUs_ += ncmUs;
             telemetryTotalShaUs_ += shaUs;
-            telemetryTotalWriteCalls_++;
-            telemetryTotalNcmMaxUs_ = std::max(
-                telemetryTotalNcmMaxUs_, ncmUs);
             if (current_->existing)
                 telemetryTotalExistingBytes_ += size;
-            uint64_t now = now_ms();
-            if (ncmUs >= 100000 && now - telemetryLastStallLogMs_ >= 1000) {
-                telemetry_log("ncm_stall", taskId_.c_str(),
-                    "target=%s write_us=%llu bytes=%zu offset=%llu existing=%d",
-                    targetName_, (unsigned long long)ncmUs, size,
-                    (unsigned long long)(current_->written - size),
-                    current_->existing ? 1 : 0);
-                telemetryLastStallLogMs_ = now;
-            }
-            emitFileTelemetry(now, false, false);
+            emitFileTelemetry(now_ms(), false, false);
         }
         return true;
     }
@@ -734,6 +723,8 @@ public:
             currentName_.clear();
             return true;
         }
+        if (!flushWriteStage())
+            return false;
         if (current_->written != current_->size) {
             error_ = "NCA file is truncated.";
             return false;
@@ -1165,19 +1156,42 @@ public:
             }
         }
 
-        if (!displacedContentIds.empty()) {
-            std::string cleanErr;
-            if (!deleteOrphanedContents(database_, storage_,
-                                        displacedContentIds, nullptr, cleanErr)) {
-                log_msg("[install] warning removing displaced NCAs: %s\n",
-                        cleanErr.c_str());
-            }
-        }
+        bool sameStorageMetaRemoved = false;
         for (const auto& prev : previousRecords_) {
             if (prev.meta_key.id != key.id ||
-                prev.meta_key.version != key.version ||
-                prev.meta_key.type != key.type ||
-                prev.storage_id == static_cast<uint8_t>(storageId_)) {
+                prev.meta_key.type != key.type) {
+                continue;
+            }
+            if (prev.storage_id == static_cast<uint8_t>(storageId_)) {
+                if (prev.meta_key.version == key.version)
+                    continue; // Same-key overwrite already collected above.
+                bool hasOld = false;
+                if (R_SUCCEEDED(ncmContentMetaDatabaseHas(
+                        &database_, &hasOld, &prev.meta_key)) &&
+                    hasOld) {
+                    std::vector<NcmContentInfo> oldInfos;
+                    std::string cleanErr;
+                    if (listMetaContentInfos(database_, prev.meta_key, oldInfos,
+                                             cleanErr)) {
+                        for (const auto& info : oldInfos)
+                            displacedContentIds.push_back(info.content_id);
+                    }
+                    const Result rmRc = ncmContentMetaDatabaseRemove(
+                        &database_, &prev.meta_key);
+                    if (R_SUCCEEDED(rmRc)) {
+                        sameStorageMetaRemoved = true;
+                        log_msg("[install] removed superseded meta id=%016llx "
+                                "type=%u version=%u storage=%u\n",
+                                static_cast<unsigned long long>(prev.meta_key.id),
+                                prev.meta_key.type, prev.meta_key.version,
+                                prev.storage_id);
+                    } else {
+                        log_msg("[install] warning removing superseded meta "
+                                "id=%016llx version=%u: 0x%08x\n",
+                                static_cast<unsigned long long>(prev.meta_key.id),
+                                prev.meta_key.version, rmRc);
+                    }
+                }
                 continue;
             }
             NcmStoragePair other;
@@ -1187,23 +1201,46 @@ public:
                         prev.storage_id, cleanErr.c_str());
                 continue;
             }
-            std::vector<NcmContentInfo> oldInfos;
-            if (listMetaContentInfos(other.database, prev.meta_key, oldInfos, cleanErr)) {
+            bool hasOld = false;
+            if (R_SUCCEEDED(ncmContentMetaDatabaseHas(
+                    &other.database, &hasOld, &prev.meta_key)) &&
+                hasOld) {
+                std::vector<NcmContentInfo> oldInfos;
                 std::vector<NcmContentId> oldIds;
-                oldIds.reserve(oldInfos.size());
-                for (const auto& info : oldInfos)
-                    oldIds.push_back(info.content_id);
-                bool hasOld = false;
-                if (R_SUCCEEDED(ncmContentMetaDatabaseHas(
-                        &other.database, &hasOld, &prev.meta_key)) &&
-                    hasOld) {
-                    if (R_SUCCEEDED(ncmContentMetaDatabaseRemove(
-                            &other.database, &prev.meta_key)) &&
-                        R_SUCCEEDED(ncmContentMetaDatabaseCommit(&other.database))) {
+                if (listMetaContentInfos(other.database, prev.meta_key,
+                                         oldInfos, cleanErr)) {
+                    oldIds.reserve(oldInfos.size());
+                    for (const auto& info : oldInfos)
+                        oldIds.push_back(info.content_id);
+                }
+                if (R_SUCCEEDED(ncmContentMetaDatabaseRemove(
+                        &other.database, &prev.meta_key)) &&
+                    R_SUCCEEDED(ncmContentMetaDatabaseCommit(&other.database))) {
+                    log_msg("[install] removed superseded meta id=%016llx "
+                            "type=%u version=%u storage=%u\n",
+                            static_cast<unsigned long long>(prev.meta_key.id),
+                            prev.meta_key.type, prev.meta_key.version,
+                            prev.storage_id);
+                    if (!oldIds.empty()) {
                         deleteOrphanedContents(other.database, other.storage,
                                                oldIds, nullptr, cleanErr);
                     }
                 }
+            }
+        }
+        if (sameStorageMetaRemoved) {
+            const Result commitRc = ncmContentMetaDatabaseCommit(&database_);
+            if (R_FAILED(commitRc)) {
+                log_msg("[install] warning committing superseded meta cleanup: 0x%08x\n",
+                        commitRc);
+            }
+        }
+        if (!displacedContentIds.empty()) {
+            std::string cleanErr;
+            if (!deleteOrphanedContents(database_, storage_,
+                                        displacedContentIds, nullptr, cleanErr)) {
+                log_msg("[install] warning removing displaced NCAs: %s\n",
+                        cleanErr.c_str());
             }
         }
 
@@ -1253,12 +1290,15 @@ public:
     }
 
     // F-B: opaque snapshot of the ncm bookkeeping at a stream safe point.
-    // Placeholder writes are synchronous IPC, so no flush is needed: every
-    // acknowledged writeFile() byte is already inside the placeholder.
+    // Flush any coalesced staging bytes before snapshotting so every
+    // acknowledged writeFile() byte up to current_->written is persisted in
+    // the NCM placeholder on disk.
     std::string checkpointPackage() override {
         static_assert(std::is_trivially_copyable<Sha256Context>::value,
                       "Sha256Context must be raw-serializable");
         if (!active_)
+            return {};
+        if (!flushWriteStage())
             return {};
         std::string blob("NXB1");
         putU64(blob, static_cast<uint64_t>(storageId_));
@@ -1317,6 +1357,7 @@ public:
         log_msg("[install] package suspended '%s' installed=%llu\n",
                 packageName_.c_str(),
                 static_cast<unsigned long long>(installed_));
+        flushWriteStage();
         hashActive_ = false;
         closeServices();
         resetState();
@@ -1752,12 +1793,101 @@ private:
         std::memset(&storage_, 0, sizeof(storage_));
     }
 
+    static constexpr size_t kNcmWriteChunkBytes = 4 * 1024 * 1024;
+
+    bool writePlaceHolderDirect(uint64_t offset, const uint8_t* data,
+                                size_t size) {
+        if (!size || !current_ || current_->existing)
+            return true;
+        const bool track = telemetry_enabled();
+        const uint64_t ncmStartedUs = track ? now_us() : 0;
+        const Result rc = ncmContentStorageWritePlaceHolder(
+            &storage_, &current_->placeholder, offset, data, size);
+        const uint64_t ncmUs = ncmStartedUs ? now_us() - ncmStartedUs : 0;
+        if (R_FAILED(rc)) {
+            placeholderErrorResult("Unable to write content placeholder", rc,
+                                   offset, size);
+            return false;
+        }
+        if (track) {
+            telemetryNcmUs_ += ncmUs;
+            telemetryWriteCalls_++;
+            telemetryNcmMaxUs_ = std::max(telemetryNcmMaxUs_, ncmUs);
+            telemetryTotalNcmUs_ += ncmUs;
+            telemetryTotalWriteCalls_++;
+            telemetryTotalNcmMaxUs_ = std::max(telemetryTotalNcmMaxUs_, ncmUs);
+            const uint64_t now = now_ms();
+            if (ncmUs >= 100000 && now - telemetryLastStallLogMs_ >= 1000) {
+                telemetry_log("ncm_stall", taskId_.c_str(),
+                    "target=%s write_us=%llu bytes=%zu offset=%llu existing=%d",
+                    targetName_, (unsigned long long)ncmUs, size,
+                    (unsigned long long)offset,
+                    current_->existing ? 1 : 0);
+                telemetryLastStallLogMs_ = now;
+            }
+        }
+        return true;
+    }
+
+    bool flushWriteStage() {
+        if (writeStage_.empty())
+            return true;
+        if (!current_ || current_->existing) {
+            writeStage_.clear();
+            writeStageOffset_ = 0;
+            return true;
+        }
+        const bool ok = writePlaceHolderDirect(
+            writeStageOffset_, writeStage_.data(), writeStage_.size());
+        if (!ok)
+            return false;
+        writeStage_.clear();
+        writeStageOffset_ = 0;
+        return true;
+    }
+
+    bool stageAndWritePlaceHolder(uint64_t baseOffset,
+                                  const uint8_t* data,
+                                  size_t size) {
+        if (!size || !current_ || current_->existing)
+            return true;
+        size_t pos = 0;
+        if (!writeStage_.empty()) {
+            const size_t need = kNcmWriteChunkBytes - writeStage_.size();
+            const size_t take = std::min(need, size);
+            writeStage_.insert(writeStage_.end(), data, data + take);
+            pos += take;
+            if (writeStage_.size() == kNcmWriteChunkBytes) {
+                if (!flushWriteStage())
+                    return false;
+            }
+        }
+        while (size - pos >= kNcmWriteChunkBytes) {
+            if (!writePlaceHolderDirect(baseOffset + pos, data + pos,
+                                        kNcmWriteChunkBytes))
+                return false;
+            pos += kNcmWriteChunkBytes;
+        }
+        if (pos < size) {
+            if (writeStage_.empty()) {
+                writeStageOffset_ = baseOffset + pos;
+                if (writeStage_.capacity() < kNcmWriteChunkBytes)
+                    writeStage_.reserve(kNcmWriteChunkBytes);
+            }
+            writeStage_.insert(writeStage_.end(), data + pos, data + size);
+        }
+        return true;
+    }
+
     void finishSuccess() {
         closeServices();
         active_ = false;
         contents_.clear();
         ticket_.clear();
         certificate_.clear();
+        writeStage_.clear();
+        writeStage_.shrink_to_fit();
+        writeStageOffset_ = 0;
         current_ = nullptr;
         earlyMeta_ = ParsedMeta {};
         earlyMetaValid_ = false;
@@ -1772,10 +1902,12 @@ private:
         certificate_.clear();
         auxiliary_.clear();
         auxiliaryKind_.clear();
+        writeStage_.clear();
+        writeStage_.shrink_to_fit();
+        writeStageOffset_ = 0;
         expected_ = 0;
         installed_ = 0;
         ignoredRemaining_ = 0;
-        pendingPlaceholderBytes_ = 0;
         earlyMeta_ = ParsedMeta {};
         earlyMetaValid_ = false;
         skippedDeltaIds_.clear();
@@ -1813,7 +1945,8 @@ private:
     mutable std::vector<NcmContentId> skippedDeltaIds_;
     uint64_t auxiliaryExpected_ = 0;
     uint64_t ignoredRemaining_ = 0;
-    uint64_t pendingPlaceholderBytes_ = 0;
+    std::vector<uint8_t> writeStage_;
+    uint64_t writeStageOffset_ = 0;
     uint64_t expected_ = 0;
     uint64_t installed_ = 0;
     uint64_t applicationId_ = 0;

@@ -869,6 +869,145 @@ void testNszWithReservedArena() {
     assert(pipensx::install::nczDecodeArenaCapacity() == 0);
 }
 
+// Regression test for BUG-073 H1: 0-byte PFS0 entries must cleanly continue
+// after endCurrentFile() without invoking writeFile(..., 0) on a closed file
+// or double-closing the following entry (both processSpan and process paths).
+void testZeroBytePfs0Entries() {
+    std::vector<uint8_t> realA(1024);
+    for (size_t i = 0; i < realA.size(); ++i)
+        realA[i] = static_cast<uint8_t>(i * 13 + 5);
+    std::vector<uint8_t> realB(2048);
+    for (size_t i = 0; i < realB.size(); ++i)
+        realB[i] = static_cast<uint8_t>(i * 29 + 11);
+
+    auto package = makePfs0({
+        {"empty_first.xml", {}},
+        {"real_a.nca", realA},
+        {"empty_mid1.jpg", {}},
+        {"empty_mid2.txt", {}},
+        {"real_b.nca", realB},
+        {"empty_last.xml", {}},
+    });
+    const std::vector<std::string> expectedNames {
+        "empty_first.xml", "real_a.nca", "empty_mid1.jpg",
+        "empty_mid2.txt", "real_b.nca", "empty_last.xml",
+    };
+
+    // Single-buffer write (exercises processSpan directly).
+    {
+        Capture capture;
+        PackageStream stream(false, capture.callbacks());
+        assert(stream.write(package.data(), package.size()));
+        assert(stream.finish());
+        assert(capture.names == expectedNames);
+        assert(capture.files[0].empty());
+        assert(capture.files[1] == realA);
+        assert(capture.files[2].empty());
+        assert(capture.files[3].empty());
+        assert(capture.files[4] == realB);
+        assert(capture.files[5].empty());
+        for (size_t sz : capture.writeSizes)
+            assert(sz > 0);
+    }
+
+    // Small chunked writes (exercises process() + pending_ path).
+    {
+        Capture capture;
+        PackageStream stream(false, capture.callbacks());
+        feed(stream, package);
+        assert(capture.names == expectedNames);
+        assert(capture.files[0].empty());
+        assert(capture.files[1] == realA);
+        assert(capture.files[2].empty());
+        assert(capture.files[3].empty());
+        assert(capture.files[4] == realB);
+        assert(capture.files[5].empty());
+        for (size_t sz : capture.writeSizes)
+            assert(sz > 0);
+    }
+}
+
+// Regression test for BUG-073 M4 (solid mode): if processSolid() writes one
+// 4 MiB output chunk and then fails/cancels on the next chunk within the same
+// write() call, solidConsumed_ + emitDirty_ must prevent checkpointing a
+// corrupt solid state (outputPosition > 0x4000).
+void testPartialSolidNczCancelNotCheckpointable() {
+    std::vector<uint8_t> nca(0x4000 + 5 * 1024 * 1024);
+    for (size_t i = 0; i < nca.size(); ++i)
+        nca[i] = static_cast<uint8_t>((i * 37) ^ (i >> 8));
+    auto package = makePfs0({{"00112233445566778899aabbccddeeff.ncz",
+                              makeSolidNcz(nca)}});
+
+    Capture capture;
+    PackageCallbacks cb = capture.callbacks();
+    size_t writeCalls = 0;
+    auto origWrite = cb.writeFile;
+    cb.writeFile = [&](const uint8_t* data, size_t size) {
+        ++writeCalls;
+        // Call 1 = 0x4000 NCA header, Call 2 = first 4 MiB decompressed chunk,
+        // Call 3 = second decompressed chunk -> simulate pause/cancel here.
+        if (writeCalls == 3)
+            return false;
+        return origWrite(data, size);
+    };
+
+    PackageStream stream(true, cb);
+    assert(!stream.write(package.data(), package.size()));
+    assert(writeCalls == 3);
+    pipensx::install::PackageStreamState state;
+    assert(!stream.checkpoint(state));
+}
+
+// Regression test for BUG-073 M4 (block mode): if a block spans two NczSections
+// and writeFile fails/cancels on the second section after emitting the first,
+// the decoder is mid-block and must refuse checkpointing.
+void testPartialBlockNczMultiSectionCancelNotCheckpointable() {
+    constexpr size_t blockSize = 64 * 1024;
+    std::vector<uint8_t> nca(0x4000 + blockSize * 2);
+    for (size_t i = 0; i < nca.size(); ++i)
+        nca[i] = static_cast<uint8_t>((i * 19) + (i >> 6));
+
+    // Build a block NCZ whose first 64 KiB block crosses a section boundary
+    // at 0x8000 (section 0: 0x4000..0x8000, section 1: 0x8000..end).
+    const size_t bodySize = nca.size() - 0x4000;
+    std::vector<uint8_t> out(nca.begin(), nca.begin() + 0x4000);
+    out.insert(out.end(), {'N', 'C', 'Z', 'S', 'E', 'C', 'T', 'N'});
+    append64(out, 2);
+    std::array<uint8_t, 16> empty {};
+    appendNczSection(out, NczTestLayout::LegacyCountAfterMagic,
+                     0x4000, 0x4000, 1, empty, empty);
+    appendNczSection(out, NczTestLayout::LegacyCountAfterMagic,
+                     0x8000, bodySize - 0x4000, 1, empty, empty);
+    out.insert(out.end(), {'N', 'C', 'Z', 'B', 'L', 'O', 'C', 'K'});
+    out.insert(out.end(), {0, 0, 0, 16}); // 2^16 = 64 KiB
+    append32(out, 2);
+    append64(out, bodySize);
+    append32(out, static_cast<uint32_t>(blockSize)); // uncompressed block 0
+    append32(out, static_cast<uint32_t>(blockSize)); // uncompressed block 1
+    out.insert(out.end(), nca.begin() + 0x4000, nca.end());
+
+    auto package = makePfs0({{"00112233445566778899aabbccddeeff.ncz", out}});
+
+    Capture capture;
+    PackageCallbacks cb = capture.callbacks();
+    size_t writeCalls = 0;
+    auto origWrite = cb.writeFile;
+    cb.writeFile = [&](const uint8_t* data, size_t size) {
+        ++writeCalls;
+        // Call 1 = 0x4000 NCA header, Call 2 = section 0 of block 0 (0x4000),
+        // Call 3 = section 1 of block 0 (0xC000) -> fail mid-block!
+        if (writeCalls == 3)
+            return false;
+        return origWrite(data, size);
+    };
+
+    PackageStream stream(true, cb);
+    assert(!stream.write(package.data(), package.size()));
+    assert(writeCalls == 3);
+    pipensx::install::PackageStreamState state;
+    assert(!stream.checkpoint(state));
+}
+
 } // namespace
 
 int main() {
@@ -901,6 +1040,9 @@ int main() {
     testRestoreRejectsInconsistentState();
     testNszSmallWorkerStack();
     testNszWithReservedArena();
+    testZeroBytePfs0Entries();
+    testPartialSolidNczCancelNotCheckpointable();
+    testPartialBlockNczMultiSectionCancelNotCheckpointable();
     std::cout << "package stream tests passed\n";
     return 0;
 }
