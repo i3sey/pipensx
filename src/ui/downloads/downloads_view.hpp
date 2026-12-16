@@ -386,19 +386,28 @@ public:
     }
 
     void openRemoveDialog(const std::string& taskId) {
+        auto alive = alive_;
         auto* dialog =
             new brls::Dialog(tr("pipensx/downloads/remove_question"));
         dialog->addButton(tr("pipensx/common/cancel"), [] {});
         dialog->addButton(tr("pipensx/downloads/remove_task_only"),
-                          [this, taskId] {
+                          [this, alive, taskId] {
+            if (!alive->load())
+                return;
             std::string error;
             if (!manager_->remove(taskId, false, error))
                 brls::Application::notify(error);
             else
-                brls::sync([this] { startRefreshing(true); });
+                brls::sync([this, alive] {
+                    if (!alive->load())
+                        return;
+                    startRefreshing(true);
+                });
         });
         dialog->addButton(tr("pipensx/downloads/remove_task_and_files"),
-                          [this, taskId] {
+                          [this, alive, taskId] {
+            if (!alive->load())
+                return;
             DownloadManager* manager = manager_;
             brls::async([manager, taskId] {
                 std::string error;
@@ -408,7 +417,11 @@ public:
                         brls::Application::notify(error);
                 });
             });
-            brls::sync([this] { startRefreshing(true); });
+            brls::sync([this, alive] {
+                if (!alive->load())
+                    return;
+                startRefreshing(true);
+            });
         });
         dialog->open();
     }

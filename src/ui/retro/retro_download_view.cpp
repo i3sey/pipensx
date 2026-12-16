@@ -3893,7 +3893,11 @@ public:
         tools->addView(importBtn_);
 
         emuBtn_ = catalogChip(tr("pipensx/retro/emulators"), [this] {
-            openRetroEmulatorsView(filterConsole_, {}, installer_, store_, [this] { reload(); });
+            const auto alive = alive_;
+            openRetroEmulatorsView(filterConsole_, {}, installer_, store_, [this, alive] {
+                if (alive->load())
+                    reload();
+            });
         });
         tools->addView(emuBtn_);
         bar->addView(tools);
@@ -3928,9 +3932,13 @@ public:
         data_->metadata = metadata_;
         data_->emptyMessage = tr("pipensx/retro/library_loading");
         data_->onSelect = [this](const LibraryRowItem& item) {
+            const auto alive = alive_;
             pushDetailActivity(
                 new LibraryGameView(item.entry, item.game, store_, installer_, manager_,
-                                    metadata_, settings_, [this] { reload(); }),
+                                    metadata_, settings_, [this, alive] {
+                    if (alive->load())
+                        reload();
+                }),
                 gameDisplayTitle(item.entry, item.game));
         };
         recycler_->setDataSource(data_);
@@ -3941,16 +3949,42 @@ public:
             search();
             return true;
         });
+        pendingTimer_.setCallback([this] { flushPendingReload(); });
     }
 
-    ~RetroLibraryView() override { *alive_ = false; }
+    ~RetroLibraryView() override {
+        pendingTimer_.stop();
+        *alive_ = false;
+    }
 
     void willAppear(bool resetState) override {
         brls::Box::willAppear(resetState);
+        flushPendingReload();
+        if (pendingReload_) {
+            pendingTimer_.stop();
+            pendingTimer_.start(100);
+        }
         reload();
     }
 
+    void willDisappear(bool resetState) override {
+        pendingTimer_.stop();
+        brls::Box::willDisappear(resetState);
+    }
+
 private:
+    void flushPendingReload() {
+        if (!pendingReload_) {
+            pendingTimer_.stop();
+            return;
+        }
+        if (activityStackHasOverlay(this))
+            return;
+        pendingTimer_.stop();
+        pendingReload_ = false;
+        applyFilter();
+    }
+
     void reload() {
         if (busy_)
             return;
@@ -3958,7 +3992,14 @@ private:
         status_->setText(tr("pipensx/retro/library_loading"));
         if (allItems_.empty()) {
             data_->loading = true;
-            recycler_->reloadData();
+            if (activityStackHasOverlay(this) &&
+                !viewContains(this, brls::Application::getCurrentFocus())) {
+                pendingReload_ = true;
+                pendingTimer_.stop();
+                pendingTimer_.start(100);
+            } else {
+                recycler_->reloadData();
+            }
         }
         const auto alive = alive_;
         brls::async([this, alive, store = store_, forwarders = forwarders_] {
@@ -4010,6 +4051,14 @@ private:
     void applyFilter() {
         brls::View* focused = brls::Application::getCurrentFocus();
         const bool ownsFocus = viewContains(this, focused);
+        if (activityStackHasOverlay(this) && !ownsFocus) {
+            pendingReload_ = true;
+            pendingTimer_.stop();
+            pendingTimer_.start(100);
+            return;
+        }
+        pendingReload_ = false;
+        pendingTimer_.stop();
         const bool focusInContent =
             viewContains(host_, focused) ||
             (emptyState_ && viewContains(emptyState_, focused));
@@ -4111,15 +4160,14 @@ private:
         }
         const auto alive = alive_;
         auto* menu = new brls::Dropdown(
-            tr("pipensx/retro/select_console"), labels,
+            tr("pipensx/retro/select_console"), labels, [](int) {}, cur,
             [this, alive, consoles](int index) {
                 if (!*alive || index < 0)
                     return;
                 filterConsole_ =
                     index == 0 ? std::string() : consoles[static_cast<size_t>(index - 1)].id;
                 applyFilter();
-            },
-            cur);
+            });
         brls::Application::pushActivity(new brls::Activity(menu));
     }
 
@@ -4195,7 +4243,8 @@ private:
 
     std::vector<LibraryRowItem> allItems_;
     std::string filterConsole_, query_, loadError_;
-    bool busy_ = false, loadFailed_ = false;
+    bool busy_ = false, loadFailed_ = false, pendingReload_ = false;
+    brls::RepeatingTimer pendingTimer_;
 
     theme::Button *filterBtn_ = nullptr, *importBtn_ = nullptr, *emuBtn_ = nullptr,
                   *resetBtn_ = nullptr, *refreshBtn_ = nullptr;

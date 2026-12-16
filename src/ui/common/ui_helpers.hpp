@@ -207,6 +207,18 @@ inline bool activityStackHasOverlay() {
     return brls::Application::getActivitiesStack().size() > 1;
 }
 
+inline bool activityStackHasOverlay(brls::View* view) {
+    const auto stack = brls::Application::getActivitiesStack();
+    if (stack.empty())
+        return false;
+    if (view) {
+        if (brls::Activity* parent = view->getParentActivity())
+            return stack.back() != parent;
+        return false;
+    }
+    return stack.size() > 1;
+}
+
 // The cells currently on screen — enough to repaint a row in place instead of
 // paying a full reloadData(), which recycles every cell, snaps the scroll to 0
 // and re-homes focus.

@@ -20,6 +20,7 @@ public:
               GameMetadataService* metadata, DownloadManager* manager);
     ~RetroView() override;
     void willAppear(bool resetState) override;
+    void willDisappear(bool resetState) override;
 
 private:
     enum class SortMode {
@@ -37,6 +38,7 @@ private:
     void update(bool forceShared = false, bool forceNetwork = false);
     void rebuild(bool scheduleOnly = false);
     void applyFiltered(std::vector<RetroRelease> filtered, uint64_t gen);
+    void flushPendingReload();
     void search();
     void pickConsole();
     void openSortSheet();
@@ -68,6 +70,10 @@ private:
     bool sortReversed_ = false;
     TypeFilter typeFilter_ = TypeFilter::All;
     bool busy_ = false, initialized_ = false, cached_ = false, filtering_ = false;
+    bool pendingReload_ = false, pendingHasFiltered_ = false;
+    std::vector<RetroRelease> pendingFiltered_;
+    uint64_t pendingFilteredGen_ = 0;
+    brls::RepeatingTimer pendingTimer_;
     std::atomic<uint64_t> fetchGeneration_{0};
     std::atomic<uint64_t> filterGeneration_{0};
 

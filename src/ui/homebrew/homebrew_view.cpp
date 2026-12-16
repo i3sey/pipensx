@@ -541,16 +541,31 @@ HomebrewView::HomebrewView(std::string appRoot, std::string sdRoot, AppSettings*
         registerAction(tr("pipensx/catalog/random_action"),
                        brls::BUTTON_RSB, [this](brls::View*) { pickRandomPackage(); return true; });
     }
+    pendingTimer_.setCallback([this] { flushPendingReload(); });
 }
 
-HomebrewView::~HomebrewView() { *alive_ = false; *cancelled_ = true; }
+HomebrewView::~HomebrewView() {
+    pendingTimer_.stop();
+    *alive_ = false;
+    *cancelled_ = true;
+}
 
 void HomebrewView::willAppear(bool resetState) {
     brls::Box::willAppear(resetState);
+    flushPendingReload();
+    if (pendingReload_) {
+        pendingTimer_.stop();
+        pendingTimer_.start(100);
+    }
     if (!initialized_ || installedOnly_) {
         update(!installedOnly_ && !initialized_);
         initialized_ = true;
     }
+}
+
+void HomebrewView::willDisappear(bool resetState) {
+    pendingTimer_.stop();
+    brls::Box::willDisappear(resetState);
 }
 
 namespace {
@@ -577,7 +592,14 @@ void HomebrewView::update(bool refresh) {
     if (initialEmpty) {
         status_->setText(tr("pipensx/homebrew/loading"));
         data_->loading = true;
-        recycler_->reloadData();
+        if (activityStackHasOverlay(this) &&
+            !viewContains(this, brls::Application::getCurrentFocus())) {
+            pendingReload_ = true;
+            pendingTimer_.stop();
+            pendingTimer_.start(100);
+        } else {
+            recycler_->reloadData();
+        }
     }
     const auto alive = alive_, cancelled = cancelled_;
     std::string language = settings_->get().language;
@@ -597,21 +619,48 @@ void HomebrewView::update(bool refresh) {
         brls::sync([this, alive, ok, loaded, initialEmpty, packages = std::move(packages), error = std::move(error)]() mutable {
             if (!*alive) return;
             busy_ = false;
+            loadFailed_ = !ok;
+            loadHadCache_ = loaded || !packages_.empty();
+            loadError_ = error;
             const bool changed = initialEmpty || !sameHomebrewPackageList(packages_, packages);
             if (ok || loaded) packages_ = std::move(packages);
-            if (changed) rebuild();
-            status_->setText(ok ? tr("pipensx/homebrew/count", data_->packages.size())
-                : tr(loaded || !packages_.empty() ? "pipensx/homebrew/cached_error" : "pipensx/homebrew/load_failed", error));
+            if (changed || pendingReload_) rebuild();
+            if (!pendingReload_) {
+                status_->setText(ok ? tr("pipensx/homebrew/count", data_->packages.size())
+                    : tr(loaded || !packages_.empty() ? "pipensx/homebrew/cached_error" : "pipensx/homebrew/load_failed", error));
+            }
         });
     });
 }
 
+void HomebrewView::flushPendingReload() {
+    if (!pendingReload_) {
+        pendingTimer_.stop();
+        return;
+    }
+    if (activityStackHasOverlay(this))
+        return;
+    pendingTimer_.stop();
+    pendingReload_ = false;
+    rebuild();
+}
+
 void HomebrewView::rebuild() {
-    if (query_.empty() && reset_ && viewContains(reset_, brls::Application::getCurrentFocus()))
+    brls::View* focused = brls::Application::getCurrentFocus();
+    const bool ownsFocus = viewContains(this, focused);
+    if (activityStackHasOverlay(this) && !ownsFocus) {
+        pendingReload_ = true;
+        pendingTimer_.stop();
+        pendingTimer_.start(100);
+        return;
+    }
+    pendingReload_ = false;
+    pendingTimer_.stop();
+    if (query_.empty() && reset_ && viewContains(reset_, focused))
         brls::Application::giveFocus(search_);
     if (reset_)
         reset_->setVisibility(query_.empty() ? brls::Visibility::GONE : brls::Visibility::VISIBLE);
-    if (viewContains(recycler_, brls::Application::getCurrentFocus()))
+    if (viewContains(recycler_, focused))
         brls::Application::giveFocus(search_);
     data_->packages.clear();
     data_->loading = busy_ && packages_.empty();
@@ -622,8 +671,16 @@ void HomebrewView::rebuild() {
             data_->packages.push_back(package);
     data_->message = tr((installedOnly_ && query_.empty()) ? "pipensx/installed/homebrew_empty" : "pipensx/homebrew/no_results");
     recycler_->reloadData();
-    if (!busy_ || !packages_.empty())
+    if (!busy_) {
+        status_->setText(!loadFailed_
+            ? tr("pipensx/homebrew/count", data_->packages.size())
+            : tr(loadHadCache_ || !packages_.empty()
+                     ? "pipensx/homebrew/cached_error"
+                     : "pipensx/homebrew/load_failed",
+                 loadError_));
+    } else if (!packages_.empty()) {
         status_->setText(tr("pipensx/homebrew/count", data_->packages.size()));
+    }
 }
 
 void HomebrewView::search() {

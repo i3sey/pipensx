@@ -1060,8 +1060,12 @@ private:
                           settings_->get().ultraNxEnabled &&
                           !settings_->get().catalogUltraNxOnly &&
                           ultraNxIndex_ && ultraNxIndex_->count() > 0;
-        if (!show)
+        if (!show) {
             ultraNxOnly_ = false;
+            if (viewContains(filterUltraNx_, brls::Application::getCurrentFocus()))
+                brls::Application::giveFocus(filterGenres_ ? filterGenres_
+                                                           : sortButton_);
+        }
         filterUltraNx_->setVisibility(show ? brls::Visibility::VISIBLE
                                            : brls::Visibility::GONE);
     }
@@ -1392,6 +1396,11 @@ private:
             return;
         const bool usable = section_ == CatalogSection::Games && metadata_ &&
                             metadata_->hasPlayerData();
+        if (!usable &&
+            viewContains(filterPlayers_, brls::Application::getCurrentFocus())) {
+            brls::Application::giveFocus(filterGenres_ ? filterGenres_
+                                                       : sortButton_);
+        }
         filterPlayers_->setVisibility(usable ? brls::Visibility::VISIBLE
                                              : brls::Visibility::GONE);
         if (!usable && playerFilter_ != PlayerFilter::Any) {

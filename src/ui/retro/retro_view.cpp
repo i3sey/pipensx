@@ -217,9 +217,11 @@ RetroView::RetroView(std::string appRoot, std::string sdRoot, AppSettings* setti
         pickRandomRelease();
         return true;
     });
+    pendingTimer_.setCallback([this] { flushPendingReload(); });
 }
 
 RetroView::~RetroView() {
+    pendingTimer_.stop();
     *alive_ = false;
     *cancelled_ = true;
     ++filterGeneration_;
@@ -227,10 +229,20 @@ RetroView::~RetroView() {
 
 void RetroView::willAppear(bool resetState) {
     brls::Box::willAppear(resetState);
+    flushPendingReload();
+    if (pendingReload_) {
+        pendingTimer_.stop();
+        pendingTimer_.start(100);
+    }
     if (!initialized_) {
         initialized_ = true;
         update(true, false);
     }
+}
+
+void RetroView::willDisappear(bool resetState) {
+    pendingTimer_.stop();
+    brls::Box::willDisappear(resetState);
 }
 
 std::string RetroView::consoleId() const {
@@ -329,7 +341,14 @@ void RetroView::rebuild(bool scheduleOnly) {
     filtering_ = true;
     if (data_->releases.empty()) {
         data_->loading = true;
-        recycler_->reloadData();
+        if (activityStackHasOverlay(this) &&
+            !viewContains(this, brls::Application::getCurrentFocus())) {
+            pendingReload_ = true;
+            pendingTimer_.stop();
+            pendingTimer_.start(100);
+        } else {
+            recycler_->reloadData();
+        }
         status_->setText(tr("pipensx/retro/loading"));
     }
 
@@ -410,7 +429,23 @@ void RetroView::rebuild(bool scheduleOnly) {
 void RetroView::applyFiltered(std::vector<RetroRelease> filtered, uint64_t gen) {
     if (gen != filterGeneration_)
         return;
-    if (viewContains(recyclerHost_, brls::Application::getCurrentFocus()))
+    brls::View* focused = brls::Application::getCurrentFocus();
+    const bool ownsFocus = viewContains(this, focused);
+    if (activityStackHasOverlay(this) && !ownsFocus) {
+        pendingFiltered_ = std::move(filtered);
+        pendingFilteredGen_ = gen;
+        pendingHasFiltered_ = true;
+        pendingReload_ = true;
+        pendingTimer_.stop();
+        pendingTimer_.start(100);
+        return;
+    }
+    pendingReload_ = false;
+    pendingHasFiltered_ = false;
+    pendingFiltered_.clear();
+    pendingTimer_.stop();
+
+    if (viewContains(recyclerHost_, focused))
         brls::Application::giveFocus(consoleBtn_);
 
     const bool emptySnapshot = snapshot_.releases.empty();
@@ -436,6 +471,35 @@ void RetroView::applyFiltered(std::vector<RetroRelease> filtered, uint64_t gen) 
     status_->setText(statusText);
 }
 
+void RetroView::flushPendingReload() {
+    if (!pendingReload_) {
+        pendingTimer_.stop();
+        return;
+    }
+    if (activityStackHasOverlay(this))
+        return;
+    pendingTimer_.stop();
+    pendingReload_ = false;
+    if (pendingHasFiltered_) {
+        auto filtered = std::move(pendingFiltered_);
+        const uint64_t gen = pendingFilteredGen_;
+        pendingHasFiltered_ = false;
+        pendingFiltered_.clear();
+        if (gen == filterGeneration_) {
+            applyFiltered(std::move(filtered), gen);
+            return;
+        }
+    }
+    if (filtering_) {
+        if (data_->releases.empty()) {
+            data_->loading = true;
+            recycler_->reloadData();
+        }
+    } else {
+        rebuild();
+    }
+}
+
 void RetroView::pickConsole() {
     const auto& consoles = retroConsoles();
     std::vector<std::string> labels;
@@ -450,7 +514,7 @@ void RetroView::pickConsole() {
     }
     const auto alive = alive_;
     auto* menu = new brls::Dropdown(
-        tr("pipensx/retro/select_console"), labels,
+        tr("pipensx/retro/select_console"), labels, [](int) {}, selectedIdx,
         [this, alive, consoles](int index) {
             if (!*alive || index < 0 || static_cast<size_t>(index) >= consoles.size())
                 return;
@@ -463,8 +527,7 @@ void RetroView::pickConsole() {
             std::string err;
             roms_->saveSettings(retroSettings_, err);
             update(false);
-        },
-        selectedIdx);
+        });
     brls::Application::pushActivity(new brls::Activity(menu));
 }
 
@@ -565,11 +628,13 @@ void RetroView::search() {
 }
 
 void RetroView::openEmulators() {
-    openRetroEmulatorsView(activeConsole_, snapshot_.emulators, installer_, roms_, [this] {
-        if (*alive_) {
-            std::string err;
-            roms_->loadSettings(retroSettings_, err);
-        }
+    const auto alive = alive_;
+    openRetroEmulatorsView(activeConsole_, snapshot_.emulators, installer_, roms_,
+                           [this, alive] {
+        if (!alive->load())
+            return;
+        std::string err;
+        roms_->loadSettings(retroSettings_, err);
     });
 }
 

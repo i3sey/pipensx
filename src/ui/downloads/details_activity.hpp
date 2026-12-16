@@ -377,6 +377,17 @@ private:
     }
 
     void setSwitchFilesVisible(bool visible) {
+        if (!visible) {
+            brls::View* focused = brls::Application::getCurrentFocus();
+            if (focused && (viewContains(filesButton_, focused) ||
+                            viewContains(copyButton_, focused))) {
+                if (brls::View* fallback =
+                        firstVisibleActionButtonExcluding(filesButton_,
+                                                          copyButton_)) {
+                    brls::Application::giveFocus(fallback);
+                }
+            }
+        }
         const auto v = visible ? brls::Visibility::VISIBLE
                                : brls::Visibility::GONE;
         filesCard_->setVisibility(v);
@@ -517,6 +528,7 @@ private:
                     setTextIfChanged(deployPhase_, "");
                     setTextIfChanged(deployStatus_, "");
                     setSwitchFilesVisible(false);
+                    syncActionButtonSpacingAndFocus();
                     return;
                 }
                 copyAvailable_ = true;
@@ -633,16 +645,22 @@ private:
         brls::Application::popActivity();
     }
 
-    brls::View* firstVisibleActionButton() const {
+    brls::View* firstVisibleActionButtonExcluding(
+        brls::Button* skipA = nullptr, brls::Button* skipB = nullptr) const {
         brls::Button* const buttons[] = {
             pauseButton_, verifyButton_, removeButton_, detailsButton_,
             filesButton_, instructionButton_, copyButton_, autorunButton_};
         for (brls::Button* button : buttons) {
-            if (button && button->getVisibility() == brls::Visibility::VISIBLE &&
+            if (button && button != skipA && button != skipB &&
+                button->getVisibility() == brls::Visibility::VISIBLE &&
                 button->isFocusable())
                 return button;
         }
         return removeButton_;
+    }
+
+    brls::View* firstVisibleActionButton() const {
+        return firstVisibleActionButtonExcluding();
     }
 
     void syncActionButtonSpacingAndFocus() {
