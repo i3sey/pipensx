@@ -569,15 +569,22 @@ void testCatalogLanguageSelection() {
     }
 }
 
-void testProxySettingReachesEnvironment() {
+void testProxySettingUsesThreadSafeStore() {
+    const char* beforeAll = std::getenv("ALL_PROXY");
+    const std::string savedAll = beforeAll ? beforeAll : "";
+    const char* beforeNo = std::getenv("NO_PROXY");
+    const std::string savedNo = beforeNo ? beforeNo : "";
+
     applyProxySetting("socks5://192.168.1.2:10808");
-    const char* value = std::getenv("ALL_PROXY");
-    assert(value && std::string(value) == "socks5://192.168.1.2:10808");
-    const char* noProxy = std::getenv("NO_PROXY");
-    assert(noProxy && std::string(noProxy).find("127.0.0.1") != std::string::npos);
+    assert(pipensx::currentProxySetting() == "socks5://192.168.1.2:10808");
+    // Must not mutate process environ via setenv()/unsetenv() at runtime.
+    const char* afterAll = std::getenv("ALL_PROXY");
+    assert((afterAll ? std::string(afterAll) : "") == savedAll);
+    const char* afterNo = std::getenv("NO_PROXY");
+    assert((afterNo ? std::string(afterNo) : "") == savedNo);
+
     applyProxySetting("");
-    assert(std::getenv("ALL_PROXY") == nullptr);
-    assert(std::getenv("NO_PROXY") == nullptr);
+    assert(pipensx::currentProxySetting().empty());
 }
 
 } // namespace
@@ -825,7 +832,7 @@ int main() {
     testInvalidCatalogSourceUrlIsCleared();
     testCatalogSourceUrlValidation();
     testCatalogLanguageSelection();
-    testProxySettingReachesEnvironment();
+    testProxySettingUsesThreadSafeStore();
     testDailyRefreshDue();
     testIsLocalToday();
     cleanup();

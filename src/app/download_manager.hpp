@@ -13,6 +13,7 @@
 #include <optional>
 #include <string>
 #include <thread>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -438,9 +439,9 @@ public:
     bool torrentingEnabled() const;
     void setLiveSeedingEnabled(bool enabled) { liveSeedingEnabled_ = enabled; }
     void setAutorunWineRoot(std::string root);
-    const std::string& autorunWineRoot() const;
+    std::string autorunWineRoot() const;
     void setAutorunGamesRoot(std::string root);
-    const std::string& autorunGamesRoot() const;
+    std::string autorunGamesRoot() const;
     // Which debrid account the saved source uses when torrenting is off.
     // The keys themselves stay on the setters above.
     void setActiveDebridProvider(DebridProviderKind kind);
@@ -554,6 +555,9 @@ public:
     // Returns each asynchronous queue-write failure once. UI pollers use this
     // to surface an SD-card error without making button handlers wait for I/O.
     bool takePersistenceError(std::string& error) const;
+    uint64_t queueGeneration() const {
+        return queueGeneration_.load(std::memory_order_acquire);
+    }
     bool save(std::string& error) const;
     void shutdown();
 
@@ -615,7 +619,8 @@ private:
     bool mergeImportSelection(DownloadTask& task,
                               const TorrentPreview* preview,
                               const std::vector<uint8_t>& incomingActions,
-                              TransferMode incomingMode, std::string& error);
+                              TransferMode incomingMode, std::string& error,
+                              std::vector<uint8_t>* outMergedSelection = nullptr);
     // True when an (unfinished) runner thread currently owns the task.
     bool runnerActiveLocked(const std::string& id) const;
     void runTask(RunnerSlot* slot, ClaimedTask claim);
@@ -705,7 +710,9 @@ private:
     bool installTokenHeld_ = false;   // guarded by mutex_
     bool systemCleanupActive_ = false; // guarded by mutex_
     std::string externalDeployTaskId_; // guarded by mutex_
+    std::unordered_set<std::string> pendingImports_; // guarded by mutex_
     uint32_t slotBitmap_ = 0;         // guarded by mutex_
+    mutable std::atomic<uint64_t> queueGeneration_{1};
     std::atomic<bool> stopping_{false};
     std::atomic<install::InstallStorageTarget> installTarget_{
         install::InstallStorageTarget::SdCard};

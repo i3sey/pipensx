@@ -589,7 +589,7 @@ void DownloadManager::setAutorunWineRoot(std::string root) {
     autorunWineRoot_ = std::move(root);
 }
 
-const std::string& DownloadManager::autorunWineRoot() const {
+std::string DownloadManager::autorunWineRoot() const {
     std::lock_guard<std::mutex> lock(mutex_);
     return autorunWineRoot_;
 }
@@ -599,7 +599,7 @@ void DownloadManager::setAutorunGamesRoot(std::string root) {
     autorunGamesRoot_ = std::move(root);
 }
 
-const std::string& DownloadManager::autorunGamesRoot() const {
+std::string DownloadManager::autorunGamesRoot() const {
     std::lock_guard<std::mutex> lock(mutex_);
     return autorunGamesRoot_;
 }
@@ -746,12 +746,38 @@ bool DownloadManager::runnerActiveLocked(const std::string& id) const {
     return false;
 }
 
+namespace {
+
+struct PendingImportGuard {
+    std::mutex& mutex;
+    std::unordered_set<std::string>& pending;
+    std::string id;
+    bool active = false;
+
+    void dismissLocked() {
+        if (active) {
+            pending.erase(id);
+            active = false;
+        }
+    }
+
+    ~PendingImportGuard() {
+        if (active) {
+            std::lock_guard<std::mutex> lock(mutex);
+            pending.erase(id);
+        }
+    }
+};
+
+} // namespace
+
 bool DownloadManager::mergeImportSelection(DownloadTask& task,
                                            const TorrentPreview* preview,
                                            const std::vector<uint8_t>&
                                                incomingActions,
                                            TransferMode incomingMode,
-                                           std::string& error) {
+                                           std::string& error,
+                                           std::vector<uint8_t>* outMergedSelection) {
     // The decline error is load-bearing: the UI greps for it to surface
     // "already in downloads" (game_detail.hpp finishImport). A declined
     // merge is the honest answer for a re-import that adds nothing.
@@ -879,15 +905,8 @@ bool DownloadManager::mergeImportSelection(DownloadTask& task,
     }
     condition_.notify_all();
 
-    // Refresh the per-file manifest so the download details show the added
-    // files.
-    std::string manifestError;
-    if (!saveTaskFileManifest(
-            rootPath_, makeTaskFileManifest(task.id, *preview,
-                                            task.fileSelection),
-            manifestError))
-        diagnostic_error("task_files", "save", "task=%s error=%s",
-                         task.id.c_str(), manifestError.c_str());
+    if (outMergedSelection)
+        *outMergedSelection = task.fileSelection;
     log_msg("[manager] merged import into task %s: %zu files, mode=%s\n",
             task.id.c_str(), task.fileSelection.size(),
             task.mode == TransferMode::StreamInstall ? "install"
@@ -905,16 +924,20 @@ bool DownloadManager::installDownloaded(const std::string& taskId, std::string& 
         error = "A completed download is required.";
         return false;
     }
-    TorrentPreview preview;
-    if (task->metainfoPath.empty() && task->source == TaskSource::Debrid) {
+    const std::string taskName = task->name;
+    const std::string metainfoPath = task->metainfoPath;
+    const TaskSource source = task->source;
+    if (metainfoPath.empty() && source == TaskSource::Debrid) {
         if (externallyLeasedLocked(taskId) || runnerActiveLocked(taskId)) {
             error = "Task files are currently in use.";
             return false;
         }
+        lock.unlock();
         TaskFileManifest manifest;
         if (!loadTaskFileManifest(rootPath_, taskId, manifest, error))
             return false;
-        preview.name = task->name;
+        TorrentPreview preview;
+        preview.name = taskName;
         preview.infoHash = taskId;
         // Manifest paths already include their release directories. Do not
         // invent torrent indices or prefix the task name a second time.
@@ -940,7 +963,24 @@ bool DownloadManager::installDownloaded(const std::string& taskId, std::string& 
             error = "No installable packages or port payload found.";
             return false;
         }
-        if (!saveTaskFileManifest(rootPath_, manifest, error)) return false;
+        if (!saveTaskFileManifest(rootPath_, manifest, error))
+            return false;
+        lock.lock();
+        task = findLocked(taskId);
+        if (!task || task->mode != TransferMode::DownloadOnly ||
+            task->status != DownloadStatus::Completed ||
+            !task->metainfoPath.empty() || task->source != TaskSource::Debrid) {
+            const bool removed = task == nullptr;
+            lock.unlock();
+            if (removed)
+                removeTaskFileManifest(rootPath_, taskId);
+            error = "A completed download is required.";
+            return false;
+        }
+        if (externallyLeasedLocked(taskId) || runnerActiveLocked(taskId)) {
+            error = "Task files are currently in use.";
+            return false;
+        }
         task->mode = port ? TransferMode::PortInstall : TransferMode::StreamInstall;
         task->packageCount = packages;
         task->fileSelection.clear(); // Selection travels by full relative path.
@@ -956,7 +996,9 @@ bool DownloadManager::installDownloaded(const std::string& taskId, std::string& 
                 taskId.c_str(), packages);
         return true;
     }
-    if (task->metainfoPath.empty() || !previewTorrent(task->metainfoPath, preview, error) ||
+    lock.unlock();
+    TorrentPreview preview;
+    if (metainfoPath.empty() || !previewTorrent(metainfoPath, preview, error) ||
         preview.infoHash != taskId) {
         error = "Stored torrent metadata is unavailable or mismatched.";
         return false;
@@ -969,8 +1011,18 @@ bool DownloadManager::installDownloaded(const std::string& taskId, std::string& 
     bool installable = port;
     for (const auto& file : preview.files) installable |= file.package;
     if (!installable) { error = "No installable packages or port payload found."; return false; }
+
+    lock.lock();
+    task = findLocked(taskId);
+    if (!task || task->mode != TransferMode::DownloadOnly ||
+        task->status != DownloadStatus::Completed) {
+        error = "A completed download is required.";
+        return false;
+    }
+    std::vector<uint8_t> mergedSelection;
     if (!mergeImportSelection(*task, &preview, actions,
-                              port ? TransferMode::PortInstall : TransferMode::StreamInstall, error))
+                              port ? TransferMode::PortInstall : TransferMode::StreamInstall,
+                              error, &mergedSelection))
         return false;
     task->packageCount = 0;
     for (size_t i = 0; i < preview.files.size(); ++i)
@@ -980,6 +1032,13 @@ bool DownloadManager::installDownloaded(const std::string& taskId, std::string& 
     // the state write fails; the manager's persistence diagnostics report it.
     std::string persistError;
     persistState(lock, persistError);
+    lock.unlock();
+    std::string manifestError;
+    if (!saveTaskFileManifest(
+            rootPath_, makeTaskFileManifest(taskId, preview, mergedSelection),
+            manifestError))
+        diagnostic_error("task_files", "save", "task=%s error=%s",
+                         taskId.c_str(), manifestError.c_str());
     log_msg("[manager] install downloaded task=%s reused_task=1\n", taskId.c_str());
     return true;
 }
@@ -1098,15 +1157,19 @@ bool DownloadManager::importTorrentActions(
                                       : TransferMode::DownloadOnly;
     }
 
+    const std::string id = preview.infoHash;
+    PendingImportGuard importGuard{mutex_, pendingImports_, id, false};
     std::unique_lock<std::mutex> lock(mutex_);
-    if (DownloadTask* existing = findLocked(preview.infoHash)) {
+    if (DownloadTask* existing = findLocked(id)) {
         if (requireNewTask) {
             error = "This torrent is already in the download manager.";
             return false;
         }
         // F3: the torrent is already queued — merge the selection instead of
         // losing the request (or the task's progress) outright.
-        if (!mergeImportSelection(*existing, &preview, selection, mode, error))
+        std::vector<uint8_t> mergedSelection;
+        if (!mergeImportSelection(*existing, &preview, selection, mode, error,
+                                  &mergedSelection))
             return false;
         taskId = existing->id;
         // The merge already notified the scheduler; persisting keeps the
@@ -1115,10 +1178,23 @@ bool DownloadManager::importTorrentActions(
         // still stands.
         std::string persistError;
         persistState(lock, persistError);
+        lock.unlock();
+        std::string manifestError;
+        if (!saveTaskFileManifest(
+                rootPath_, makeTaskFileManifest(taskId, preview, mergedSelection),
+                manifestError))
+            diagnostic_error("task_files", "save", "task=%s error=%s",
+                             taskId.c_str(), manifestError.c_str());
         return true;
     }
+    if (pendingImports_.count(id) != 0) {
+        error = "This torrent is already in the download manager.";
+        return false;
+    }
+    pendingImports_.insert(id);
+    importGuard.active = true;
 
-    std::string metainfoPath = torrentRoot_ + "/" + preview.infoHash + ".torrent";
+    std::string metainfoPath = torrentRoot_ + "/" + id + ".torrent";
     std::string dataPath;
     if (mode == TransferMode::AutoRunInstall) {
         std::string folder = !autorunFolder.empty()
@@ -1127,8 +1203,10 @@ bool DownloadManager::importTorrentActions(
         dataPath = autorunGamesRoot_ + "/" + folder;
     } else {
         dataPath = downloadRoot_ + "/" + safeComponent(preview.name) +
-                   "-" + preview.infoHash.substr(0, 8);
+                   "-" + id.substr(0, 8);
     }
+    lock.unlock();
+
     if (!copyFile(path, metainfoPath)) {
         error = "Unable to copy the torrent file into application storage.";
         return false;
@@ -1139,8 +1217,22 @@ bool DownloadManager::importTorrentActions(
         return false;
     }
 
+    bool hasSkipped = false;
+    for (const uint8_t action : selection)
+        hasSkipped |= action == actionValue(FileAction::Skip);
+    const bool freshEmptyDir =
+        preview.pieceCount > 0 && !hasSkipped && directoryEmpty(dataPath);
+
+    std::string manifestError;
+    if (!saveTaskFileManifest(
+            rootPath_, makeTaskFileManifest(id, preview, selection),
+            manifestError)) {
+        diagnostic_error("task_files", "save", "task=%s error=%s",
+                         id.c_str(), manifestError.c_str());
+    }
+
     DownloadTask task;
-    task.id = preview.infoHash;
+    task.id = id;
     task.name = preview.name;
     task.metainfoPath = metainfoPath;
     task.dataPath = dataPath;
@@ -1160,28 +1252,28 @@ bool DownloadManager::importTorrentActions(
     // startup scan that pre-marks their pieces done (storage_range_skipped),
     // so the engine would download the whole torrent and discard everything
     // but the selection.
-    bool hasSkipped = false;
-    for (const uint8_t action : task.fileSelection)
-        hasSkipped |= action == actionValue(FileAction::Skip);
-    if (preview.pieceCount > 0 && directoryEmpty(dataPath) && !hasSkipped)
+    if (freshEmptyDir)
         task.resumeBitfield.assign((preview.pieceCount + 7) / 8, 0);
+
+    lock.lock();
     tasks_.push_back(std::move(task));
-    taskId = preview.infoHash;
+    taskId = id;
 
     if (!persistState(lock, error)) {
-        tasks_.pop_back();
+        for (auto it = tasks_.begin(); it != tasks_.end(); ++it) {
+            if (it->id == id) {
+                tasks_.erase(it);
+                break;
+            }
+        }
+        importGuard.dismissLocked();
+        lock.unlock();
         unlink(metainfoPath.c_str());
         removeTree(dataPath);
+        removeTaskFileManifest(rootPath_, id);
         return false;
     }
-    std::string manifestError;
-    if (!saveTaskFileManifest(
-            rootPath_, makeTaskFileManifest(taskId, preview,
-                                            tasks_.back().fileSelection),
-            manifestError)) {
-        diagnostic_error("task_files", "save", "task=%s error=%s",
-                         taskId.c_str(), manifestError.c_str());
-    }
+    importGuard.dismissLocked();
     condition_.notify_all();
     return true;
 }
@@ -1196,23 +1288,25 @@ bool DownloadManager::importDebrid(const DebridImport& import,
     TransferMode importMode = import.mode;
     std::vector<uint8_t> importSelection = import.fileSelection;
     uint32_t importPackageCount = import.packageCount;
+    TorrentPreview importPreview;
+    bool hasImportPreview = false;
     if (!import.torrentPath.empty()) {
-        TorrentPreview preview;
         std::string previewError;
-        if (previewTorrent(import.torrentPath, preview, previewError)) {
+        if (previewTorrent(import.torrentPath, importPreview, previewError)) {
+            hasImportPreview = true;
             if (!importSelection.empty() &&
-                importSelection.size() != preview.files.size()) {
+                importSelection.size() != importPreview.files.size()) {
                 error = "Selected file actions do not match torrent contents.";
                 return false;
             }
-            if (import.mode != TransferMode::DownloadOnly && importSelection.empty() && torrentPortLayoutDetected(preview))
-                importSelection = selectPortInstallActions(preview);
+            if (import.mode != TransferMode::DownloadOnly && importSelection.empty() && torrentPortLayoutDetected(importPreview))
+                importSelection = selectPortInstallActions(importPreview);
             importPackageCount = 0;
-            const auto installable = portInstallableFiles(preview);
-            for (size_t i = 0; i < preview.files.size(); ++i) {
+            const auto installable = portInstallableFiles(importPreview);
+            for (size_t i = 0; i < importPreview.files.size(); ++i) {
                 const uint8_t action = importSelection.empty()
                     ? actionValue(defaultFileAction(
-                          preview.files[i].package, importMode))
+                          importPreview.files[i].package, importMode))
                     : importSelection[i];
                 if (action == actionValue(FileAction::Skip))
                     continue;
@@ -1221,13 +1315,13 @@ bool DownloadManager::importDebrid(const DebridImport& import,
                     error = "This file has no supported installation destination.";
                     return false;
                 }
-                if (preview.files[i].package && action == actionValue(FileAction::Install))
+                if (importPreview.files[i].package && action == actionValue(FileAction::Install))
                     ++importPackageCount;
             }
             if (import.mode == TransferMode::AutoRunInstall) {
                 importMode = TransferMode::AutoRunInstall;
                 importPackageCount = 0;
-            } else if (selectionIsPortTransaction(preview, importSelection)) {
+            } else if (selectionIsPortTransaction(importPreview, importSelection)) {
                 importMode = TransferMode::PortInstall;
             } else {
                 importMode = importPackageCount > 0 ? TransferMode::StreamInstall
@@ -1249,6 +1343,7 @@ bool DownloadManager::importDebrid(const DebridImport& import,
             return false;
         }
     }
+    PendingImportGuard importGuard{mutex_, pendingImports_, canonicalHash, false};
     std::unique_lock<std::mutex> lock(mutex_);
     if (DownloadTask* existing = findLocked(canonicalHash)) {
         if (requireNewTask) {
@@ -1257,49 +1352,85 @@ bool DownloadManager::importDebrid(const DebridImport& import,
         }
         // F3: merge the repeated debrid import into the task that already
         // owns this infoHash instead of refusing it.
+        const bool needExistingPreview =
+            !hasImportPreview && !existing->metainfoPath.empty();
+        const std::string existingMetainfoPath = existing->metainfoPath;
+        const bool needCopyMetainfo =
+            existing->metainfoPath.empty() && !import.torrentPath.empty();
+        const std::string copiedMetainfoPath =
+            torrentRoot_ + "/" + canonicalHash + ".torrent";
         TorrentPreview mergePreview;
-        const TorrentPreview* previewForMerge = nullptr;
-        std::string previewError;
-        if (!import.torrentPath.empty()
-                ? previewTorrent(import.torrentPath, mergePreview,
-                                 previewError)
-                : (!existing->metainfoPath.empty() &&
-                   previewTorrent(existing->metainfoPath, mergePreview,
-                                  previewError)))
-            previewForMerge = &mergePreview;
-        if (!mergeImportSelection(*existing, previewForMerge, importSelection,
-                                  importMode, error))
-            return false;
-        // A debrid task with no stored metainfo gains one from the incoming
-        // import: the claim needs it to convey selectionPaths to the
-        // provider. Best-effort — a bare magnet still works, just without
-        // the per-file selection.
-        if (existing->metainfoPath.empty() && !import.torrentPath.empty()) {
-            const std::string metainfoPath =
-                torrentRoot_ + "/" + canonicalHash + ".torrent";
-            if (copyFile(import.torrentPath, metainfoPath))
-                existing->metainfoPath = metainfoPath;
-            else
-                diagnostic_error("manager", "merge-metainfo",
-                                 "task=%s", canonicalHash.c_str());
+        bool hasMergePreview = false;
+        bool copiedMetainfo = false;
+        if (needExistingPreview || needCopyMetainfo) {
+            lock.unlock();
+            std::string previewError;
+            if (needExistingPreview)
+                hasMergePreview = previewTorrent(existingMetainfoPath,
+                                                 mergePreview, previewError);
+            if (needCopyMetainfo)
+                copiedMetainfo = copyFile(import.torrentPath, copiedMetainfoPath);
+            lock.lock();
+            existing = findLocked(canonicalHash);
         }
-        taskId = existing->id;
-        std::string persistError;
-        persistState(lock, persistError);
-        lock.unlock();
-        std::string pendingError;
-        pendingDebrid_.remove(import.provider, canonicalHash, pendingError);
-        return true;
+        if (existing) {
+            const TorrentPreview* previewForMerge = hasImportPreview
+                ? &importPreview
+                : (hasMergePreview ? &mergePreview : nullptr);
+            std::vector<uint8_t> mergedSelection;
+            if (!mergeImportSelection(*existing, previewForMerge, importSelection,
+                                      importMode, error, &mergedSelection)) {
+                if (copiedMetainfo && existing->metainfoPath.empty()) {
+                    lock.unlock();
+                    unlink(copiedMetainfoPath.c_str());
+                }
+                return false;
+            }
+            // A debrid task with no stored metainfo gains one from the incoming
+            // import: the claim needs it to convey selectionPaths to the
+            // provider. Best-effort — a bare magnet still works, just without
+            // the per-file selection.
+            if (needCopyMetainfo && existing->metainfoPath.empty()) {
+                if (copiedMetainfo)
+                    existing->metainfoPath = copiedMetainfoPath;
+                else
+                    diagnostic_error("manager", "merge-metainfo",
+                                     "task=%s", canonicalHash.c_str());
+            }
+            taskId = existing->id;
+            std::string persistError;
+            persistState(lock, persistError);
+            lock.unlock();
+            if (previewForMerge) {
+                std::string manifestError;
+                if (!saveTaskFileManifest(
+                        rootPath_,
+                        makeTaskFileManifest(taskId, *previewForMerge,
+                                             mergedSelection),
+                        manifestError))
+                    diagnostic_error("task_files", "save", "task=%s error=%s",
+                                     taskId.c_str(), manifestError.c_str());
+            }
+            std::string pendingError;
+            pendingDebrid_.remove(import.provider, canonicalHash, pendingError);
+            return true;
+        }
+        if (copiedMetainfo) {
+            lock.unlock();
+            unlink(copiedMetainfoPath.c_str());
+            lock.lock();
+        }
     }
+    if (pendingImports_.count(canonicalHash) != 0) {
+        error = "This torrent is already in the download manager.";
+        return false;
+    }
+    pendingImports_.insert(canonicalHash);
+    importGuard.active = true;
 
     std::string metainfoPath;
-    if (!import.torrentPath.empty()) {
+    if (!import.torrentPath.empty())
         metainfoPath = torrentRoot_ + "/" + canonicalHash + ".torrent";
-        if (!copyFile(import.torrentPath, metainfoPath)) {
-            error = "Unable to copy the torrent file into application storage.";
-            return false;
-        }
-    }
     std::string dataPath;
     if (importMode == TransferMode::AutoRunInstall) {
         std::string folder = !import.autorunFolder.empty()
@@ -1310,11 +1441,36 @@ bool DownloadManager::importDebrid(const DebridImport& import,
         dataPath = downloadRoot_ + "/" + safeComponent(import.name) +
                    "-" + canonicalHash.substr(0, 8);
     }
+    lock.unlock();
+
+    if (!metainfoPath.empty() && !copyFile(import.torrentPath, metainfoPath)) {
+        error = "Unable to copy the torrent file into application storage.";
+        return false;
+    }
     if (!makeDirectories(dataPath)) {
         if (!metainfoPath.empty())
             unlink(metainfoPath.c_str());
         error = "Unable to create the download directory.";
         return false;
+    }
+    if (!metainfoPath.empty() && hasImportPreview) {
+        std::vector<uint8_t> actions = importSelection;
+        if (actions.empty()) {
+            actions.reserve(importPreview.files.size());
+            for (const TorrentPreview::File& file : importPreview.files) {
+                actions.push_back(static_cast<uint8_t>(
+                    importMode == TransferMode::StreamInstall &&
+                            file.package
+                        ? FileAction::Install : FileAction::Download));
+            }
+        }
+        std::string manifestError;
+        if (!saveTaskFileManifest(
+                rootPath_, makeTaskFileManifest(canonicalHash, importPreview, actions),
+                manifestError)) {
+            diagnostic_error("task_files", "save", "task=%s error=%s",
+                             canonicalHash.c_str(), manifestError.c_str());
+        }
     }
 
     DownloadTask task;
@@ -1334,39 +1490,27 @@ bool DownloadManager::importDebrid(const DebridImport& import,
          importMode == TransferMode::PortInstall)
             ? importPackageCount : 0;
     task.fileSelection = importSelection;
+
+    lock.lock();
     tasks_.push_back(std::move(task));
     taskId = canonicalHash;
 
     if (!persistState(lock, error)) {
-        tasks_.pop_back();
+        for (auto it = tasks_.begin(); it != tasks_.end(); ++it) {
+            if (it->id == canonicalHash) {
+                tasks_.erase(it);
+                break;
+            }
+        }
+        importGuard.dismissLocked();
+        lock.unlock();
         if (!metainfoPath.empty())
             unlink(metainfoPath.c_str());
         removeTree(dataPath);
+        removeTaskFileManifest(rootPath_, canonicalHash);
         return false;
     }
-    if (!tasks_.back().metainfoPath.empty()) {
-        TorrentPreview preview;
-        std::string previewError;
-        if (previewTorrent(tasks_.back().metainfoPath, preview, previewError)) {
-            std::vector<uint8_t> actions = tasks_.back().fileSelection;
-            if (actions.empty()) {
-                actions.reserve(preview.files.size());
-                for (const TorrentPreview::File& file : preview.files) {
-                    actions.push_back(static_cast<uint8_t>(
-                        importMode == TransferMode::StreamInstall &&
-                                file.package
-                            ? FileAction::Install : FileAction::Download));
-                }
-            }
-            std::string manifestError;
-            if (!saveTaskFileManifest(
-                    rootPath_, makeTaskFileManifest(taskId, preview, actions),
-                    manifestError)) {
-                diagnostic_error("task_files", "save", "task=%s error=%s",
-                                 taskId.c_str(), manifestError.c_str());
-            }
-        }
-    }
+    importGuard.dismissLocked();
     condition_.notify_all();
     lock.unlock();
     std::string pendingError;
@@ -1558,11 +1702,10 @@ void DownloadManager::debridCleanupMain() {
             debridCleanupCondition_.wait(lock, [this] {
                 return debridCleanupStopping_ || !debridCleanups_.empty();
             });
-            if (debridCleanups_.empty()) {
-                if (debridCleanupStopping_)
-                    return;
+            if (debridCleanupStopping_)
+                return;
+            if (debridCleanups_.empty())
                 continue;
-            }
             cleanup = std::move(debridCleanups_.front());
             debridCleanups_.pop_front();
         }
@@ -1590,6 +1733,7 @@ void DownloadManager::shutdownDebridCleanup() {
     {
         std::lock_guard<std::mutex> lock(debridCleanupMutex_);
         debridCleanupStopping_ = true;
+        debridCleanups_.clear();
     }
     debridCleanupCondition_.notify_all();
     if (debridCleanupWorker_.joinable())
@@ -2276,6 +2420,7 @@ bool DownloadManager::writeStateFile(const std::string& payload,
 }
 
 void DownloadManager::requestStateSaveLocked() const {
+    queueGeneration_.fetch_add(1, std::memory_order_release);
     {
         std::lock_guard<std::mutex> persistenceLock(persistenceMutex_);
         ++persistenceRequested_;
@@ -2285,6 +2430,7 @@ void DownloadManager::requestStateSaveLocked() const {
 
 bool DownloadManager::persistState(std::unique_lock<std::mutex>& lock,
                                    std::string& error) const {
+    queueGeneration_.fetch_add(1, std::memory_order_release);
     uint64_t requested;
     {
         std::lock_guard<std::mutex> persistenceLock(persistenceMutex_);
@@ -2606,6 +2752,8 @@ void DownloadManager::load() {
         }
         tasks_.push_back(std::move(task));
     }
+    if (!tasks_.empty())
+        queueGeneration_.fetch_add(1, std::memory_order_release);
 }
 
 DownloadTask* DownloadManager::findLocked(const std::string& id) {
@@ -2724,6 +2872,7 @@ bool DownloadManager::removeLocked(std::unique_lock<std::mutex>& lock,
         removeTaskFileManifest(rootPath_, it->id);
         unlink((rootPath_ + "/autorun-" + it->id + ".json").c_str());
         tasks_.erase(it);
+        queueGeneration_.fetch_add(1, std::memory_order_release);
         return persist ? persistState(lock, error) : true;
     }
     error = "Download task not found.";
@@ -2811,6 +2960,8 @@ DownloadTask* DownloadManager::claimableLocked() {
     if (systemCleanupActive_)
         return nullptr;
     for (DownloadTask& task : tasks_) {
+        if (pendingImports_.count(task.id) != 0)
+            continue;
         if (!taskClaimableUnderInstallToken(
                 task, installTokenHeld_ || !externalDeployTaskId_.empty()))
             continue;
@@ -3134,8 +3285,11 @@ void DownloadManager::runDebridTask(const ClaimedTask& claim) {
             task->totalBytes = p.totalBytes;
         task->speedBytesPerSecond = p.speedBytesPerSecond;
         task->fetchProgress = p.fetchProgress;
+        const DownloadStatus prevStatus = task->status;
         updateTaskInstallProgress(*task, p.installedBytes,
                                   p.installTotalBytes, p.status, now_ms());
+        if (task->status != prevStatus)
+            queueGeneration_.fetch_add(1, std::memory_order_release);
         // Package boundaries always hit the state file; per-chunk progress
         // additionally checkpoints on a throttle.
         const uint64_t progressNowMs = now_ms();

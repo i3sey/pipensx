@@ -234,6 +234,9 @@ public:
     void clearAutoCopy(const std::string& taskId);
     bool autoCopyArmed(const std::string& taskId) const;
     void scheduleDeployOfferPoll();
+    uint64_t deployOfferPollCount() const {
+        return offerPollRuns_.load(std::memory_order_relaxed);
+    }
     std::optional<PendingOffer> takePendingDeployOffer();
     void dismissDeployOffer(const std::string& taskId);
 
@@ -261,9 +264,14 @@ private:
     SwitchDeploySnapshot snapshot_;
     std::thread worker_;
     std::thread pollWorker_;
+    std::atomic<bool> stopping_{false};
     std::atomic<bool> cancelled_{false};
     std::atomic<bool> pollInFlight_{false};
     std::atomic<bool> workerBusy_{false};
+    std::atomic<uint64_t> offerPollGeneration_{1};
+    std::atomic<uint64_t> offerPollRuns_{0};
+    uint64_t lastPolledQueueGeneration_ = 0;  // guarded by layoutMutex_
+    uint64_t lastPolledOfferGeneration_ = 0;  // guarded by layoutMutex_
     std::mutex offerMutex_;
     std::unordered_set<std::string> offerHandled_;
     std::optional<PendingOffer> pendingOffer_;

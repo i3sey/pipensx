@@ -1438,10 +1438,29 @@ int main(int argc, char** argv) {
         std::atomic<bool> uiAlive{true};
         struct ArchiveWorkerSlot {
             std::thread thread;
+            std::shared_ptr<std::atomic<bool>> cancelled;
             std::shared_ptr<std::atomic<bool>> done;
         };
         std::vector<ArchiveWorkerSlot> archiveRestoreWorkers;
-        std::thread pendingArchiveRefreshWorker;
+        struct ArchiveRestoreWorkersJoiner {
+            std::atomic<bool>* uiAlive;
+            PendingArchiveRestore* pending;
+            std::vector<ArchiveWorkerSlot>* workers;
+            void joinAll() {
+                uiAlive->store(false);
+                if (pending->cancelled)
+                    pending->cancelled->store(true);
+                for (auto& slot : *workers) {
+                    if (slot.cancelled)
+                        slot.cancelled->store(true);
+                    if (slot.thread.joinable())
+                        slot.thread.join();
+                }
+                workers->clear();
+            }
+            ~ArchiveRestoreWorkersJoiner() { joinAll(); }
+        } archiveRestoreWorkersJoiner{&uiAlive, &pendingArchiveRestore,
+                                      &archiveRestoreWorkers};
         auto reapFinishedArchiveWorkers = [&]() {
             auto it = archiveRestoreWorkers.begin();
             while (it != archiveRestoreWorkers.end()) {
@@ -1453,17 +1472,6 @@ int main(int argc, char** argv) {
                     ++it;
                 }
             }
-        };
-        auto joinArchiveWorker = [&]() {
-            if (pendingArchiveRestore.cancelled)
-                pendingArchiveRestore.cancelled->store(true);
-            for (auto& slot : archiveRestoreWorkers) {
-                if (slot.thread.joinable())
-                    slot.thread.join();
-            }
-            archiveRestoreWorkers.clear();
-            if (pendingArchiveRefreshWorker.joinable())
-                pendingArchiveRefreshWorker.join();
         };
 
         startupStage("MainActivity construction");
@@ -1487,6 +1495,7 @@ int main(int argc, char** argv) {
             auto cancelFlag = pendingArchiveRestore.cancelled;
             auto doneFlag = std::make_shared<std::atomic<bool>>(false);
             ArchiveWorkerSlot slot;
+            slot.cancelled = cancelFlag;
             slot.done = doneFlag;
             slot.thread = std::thread(
                 [&archive, &pendingArchiveRestore, &uiAlive, normId, cancelFlag, doneFlag] {
@@ -1615,6 +1624,18 @@ int main(int argc, char** argv) {
         // the guard, so there is no cross-thread state to race on.
         pipensx::SwitchBacklightGuard backlightGuard;
         bool backlightOff = false;
+        struct PendingArchiveRefreshJoiner {
+            std::atomic<bool>* uiAlive;
+            std::thread thread;
+            void join() {
+                if (thread.joinable())
+                    thread.join();
+            }
+            ~PendingArchiveRefreshJoiner() {
+                uiAlive->store(false);
+                join();
+            }
+        } pendingArchiveRefreshWorker{&uiAlive, {}};
         uint64_t saverShownMs = 0;
         bool screenOffAttempted = false;
         bool saverInputBlocked = false;
@@ -2208,18 +2229,17 @@ int main(int argc, char** argv) {
                     pendingArchiveRestore.refreshInFlight = true;
                     const std::string targetTitleId = pendingArchiveRestore.titleId;
                     const std::string taskName = taskOpt->name;
-                    if (pendingArchiveRefreshWorker.joinable())
-                        pendingArchiveRefreshWorker.join();
-                    pendingArchiveRefreshWorker = std::thread(
+                    pendingArchiveRefreshWorker.join();
+                    pendingArchiveRefreshWorker.thread = std::thread(
                         [&installed, &pendingArchiveRestore, &uiAlive,
-                         &settings, &saverOpen, &backlightOff,
+                         &settings, &backlightOff,
                          targetTitleId, taskName] {
                         std::string ignoreErr;
                         installed.refresh(ignoreErr);
                         if (!uiAlive.load())
                             return;
                         brls::sync([&installed, &pendingArchiveRestore, &uiAlive,
-                                    &settings, &saverOpen, &backlightOff,
+                                    &settings, &backlightOff,
                                     targetTitleId, taskName] {
                             if (!uiAlive.load())
                                 return;
@@ -2235,7 +2255,7 @@ int main(int argc, char** argv) {
                                 }
                             }
                             if (settings.get().sleepAfterDownloads ||
-                                saverOpen || backlightOff) {
+                                pipensx::ui::burnInSaverIsTop() || backlightOff) {
                                 pendingArchiveRestore.titleId.clear();
                                 pendingArchiveRestore.taskId.clear();
                                 return;
@@ -2332,7 +2352,8 @@ int main(int argc, char** argv) {
         startupStage("manager shutdown");
         uiAlive.store(false);
         gUiShuttingDown.store(true, std::memory_order_relaxed);
-        joinArchiveWorker();
+        pendingArchiveRefreshWorker.join();
+        archiveRestoreWorkersJoiner.joinAll();
         if (initialDataLoader.thread.joinable())
             initialDataLoader.thread.join();
         // Stop the watchdog first: nothing below pumps the heartbeat, and a
@@ -2350,10 +2371,10 @@ int main(int argc, char** argv) {
         // stack frame — join before anything here is torn down.
         if (installedScanner.thread.joinable())
             installedScanner.thread.join();
-        deploy.shutdown();
-        // The web server goes first: its threads call into manager, so they
-        // must be joined before the manager dies.
+        // The web server goes first: its handlers call into deploy, updater,
+        // and manager, so its threads must be joined before those services die.
         webServer.shutdown();
+        deploy.shutdown();
         updater.shutdown();
         manager.shutdown();
         if (!dht_engine_shutdown())

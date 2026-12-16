@@ -205,12 +205,11 @@ std::string effectiveCatalogSourceUrl(const std::string& custom,
                                       const std::string& language = "auto",
                                       const std::string& appLocale = "en-US");
 
-// Points libcurl at the proxy for every handle the app creates, including
-// ones already constructed — curl re-reads the environment per transfer, so
-// a change takes effect on the next request rather than the next launch.
-// Empty clears it. Global by design: threading a setting through nine
-// independent curl_easy_init() call sites buys nothing over one env var.
+// Stores the active proxy URL in a mutex-protected helper applied per curl
+// handle via CURLOPT_PROXY/CURLOPT_NOPROXY (empty clears it). Avoids runtime
+// setenv()/unsetenv(), which is UB while background curl threads run.
 void applyProxySetting(const std::string& proxyUrl);
+std::string currentProxySetting();
 
 // The supported range for AppSettingsData::maxActiveDownloads lives in
 // download_manager.hpp: it is the engine's limit, and settings only validate
