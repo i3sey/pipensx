@@ -20,6 +20,10 @@ struct PackageCallbacks {
     // consumed raw with no NCZ decode, AES, hashing or installer callbacks
     // (PERF_PLAN 3.4 — delta fragments of updates).
     std::function<bool(const std::string&)> skipFile;
+    // Optional. Polled while a solid NCZ entry waits for the process-wide
+    // solid decoder slot (only one ~128 MiB Zstandard window may exist at a
+    // time); returning true abandons the wait and fails the stream.
+    std::function<bool()> cancelled;
 };
 
 // Parser state at a resumable safe point (IMPROVEMENT_PLAN F-B). A safe

@@ -231,6 +231,12 @@ public:
         ready_.notify_all();
     }
 
+    void setMaximumBytes(size_t maximumBytes) {
+        std::lock_guard<std::mutex> lock(mutex_);
+        maximumBytes_ = maximumBytes;
+        ready_.notify_all();
+    }
+
 private:
     bool waitForCapacityLocked(std::unique_lock<std::mutex>& lock,
                                size_t size) {
@@ -700,8 +706,7 @@ int pollWaitMs(const DebridProvider& provider) {
 // Piece-buffer RAM is for the torrent picker. Debrid HTTP has no pieces;
 // fold that reservation into the reorder queue so the TorrServer/CDN reader
 // stays ahead of ncm instead of sitting idle in unused piece slots.
-size_t debridQueueBytes() {
-    StreamRamBudget budget = detectStreamRamBudget(1 * 1024 * 1024);
+size_t debridQueueBytesFromBudget(const StreamRamBudget& budget) {
     if (!budget.valid)
         return 64 * 1024 * 1024;
     uint64_t bytes = static_cast<uint64_t>(budget.maxBufferedBytes) +
@@ -713,6 +718,72 @@ size_t debridQueueBytes() {
         bytes = budget.maxBufferedBytes;
     return static_cast<size_t>(bytes);
 }
+
+// Acquires a StreamBudgetArbiter lease for the lifetime of a buffered debrid
+// transfer (BUG-074), falling back to standalone heap detection when no
+// arbiter is attached (e.g. unit tests). Reconfiguration callbacks run via an
+// attached handler that is cleared before queue/pacer teardown.
+struct DebridBudgetLease {
+    StreamBudgetArbiter* arbiter = nullptr;
+    uint64_t leaseId = 0;
+    size_t initialBytes = 64 * 1024 * 1024;
+    std::mutex handlerMutex;
+    std::function<void(size_t)> onResize;
+
+    explicit DebridBudgetLease(StreamBudgetArbiter* a) : arbiter(a) {
+        StreamRamBudget budget;
+        if (arbiter) {
+            leaseId = arbiter->acquire(
+                1u * 1024u * 1024u,
+                [this](const StreamRamBudget& updated) {
+                    const size_t bytes = debridQueueBytesFromBudget(updated);
+                    std::lock_guard<std::mutex> lock(handlerMutex);
+                    if (onResize)
+                        onResize(bytes);
+                },
+                budget);
+            if (!leaseId)
+                budget = detectStreamRamBudget(1u * 1024u * 1024u);
+        } else {
+            budget = detectStreamRamBudget(1u * 1024u * 1024u);
+        }
+        initialBytes = debridQueueBytesFromBudget(budget);
+    }
+
+    ~DebridBudgetLease() { release(); }
+
+    DebridBudgetLease(const DebridBudgetLease&) = delete;
+    DebridBudgetLease& operator=(const DebridBudgetLease&) = delete;
+
+    void setHandler(std::function<void(size_t)> fn) {
+        std::lock_guard<std::mutex> lock(handlerMutex);
+        onResize = std::move(fn);
+    }
+
+    void clearHandler() {
+        std::lock_guard<std::mutex> lock(handlerMutex);
+        onResize = {};
+    }
+
+    void release() {
+        clearHandler();
+        if (arbiter && leaseId) {
+            const uint64_t id = leaseId;
+            leaseId = 0;
+            arbiter->release(id);
+        }
+    }
+};
+
+struct DebridBudgetHandlerGuard {
+    DebridBudgetLease& lease;
+    DebridBudgetHandlerGuard(DebridBudgetLease& l,
+                             std::function<void(size_t)> fn)
+        : lease(l) {
+        lease.setHandler(std::move(fn));
+    }
+    ~DebridBudgetHandlerGuard() { lease.clearHandler(); }
+};
 
 void remTorrserverIfFinished(DebridProvider& provider, const std::string& id,
                              DebridRunResult result) {
@@ -1585,7 +1656,8 @@ bool fetchToDiskBuffered(RunContext& ctx, const std::string& url,
                          uint64_t offset, uint64_t totalBytes,
                          const std::function<bool(const uint8_t*, size_t)>& sink,
                          std::string& error) {
-    const size_t budget = debridQueueBytes();
+    DebridBudgetLease budgetLease(ctx.spec.budgetArbiter);
+    const size_t budget = budgetLease.initialBytes;
     const size_t capacity = std::min<size_t>(budget, 8u << 20);
     InstallPacer pacer(capacity);
     pacer.beginPackage(false);
@@ -1594,6 +1666,12 @@ bool fetchToDiskBuffered(RunContext& ctx, const std::string& url,
         return consumerStopped.load() || ctx.stop();
     };
     DebridStreamQueue queue(capacity, pacer, cancelled, ctx.spec.taskId);
+    DebridBudgetHandlerGuard resizeGuard(
+        budgetLease, [&queue, &pacer](size_t updatedBudget) {
+            const size_t updatedCap = std::min<size_t>(updatedBudget, 8u << 20);
+            queue.setMaximumBytes(updatedCap);
+            pacer.setMaximumBufferedBytes(updatedCap);
+        });
     auto fetch = [&](const std::function<bool(const uint8_t*, size_t)>& target,
                      const std::function<bool(std::vector<uint8_t>&&)>& moveTarget = {}) {
         return sequentialHttp(ctx.provider)
@@ -2069,6 +2147,7 @@ install::PackageCallbacks makeCallbacks(RunContext& ctx,
     callbacks.skipFile = [backend](const std::string& name) {
         return backend->shouldSkipFile(name);
     };
+    callbacks.cancelled = [&ctx] { return ctx.stop(); };
     callbacks.beginFile = [backend, &ctx](const std::string& name,
                                           uint64_t size) {
         bool ok = backend->beginFile(name, size);
@@ -2153,7 +2232,8 @@ Step attemptStreamInstall(
         journalConsumed = 0;
     };
 
-    const size_t maximumBuffered = debridQueueBytes();
+    DebridBudgetLease budgetLease(ctx.spec.budgetArbiter);
+    const size_t maximumBuffered = budgetLease.initialBytes;
     // The benchmark measures a complete local cache. A live HTTP producer
     // must begin installing its first MiB instead of waiting for a larger
     // batch (or EOF) while the source is slow or temporarily stalled.
@@ -2236,6 +2316,11 @@ Step attemptStreamInstall(
     // Start the HTTP reader before beginPackage so TorrServer's sequential
     // cache and a WAN CDN handshake run during ncm/FS setup instead of after.
     DebridStreamQueue queue(maximumBuffered, pacer, *ctx.shouldStop, ctx.spec.taskId);
+    DebridBudgetHandlerGuard resizeGuard(
+        budgetLease, [&queue, &pacer](size_t updatedBudget) {
+            queue.setMaximumBytes(updatedBudget);
+            pacer.setMaximumBufferedBytes(updatedBudget);
+        });
     telemetry_log("debrid_package", ctx.spec.taskId.c_str(),
         "event=start compressed=%d local_source=%d cache_compressed=%d package_bytes=%llu resume_offset=%llu queue_bytes=%zu batch_bytes=%zu workers=%u",
         compressed ? 1 : 0, ctx.localSource ? 1 : 0,

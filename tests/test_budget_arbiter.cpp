@@ -105,11 +105,21 @@ void testEqualSharesBetweenLeases() {
     StreamRamBudget second;
     uint64_t b = arbiter.acquire(kPiece, {}, second);
     assert(b != 0);
-    // Both leases now hold half the pool; the first was reconfigured live.
-    StreamRamBudget half =
+    // BUG-074: app reserve is subtracted once before dividing the usable pool,
+    // so both leases receive equal shares strictly larger than the old
+    // double-reserved calculateStreamRamBudget(available / 2).
+    const uint64_t appReserve =
+        pipensx::calculateStreamRamReserve(detect.availableBytes);
+    StreamRamBudget expectedShare = pipensx::calculateStreamRamBudgetForShare(
+        (detect.availableBytes - appReserve) / 2, kPiece,
+        detect.availableBytes, appReserve, 2);
+    StreamRamBudget oldDoubleReserved =
         calculateStreamRamBudget(detect.availableBytes / 2, kPiece);
-    assert(sameBudget(second, half));
-    assert(sameBudget(firstResized, half));
+    assert(sameBudget(second, expectedShare));
+    assert(sameBudget(firstResized, expectedShare));
+    assert(second.peakBytes > oldDoubleReserved.peakBytes);
+    assert(2 * (second.peakBytes + second.seedCacheBytes) + appReserve <=
+           detect.availableBytes);
     // Releasing the second turns its slot back into pure overhead.
     arbiter.release(b);
     assert(sameBudget(firstResized,
@@ -117,6 +127,71 @@ void testEqualSharesBetweenLeases() {
                           detect.availableBytes - kOverhead, kPiece)));
     arbiter.release(a);
     arbiter.engineSlotFinished();
+    arbiter.engineSlotFinished();
+}
+
+void testMultipleLeasesSubtractReserveOnce() {
+    for (uint64_t heap : {768 * MiB, 1024 * MiB, 3200 * MiB}) {
+        FakeDetect detect;
+        detect.availableBytes = heap;
+        StreamBudgetArbiter arbiter(detect.fn(), kOverhead);
+        const uint64_t appReserve = pipensx::calculateStreamRamReserve(heap);
+        std::vector<uint64_t> ids;
+        for (size_t n = 1; n <= 4; ++n) {
+            StreamRamBudget budget;
+            uint64_t id = arbiter.acquire(kPiece, {}, budget);
+            assert(id != 0 && budget.valid);
+            ids.push_back(id);
+            const uint64_t expectedUsable = (heap - appReserve) / n;
+            StreamRamBudget expected =
+                pipensx::calculateStreamRamBudgetForShare(
+                    expectedUsable, kPiece, heap, appReserve, n);
+            assert(sameBudget(budget, expected));
+            assert(budget.reserveBytes == appReserve);
+            assert(n * (budget.peakBytes + budget.seedCacheBytes) +
+                       appReserve <= heap);
+        }
+        for (uint64_t id : ids)
+            arbiter.release(id);
+    }
+}
+
+void testTitleModeSeedCacheShrinksAndRestoresWithDebridLease() {
+    FakeDetect detect;
+    detect.availableBytes = 3200 * MiB;
+    StreamBudgetArbiter arbiter(detect.fn(), kOverhead);
+
+    // Torrent stream-install starts alone in Title Mode.
+    arbiter.engineSlotStarted();
+    StreamRamBudget torrentBudget;
+    StreamRamBudget latestTorrentBudget;
+    uint64_t torrentLease = arbiter.acquire(
+        kPiece,
+        [&latestTorrentBudget](const StreamRamBudget& b) {
+            latestTorrentBudget = b;
+        },
+        torrentBudget);
+    assert(torrentLease != 0 && torrentBudget.valid);
+    assert(torrentBudget.seedCacheBytes == 1536 * MiB);
+    assert(detect.availableBytes - torrentBudget.peakBytes -
+               torrentBudget.seedCacheBytes >= 640 * MiB);
+
+    // A concurrent Debrid stream-install acquires a lease (no torrent engine
+    // slot): torrent's seedCacheBytes must shrink cleanly in half while both
+    // leases leave >= 640 MiB total headroom.
+    StreamRamBudget debridBudget;
+    uint64_t debridLease = arbiter.acquire(1 * MiB, {}, debridBudget);
+    assert(debridLease != 0 && debridBudget.valid);
+    assert(latestTorrentBudget.seedCacheBytes == 768 * MiB);
+    assert(detect.availableBytes - latestTorrentBudget.peakBytes -
+               debridBudget.peakBytes - latestTorrentBudget.seedCacheBytes -
+               debridBudget.seedCacheBytes >= 640 * MiB);
+
+    // Releasing the Debrid lease restores the torrent's full seed cache cap.
+    arbiter.release(debridLease);
+    assert(latestTorrentBudget.seedCacheBytes == 1536 * MiB);
+
+    arbiter.release(torrentLease);
     arbiter.engineSlotFinished();
 }
 
@@ -178,6 +253,8 @@ int main() {
     testSingleLeaseMatchesLegacyBudget();
     testDetectOncePerGeneration();
     testEqualSharesBetweenLeases();
+    testMultipleLeasesSubtractReserveOnce();
+    testTitleModeSeedCacheShrinksAndRestoresWithDebridLease();
     testExtraEngineSlotShrinksPool();
     testTooSmallPoolRejectsLease();
     testFallbackWhenHeapUndetected();

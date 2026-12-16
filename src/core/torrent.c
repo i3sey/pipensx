@@ -980,6 +980,17 @@ static void broadcast_have(torrent_t *t, uint32_t idx) {
     }
 }
 
+static void on_seed_cache_evict(void *user, uint32_t index) {
+    torrent_t *t = user;
+    if (!storage_range_readable(t->store, (int64_t)index * t->mi.piece_length,
+                                (size_t)piece_len(t->pm, index))) {
+        if (bf_has(t->pm->available_bf, index)) {
+            bf_clear(t->pm->available_bf, index);
+            if (t->available_pieces) --t->available_pieces;
+        }
+    }
+}
+
 static void cache_verified(void *user, uint32_t index,
                             const uint8_t *data, uint32_t len) {
     torrent_t *t = user;
@@ -987,14 +998,14 @@ static void cache_verified(void *user, uint32_t index,
         if (bf_has(t->pm->available_bf, index)) ++t->available_pieces;
         return;
     }
-    ++t->available_pieces;
     uint32_t old = seed_cache_put(t->seed_cache, index, data, len);
-    if (old != UINT32_MAX &&
-        !storage_range_readable(t->store, (int64_t)old * t->mi.piece_length,
-                                 (size_t)piece_len(t->pm, old))) {
-        bf_clear(t->pm->available_bf, old);
-        if (t->available_pieces) --t->available_pieces;
+    if (!seed_cache_get(t->seed_cache, index)) {
+        if (bf_has(t->pm->available_bf, index)) ++t->available_pieces;
+        return;
     }
+    ++t->available_pieces;
+    if (old != UINT32_MAX)
+        on_seed_cache_evict(t, old);
     bf_set(t->pm->available_bf, index);
 }
 
@@ -1012,33 +1023,22 @@ void torrent_set_seed_cache_limit(torrent_t *t, uint64_t bytes) {
     uint64_t slots64 = bytes / (uint64_t)t->mi.piece_length;
     uint32_t slots = slots64 < t->mi.num_pieces ? (uint32_t)slots64 : t->mi.num_pieces;
     if (!slots && !t->seed_cache) return;
-    if (t->seed_cache && slots >= t->seed_cache->slots) return;
-    if (t->seed_cache) {
-        for (uint32_t i = 0; i < t->seed_cache->slots; ++i) {
-            uint32_t index = t->seed_cache->indices[i];
-            if (index != UINT32_MAX &&
-                !storage_range_readable(t->store, (int64_t)index * t->mi.piece_length,
-                                         (size_t)piece_len(t->pm, index)))
-                bf_clear(t->pm->available_bf, index);
-        }
+    if (t->seed_cache && slots == t->seed_cache->max_slots) return;
+    if (!slots) {
+        seed_cache_resize(t->seed_cache, 0, on_seed_cache_evict, t);
         seed_cache_destroy(t->seed_cache);
         t->seed_cache = NULL;
-        {
-            uint32_t avail = 0;
-            uint32_t full_bytes = t->pm->num_pieces / 8;
-            for (uint32_t i = 0; i < full_bytes; ++i)
-                avail += (uint32_t)__builtin_popcount((unsigned)t->pm->available_bf[i]);
-            for (uint32_t i = full_bytes * 8; i < t->pm->num_pieces; ++i)
-                if (bf_has(t->pm->available_bf, i)) ++avail;
-            t->available_pieces = avail;
-        }
-    }
-    if (slots)
+    } else if (!t->seed_cache) {
         t->seed_cache = seed_cache_create(slots, (uint32_t)t->mi.piece_length);
+    } else {
+        seed_cache_resize(t->seed_cache, slots, on_seed_cache_evict, t);
+    }
     uint32_t allocated = t->seed_cache ? t->seed_cache->slots : 0;
-    log_msg("[seed] cache slots=%u bytes=%llu requested_bytes=%llu blocks=%u\n",
-        allocated, (unsigned long long)allocated * (uint64_t)t->mi.piece_length,
-        (unsigned long long)slots * (uint64_t)t->mi.piece_length,
+    uint32_t max_slots = t->seed_cache ? t->seed_cache->max_slots : 0;
+    log_msg("[seed] cache slots=%u/%u bytes=%llu limit_bytes=%llu blocks=%u\n",
+        allocated, max_slots,
+        (unsigned long long)allocated * (uint64_t)t->mi.piece_length,
+        (unsigned long long)max_slots * (uint64_t)t->mi.piece_length,
         t->seed_cache ? t->seed_cache->block_count : 0);
 }
 

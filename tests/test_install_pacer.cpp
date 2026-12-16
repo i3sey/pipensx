@@ -112,6 +112,38 @@ void testPrebufferWaitIsCancellable() {
     assert(clock.slept == 50);
 }
 
+void testZeroBufferedAndZeroLimitNeverBlocks() {
+    FakeClock clock;
+    pipensx::InstallPacer pacer(256 * MiB, clock.callbacks());
+    establishTenMiBSource(pacer, clock);
+    pacer.beginPackage(false);
+    pacer.setBufferedBytes(60 * MiB);
+    assert(pacer.waitForWrite(1, [] { return false; }));
+
+    // Queue drains to 0 while the current chunk is still being written
+    // (BUG-074): limitBps_ drops to 0, state becomes Recovering, and
+    // waitForWrite must not sleep forever waiting for bytes that cannot be
+    // requested while the gate is paused.
+    clock.slept = 0;
+    pacer.setBufferedBytes(0);
+    assert(pacer.limitBytesPerSecond() == 0);
+    assert(pacer.state() == pipensx::InstallPacer::State::Recovering);
+    assert(pacer.waitForWrite(4 * MiB, [] { return false; }));
+    assert(clock.slept == 0);
+}
+
+void testTightBufferLeavesPrebufferingWithoutSourceRate() {
+    FakeClock clock;
+    pipensx::InstallPacer pacer(4 * MiB, clock.callbacks());
+    pacer.beginPackage(false);
+    // One piece fills maxBufferedBytes completely before any source rate
+    // sample is ready: waitForWrite must exit Prebuffering immediately
+    // instead of stalling for kPrebufferTimeoutMs (BUG-074).
+    pacer.setBufferedBytes(4 * MiB);
+    assert(pacer.waitForWrite(4 * MiB, [] { return false; }));
+    assert(clock.slept == 0);
+}
+
 } // namespace
 
 int main() {
@@ -121,6 +153,8 @@ int main() {
     testCompletePackageBypassesPacing();
     testSourceMeasurementFreezesDuringBackpressure();
     testPrebufferWaitIsCancellable();
+    testZeroBufferedAndZeroLimitNeverBlocks();
+    testTightBufferLeavesPrebufferingWithoutSourceRate();
     std::printf("test_install_pacer: all tests passed\n");
     return 0;
 }

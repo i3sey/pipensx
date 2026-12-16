@@ -32,8 +32,15 @@ StreamRamBudget StreamBudgetArbiter::shareLocked(uint64_t pieceLengthBytes,
     const uint64_t engineBytes = overheadBytes_ * extraSlots;
     const uint64_t poolBytes = availableBytes > engineBytes
         ? availableBytes - engineBytes : 0;
-    StreamRamBudget budget =
-        calculateStreamRamBudget(poolBytes / leases, pieceLengthBytes);
+    // BUG-074: subtract the single app reserve once before dividing the
+    // usable pool across concurrent leases, rather than charging a full
+    // reserve against each lease's slice.
+    const uint64_t appReserve = calculateStreamRamReserve(poolBytes);
+    const uint64_t totalUsable = poolBytes > appReserve
+        ? poolBytes - appReserve : 0;
+    StreamRamBudget budget = calculateStreamRamBudgetForShare(
+        totalUsable / leases, pieceLengthBytes,
+        poolBytes, appReserve, leases);
     budget.memoryDetected = base_.heapDetected;
     budget.kernelHeadroomDetected = base_.kernelHeadroomDetected;
     budget.kernelHeadroomBytes = base_.kernelHeadroomBytes;

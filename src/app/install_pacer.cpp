@@ -253,7 +253,14 @@ bool InstallPacer::waitForWrite(
             if (state_ == State::Prebuffering) {
                 const bool timedOut = now >= prebufferStartedMs_ &&
                     now - prebufferStartedMs_ >= kPrebufferTimeoutMs;
-                if (!timedOut && (!target || bufferedBytes_ < target)) {
+                // BUG-074: once the buffer holds the largest target the
+                // request gate can ever admit, waiting longer cannot add
+                // bytes (the gate throttles/pauses on the same occupancy),
+                // so leave prebuffering even before a source rate exists.
+                const bool full = maximumBufferedBytes_ &&
+                    bufferedBytes_ >= maximumBufferedBytes_ / 5 * 3;
+                if (!timedOut && !full &&
+                    (!target || bufferedBytes_ < target)) {
                     sleepMs = kWaitSliceMs;
                 } else {
                     state_ = State::Running;
@@ -266,10 +273,13 @@ bool InstallPacer::waitForWrite(
             } else {
                 updateControlLocked(now);
                 if (!limitBps_) {
-                    if (!bufferedBytes_)
-                        sleepMs = kWaitSliceMs;
-                    else
-                        return true;
+                    // BUG-074: without a rate there is nothing to pace
+                    // against. The bytes of this write are already in hand
+                    // (the coordinator counts them as buffered), and an
+                    // empty queue cannot refill while the request gate is
+                    // paused on those same bytes, so waiting here would be
+                    // a circular deadlock.
+                    return true;
                 } else {
                     if (!charged) {
                         if (!tokensInitialized_) {

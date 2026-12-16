@@ -3176,6 +3176,7 @@ void DownloadManager::runDebridTask(const ClaimedTask& claim) {
     spec.mode = claim.mode;
     spec.fileSelection = claim.fileSelection;
     spec.packagesInstalled = claim.packagesInstalled;
+    spec.budgetArbiter = &arbiter_;
     spec.filesResolved = [this, id = activeId](
                              const std::vector<DebridTaskSpec::ResolvedFile>&
                                  resolved) {

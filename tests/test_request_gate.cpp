@@ -206,6 +206,30 @@ void test_paused_gate_banks_no_tokens() {
     assert(!gate.allows(150 * MiB + 2 * kPiece + gate.drainBps()));
 }
 
+void test_single_piece_limit_resumes_when_empty() {
+    RequestGate gate;
+    gate.configure(kPiece, kPiece, kPiece, 0);
+    uint64_t now = 1000;
+    gate.update(kPiece, 0, 0, now);
+    assert(gate.paused());
+
+    now += 100;
+    gate.update(0, 0, kPiece, now);
+    assert(!gate.paused());
+    assert(gate.state() == RequestGate::State::Free);
+    assert(gate.allows(kPiece));
+
+    // Even if bufferLimit < pieceLength, an empty buffer must never latch Paused.
+    RequestGate tiny;
+    tiny.configure(kPiece / 2, kPiece, kPiece, 0);
+    tiny.update(kPiece, 0, 0, now);
+    assert(tiny.paused());
+    now += 100;
+    tiny.update(0, 0, kPiece, now);
+    assert(!tiny.paused());
+    assert(tiny.state() == RequestGate::State::Free);
+}
+
 } // namespace
 
 int main() {
@@ -219,6 +243,7 @@ int main() {
     test_free_state_creeps_past_exhausted_ahead_window();
     test_package_rollover_resets_edge_to_new_file();
     test_paused_gate_banks_no_tokens();
+    test_single_piece_limit_resumes_when_empty();
     std::printf("test_request_gate: all tests passed\n");
     return 0;
 }

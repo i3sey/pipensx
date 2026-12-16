@@ -3507,6 +3507,88 @@ void testCurlRangeFetcherCancelsStalledServerQuickly() {
     std::puts("testCurlRangeFetcherCancelsStalledServerQuickly ok");
 }
 
+void testStreamInstallAcquiresBudgetArbiterLease() {
+    // BUG-074: Debrid stream installs must acquire a lease from
+    // StreamBudgetArbiter so concurrent torrent leases shrink cleanly while
+    // Debrid is active and restore once Debrid finishes.
+    char rootTemplate[] = "/tmp/pipensx-debrid-arbiter-lease-XXXXXX";
+    assert(mkdtemp(rootTemplate) != nullptr);
+    const std::string root(rootTemplate);
+
+    constexpr uint64_t MiB = 1024 * 1024;
+    StreamBudgetArbiter arbiter([] {
+        StreamRamMemorySnapshot mem;
+        mem.heapDetected = true;
+        mem.heapAvailableBytes = 3200 * MiB;
+        return mem;
+    });
+    arbiter.engineSlotStarted();
+    StreamRamBudget torrentInitial;
+    std::mutex mu;
+    uint64_t minSeedCacheSeen = UINT64_MAX;
+    uint64_t latestSeedCache = 0;
+    uint64_t torrentLease = arbiter.acquire(
+        4 * MiB,
+        [&](const StreamRamBudget& updated) {
+            std::lock_guard<std::mutex> lock(mu);
+            latestSeedCache = updated.seedCacheBytes;
+            if (updated.seedCacheBytes < minSeedCacheSeen)
+                minSeedCacheSeen = updated.seedCacheBytes;
+        },
+        torrentInitial);
+    assert(torrentLease != 0 && torrentInitial.valid);
+    assert(torrentInitial.seedCacheBytes == 1536 * MiB);
+
+    const std::string payload(64 * 1024, 'a');
+    std::string nsp = "PFS0";
+    auto le = [&](uint64_t v, unsigned bytes) {
+        for (unsigned i = 0; i < bytes; ++i)
+            nsp.push_back(static_cast<char>(v >> (8 * i)));
+    };
+    const std::string ncaName = "00112233445566778899aabbccddeeff.nca";
+    le(1, 4); le(ncaName.size() + 1, 4); le(0, 4);
+    le(0, 8); le(payload.size(), 8); le(0, 4); le(0, 4);
+    nsp += ncaName;
+    nsp.push_back(0);
+    nsp += payload;
+
+    std::vector<std::pair<std::string, std::string>> script = {
+        {"/torrents/mylist",
+         "{\"success\":true,\"data\":{\"id\":42,\"name\":\"Game\","
+         "\"download_finished\":true,\"download_present\":true,"
+         "\"download_state\":\"cached\",\"progress\":1.0,\"size\":" +
+             std::to_string(nsp.size()) +
+             ",\"files\":[{\"id\":1,\"name\":\"Game/game.nsp\",\"size\":" +
+             std::to_string(nsp.size()) + "}]}}"},
+        {"/torrents/requestdl",
+         "{\"success\":true,\"data\":\"https://cdn.example/game.nsp\"}"},
+    };
+    TorboxProvider provider("tb-key", scriptedTransport(&script));
+    DebridTransfer transfer(provider, memoryFetcher(nsp));
+    DebridTaskSpec spec;
+    spec.taskId = "4455667788990011223344556677889900112233";
+    spec.debridId = "42";
+    spec.dataPath = root;
+    spec.workingRoot = root;
+    spec.mode = TransferMode::StreamInstall;
+    spec.budgetArbiter = &arbiter;
+    std::string id, error;
+    assert(transfer.run(spec, [] { return false; },
+                        [](const DebridProgress&) {}, id, error) ==
+           DebridRunResult::Finished);
+
+    {
+        std::lock_guard<std::mutex> lock(mu);
+        assert(minSeedCacheSeen == 768 * MiB);
+        assert(latestSeedCache == 1536 * MiB);
+    }
+
+    arbiter.release(torrentLease);
+    arbiter.engineSlotFinished();
+    std::filesystem::remove_all(root);
+    std::puts("testStreamInstallAcquiresBudgetArbiterLease ok");
+}
+
 int main() {
     testFourPackagesResumeAfterRepeatedInterruptions();
     assert(curl_global_init(CURL_GLOBAL_DEFAULT) == CURLE_OK);
@@ -3520,6 +3602,7 @@ int main() {
     testStopRequestedReturnsStopped();
     testFetchProgressEmittedWhilePolling();
     testStreamInstallCommitsPackage();
+    testStreamInstallAcquiresBudgetArbiterLease();
     testStreamInstallDownloadsSelectedExtras();
     testStreamInstallSkipsUnselectedExtras();
     testStreamInstallSelectionPathsDownloadsExtraOutOfOrder();
@@ -3593,6 +3676,7 @@ int main() {
     testStreamInstallProducerExceptionCaught();
     testFetchOrderedCancelRespondsQuickly();
     testCurlRangeFetcherCancelsStalledServerQuickly();
+    testStreamInstallAcquiresBudgetArbiterLease();
     std::printf("test_debrid_transfer ok\n");
     curl_global_cleanup();
     return 0;
