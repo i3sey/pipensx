@@ -1,4 +1,5 @@
 #include "switch_deploy.hpp"
+#include "../platform/thread_affinity.hpp"
 #include "autorun_service.hpp"
 #include "port_archive_choice.hpp"
 #include <borealis/extern/nlohmann/json.hpp>
@@ -2423,8 +2424,23 @@ bool SwitchDeployService::start(const std::string& taskId,
     worker_ = std::thread([this, lease = std::move(*lease),
                            includeArchives, overwriteConflicts,
                            reusable = std::move(reusableInspection)]() mutable {
-        run(std::move(lease), includeArchives, overwriteConflicts,
-            std::move(reusable));
+        configureBackgroundThread(2, 0x36);
+        try {
+            run(std::move(lease), includeArchives, overwriteConflicts,
+                std::move(reusable));
+        } catch (const std::bad_alloc&) {
+            log_msg("[deploy] worker out of memory\n");
+            finish(SwitchDeployPhase::Failed, SwitchDeployProblem::NoRam,
+                   "Not enough free RAM to complete deployment.");
+        } catch (const std::exception& e) {
+            log_msg("[deploy] worker threw exception: %s\n", e.what());
+            finish(SwitchDeployPhase::Failed, SwitchDeployProblem::Io,
+                   std::string("Deployment failed: ") + e.what());
+        } catch (...) {
+            log_msg("[deploy] worker threw unknown exception\n");
+            finish(SwitchDeployPhase::Failed, SwitchDeployProblem::Io,
+                   "Deployment failed unexpectedly.");
+        }
     });
     log_msg("[deploy] worker started %s archives=%d overwrite=%d\n",
             taskId.c_str(), includeArchives ? 1 : 0,
@@ -3282,7 +3298,14 @@ void SwitchDeployService::scheduleDeployOfferPoll() {
         pollWorker_.join();
     offerPollRuns_.fetch_add(1, std::memory_order_relaxed);
     pollWorker_ = std::thread([this]() {
-        pollDeployOffers();
+        configureBackgroundThread(2, 0x38);
+        try {
+            pollDeployOffers();
+        } catch (const std::exception& e) {
+            log_msg("[deploy] offer poll threw: %s\n", e.what());
+        } catch (...) {
+            log_msg("[deploy] offer poll threw unknown exception\n");
+        }
         pollInFlight_.store(false, std::memory_order_release);
     });
 }

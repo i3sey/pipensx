@@ -2,6 +2,7 @@
 #include "update_service.hpp"
 #include "update_transaction.h"
 #include "curl_https.hpp"
+#include "../platform/thread_affinity.hpp"
 
 #include <curl/curl.h>
 #include <borealis/extern/nlohmann/json.hpp>
@@ -797,6 +798,7 @@ void UpdateService::checkAsync(CheckCallback callback) {
     WorkerSlot slot;
     slot.done = done;
     slot.thread = std::thread([this, done, callback = std::move(callback)]() mutable {
+        configureBackgroundThread(1, 0x34);
         UpdateCheckResult result = check();
         checkCompleted_.store(true);
         callback(std::move(result));
@@ -813,6 +815,7 @@ void UpdateService::installAsync(ReleaseInfo release, InstallCallback callback) 
     slot.done = done;
     slot.thread = std::thread([this, done, release = std::move(release),
                                callback = std::move(callback)]() mutable {
+        configureBackgroundThread(1, 0x34);
         std::string error;
         const bool installed = install(release, error);
         callback(installed, std::move(error));

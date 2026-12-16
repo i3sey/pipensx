@@ -402,6 +402,99 @@ uint16_t readU16le(const uint8_t* p) {
     return static_cast<uint16_t>(p[0] | (p[1] << 8));
 }
 
+constexpr size_t kZipStreamBufferBytes = 256 * 1024;
+
+struct ExtractedFileWriter {
+    std::string finalPath;
+    std::string tempPath;
+    std::FILE* file = nullptr;
+
+    ~ExtractedFileWriter() { abort(); }
+
+    bool open(const std::string& path, std::string& error) {
+        finalPath = path;
+        struct stat existing {};
+        if (lstat(path.c_str(), &existing) == 0 || errno != ENOENT) {
+            error = "An extracted destination file already exists.";
+            return false;
+        }
+        const std::string parent = path.substr(0, path.find_last_of('/'));
+        if (!parent.empty() && !mkdirs(parent)) {
+            error = "Unable to create destination directories.";
+            return false;
+        }
+        tempPath = path + ".pipensx-part";
+        std::remove(tempPath.c_str());
+        file = std::fopen(tempPath.c_str(), "wb");
+        if (!file) {
+            error = "Unable to create extracted file.";
+            return false;
+        }
+        return true;
+    }
+
+    bool write(const uint8_t* data, size_t size,
+               const std::atomic<bool>& cancelled,
+               const std::function<void(uint64_t)>& progress,
+               std::string& error) {
+        if (cancelled.load(std::memory_order_relaxed)) {
+            abort();
+            error = "Cancelled.";
+            return false;
+        }
+        if (size == 0)
+            return true;
+        if (std::fwrite(data, 1, size, file) != size) {
+            abort();
+            error = "Unable to write extracted file.";
+            return false;
+        }
+        if (progress)
+            progress(size);
+        return true;
+    }
+
+    bool commit(std::string& error) {
+        if (!file)
+            return false;
+        std::FILE* f = file;
+        file = nullptr;
+        if (std::fflush(f) != 0 || std::fclose(f) != 0) {
+            std::remove(tempPath.c_str());
+            error = "Unable to flush extracted file.";
+            return false;
+        }
+        struct stat existing {};
+        if (lstat(finalPath.c_str(), &existing) == 0 || errno != ENOENT) {
+            std::remove(tempPath.c_str());
+            error = "An extracted destination file appeared during extraction.";
+            return false;
+        }
+        if (std::rename(tempPath.c_str(), finalPath.c_str()) != 0) {
+            std::remove(tempPath.c_str());
+            error = "Unable to commit extracted file.";
+            return false;
+        }
+        return true;
+    }
+
+    void abort() {
+        if (file) {
+            std::fclose(file);
+            file = nullptr;
+            std::remove(tempPath.c_str());
+        }
+    }
+};
+
+struct InflateStreamGuard {
+    z_stream* stream = nullptr;
+    ~InflateStreamGuard() {
+        if (stream)
+            inflateEnd(stream);
+    }
+};
+
 bool extractZip(const std::string& archivePath, const std::string& targetRoot,
                 const std::string& sdRoot, const PortArchiveProbe& probe,
                 const std::atomic<bool>& cancelled,
@@ -415,9 +508,8 @@ bool extractZip(const std::string& archivePath, const std::string& targetRoot,
     }
     std::vector<uint8_t> local(30);
     std::vector<uint8_t> name;
-    std::vector<uint8_t> extra;
-    std::vector<uint8_t> compressed;
-    std::vector<uint8_t> uncompressed;
+    std::vector<uint8_t> inBuf(kZipStreamBufferBytes);
+    std::vector<uint8_t> outBuf(kZipStreamBufferBytes);
     while (!cancelled.load(std::memory_order_relaxed)) {
         if (std::fread(local.data(), 1, 30, file) != 30) {
             if (std::feof(file))
@@ -440,11 +532,7 @@ bool extractZip(const std::string& archivePath, const std::string& targetRoot,
         const uint16_t nameLen = readU16le(local.data() + 26);
         const uint16_t extraLen = readU16le(local.data() + 28);
         name.resize(nameLen);
-        extra.resize(extraLen);
-        if ((nameLen &&
-             std::fread(name.data(), 1, nameLen, file) != nameLen) ||
-            (extraLen &&
-             std::fread(extra.data(), 1, extraLen, file) != extraLen)) {
+        if (nameLen && std::fread(name.data(), 1, nameLen, file) != nameLen) {
             std::fclose(file);
             error = "Truncated ZIP entry header.";
             return false;
@@ -453,56 +541,146 @@ bool extractZip(const std::string& archivePath, const std::string& targetRoot,
         const bool isDir = !member.empty() && member.back() == '/';
         const std::string relative =
             isDir ? std::string() : archiveDestination(probe, member);
-        if (compSize > 0) {
-            compressed.resize(compSize);
-            if (std::fread(compressed.data(), 1, compSize, file) != compSize) {
+        if (relative.empty()) {
+            const off_t skip = static_cast<off_t>(extraLen) +
+                               static_cast<off_t>(compSize);
+            if (skip > 0 && fseeko(file, skip, SEEK_CUR) != 0) {
                 std::fclose(file);
                 error = "Truncated ZIP entry data.";
                 return false;
             }
-        } else {
-            compressed.clear();
-        }
-        if (relative.empty())
             continue;
+        }
+        if (extraLen > 0 &&
+            fseeko(file, static_cast<off_t>(extraLen), SEEK_CUR) != 0) {
+            std::fclose(file);
+            error = "Truncated ZIP entry header.";
+            return false;
+        }
         if (currentFile)
             currentFile(relative);
+        const std::string dstPath =
+            extractAbsolutePath(probe, relative, targetRoot, sdRoot);
         if (method == 0) {
             if (compSize != uncompSize) {
                 std::fclose(file);
                 error = "ZIP stored size mismatch.";
                 return false;
             }
-            if (!writeBytes(extractAbsolutePath(probe, relative, targetRoot,
-                                                sdRoot),
-                            compressed.data(), compressed.size(), cancelled,
-                            progress, error)) {
+            ExtractedFileWriter writer;
+            if (!writer.open(dstPath, error)) {
+                std::fclose(file);
+                return false;
+            }
+            uint64_t remaining = compSize;
+            while (remaining > 0) {
+                if (cancelled.load(std::memory_order_relaxed)) {
+                    std::fclose(file);
+                    error = "Cancelled.";
+                    return false;
+                }
+                const size_t chunk = static_cast<size_t>(
+                    std::min<uint64_t>(inBuf.size(), remaining));
+                if (std::fread(inBuf.data(), 1, chunk, file) != chunk) {
+                    std::fclose(file);
+                    error = "Truncated ZIP entry data.";
+                    return false;
+                }
+                if (!writer.write(inBuf.data(), chunk, cancelled, progress,
+                                  error)) {
+                    std::fclose(file);
+                    return false;
+                }
+                remaining -= chunk;
+            }
+            if (!writer.commit(error)) {
                 std::fclose(file);
                 return false;
             }
         } else if (method == 8) {
-            uncompressed.resize(uncompSize);
+            ExtractedFileWriter writer;
+            if (!writer.open(dstPath, error)) {
+                std::fclose(file);
+                return false;
+            }
             z_stream stream {};
-            stream.next_in = compressed.data();
-            stream.avail_in = static_cast<uInt>(compressed.size());
-            stream.next_out = uncompressed.data();
-            stream.avail_out = static_cast<uInt>(uncompressed.size());
             if (inflateInit2(&stream, -MAX_WBITS) != Z_OK) {
                 std::fclose(file);
                 error = "Unable to start ZIP inflate.";
                 return false;
             }
-            const int zrc = inflate(&stream, Z_FINISH);
-            inflateEnd(&stream);
-            if (zrc != Z_STREAM_END || stream.total_out != uncompSize) {
+            InflateStreamGuard inflateGuard{&stream};
+            uint64_t remainingIn = compSize;
+            uint64_t totalWritten = 0;
+            bool streamDone = false;
+            while (!streamDone) {
+                if (cancelled.load(std::memory_order_relaxed)) {
+                    std::fclose(file);
+                    error = "Cancelled.";
+                    return false;
+                }
+                if (stream.avail_in == 0 && remainingIn > 0) {
+                    const size_t chunk = static_cast<size_t>(
+                        std::min<uint64_t>(inBuf.size(), remainingIn));
+                    if (std::fread(inBuf.data(), 1, chunk, file) != chunk) {
+                        std::fclose(file);
+                        error = "Truncated ZIP entry data.";
+                        return false;
+                    }
+                    remainingIn -= chunk;
+                    stream.next_in = inBuf.data();
+                    stream.avail_in = static_cast<uInt>(chunk);
+                }
+                stream.next_out = outBuf.data();
+                stream.avail_out = static_cast<uInt>(outBuf.size());
+                const int zrc = inflate(&stream, Z_NO_FLUSH);
+                const size_t produced = outBuf.size() - stream.avail_out;
+                if (produced > 0) {
+                    if (totalWritten + produced > uncompSize) {
+                        std::fclose(file);
+                        error = "ZIP inflate failed.";
+                        return false;
+                    }
+                    if (!writer.write(outBuf.data(), produced, cancelled,
+                                      progress, error)) {
+                        std::fclose(file);
+                        return false;
+                    }
+                    totalWritten += produced;
+                }
+                if (zrc == Z_STREAM_END) {
+                    streamDone = true;
+                } else if (zrc == Z_OK) {
+                    if (stream.avail_in == 0 && remainingIn == 0 &&
+                        produced == 0) {
+                        std::fclose(file);
+                        error = "ZIP inflate failed.";
+                        return false;
+                    }
+                } else if (zrc == Z_BUF_ERROR) {
+                    if (stream.avail_in == 0 && remainingIn == 0) {
+                        std::fclose(file);
+                        error = "ZIP inflate failed.";
+                        return false;
+                    }
+                } else {
+                    std::fclose(file);
+                    error = "ZIP inflate failed.";
+                    return false;
+                }
+            }
+            if (totalWritten != uncompSize) {
                 std::fclose(file);
                 error = "ZIP inflate failed.";
                 return false;
             }
-            if (!writeBytes(extractAbsolutePath(probe, relative, targetRoot,
-                                                sdRoot),
-                            uncompressed.data(), uncompressed.size(),
-                            cancelled, progress, error)) {
+            if (remainingIn > 0 &&
+                fseeko(file, static_cast<off_t>(remainingIn), SEEK_CUR) != 0) {
+                std::fclose(file);
+                error = "Truncated ZIP entry data.";
+                return false;
+            }
+            if (!writer.commit(error)) {
                 std::fclose(file);
                 return false;
             }

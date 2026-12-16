@@ -400,6 +400,7 @@ public:
         auto alive = alive_;
         InstalledTitleService* installed = installed_;
         installedRefreshThread_ = std::thread([this, alive, installed] {
+            configureStartupWorkerThread(2, 0x3A);
             std::string error;
             const bool ok = installed->refresh(error);
             if (!alive->load())
@@ -1499,6 +1500,7 @@ int main(int argc, char** argv) {
             slot.done = doneFlag;
             slot.thread = std::thread(
                 [&archive, &pendingArchiveRestore, &uiAlive, normId, cancelFlag, doneFlag] {
+                    pipensx::configureBackgroundThread(2, 0x38);
                     pipensx::RestoreStartResult res;
                     std::string err;
                     const bool ok = archive.restoreTitle(
@@ -1674,6 +1676,7 @@ int main(int argc, char** argv) {
         std::atomic<int> anrDeployPhase{
             static_cast<int>(pipensx::SwitchDeployPhase::Idle)};
         std::thread watchdogThread([&] {
+            pipensx::configureBackgroundThread(2, 0x3A);
             bool stallActive = false;
             uint64_t stallSinceMs = 0;
             uint64_t lastAnrLogMs = 0;
@@ -2234,6 +2237,7 @@ int main(int argc, char** argv) {
                         [&installed, &pendingArchiveRestore, &uiAlive,
                          &settings, &backlightOff,
                          targetTitleId, taskName] {
+                        pipensx::configureBackgroundThread(2, 0x3A);
                         std::string ignoreErr;
                         installed.refresh(ignoreErr);
                         if (!uiAlive.load())

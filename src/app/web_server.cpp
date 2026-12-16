@@ -1,4 +1,5 @@
 #include "web_server.hpp"
+#include "../platform/thread_affinity.hpp"
 #include "catalog_descriptions.hpp"
 #include "catalog_section.hpp"
 #include "installed_title_service.hpp"
@@ -288,6 +289,7 @@ void WebServer::updateMetadata(std::shared_ptr<const GameMetadataIndexSnapshot> 
 }
 
 void WebServer::libraryWorkerMain() {
+    configureBackgroundThread(2, 0x38);
     for (;;) {
         LibraryJob job;
         LibraryAction action;

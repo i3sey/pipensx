@@ -1,4 +1,5 @@
 #include "http_server.hpp"
+#include "../platform/thread_affinity.hpp"
 
 extern "C" {
 #include "../core/net.h"
@@ -524,6 +525,7 @@ void HttpServer::pumpWrite(Conn& c) {
 }
 
 void HttpServer::loopMain() {
+    configureBackgroundThread(1, 0x34);
     uint64_t lastTick = nowMs();
     std::vector<struct pollfd> pfds;
     while (!stopping_.load()) {
