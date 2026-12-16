@@ -1368,79 +1368,16 @@ public:
                        const std::string& state) override {
         rollbackPackage();
         error_.clear();
-        BlobReader in { state.data(), state.size(), 0 };
-        char magic[4] = {};
-        uint64_t storageId = 0;
-        std::string blobTaskId;
-        std::string blobPackage;
-        uint64_t expected = 0;
-        uint64_t installed = 0;
-        uint64_t ignoredRemaining = 0;
-        std::string auxiliaryKind;
-        uint64_t auxiliaryExpected = 0;
-        std::vector<uint8_t> auxiliary;
-        std::vector<uint8_t> ticket;
-        std::vector<uint8_t> certificate;
-        std::string currentName;
-        uint64_t contentCount = 0;
-        bool parsed =
-            in.raw(magic, sizeof(magic)) &&
-            std::memcmp(magic, "NXB1", sizeof(magic)) == 0 &&
-            in.u64(storageId) && in.str(blobTaskId) &&
-            in.str(blobPackage) && in.u64(expected) && in.u64(installed) &&
-            in.u64(ignoredRemaining) && in.str(auxiliaryKind) &&
-            in.u64(auxiliaryExpected) && in.bytes(auxiliary) &&
-            in.bytes(ticket) && in.bytes(certificate) &&
-            in.str(currentName) && in.u64(contentCount) &&
-            contentCount <= 4096;
-        std::vector<Content> contents;
-        for (uint64_t i = 0; parsed && i < contentCount; ++i) {
-            Content content;
-            uint8_t flags = 0;
-            parsed = in.str(content.name) &&
-                     in.raw(content.id.c, sizeof(content.id.c)) &&
-                     in.raw(&content.placeholder,
-                            sizeof(content.placeholder)) &&
-                     in.u64(content.size) && in.u64(content.written) &&
-                     in.u8(flags) && content.written <= content.size;
-            if (parsed) {
-                content.existing = flags & 1;
-                content.registered = flags & 2;
-                content.meta = flags & 4;
-                contents.push_back(std::move(content));
-            }
-        }
-        uint64_t currentIndexPlusOne = 0;
-        uint8_t hashActive = 0;
-        Sha256Context sha {};
-        if (parsed)
-            parsed = in.u64(currentIndexPlusOne) &&
-                     currentIndexPlusOne <= contents.size() &&
-                     in.u8(hashActive) && hashActive <= 1;
-        if (parsed && hashActive) {
-            uint64_t shaSize = 0;
-            parsed = in.u64(shaSize) && shaSize == sizeof(sha) &&
-                     in.raw(&sha, sizeof(sha)) && currentIndexPlusOne != 0;
-        }
-        uint64_t skippedCount = 0;
-        std::vector<NcmContentId> skipped;
-        if (parsed)
-            parsed = in.u64(skippedCount) && skippedCount <= 4096;
-        for (uint64_t i = 0; parsed && i < skippedCount; ++i) {
-            NcmContentId id {};
-            parsed = in.raw(id.c, sizeof(id.c));
-            if (parsed)
-                skipped.push_back(id);
-        }
-        if (!parsed || !in.done()) {
+        ParsedCheckpoint parsed;
+        if (!parseCheckpointBlob(state, parsed)) {
             error_ = "Install journal backend state is malformed.";
             return false;
         }
-        if (storageId != static_cast<uint64_t>(storageId_)) {
+        if (parsed.storageId != static_cast<uint64_t>(storageId_)) {
             error_ = "Install journal targets a different storage.";
             return false;
         }
-        if (blobPackage != packageName) {
+        if (parsed.packageName != packageName) {
             error_ = "Install journal does not match this package.";
             return false;
         }
@@ -1456,7 +1393,7 @@ public:
         // Every checkpointed content must still be present on this console;
         // otherwise discard the leftovers and let the caller start fresh.
         bool valid = true;
-        for (auto& content : contents) {
+        for (auto& content : parsed.contents) {
             bool has = false;
             if (content.existing || content.registered) {
                 valid = R_SUCCEEDED(ncmContentStorageHas(
@@ -1477,7 +1414,7 @@ public:
             }
         }
         if (!valid) {
-            for (const auto& content : contents) {
+            for (const auto& content : parsed.contents) {
                 if (content.registered && !content.existing)
                     ncmContentStorageDelete(&storage_, &content.id);
                 else if (!content.existing && content.size)
@@ -1491,21 +1428,21 @@ public:
 
         taskId_ = taskId;
         packageName_ = packageName;
-        contents_ = std::move(contents);
-        ticket_ = std::move(ticket);
-        certificate_ = std::move(certificate);
-        auxiliary_ = std::move(auxiliary);
-        auxiliaryKind_ = std::move(auxiliaryKind);
-        auxiliaryExpected_ = auxiliaryExpected;
-        currentName_ = std::move(currentName);
-        ignoredRemaining_ = ignoredRemaining;
-        expected_ = expected;
-        installed_ = installed;
-        skippedDeltaIds_ = std::move(skipped);
-        current_ = currentIndexPlusOne
-                       ? &contents_[currentIndexPlusOne - 1] : nullptr;
-        if (hashActive) {
-            std::memcpy(&sha_, &sha, sizeof(sha_));
+        contents_ = std::move(parsed.contents);
+        ticket_ = std::move(parsed.ticket);
+        certificate_ = std::move(parsed.certificate);
+        auxiliary_ = std::move(parsed.auxiliary);
+        auxiliaryKind_ = std::move(parsed.auxiliaryKind);
+        auxiliaryExpected_ = parsed.auxiliaryExpected;
+        currentName_ = std::move(parsed.currentName);
+        ignoredRemaining_ = parsed.ignoredRemaining;
+        expected_ = parsed.expected;
+        installed_ = parsed.installed;
+        skippedDeltaIds_ = std::move(parsed.skipped);
+        current_ = parsed.currentIndexPlusOne
+                       ? &contents_[parsed.currentIndexPlusOne - 1] : nullptr;
+        if (parsed.hashActive) {
+            std::memcpy(&sha_, &parsed.sha, sizeof(sha_));
             hashActive_ = true;
         }
         active_ = true;
@@ -1545,7 +1482,194 @@ public:
         return static_cast<uint64_t>(freeSpace);
     }
 
+    bool discardCheckpoint(const std::string& taskId,
+                           const std::string& packageName,
+                           const std::string& state) override {
+        rollbackPackage();
+        error_.clear();
+        ParsedCheckpoint parsed;
+        if (!parseCheckpointBlob(state, parsed) ||
+            parsed.storageId != static_cast<uint64_t>(storageId_) ||
+            parsed.packageName != packageName) {
+            log_msg("[install] discard checkpoint ignored malformed/mismatched "
+                    "state for '%s'\n", packageName.c_str());
+            return true;
+        }
+
+        bool hasOwnedArtifacts = false;
+        for (const auto& content : parsed.contents) {
+            if (!content.existing && (content.registered || content.size)) {
+                hasOwnedArtifacts = true;
+                break;
+            }
+        }
+        if (!hasOwnedArtifacts)
+            return true;
+
+        Result rc = ncmOpenContentStorage(&storage_, storageId_);
+        if (R_FAILED(rc)) {
+            errorResult("Unable to open content storage", rc);
+            closeServices();
+            return false;
+        }
+
+        bool allCleaned = true;
+        size_t purged = 0;
+        size_t alreadyGone = 0;
+        for (const auto& content : parsed.contents) {
+            if (content.existing)
+                continue;
+            if (content.registered) {
+                bool has = false;
+                Result hasRc = ncmContentStorageHas(
+                    &storage_, &has, &content.id);
+                if (R_FAILED(hasRc)) {
+                    if (allCleaned)
+                        errorResult("Unable to check staged install content",
+                                    hasRc);
+                    allCleaned = false;
+                    continue;
+                }
+                if (!has) {
+                    ++alreadyGone;
+                    continue;
+                }
+                Result delRc = ncmContentStorageDelete(&storage_, &content.id);
+                if (R_FAILED(delRc)) {
+                    bool stillHas = true;
+                    if (R_SUCCEEDED(ncmContentStorageHas(
+                            &storage_, &stillHas, &content.id)) && !stillHas) {
+                        ++alreadyGone;
+                        continue;
+                    }
+                    if (allCleaned)
+                        errorResult("Unable to delete staged install content",
+                                    delRc);
+                    allCleaned = false;
+                    continue;
+                }
+                ++purged;
+            } else if (content.size) {
+                bool has = false;
+                Result hasRc = ncmContentStorageHasPlaceHolder(
+                    &storage_, &has, &content.placeholder);
+                if (R_FAILED(hasRc)) {
+                    if (allCleaned)
+                        errorResult("Unable to check install placeholder",
+                                    hasRc);
+                    allCleaned = false;
+                    continue;
+                }
+                if (!has) {
+                    ++alreadyGone;
+                    continue;
+                }
+                Result delRc = ncmContentStorageDeletePlaceHolder(
+                    &storage_, &content.placeholder);
+                if (R_FAILED(delRc)) {
+                    bool stillHas = true;
+                    if (R_SUCCEEDED(ncmContentStorageHasPlaceHolder(
+                            &storage_, &stillHas, &content.placeholder)) &&
+                        !stillHas) {
+                        ++alreadyGone;
+                        continue;
+                    }
+                    if (allCleaned)
+                        errorResult("Unable to delete install placeholder",
+                                    delRc);
+                    allCleaned = false;
+                    continue;
+                }
+                ++purged;
+            }
+        }
+        closeServices();
+        resetState();
+        if (!allCleaned)
+            return false;
+
+        log_msg("[install] checkpoint discarded '%s' purged=%zu missing=%zu\n",
+                packageName.c_str(), purged, alreadyGone);
+        telemetry_log("ncm", taskId.c_str(),
+                      "event=checkpoint_discard target=%s purged=%zu "
+                      "missing=%zu",
+                      targetName_, purged, alreadyGone);
+        return true;
+    }
+
 private:
+    struct ParsedCheckpoint {
+        uint64_t storageId = 0;
+        std::string taskId;
+        std::string packageName;
+        uint64_t expected = 0;
+        uint64_t installed = 0;
+        uint64_t ignoredRemaining = 0;
+        std::string auxiliaryKind;
+        uint64_t auxiliaryExpected = 0;
+        std::vector<uint8_t> auxiliary;
+        std::vector<uint8_t> ticket;
+        std::vector<uint8_t> certificate;
+        std::string currentName;
+        std::vector<Content> contents;
+        uint64_t currentIndexPlusOne = 0;
+        uint8_t hashActive = 0;
+        Sha256Context sha {};
+        std::vector<NcmContentId> skipped;
+    };
+
+    static bool parseCheckpointBlob(const std::string& state,
+                                    ParsedCheckpoint& out) {
+        BlobReader in { state.data(), state.size(), 0 };
+        char magic[4] = {};
+        uint64_t contentCount = 0;
+        bool parsed =
+            in.raw(magic, sizeof(magic)) &&
+            std::memcmp(magic, "NXB1", sizeof(magic)) == 0 &&
+            in.u64(out.storageId) && in.str(out.taskId) &&
+            in.str(out.packageName) && in.u64(out.expected) &&
+            in.u64(out.installed) && in.u64(out.ignoredRemaining) &&
+            in.str(out.auxiliaryKind) && in.u64(out.auxiliaryExpected) &&
+            in.bytes(out.auxiliary) && in.bytes(out.ticket) &&
+            in.bytes(out.certificate) && in.str(out.currentName) &&
+            in.u64(contentCount) && contentCount <= 4096;
+        for (uint64_t i = 0; parsed && i < contentCount; ++i) {
+            Content content;
+            uint8_t flags = 0;
+            parsed = in.str(content.name) &&
+                     in.raw(content.id.c, sizeof(content.id.c)) &&
+                     in.raw(&content.placeholder,
+                            sizeof(content.placeholder)) &&
+                     in.u64(content.size) && in.u64(content.written) &&
+                     in.u8(flags) && content.written <= content.size;
+            if (parsed) {
+                content.existing = flags & 1;
+                content.registered = flags & 2;
+                content.meta = flags & 4;
+                out.contents.push_back(std::move(content));
+            }
+        }
+        if (parsed)
+            parsed = in.u64(out.currentIndexPlusOne) &&
+                     out.currentIndexPlusOne <= out.contents.size() &&
+                     in.u8(out.hashActive) && out.hashActive <= 1;
+        if (parsed && out.hashActive) {
+            uint64_t shaSize = 0;
+            parsed = in.u64(shaSize) && shaSize == sizeof(out.sha) &&
+                     in.raw(&out.sha, sizeof(out.sha)) &&
+                     out.currentIndexPlusOne != 0;
+        }
+        uint64_t skippedCount = 0;
+        if (parsed)
+            parsed = in.u64(skippedCount) && skippedCount <= 4096;
+        for (uint64_t i = 0; parsed && i < skippedCount; ++i) {
+            NcmContentId id {};
+            parsed = in.raw(id.c, sizeof(id.c));
+            if (parsed)
+                out.skipped.push_back(id);
+        }
+        return parsed && in.done();
+    }
     Result registerContent(Content& content) {
         return registerContentWithDirectoryRecovery(
             [&]() -> uint32_t {

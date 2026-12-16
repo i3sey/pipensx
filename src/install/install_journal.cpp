@@ -102,10 +102,18 @@ void serializeState(std::string& out, const PackageStreamState& state) {
     putKey(out, "blockSize");
     putInt(out, state.blockSize);
     putKey(out, "blockSizes");
-    out += 'l';
-    for (uint32_t size : state.blockSizes)
-        putInt(out, size);
-    out += 'e';
+    {
+        const size_t byteLen = state.blockSizes.size() * 4;
+        out += std::to_string(byteLen);
+        out += ':';
+        out.reserve(out.size() + byteLen);
+        for (uint32_t size : state.blockSizes) {
+            out.push_back(static_cast<char>(size & 0xffu));
+            out.push_back(static_cast<char>((size >> 8) & 0xffu));
+            out.push_back(static_cast<char>((size >> 16) & 0xffu));
+            out.push_back(static_cast<char>((size >> 24) & 0xffu));
+        }
+    }
     putKey(out, "consumed");
     putInt(out, state.consumed);
     putKey(out, "currentInputRemaining");
@@ -182,17 +190,42 @@ bool loadState(const be_node_t& dict, PackageStreamState& state) {
         !getBool(dict, "skipped", state.skipped))
         return false;
 
-    be_node_t list;
-    if (!getNode(dict, "blockSizes", BE_LIST, list))
+    be_node_t blockSizesNode;
+    if (!be_dict_get(dict.buf, dict.buf + dict.raw_len, "blockSizes", 10,
+                     &blockSizesNode))
         return false;
-    const char* p = list.buf + 1;
-    const char* end = list.buf + list.raw_len;
-    be_node_t item;
-    while (be_list_next(&p, end, &item)) {
-        if (item.type != BE_INT || item.ival < 0 || item.ival > UINT32_MAX)
+    if (blockSizesNode.type == BE_STR) {
+        if (blockSizesNode.slen % 4 != 0)
             return false;
-        state.blockSizes.push_back(static_cast<uint32_t>(item.ival));
+        const size_t count = blockSizesNode.slen / 4;
+        state.blockSizes.reserve(count);
+        const auto* bytes =
+            reinterpret_cast<const uint8_t*>(blockSizesNode.sval);
+        for (size_t i = 0; i < count; ++i) {
+            const uint32_t value =
+                static_cast<uint32_t>(bytes[i * 4 + 0]) |
+                (static_cast<uint32_t>(bytes[i * 4 + 1]) << 8) |
+                (static_cast<uint32_t>(bytes[i * 4 + 2]) << 16) |
+                (static_cast<uint32_t>(bytes[i * 4 + 3]) << 24);
+            state.blockSizes.push_back(value);
+        }
+    } else if (blockSizesNode.type == BE_LIST) {
+        const char* p = blockSizesNode.buf + 1;
+        const char* end = blockSizesNode.buf + blockSizesNode.raw_len;
+        be_node_t item;
+        while (be_list_next(&p, end, &item)) {
+            if (item.type != BE_INT || item.ival < 0 || item.ival > UINT32_MAX)
+                return false;
+            state.blockSizes.push_back(static_cast<uint32_t>(item.ival));
+        }
+    } else {
+        return false;
     }
+
+    be_node_t list;
+    const char* p = nullptr;
+    const char* end = nullptr;
+    be_node_t item;
 
     if (!getNode(dict, "entries", BE_LIST, list))
         return false;
@@ -306,26 +339,40 @@ bool writeAtomic(const std::string& path, const std::string& blob,
         std::remove(tmp.c_str());
         return false;
     }
-    // sdmc:/ FAT32 rename does not overwrite: std::rename over an existing
-    // journal fails with EEXIST ("File exists", seen 23x in one Switch
-    // session), unlike POSIX. Remove first — on POSIX this is a harmless
-    // no-op for correctness; a crash between remove and rename only loses
-    // the resume journal and forces a re-stream, same as a lost write.
-    std::remove(path.c_str());
+    // Try direct atomic rename first (works on POSIX and on Switch FAT32 when
+    // the target does not exist yet). Switch sdmc:/ FAT32 rejects rename over
+    // an existing file with EEXIST, so fall back to remove+rename only when
+    // direct rename fails.
     if (std::rename(tmp.c_str(), path.c_str()) != 0) {
-        if (error)
-            *error = std::string("cannot rename ") + what + " '" + path +
-                     "': " + strerror(errno);
-        std::remove(tmp.c_str());
-        return false;
+        if (std::remove(path.c_str()) != 0 && errno != ENOENT) {
+            if (error)
+                *error = std::string("cannot replace ") + what + " '" + path +
+                         "': " + strerror(errno);
+            std::remove(tmp.c_str());
+            return false;
+        }
+        if (std::rename(tmp.c_str(), path.c_str()) != 0) {
+            if (error)
+                *error = std::string("cannot rename ") + what + " '" + path +
+                         "': " + strerror(errno);
+            std::remove(tmp.c_str());
+            return false;
+        }
     }
     return true;
 }
 
-bool readBlob(const std::string& path, std::vector<char>& blob) {
+enum class ReadResult {
+    Ok,
+    NotFound,
+    Error,
+};
+
+ReadResult readBlob(const std::string& path, std::vector<char>& blob) {
+    errno = 0;
     std::FILE* file = std::fopen(path.c_str(), "rb");
     if (!file)
-        return false;
+        return errno == ENOENT ? ReadResult::NotFound : ReadResult::Error;
     blob.clear();
     char buffer[4096];
     size_t count = 0;
@@ -333,7 +380,31 @@ bool readBlob(const std::string& path, std::vector<char>& blob) {
         blob.insert(blob.end(), buffer, buffer + count);
     const bool readOk = std::ferror(file) == 0;
     std::fclose(file);
-    return readOk;
+    return readOk ? ReadResult::Ok : ReadResult::Error;
+}
+
+template <typename T>
+bool loadAtomic(const std::string& path, T& out) {
+    std::vector<char> blob;
+    const ReadResult primary = readBlob(path, blob);
+    if (primary == ReadResult::Ok)
+        return out.load(blob.data(), blob.size());
+    if (primary != ReadResult::NotFound)
+        return false;
+    // Recover from a surviving .tmp file if power was lost between remove()
+    // and rename() on a non-overwriting filesystem (Switch FAT32). Stay
+    // read-only so a concurrent reader never steals .tmp from an active writer.
+    const std::string tmp = path + ".tmp";
+    if (readBlob(tmp, blob) != ReadResult::Ok)
+        return false;
+    return out.load(blob.data(), blob.size());
+}
+
+bool removeAtomic(const std::string& path) {
+    const bool mainOk = std::remove(path.c_str()) == 0 || errno == ENOENT;
+    const std::string tmp = path + ".tmp";
+    const bool tmpOk = std::remove(tmp.c_str()) == 0 || errno == ENOENT;
+    return mainOk && tmpOk;
 }
 
 } // namespace
@@ -345,12 +416,11 @@ bool saveInstallJournal(const std::string& path,
 }
 
 bool loadInstallJournal(const std::string& path, InstallJournal& journal) {
-    std::vector<char> blob;
-    return readBlob(path, blob) && journal.load(blob.data(), blob.size());
+    return loadAtomic(path, journal);
 }
 
 bool removeInstallJournal(const std::string& path) {
-    return std::remove(path.c_str()) == 0 || errno == ENOENT;
+    return removeAtomic(path);
 }
 
 std::string InstallMarker::serialize() const {
@@ -408,12 +478,11 @@ bool saveInstallMarker(const std::string& path, const InstallMarker& marker,
 }
 
 bool loadInstallMarker(const std::string& path, InstallMarker& marker) {
-    std::vector<char> blob;
-    return readBlob(path, blob) && marker.load(blob.data(), blob.size());
+    return loadAtomic(path, marker);
 }
 
 bool removeInstallMarker(const std::string& path) {
-    return std::remove(path.c_str()) == 0 || errno == ENOENT;
+    return removeAtomic(path);
 }
 
 } // namespace pipensx::install

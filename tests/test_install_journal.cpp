@@ -2,8 +2,10 @@
 #include <cassert>
 #include <cstdio>
 #include <cstring>
+#include <fstream>
 #include <iostream>
 #include <string>
+#include <unistd.h>
 
 #include "install/install_journal.hpp"
 
@@ -279,6 +281,128 @@ void testMarkerFileHelpers() {
     assert(pipensx::install::removeInstallMarker(real));  // idempotent
 }
 
+void testCompactBlockSizes() {
+    InstallJournal sample = makeSample();
+    const std::string blob = sample.serialize();
+    // 4 uint32_t entries -> 16-byte compact binary string, not an ASCII list.
+    assert(blob.find("10:blockSizes16:") != std::string::npos);
+    assert(blob.find("10:blockSizesl") == std::string::npos);
+
+    // 16,384 blocks (16 GiB block-mode NSZ at 1 MiB blocks): 64 KiB raw vs
+    // ~160 KiB ASCII bencode.
+    InstallJournal large = makeSample();
+    large.state.blockSizes.clear();
+    large.state.blockSizes.reserve(16384);
+    for (uint32_t i = 0; i < 16384; ++i)
+        large.state.blockSizes.push_back(i * 100003u + 65536u);
+    large.state.blockSizes[0] = 0;
+    large.state.blockSizes[1] = 1;
+    large.state.blockSizes[2] = 0x12345678u;
+    large.state.blockSizes[3] = UINT32_MAX;
+    const std::string largeBlob = large.serialize();
+    assert(largeBlob.size() < 68000);
+    InstallJournal loadedLarge;
+    assert(loadedLarge.load(largeBlob.data(), largeBlob.size()));
+    expectEqual(large, loadedLarge);
+
+    // Reject binary string whose length is not a multiple of 4.
+    const size_t keyPos = blob.find("10:blockSizes16:");
+    assert(keyPos != std::string::npos);
+    for (size_t badLen : {size_t{1}, size_t{2}, size_t{3}, size_t{5}}) {
+        std::string bad = blob;
+        bad.replace(keyPos, 16 + 16,
+                    "10:blockSizes" + std::to_string(badLen) + ":" +
+                        std::string(badLen, 'A'));
+        InstallJournal target = makeSample();
+        assert(!target.load(bad.data(), bad.size()));
+        expectEqual(target, makeSample());
+    }
+
+    // Reject wrong type (integer instead of string/list).
+    {
+        std::string bad = blob;
+        bad.replace(keyPos, 16 + 16, "10:blockSizesi0e");
+        InstallJournal target;
+        assert(!target.load(bad.data(), bad.size()));
+    }
+
+    // Backward compatibility: pre-upgrade journals stored blockSizes as a
+    // bencoded list of integers.
+    {
+        std::string legacy = blob;
+        legacy.replace(keyPos, 16 + 16,
+                       "10:blockSizesli65536ei65210ei64000ei12345ee");
+        InstallJournal loadedLegacy;
+        assert(loadedLegacy.load(legacy.data(), legacy.size()));
+        expectEqual(sample, loadedLegacy);
+    }
+}
+
+void testTmpRecoveryAndAtomicReplace() {
+    const std::string path = "/tmp/pipensx_test_journal_recovery.bencode";
+    const std::string tmp = path + ".tmp";
+    pipensx::install::removeInstallJournal(path);
+
+    // Direct rename overwrite leaves no stray .tmp file.
+    InstallJournal first = makeSample();
+    assert(pipensx::install::saveInstallJournal(path, first));
+    assert(access(path.c_str(), F_OK) == 0);
+    assert(access(tmp.c_str(), F_OK) != 0);
+
+    InstallJournal second = makeSample();
+    second.state.consumed += 4096;
+    second.packageId = "updated.nsz";
+    assert(pipensx::install::saveInstallJournal(path, second));
+    assert(access(tmp.c_str(), F_OK) != 0);
+    InstallJournal loaded;
+    assert(pipensx::install::loadInstallJournal(path, loaded));
+    expectEqual(second, loaded);
+
+    // Simulated power loss between remove() and rename(): only .tmp survives.
+    assert(std::rename(path.c_str(), tmp.c_str()) == 0);
+    assert(access(path.c_str(), F_OK) != 0);
+    assert(access(tmp.c_str(), F_OK) == 0);
+    InstallJournal recovered;
+    assert(pipensx::install::loadInstallJournal(path, recovered));
+    expectEqual(second, recovered);
+    // Loader stays read-only (does not steal .tmp from concurrent writers).
+    assert(access(tmp.c_str(), F_OK) == 0);
+    // A subsequent save restores the primary path and clears .tmp.
+    assert(pipensx::install::saveInstallJournal(path, second));
+    assert(access(path.c_str(), F_OK) == 0);
+    assert(access(tmp.c_str(), F_OK) != 0);
+
+    // Corrupt primary must NOT silently fall back to .tmp.
+    assert(std::rename(path.c_str(), tmp.c_str()) == 0);
+    std::ofstream(path, std::ios::binary | std::ios::trunc) << "corrupt";
+    InstallJournal unchanged = first;
+    assert(!pipensx::install::loadInstallJournal(path, unchanged));
+    expectEqual(first, unchanged);
+    // removeInstallJournal removes both primary and .tmp.
+    assert(pipensx::install::removeInstallJournal(path));
+    assert(access(path.c_str(), F_OK) != 0);
+    assert(access(tmp.c_str(), F_OK) != 0);
+
+    // Corrupt .tmp with absent primary fails cleanly and is removed.
+    std::ofstream(tmp, std::ios::binary | std::ios::trunc) << "truncated";
+    assert(!pipensx::install::loadInstallJournal(path, unchanged));
+    assert(pipensx::install::removeInstallJournal(path));
+    assert(access(tmp.c_str(), F_OK) != 0);
+
+    // Same .tmp recovery & cleanup for InstallMarker.
+    const std::string markerPath = "/tmp/pipensx_test_marker_recovery.bencode";
+    const std::string markerTmp = markerPath + ".tmp";
+    pipensx::install::removeInstallMarker(markerPath);
+    InstallMarker marker = makeMarkerSample();
+    assert(pipensx::install::saveInstallMarker(markerPath, marker));
+    assert(std::rename(markerPath.c_str(), markerTmp.c_str()) == 0);
+    InstallMarker recoveredMarker;
+    assert(pipensx::install::loadInstallMarker(markerPath, recoveredMarker));
+    expectMarkerEqual(marker, recoveredMarker);
+    assert(pipensx::install::removeInstallMarker(markerPath));
+    assert(access(markerTmp.c_str(), F_OK) != 0);
+}
+
 } // namespace
 
 int main() {
@@ -290,6 +414,8 @@ int main() {
     testMarkerRoundtrip();
     testMarkerRejectsMalformed();
     testMarkerFileHelpers();
+    testCompactBlockSizes();
+    testTmpRecoveryAndAtomicReplace();
     std::cout << "install journal tests passed\n";
     return 0;
 }

@@ -1,5 +1,6 @@
 #include "system_cleanup.hpp"
 
+#include "content_meta.hpp"
 #include "install_backend.hpp"
 #include "install_journal.hpp"
 
@@ -66,17 +67,28 @@ bool discardSavedInstall(const std::string& rootPath,
     const std::string path = installJournalPath(rootPath, taskId);
     InstallJournal journal;
     if (!loadInstallJournal(path, journal)) {
-        // Distinguish a missing journal from an unreadable path. A corrupt
-        // journal cannot be resumed or used to identify its placeholders;
-        // once the user explicitly removes the task, forget it so the global
-        // orphan/placeholder cleanup is no longer blocked by that task.
+        // Distinguish a missing journal from an unreadable path, checking both
+        // the primary file and the .tmp sibling that loadInstallJournal()
+        // recovers from. A corrupt journal cannot be resumed or used to
+        // identify its placeholders; once the user explicitly removes the task,
+        // forget it so the global orphan/placeholder cleanup is no longer
+        // blocked by that task.
+        const std::string tmp = path + ".tmp";
         errno = 0;
         std::FILE* file = std::fopen(path.c_str(), "rb");
         if (!file) {
-            if (errno == ENOENT)
-                return true;
-            error = "Unable to read the saved install journal.";
-            return false;
+            if (errno != ENOENT) {
+                error = "Unable to read the saved install journal.";
+                return false;
+            }
+            errno = 0;
+            file = std::fopen(tmp.c_str(), "rb");
+            if (!file) {
+                if (errno == ENOENT)
+                    return true;
+                error = "Unable to read the saved install journal.";
+                return false;
+            }
         }
         std::fclose(file);
         if (!removeInstallJournal(path)) {
@@ -89,20 +101,22 @@ bool discardSavedInstall(const std::string& rootPath,
     InstallStorageTarget target = InstallStorageTarget::SdCard;
 #ifdef __SWITCH__
     if (!checkpointTarget(journal.backendState, target)) {
-        error = "The saved install backend state is invalid.";
-        return false;
+        if (!removeInstallJournal(path)) {
+            error = "Unable to remove the damaged install journal.";
+            return false;
+        }
+        return true;
     }
 #endif
     std::unique_ptr<InstallBackend> backend =
         createInstallBackend(rootPath, target);
-    if (!backend->resumePackage(taskId, journal.packageId,
-                                journal.backendState)) {
+    if (!backend->discardCheckpoint(taskId, journal.packageId,
+                                    journal.backendState)) {
         error = backend->error().empty()
-            ? "Unable to reopen the saved install state."
+            ? "Unable to discard the saved install state."
             : backend->error();
         return false;
     }
-    backend->rollbackPackage();
     if (!removeInstallJournal(path)) {
         error = "Unable to remove the saved install journal.";
         return false;
@@ -276,10 +290,17 @@ bool collectProtected(const std::string& rootPath,
         InstallJournal journal;
         const std::string path = installJournalPath(rootPath, taskId);
         if (!loadInstallJournal(path, journal)) {
+            errno = 0;
             std::FILE* file = std::fopen(path.c_str(), "rb");
-            if (!file)
-                continue;
-            std::fclose(file);
+            if (!file && errno == ENOENT) {
+                const std::string tmp = path + ".tmp";
+                errno = 0;
+                file = std::fopen(tmp.c_str(), "rb");
+                if (!file && errno == ENOENT)
+                    continue;
+            }
+            if (file)
+                std::fclose(file);
             error = "A live install journal is damaged; cleanup was cancelled.";
             return false;
         }
@@ -425,18 +446,22 @@ void removeOldApplicationRecords(const std::vector<OldUpdate>& old) {
     for (const OldUpdate& item : old)
         byApplication[item.key.id ^ 0x800ULL].push_back(item);
     for (const auto& group : byApplication) {
-        s32 count = 0;
-        if (R_FAILED(nsCountApplicationContentMeta(group.first, &count)) ||
-            count <= 0)
-            continue;
-        std::vector<NsExtContentStorageMetaKey> records(
-            static_cast<size_t>(count));
-        uint32_t written = 0;
-        if (R_FAILED(nsextListApplicationRecordContentMeta(
-                0, group.first, records.data(), records.size(), &written)))
-            continue;
-        records.resize(std::min<size_t>(written, records.size()));
-        records.erase(std::remove_if(records.begin(), records.end(),
+        Result deleteRc = 0;
+        Result pushRc = 0;
+        Result restoreRc = 0;
+        bool deleteFailed = false;
+        bool pushFailed = false;
+        pruneApplicationRecordMeta<NsExtContentStorageMetaKey>(
+            [&](size_t offset, std::vector<NsExtContentStorageMetaKey>& page,
+                size_t& written) {
+                uint32_t outCount = 0;
+                const Result listRc = nsextListApplicationRecordContentMeta(
+                    offset, group.first, page.data(), page.size(), &outCount);
+                if (R_FAILED(listRc))
+                    return false;
+                written = outCount;
+                return true;
+            },
             [&group](const NsExtContentStorageMetaKey& record) {
                 for (const OldUpdate& item : group.second)
                     if (record.storage_id ==
@@ -444,15 +469,38 @@ void removeOldApplicationRecords(const std::vector<OldUpdate>& old) {
                         keyEqual(record.meta_key, item.key))
                         return true;
                 return false;
-            }), records.end());
-        if (R_FAILED(nsextDeleteApplicationRecord(group.first)))
-            continue;
-        if (!records.empty() && R_FAILED(nsextPushApplicationRecord(
-                group.first, NsExtApplicationEvent_Present,
-                records.data(), records.size())))
+            },
+            [&]() {
+                deleteRc = nsextDeleteApplicationRecord(group.first);
+                deleteFailed = R_FAILED(deleteRc);
+                return !deleteFailed;
+            },
+            [&](const std::vector<NsExtContentStorageMetaKey>& records) {
+                const Result rc = nsextPushApplicationRecord(
+                    group.first, NsExtApplicationEvent_Present,
+                    records.data(), records.size());
+                if (!pushFailed) {
+                    if (R_FAILED(rc)) {
+                        pushFailed = true;
+                        pushRc = rc;
+                        return false;
+                    }
+                    return true;
+                }
+                restoreRc = rc;
+                return R_SUCCEEDED(rc);
+            });
+        if (deleteFailed) {
             diagnostic_error("storage", "records",
-                             "app=%016llx event=rebuild_failed",
-                             (unsigned long long)group.first);
+                             "app=%016llx event=delete_failed rc=0x%08x",
+                             (unsigned long long)group.first, deleteRc);
+        } else if (pushFailed) {
+            diagnostic_error("storage", "records",
+                             "app=%016llx event=rebuild_failed rc=0x%08x "
+                             "restore_rc=0x%08x",
+                             (unsigned long long)group.first, pushRc,
+                             restoreRc);
+        }
     }
 }
 
@@ -511,7 +559,12 @@ bool placeholderSize(NcmContentStorage& storage,
 bool collectUsedRights(
     std::array<StorageInventory, 2>& inventories,
     const std::array<std::vector<uint8_t>, 2>& orphaned,
+    bool failOnUnreadable,
     std::unordered_set<std::string>& used, std::string& error) {
+    if (!hosversionAtLeast(2, 0, 0)) {
+        error = "Content rights inspection requires Horizon OS 2.0.0 or newer.";
+        return false;
+    }
     for (size_t s = 0; s < inventories.size(); ++s) {
         auto& inventory = inventories[s];
         for (size_t i = 0; i < inventory.contents.size(); ++i) {
@@ -522,8 +575,18 @@ bool collectUsedRights(
                 &inventory.storage, &rights,
                 &inventory.contents[i], FsContentAttributes_All);
             if (R_FAILED(rc)) {
-                error = resultError("Unable to inspect content rights", rc);
-                return false;
+                if (failOnUnreadable) {
+                    error = resultError("Unable to inspect content rights", rc);
+                    return false;
+                }
+                char hexId[33] {};
+                for (size_t b = 0; b < sizeof(inventory.contents[i].c); ++b)
+                    std::snprintf(hexId + b * 2, 3, "%02x",
+                                  inventory.contents[i].c[b]);
+                log_msg("[storage] ticket scan skipped unreadable NCA "
+                        "storage=%d id=%s rc=0x%08x\n",
+                        static_cast<int>(inventory.id), hexId, rc);
+                continue;
             }
             static const std::array<uint8_t, 16> zero {};
             if (std::memcmp(rights.rights_id.c, zero.data(), zero.size()) != 0)
@@ -695,7 +758,7 @@ bool runSystemCleanup(const std::string& rootPath,
         std::unordered_set<std::string> usedRights;
         std::vector<EsRightsId> tickets;
         const bool ticketsOk = collectUsedRights(
-            inventories, orphaned, usedRights, error) &&
+            inventories, orphaned, remove, usedRights, error) &&
             listTickets(tickets, error);
         if (!ticketsOk) {
             if (remove) {
