@@ -1169,7 +1169,7 @@ struct Workspace {
         // Only fsync extracted archive members or the final file in a multi-file batch.
         // Calling fsync() 3000+ times on Switch SD card during unpacked folder copies stalls for minutes.
         const bool needSync = unpacked || (progressDoneFiles + 1 >= progressTotalFiles);
-        if (written != size || (needSync && fsync(fd) != 0))
+        if (ok && (written != size || (needSync && fsync(fd) != 0)))
             ok = false;
         if (close(fd) != 0)
             ok = false;
@@ -1273,6 +1273,8 @@ struct Workspace {
                 return false;
             queue.push_back({target, {}, file.depth + 1, true});
         }
+        if (cancelled)
+            return fail(error, "Cancelled.");
         if (status != ARCHIVE_EOF || archive_read_has_encrypted_entries(reader) > 0) {
             return fail(
                 error,
@@ -1944,6 +1946,8 @@ bool RetroRomStore::prepare(const std::string& id, const std::vector<RetroRomInp
     uint64_t totalAllBytes = 0;
     std::set<std::string> paths;
     for (const auto& file : files) {
+        if (cancelled)
+            return fail(error, "Cancelled.");
         uint64_t bytes = 0;
         if (!safe(file.path) || !regularOrSplit(file.absolutePath, &bytes) || bytes != file.bytes ||
             bytes > maxSizeLimit - totalAllBytes)
@@ -2050,6 +2054,8 @@ bool RetroRomStore::prepare(const std::string& id, const std::vector<RetroRomInp
     }
 
     for (size_t i = 0; i < workspace.queue.size(); ++i) {
+        if (cancelled)
+            return fail(error, "Cancelled.");
         const auto item = workspace.queue[i];
         if (isMultiVolumeArchive(item.relativePath))
             return fail(error, "Multi-volume ROM archives are not supported.");
@@ -2086,6 +2092,8 @@ bool RetroRomStore::prepare(const std::string& id, const std::vector<RetroRomInp
     std::vector<RawCandidate> candidates;
 
     for (const auto& rel : workspace.stagedRegularFiles) {
+        if (cancelled)
+            return fail(error, "Cancelled.");
         const std::string ext = suffix(rel);
         if (!consoleHasExtension(*console, ext))
             continue;

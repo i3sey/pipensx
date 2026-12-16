@@ -717,6 +717,46 @@ int main(int argc, char **argv) {
         assert(fs::file_size(stagedSplit / "01") == 512);
     }
 
+    // Cancellation mid-prepare stops promptly, cleans up the .pending stage,
+    // leaves the operation unprepared, and allows a clean retry afterward.
+    {
+        RetroRelease cancelRel;
+        cancelRel.platform = "gba";
+        cancelRel.topicId = "88002";
+        cancelRel.title = "Cancel Mid-Prepare";
+        cancelRel.infoHash = "7777777777777777777777777777777777777777";
+        RetroRomOperation cancelOp;
+        assert(store.plan(cancelRel, "roms/gba", "mgba", cancelOp, error, false));
+
+        const auto bigRom = root / "dl_cancel/big.gba";
+        std::string payload = rom("CANCELTEST");
+        payload.resize(256 * 1024, '\0');
+        write(bigRom, payload);
+
+        std::atomic<bool> cancelFlag{false};
+        int progressCalls = 0;
+        RetroRomOperation prepared;
+        assert(!store.prepare(
+            cancelOp.id,
+            {{"big.gba", bigRom.string(), payload.size()}},
+            cancelFlag, prepared, error,
+            [&](uint64_t, uint64_t, size_t, size_t) {
+                ++progressCalls;
+                cancelFlag.store(true, std::memory_order_relaxed);
+            }));
+        assert(progressCalls == 1);
+        assert(error == "Cancelled.");
+        assert(!fs::exists(root / "sd/roms/gba" / (".pipensx-" + cancelOp.id + ".pending")));
+        assert(!fs::exists(root / "sd/roms/gba" / cancelOp.id));
+
+        cancelFlag.store(false, std::memory_order_relaxed);
+        assert(store.prepare(
+            cancelOp.id,
+            {{"big.gba", bigRom.string(), payload.size()}},
+            cancelFlag, prepared, error));
+        assert(prepared.ready && prepared.games.size() == 1);
+    }
+
     fs::remove_all(root);
     std::cout << "retro ROM preparation: OK\n";
 }

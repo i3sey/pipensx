@@ -52,4 +52,6 @@ void syncExistingRetroLibrary(
     DownloadManager* manager,
     GameMetadataService* metadata);
 
+void cancelRetroBackgroundTasks();
+
 } // namespace pipensx::ui

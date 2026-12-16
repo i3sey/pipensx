@@ -1833,6 +1833,7 @@ private:
 
 std::mutex gAutoPrepMutex;
 std::set<std::string> gAutoPrepActive;
+std::atomic<bool> gRetroBackgroundCancelled{false};
 
 bool isRetroTaskAutoPreparing(const std::string& taskId) {
     if (taskId.empty())
@@ -4354,7 +4355,8 @@ void showRetroOperations(
 
 void autoPrepareCompletedRetroTask(DownloadManager* manager, GameMetadataService* metadata,
                                    const std::string& taskId) {
-    if (!manager || taskId.empty())
+    if (!manager || taskId.empty() ||
+        gRetroBackgroundCancelled.load(std::memory_order_relaxed))
         return;
     {
         std::lock_guard<std::mutex> lock(gAutoPrepMutex);
@@ -4374,15 +4376,21 @@ void autoPrepareCompletedRetroTask(DownloadManager* manager, GameMetadataService
             }
         } guard{taskId};
 
+        const std::atomic<bool>& cancelled = gRetroBackgroundCancelled;
+        if (cancelled.load(std::memory_order_relaxed))
+            return;
+
         auto store = std::make_shared<RetroRomStore>(appRoot, "sdmc:");
         RetroRomOperation op;
         std::string error;
         if (!store->findOperationByTask(taskId, op, error) || op.ready)
             return;
+        if (cancelled.load(std::memory_order_relaxed))
+            return;
 
         auto lease = manager->beginExternalDeploy(taskId, error);
         if (!lease || lease->task().mode != TransferMode::DownloadOnly) {
-            if (!error.empty()) {
+            if (!error.empty() && !cancelled.load(std::memory_order_relaxed)) {
                 brls::sync([error] {
                     brls::Application::notify(
                         tr("pipensx/retro/preparation_failed", localizeRetroError(error)));
@@ -4390,16 +4398,20 @@ void autoPrepareCompletedRetroTask(DownloadManager* manager, GameMetadataService
             }
             return;
         }
+        if (cancelled.load(std::memory_order_relaxed))
+            return;
 
         TaskFileInventory inventory;
         if (!buildTaskFileInventory(appRoot, lease->task(), inventory, error) ||
             !inventory.completeManifest) {
             if (error.empty())
                 error = "The downloaded file list is unavailable.";
-            brls::sync([error] {
-                brls::Application::notify(
-                    tr("pipensx/retro/preparation_failed", localizeRetroError(error)));
-            });
+            if (!cancelled.load(std::memory_order_relaxed)) {
+                brls::sync([error] {
+                    brls::Application::notify(
+                        tr("pipensx/retro/preparation_failed", localizeRetroError(error)));
+                });
+            }
             return;
         }
 
@@ -4409,22 +4421,23 @@ void autoPrepareCompletedRetroTask(DownloadManager* manager, GameMetadataService
             if (file.action != TaskFileAction::Skip) {
                 if (file.state != TaskFileState::Present) {
                     error = "Selected download file is missing or unsafe.";
-                    brls::sync([error] {
-                        brls::Application::notify(
-                            tr("pipensx/retro/preparation_failed", localizeRetroError(error)));
-                    });
+                    if (!cancelled.load(std::memory_order_relaxed)) {
+                        brls::sync([error] {
+                            brls::Application::notify(
+                                tr("pipensx/retro/preparation_failed", localizeRetroError(error)));
+                        });
+                    }
                     return;
                 }
                 files.push_back({file.logicalPath, file.absolutePath, file.size});
                 totalInputBytes += file.size;
             }
         }
-        if (files.empty())
+        if (files.empty() || cancelled.load(std::memory_order_relaxed))
             return;
 
         setRetroAutoPrepareProgress(taskId, true, 0, totalInputBytes, 0, files.size());
 
-        std::atomic<bool> cancelled{false};
         RetroRomOperation prepared;
         auto lastTick = std::make_shared<std::chrono::steady_clock::time_point>();
         auto prepProgress = [taskId, lastTick](uint64_t doneBytes, uint64_t totalBytes,
@@ -4438,16 +4451,22 @@ void autoPrepareCompletedRetroTask(DownloadManager* manager, GameMetadataService
             setRetroAutoPrepareProgress(taskId, true, doneBytes, totalBytes, doneFiles, totalFiles);
         };
         if (!store->prepare(op.id, files, cancelled, prepared, error, prepProgress)) {
-            brls::sync([error] {
-                brls::Application::notify(
-                    tr("pipensx/retro/preparation_failed", localizeRetroError(error)));
-            });
+            if (!cancelled.load(std::memory_order_relaxed)) {
+                brls::sync([error] {
+                    brls::Application::notify(
+                        tr("pipensx/retro/preparation_failed", localizeRetroError(error)));
+                });
+            }
             return;
         }
+        if (cancelled.load(std::memory_order_relaxed))
+            return;
 
         if (prepared.games.size() == 1) {
             std::string addErr;
             const bool added = store->addSelectedToLibrary(prepared.id, addErr);
+            if (cancelled.load(std::memory_order_relaxed))
+                return;
 
             RetroSettings setup;
             std::string settingsErr;
@@ -4471,6 +4490,8 @@ void autoPrepareCompletedRetroTask(DownloadManager* manager, GameMetadataService
                     }
                 }
             }
+            if (cancelled.load(std::memory_order_relaxed))
+                return;
 
             // Automatically create HOME forwarder while holding deploy lease (blocks concurrent NCM).
             bool forwarderRequested = added && prepared.createForwarder && !emuId.empty();
@@ -4483,6 +4504,8 @@ void autoPrepareCompletedRetroTask(DownloadManager* manager, GameMetadataService
                 uint64_t titleId = 0;
                 forwarderCreated = forwarders->create(prepared.games[0].id, titleId, forwarderError);
             }
+            if (cancelled.load(std::memory_order_relaxed))
+                return;
 
             const RetroBiosStatus bios = configuredBiosStatus(setup, prepared.platform, emuId);
             const auto* console = findRetroConsole(prepared.platform);
@@ -4621,10 +4644,12 @@ void autoPrepareCompletedRetroTask(DownloadManager* manager, GameMetadataService
 }
 
 void syncExistingRetroLibrary(DownloadManager* manager, GameMetadataService* metadata) {
-    if (!manager)
+    if (!manager || gRetroBackgroundCancelled.load(std::memory_order_relaxed))
         return;
     const std::string appRoot = manager->rootPath();
     brls::async([manager, metadata, appRoot] {
+        if (gRetroBackgroundCancelled.load(std::memory_order_relaxed))
+            return;
         auto store = std::make_shared<RetroRomStore>(appRoot, "sdmc:");
         auto installer = std::make_shared<RetroEmulatorInstaller>("sdmc:");
         auto forwarders = makeForwarderService(appRoot, store, installer, metadata);
@@ -4633,9 +4658,13 @@ void syncExistingRetroLibrary(DownloadManager* manager, GameMetadataService* met
         if (!store->library(entries, err))
             return;
         for (const auto& entry : entries) {
+            if (gRetroBackgroundCancelled.load(std::memory_order_relaxed))
+                return;
             if (entry.platform != "psvita")
                 continue;
             for (const auto& g : entry.games) {
+                if (gRetroBackgroundCancelled.load(std::memory_order_relaxed))
+                    return;
                 std::string romPath, resolveErr;
                 if (!store->resolveLibraryGame(g.id, romPath, resolveErr))
                     continue;
@@ -4654,6 +4683,10 @@ void syncExistingRetroLibrary(DownloadManager* manager, GameMetadataService* met
             }
         }
     });
+}
+
+void cancelRetroBackgroundTasks() {
+    gRetroBackgroundCancelled.store(true, std::memory_order_relaxed);
 }
 
 } // namespace pipensx::ui

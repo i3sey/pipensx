@@ -799,6 +799,10 @@ int main(int argc, char** argv) {
             borealisLocaleFor(settings.get().language);
         if (!brls::Application::init())
             throw std::runtime_error("Borealis Application::init failed");
+        brls::Application::getExitEvent()->subscribe([] {
+            gUiShuttingDown.store(true, std::memory_order_relaxed);
+            pipensx::ui::cancelRetroBackgroundTasks();
+        });
         {
             brls::Style style = brls::Application::getStyle();
             style.addMetric("brls/animations/highlight", 100.0f);
