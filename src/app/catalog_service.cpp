@@ -231,6 +231,7 @@ bool httpGet(const std::string& url, std::string& body, std::string& error,
        libcurl installs signal handlers to time out DNS, which is not
        thread-safe (libcurl-thread(3)). */
     curl_easy_setopt(curl, CURLOPT_NOSIGNAL, 1L);
+    curl_easy_setopt(curl, CURLOPT_IPRESOLVE, CURL_IPRESOLVE_V4);
     curl_easy_setopt(curl, CURLOPT_TIMEOUT, 45L);
     curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, writeHttp);
     curl_easy_setopt(curl, CURLOPT_WRITEDATA, &buffer);

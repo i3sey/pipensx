@@ -20,10 +20,13 @@ struct RangeBuffer {
     std::vector<uint8_t> data;
     size_t limit = 0;
     bool overflow = false;
+    const std::atomic<bool>* stop = nullptr;
 };
 
 size_t writeRange(char* ptr, size_t size, size_t nmemb, void* userdata) {
     RangeBuffer* buf = static_cast<RangeBuffer*>(userdata);
+    if (buf->stop && buf->stop->load(std::memory_order_relaxed))
+        return 0;
     size_t n = size * nmemb;
     if (buf->data.size() + n > buf->limit) {
         buf->overflow = true;
@@ -31,6 +34,12 @@ size_t writeRange(char* ptr, size_t size, size_t nmemb, void* userdata) {
     }
     buf->data.insert(buf->data.end(), ptr, ptr + n);
     return n;
+}
+
+int webSeedProgress(void* userdata, curl_off_t, curl_off_t,
+                    curl_off_t, curl_off_t) {
+    const auto* stop = static_cast<const std::atomic<bool>*>(userdata);
+    return (stop && stop->load(std::memory_order_relaxed)) ? 1 : 0;
 }
 
 std::string resolveUrl(const std::string& base, const std::string& name) {
@@ -194,6 +203,9 @@ void WebSeedSource::workerMain() {
         curl_easy_setopt(curl, CURLOPT_NOSIGNAL, 1L);
         curl_easy_setopt(curl, CURLOPT_TIMEOUT, 60L);
         curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, writeRange);
+        curl_easy_setopt(curl, CURLOPT_NOPROGRESS, 0L);
+        curl_easy_setopt(curl, CURLOPT_XFERINFOFUNCTION, webSeedProgress);
+        curl_easy_setopt(curl, CURLOPT_XFERINFODATA, &stop_);
         curl_easy_setopt(curl, CURLOPT_SSL_VERIFYPEER, 0L);
         curl_easy_setopt(curl, CURLOPT_SSL_VERIFYHOST, 0L);
         curl_easy_setopt(curl, CURLOPT_USERAGENT, PIPENSX_USER_AGENT);
@@ -216,6 +228,11 @@ void WebSeedSource::workerMain() {
         Completed done;
         done.piece = piece;
         done.ok = fetchPiece(curl, piece, done.data);
+        if (stop_.load(std::memory_order_relaxed)) {
+            if (curl)
+                curl_easy_cleanup(curl);
+            return;
+        }
         {
             std::lock_guard<std::mutex> lock(mutex_);
             if (!done.ok)
@@ -229,6 +246,8 @@ void WebSeedSource::workerMain() {
 
 bool WebSeedSource::fetchPiece(void* curlHandle, uint32_t piece,
                                std::vector<uint8_t>& out) {
+    if (stop_.load(std::memory_order_relaxed))
+        return false;
     uint64_t plen = pieceLen(piece);
     if (!plen)
         return false;
@@ -241,6 +260,7 @@ bool WebSeedSource::fetchPiece(void* curlHandle, uint32_t piece,
 
     RangeBuffer buf;
     buf.limit = static_cast<size_t>(plen);
+    buf.stop = &stop_;
     buf.data.reserve(static_cast<size_t>(plen));
 
     char range[80];

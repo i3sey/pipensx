@@ -1,4 +1,5 @@
 #include "app/alldebrid_provider.hpp"
+#include "app/curl_handle_pool.hpp"
 #include "app/curl_https.hpp"
 #include "app/debrid_transfer.hpp"
 #include "zip_fixture.hpp"
@@ -23,6 +24,7 @@ extern "C" {
 #include <fstream>
 #include <map>
 #include <mutex>
+#include <stdexcept>
 #include <string>
 #include <sys/stat.h>
 #include <thread>
@@ -3292,6 +3294,219 @@ void testHttpsOnlyProviderRejectsPlaintextLink() {
     std::puts("testHttpsOnlyProviderRejectsPlaintextLink ok");
 }
 
+void testCurlHandlePoolReusesHandles() {
+    CurlHandlePool<2> pool;
+    CURL* first = nullptr;
+    {
+        auto lease = pool.acquire();
+        assert(lease);
+        first = lease.get();
+    }
+    {
+        auto lease = pool.acquire();
+        assert(lease);
+        assert(lease.get() == first);
+        auto second = pool.acquire();
+        assert(second);
+        assert(second.get() != first);
+    }
+    std::puts("testCurlHandlePoolReusesHandles ok");
+}
+
+void testStreamInstallProducerExceptionCaught() {
+    const std::string root = "/tmp/pipensx-producer-exc-test";
+    std::filesystem::remove_all(root);
+    mkdir(root.c_str(), 0755);
+
+    TorboxTransport transport = [](const TorboxHttpRequest& req,
+                                   TorboxHttpResponse& resp, std::string&) {
+        resp.status = 200;
+        if (req.url.find("/torrents/mylist") != std::string::npos) {
+            resp.body = "{\"success\":true,\"data\":{\"id\":51,\"name\":\"Game\","
+                        "\"download_finished\":true,\"download_present\":true,"
+                        "\"download_state\":\"cached\",\"progress\":1.0,\"size\":65536,"
+                        "\"files\":[{\"id\":1,\"name\":\"Game/game.nsp\",\"size\":65536}]}}";
+        } else {
+            resp.body = "{\"success\":true,\"data\":\"https://cdn.example/game.nsp\"}";
+        }
+        return true;
+    };
+    TorboxProvider provider("tb-key", transport);
+    RangeFetcher throwingFetcher = [](const std::string&, uint64_t, uint64_t,
+                                      const std::function<bool(const uint8_t*, size_t)>&,
+                                      const std::function<bool()>&,
+                                      std::string&) -> bool {
+        throw std::runtime_error("boom from producer");
+    };
+    DebridTransfer transfer(provider, throwingFetcher);
+    DebridTaskSpec spec;
+    spec.taskId = "3344556677889900112233445566778899001122";
+    spec.debridId = "51";
+    spec.dataPath = root;
+    spec.workingRoot = root;
+    spec.mode = TransferMode::StreamInstall;
+    std::string id, error;
+    assert(transfer.run(spec, [] { return false; }, [](const DebridProgress&) {},
+                        id, error) == DebridRunResult::Failed);
+    assert(error.find("boom from producer") != std::string::npos);
+    std::filesystem::remove_all(root);
+    std::puts("testStreamInstallProducerExceptionCaught ok");
+}
+
+void testFetchOrderedCancelRespondsQuickly() {
+    const std::string root = "/tmp/pipensx-ordered-cancel-test";
+    std::filesystem::remove_all(root);
+    mkdir(root.c_str(), 0755);
+
+    // 12 MiB triggers multi-worker fetchOrdered (>= 2 * 4 MiB segments).
+    constexpr uint64_t kLargeSize = 12u << 20;
+    std::vector<std::pair<std::string, std::string>> script = {
+        {"/torrents/mylist",
+         "{\"success\":true,\"data\":{\"id\":52,\"name\":\"Large\","
+         "\"download_finished\":true,\"download_present\":true,"
+         "\"download_state\":\"cached\",\"progress\":1.0,\"size\":" +
+             std::to_string(kLargeSize) +
+             ",\"files\":[{\"id\":1,\"name\":\"Large/game.bin\",\"size\":" +
+             std::to_string(kLargeSize) + "}]}}"},
+        {"/torrents/requestdl",
+         "{\"success\":true,\"data\":\"https://cdn.example/game.bin\"}"},
+    };
+    TorboxProvider provider("tb-key", scriptedTransport(&script));
+    std::atomic<bool> stop{false};
+    std::atomic<int> startedWorkers{0};
+    RangeFetcher stalledFetcher = [&](const std::string&, uint64_t, uint64_t,
+                                      const std::function<bool(const uint8_t*, size_t)>&,
+                                      const std::function<bool()>& cancelled,
+                                      std::string&) -> bool {
+        startedWorkers.fetch_add(1);
+        while (!cancelled())
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        return false;
+    };
+    DebridTransfer transfer(provider, stalledFetcher);
+    DebridTaskSpec spec;
+    spec.taskId = "4455667788990011223344556677889900112233";
+    spec.debridId = "52";
+    spec.dataPath = root;
+    spec.workingRoot = root;
+
+    std::thread stopper([&] {
+        for (int i = 0; i < 200 && startedWorkers.load() == 0; ++i)
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        std::this_thread::sleep_for(std::chrono::milliseconds(30));
+        stop.store(true);
+    });
+    std::string id, error;
+    const auto t0 = std::chrono::steady_clock::now();
+    const auto result = transfer.run(
+        spec, [&] { return stop.load(); }, [](const DebridProgress&) {},
+        id, error);
+    const auto elapsedMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+                               std::chrono::steady_clock::now() - t0)
+                               .count();
+    stopper.join();
+    assert(result == DebridRunResult::Stopped);
+    assert(elapsedMs < 2000);
+    std::filesystem::remove_all(root);
+    std::puts("testFetchOrderedCancelRespondsQuickly ok");
+}
+
+void testCurlRangeFetcherCancelsStalledServerQuickly() {
+    const std::string root = "/tmp/pipensx-curl-cancel-test";
+    std::filesystem::remove_all(root);
+    mkdir(root.c_str(), 0755);
+
+    int listener = socket(AF_INET, SOCK_STREAM, 0);
+    assert(listener >= 0);
+    int yes = 1;
+    setsockopt(listener, SOL_SOCKET, SO_REUSEADDR, &yes, sizeof(yes));
+    sockaddr_in addr{};
+    addr.sin_family = AF_INET;
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    addr.sin_port = 0;
+    assert(bind(listener, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) == 0);
+    assert(listen(listener, 8) == 0);
+    socklen_t len = sizeof(addr);
+    assert(getsockname(listener, reinterpret_cast<sockaddr*>(&addr), &len) == 0);
+    const std::string url =
+        "http://127.0.0.1:" + std::to_string(ntohs(addr.sin_port)) + "/stall.bin";
+
+    std::atomic<bool> serverStop{false};
+    std::atomic<bool> accepted{false};
+    std::thread server([&] {
+        std::vector<int> held;
+        while (!serverStop.load()) {
+            pollfd pfd{listener, POLLIN, 0};
+            if (poll(&pfd, 1, 50) <= 0)
+                continue;
+            int fd = accept(listener, nullptr, nullptr);
+            if (fd >= 0) {
+                char buf[1024];
+                (void)recv(fd, buf, sizeof(buf), 0);
+                held.push_back(fd);
+                accepted.store(true);
+            }
+        }
+        for (int fd : held)
+            close(fd);
+    });
+
+    AdTransport transport = [&](const AdHttpRequest& req, AdHttpResponse& resp,
+                                std::string&) {
+        resp.status = 200;
+        if (req.url.find("/magnet/status") != std::string::npos) {
+            resp.body = "{\"status\":\"success\",\"data\":{\"magnets\":[{"
+                        "\"id\":778,\"filename\":\"Stall\",\"size\":4096,"
+                        "\"status\":\"Ready\",\"statusCode\":4,\"downloaded\":4096}]}}";
+        } else if (req.url.find("/magnet/files") != std::string::npos) {
+            resp.body = "{\"status\":\"success\",\"data\":{\"magnets\":[{"
+                        "\"id\":\"778\",\"files\":[{\"n\":\"stall.bin\",\"s\":4096,"
+                        "\"l\":\"https://alldebrid.com/f/stall\"}]}]}}";
+        } else if (req.url.find("/link/unlock") != std::string::npos) {
+            resp.body = "{\"status\":\"success\",\"data\":{"
+                        "\"filename\":\"stall.bin\",\"filesize\":4096,\"link\":\"" +
+                        url + "\"}}";
+        } else {
+            resp.body = "{\"status\":\"success\",\"data\":{}}";
+        }
+        return true;
+    };
+
+    AlldebridProvider provider("ad-key", transport);
+    DebridTransfer transfer(provider);
+    DebridTaskSpec spec;
+    spec.taskId = "5566778899001122334455667788990011223344";
+    spec.debridId = "778";
+    spec.dataPath = root;
+    spec.workingRoot = root;
+
+    std::atomic<bool> stop{false};
+    std::chrono::steady_clock::time_point cancelAt;
+    std::thread stopper([&] {
+        for (int i = 0; i < 200 && !accepted.load(); ++i)
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        assert(accepted.load());
+        cancelAt = std::chrono::steady_clock::now();
+        stop.store(true);
+    });
+
+    std::string id, error;
+    const auto result = transfer.run(
+        spec, [&] { return stop.load(); }, [](const DebridProgress&) {},
+        id, error);
+    const auto elapsedMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+                               std::chrono::steady_clock::now() - cancelAt)
+                               .count();
+    stopper.join();
+    serverStop.store(true);
+    server.join();
+    close(listener);
+    assert(result == DebridRunResult::Stopped);
+    assert(elapsedMs < 2000);
+    std::filesystem::remove_all(root);
+    std::puts("testCurlRangeFetcherCancelsStalledServerQuickly ok");
+}
+
 int main() {
     testFourPackagesResumeAfterRepeatedInterruptions();
     assert(curl_global_init(CURL_GLOBAL_DEFAULT) == CURLE_OK);
@@ -3374,6 +3589,10 @@ int main() {
     testMagnetOnlyArchiveTorrentDownloadsInStreamInstallMode();
     testAlldebridPlainHttpAndRedirectDownload();
     testHttpsOnlyProviderRejectsPlaintextLink();
+    testCurlHandlePoolReusesHandles();
+    testStreamInstallProducerExceptionCaught();
+    testFetchOrderedCancelRespondsQuickly();
+    testCurlRangeFetcherCancelsStalledServerQuickly();
     std::printf("test_debrid_transfer ok\n");
     curl_global_cleanup();
     return 0;

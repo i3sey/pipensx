@@ -1,5 +1,6 @@
 #include "../core/client_identity.h"
 #include "ultranx_client.hpp"
+#include "curl_handle_pool.hpp"
 #include "curl_https.hpp"
 
 #include <borealis/extern/nlohmann/json.hpp>
@@ -11,6 +12,7 @@
 #include <cstring>
 #include <ctime>
 #include <fstream>
+#include <memory>
 #include <sstream>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -56,7 +58,7 @@ size_t writeHeader(char* buffer, size_t size, size_t nitems, void* user) {
     return total;
 }
 
-bool curlTransport(const UltraNxHttpRequest& request,
+bool curlTransport(CurlHandlePool<2>& pool, const UltraNxHttpRequest& request,
                    UltraNxHttpResponse& response, std::string& error) {
     std::string endpoint = request.url;
     const size_t baseLen = std::strlen(UltraNxClient::kBaseUrl);
@@ -64,7 +66,8 @@ bool curlTransport(const UltraNxHttpRequest& request,
         endpoint = endpoint.substr(baseLen);
     log_msg("[ultranx] %s %s\n", request.method.c_str(), endpoint.c_str());
 
-    CURL* curl = curl_easy_init();
+    auto lease = pool.acquire();
+    CURL* curl = lease.get();
     if (!curl) {
         error = "Unable to initialize HTTP.";
         return false;
@@ -84,6 +87,7 @@ bool curlTransport(const UltraNxHttpRequest& request,
                          static_cast<long>(request.formBody.size()));
     }
 
+    curl_easy_setopt(curl, CURLOPT_MAXCONNECTS, 2L);
     curl_easy_setopt(curl, CURLOPT_URL, request.url.c_str());
     if (headers)
         curl_easy_setopt(curl, CURLOPT_HTTPHEADER, headers);
@@ -92,6 +96,7 @@ bool curlTransport(const UltraNxHttpRequest& request,
                      request.followRedirects ? 1L : 0L);
     curlPinHttpsOnly(curl);
     curl_easy_setopt(curl, CURLOPT_NOSIGNAL, 1L);
+    curl_easy_setopt(curl, CURLOPT_IPRESOLVE, CURL_IPRESOLVE_V4);
     curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT, 10L);
     curl_easy_setopt(curl, CURLOPT_TIMEOUT, 60L);
     curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, writeBody);
@@ -111,8 +116,15 @@ bool curlTransport(const UltraNxHttpRequest& request,
         error = std::string("notUltraNX request failed: ") +
                 curl_easy_strerror(result);
     }
-    curl_easy_cleanup(curl);
     return result == CURLE_OK;
+}
+
+UltraNxTransport makeCurlTransport() {
+    auto pool = std::make_shared<CurlHandlePool<2>>();
+    return [pool](const UltraNxHttpRequest& request,
+                  UltraNxHttpResponse& response, std::string& error) {
+        return curlTransport(*pool, request, response, error);
+    };
 }
 
 std::string pickLocalizedName(const Json& obj) {
@@ -254,7 +266,7 @@ UltraNxClient::UltraNxClient(UltraNxCredentials creds,
                              UltraNxTransport transport,
                              UltraNxTokenCallback onTokenUpdated)
     : creds_(std::move(creds)),
-      transport_(transport ? std::move(transport) : curlTransport),
+      transport_(transport ? std::move(transport) : makeCurlTransport()),
       onTokenUpdated_(std::move(onTokenUpdated)) {}
 
 std::string UltraNxClient::normalizeTitleId(const std::string& titleId) {

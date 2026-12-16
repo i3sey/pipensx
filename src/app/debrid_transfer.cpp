@@ -1,5 +1,6 @@
 #include "../core/client_identity.h"
 #include "debrid_transfer.hpp"
+#include "curl_handle_pool.hpp"
 #include "curl_https.hpp"
 #include "download_manager.hpp"
 #include "debrid_provider.hpp"
@@ -95,8 +96,23 @@ std::string describeStreamError(const DebridFile& file,
            " bytes): " + streamError;
 }
 
+struct ScopedThreadAffinity {
+    int restoreCore;
+    uint32_t restorePriority;
+    ScopedThreadAffinity(int targetCore, uint32_t targetPriority,
+                         int onExitCore = 1, uint32_t onExitPriority = 0x32)
+        : restoreCore(onExitCore), restorePriority(onExitPriority) {
+        configureBackgroundThread(targetCore, targetPriority);
+    }
+    ~ScopedThreadAffinity() {
+        configureBackgroundThread(restoreCore, restorePriority);
+    }
+};
+
 class DebridStreamQueue {
 public:
+    static constexpr size_t kSlabBytes = 256 * 1024;
+
     DebridStreamQueue(size_t maximumBytes, InstallPacer& pacer,
                       const std::function<bool()>& cancelled, std::string taskId)
         : maximumBytes_(maximumBytes), taskId_(std::move(taskId)),
@@ -107,26 +123,11 @@ public:
         size_t bufferedSnapshot = 0;
         {
             std::unique_lock<std::mutex> lock(mutex_);
-            const uint64_t waitStarted = telemetry_enabled() ? now_us() : 0;
-            bool measurementPaused = false;
-            while (!stopped_ && !cancelled_() && !queue_.empty() &&
-                   bufferedBytes_ + size > maximumBytes_) {
-                if (!measurementPaused) {
-                    pacer_.setSourceMeasurementEnabled(false, now_ms());
-                    measurementPaused = true;
-                }
-                ready_.wait_for(lock, std::chrono::milliseconds(50));
-            }
-            if (measurementPaused)
-                pacer_.setSourceMeasurementEnabled(true, now_ms());
-            if (waitStarted && measurementPaused)
-                producerWaitUs_ += now_us() - waitStarted;
-            if (stopped_ || cancelled_())
+            if (!waitForCapacityLocked(lock, size))
                 return false;
             // Coalesce small curl TLS chunks (~16 KiB) into 256 KiB slabs to
             // avoid thousands of tiny heap allocations and Switch heap
             // fragmentation.
-            static constexpr size_t kSlabBytes = 256 * 1024;
             if (!queue_.empty() && queue_.back().size() + size <= kSlabBytes) {
                 auto& back = queue_.back();
                 back.insert(back.end(), data, data + size);
@@ -153,6 +154,36 @@ public:
         return true;
     }
 
+    // Zero-copy push for pre-assembled range segments (e.g. 4 MiB buffers from
+    // fetchOrdered), avoiding a second multi-megabyte allocation and memcpy.
+    bool push(std::vector<uint8_t>&& segment) {
+        const size_t size = segment.size();
+        if (size == 0)
+            return true;
+        pacer_.observeSource(size, now_ms());
+        size_t bufferedSnapshot = 0;
+        {
+            std::unique_lock<std::mutex> lock(mutex_);
+            if (!waitForCapacityLocked(lock, size))
+                return false;
+            if (size <= kSlabBytes && !queue_.empty() &&
+                queue_.back().size() + size <= kSlabBytes) {
+                auto& back = queue_.back();
+                back.insert(back.end(), segment.begin(), segment.end());
+            } else {
+                queue_.push_back(std::move(segment));
+            }
+            bufferedBytes_ += size;
+            bufferedSnapshot = bufferedBytes_;
+            peakBytes_ = std::max(peakBytes_, bufferedBytes_);
+            sourceBytes_ += size;
+            reportTelemetry();
+        }
+        pacer_.setBufferedBytes(bufferedSnapshot);
+        ready_.notify_one();
+        return true;
+    }
+
     bool pop(std::vector<uint8_t>& chunk) {
         size_t bufferedSnapshot = 0;
         {
@@ -165,7 +196,9 @@ public:
             }
             if (queue_.empty())
                 return false;
-            if (chunk.capacity() >= 256 * 1024 && freeSlabs_.size() < 4) {
+            if (chunk.capacity() >= kSlabBytes &&
+                chunk.capacity() <= kSlabBytes * 2 &&
+                freeSlabs_.size() < 4) {
                 chunk.clear();
                 freeSlabs_.push_back(std::move(chunk));
             }
@@ -199,6 +232,25 @@ public:
     }
 
 private:
+    bool waitForCapacityLocked(std::unique_lock<std::mutex>& lock,
+                               size_t size) {
+        const uint64_t waitStarted = telemetry_enabled() ? now_us() : 0;
+        bool measurementPaused = false;
+        while (!stopped_ && !cancelled_() && !queue_.empty() &&
+               bufferedBytes_ + size > maximumBytes_) {
+            if (!measurementPaused) {
+                pacer_.setSourceMeasurementEnabled(false, now_ms());
+                measurementPaused = true;
+            }
+            ready_.wait_for(lock, std::chrono::milliseconds(50));
+        }
+        if (measurementPaused)
+            pacer_.setSourceMeasurementEnabled(true, now_ms());
+        if (waitStarted && measurementPaused)
+            producerWaitUs_ += now_us() - waitStarted;
+        return !stopped_ && !cancelled_();
+    }
+
     // Called under mutex_ on both threads. Five-second aggregates explain
     // whether HTTP is waiting for installation or installation for HTTP.
     void reportTelemetry(bool summary = false) {
@@ -240,6 +292,19 @@ private:
     size_t bufferedBytes_ = 0;
     bool finished_ = false;
     bool stopped_ = false;
+};
+
+struct ProducerJoiner {
+    DebridStreamQueue& queue;
+    std::thread& thread;
+    std::atomic<bool>* consumerStopped = nullptr;
+    ~ProducerJoiner() {
+        if (consumerStopped)
+            consumerStopped->store(true);
+        queue.stop();
+        if (thread.joinable())
+            thread.join();
+    }
 };
 
 bool makeDirectories(const std::string& path) {
@@ -761,51 +826,24 @@ size_t curlWrite(char* ptr, size_t size, size_t nmemb, void* userdata) {
     }
 }
 
-// Keep connection/DNS/TLS caches across files and retries. Each worker owns
-// its easy handle exclusively; only idle handles may move between threads.
-class CurlHandlePool {
-public:
-    ~CurlHandlePool() {
-        for (CURL* curl : idle_)
-            if (curl) curl_easy_cleanup(curl);
-    }
-
-    CURL* acquire() {
-        {
-            std::lock_guard<std::mutex> lock(mutex_);
-            for (CURL*& curl : idle_) {
-                if (!curl) continue;
-                CURL* result = curl;
-                curl = nullptr;
-                return result;
-            }
+int curlProgress(void* userdata, curl_off_t, curl_off_t,
+                 curl_off_t, curl_off_t) {
+    CurlSink* c = static_cast<CurlSink*>(userdata);
+    try {
+        if (c && c->cancelled && (*c->cancelled)()) {
+            c->aborted = true;
+            return 1;
         }
-        return curl_easy_init();
+    } catch (...) {
+        if (c)
+            c->aborted = true;
+        return 1;
     }
-
-    void release(CURL* curl) {
-        // Clear request-specific ranges and pointers to stack callbacks, but
-        // retain libcurl's reusable connections. The next request sets every
-        // option again, including its URL and trusted transport policy.
-        curl_easy_reset(curl);
-        {
-            std::lock_guard<std::mutex> lock(mutex_);
-            for (CURL*& slot : idle_) {
-                if (slot) continue;
-                slot = curl;
-                return;
-            }
-        }
-        curl_easy_cleanup(curl);
-    }
-
-private:
-    std::mutex mutex_;
-    std::array<CURL*, kRangeWorkers> idle_{};
-};
+    return 0;
+}
 
 RangeFetcher curlRangeFetcher(bool allowPlaintext = false) {
-    auto pool = std::make_shared<CurlHandlePool>();
+    auto pool = std::make_shared<CurlHandlePool<kRangeWorkers>>();
     return [pool, allowPlaintext](const std::string& url, uint64_t offset,
                                   uint64_t endExclusive,
               const std::function<bool(const uint8_t*, size_t)>& sink,
@@ -825,8 +863,7 @@ RangeFetcher curlRangeFetcher(bool allowPlaintext = false) {
         const std::string host = urlHostForDisplay(url);
         log_msg("[debrid] downloading from %s over %s\n", host.c_str(),
                 plain ? "HTTP" : "HTTPS");
-        auto release = [pool](CURL* curl) { pool->release(curl); };
-        std::unique_ptr<CURL, decltype(release)> lease(pool->acquire(), release);
+        auto lease = pool->acquire();
         CURL* curl = lease.get();
         if (!curl) {
             error = "Unable to initialize network transfer.";
@@ -869,6 +906,9 @@ RangeFetcher curlRangeFetcher(bool allowPlaintext = false) {
         curl_easy_setopt(curl, CURLOPT_FAILONERROR, 1L);
         curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, curlWrite);
         curl_easy_setopt(curl, CURLOPT_WRITEDATA, &state);
+        curl_easy_setopt(curl, CURLOPT_NOPROGRESS, 0L);
+        curl_easy_setopt(curl, CURLOPT_XFERINFOFUNCTION, curlProgress);
+        curl_easy_setopt(curl, CURLOPT_XFERINFODATA, &state);
         ThroughputMeter httpMeter("debrid_http", host);
         state.meter = &httpMeter;
         CURLcode rc = curl_easy_perform(curl);
@@ -1363,7 +1403,8 @@ bool fetchOrdered(const RangeFetcher& fetcher, const std::string& url,
                   uint64_t offset, uint64_t totalBytes,
                   size_t maxInFlightBytes,
                   const std::function<bool(const uint8_t*, size_t)>& sink,
-                  const std::function<bool()>& cancelled, std::string& error) {
+                  const std::function<bool()>& cancelled, std::string& error,
+                  const std::function<bool(std::vector<uint8_t>&&)>& moveSink = {}) {
     if (offset > totalBytes) {
         error = "range past end";
         return false;
@@ -1393,13 +1434,10 @@ bool fetchOrdered(const RangeFetcher& fetcher, const std::string& url,
 
     auto takeJob = [&](uint64_t& start, uint64_t& end) -> bool {
         std::unique_lock<std::mutex> lock(mu);
-        cv.wait(lock, [&] {
-            if (stopWorkers || cancelled())
-                return true;
-            if (nextToAssign >= totalBytes)
-                return true;
-            return (inFlight + ready.size()) < maxBuffered;
-        });
+        while (!stopWorkers && !cancelled() && nextToAssign < totalBytes &&
+               (inFlight + ready.size()) >= maxBuffered) {
+            cv.wait_for(lock, std::chrono::milliseconds(100));
+        }
         if (stopWorkers || cancelled() || nextToAssign >= totalBytes)
             return false;
         start = nextToAssign;
@@ -1411,6 +1449,23 @@ bool fetchOrdered(const RangeFetcher& fetcher, const std::string& url,
 
     std::vector<std::thread> workers;
     workers.reserve(workerCount);
+    struct WorkerJoiner {
+        std::mutex& mu;
+        std::condition_variable& cv;
+        bool& stopWorkers;
+        std::vector<std::thread>& workers;
+        ~WorkerJoiner() {
+            {
+                std::lock_guard<std::mutex> lock(mu);
+                stopWorkers = true;
+            }
+            cv.notify_all();
+            for (std::thread& t : workers) {
+                if (t.joinable())
+                    t.join();
+            }
+        }
+    } workerJoiner{mu, cv, stopWorkers, workers};
     for (size_t i = 0; i < workerCount; ++i) {
         workers.emplace_back([&] {
             configureBackgroundThread(1, 0x34);
@@ -1476,10 +1531,10 @@ bool fetchOrdered(const RangeFetcher& fetcher, const std::string& url,
         std::vector<uint8_t> chunk;
         {
             std::unique_lock<std::mutex> lock(mu);
-            cv.wait(lock, [&] {
-                return cancelled() || failed || rangeIgnored || stopWorkers ||
-                       ready.count(nextToEmit);
-            });
+            while (!cancelled() && !failed && !rangeIgnored && !stopWorkers &&
+                   !ready.count(nextToEmit)) {
+                cv.wait_for(lock, std::chrono::milliseconds(100));
+            }
             if (cancelled() || failed || rangeIgnored ||
                 (stopWorkers && !ready.count(nextToEmit)))
                 break;
@@ -1487,7 +1542,10 @@ bool fetchOrdered(const RangeFetcher& fetcher, const std::string& url,
             chunk = std::move(it->second);
             ready.erase(it);
         }
-        if (!sink(chunk.data(), chunk.size())) {
+        const size_t chunkSize = chunk.size();
+        const bool accepted = moveSink ? moveSink(std::move(chunk))
+                                       : sink(chunk.data(), chunkSize);
+        if (!accepted) {
             sinkOk = false;
             std::lock_guard<std::mutex> lock(mu);
             failed = true;
@@ -1497,7 +1555,7 @@ bool fetchOrdered(const RangeFetcher& fetcher, const std::string& url,
             cv.notify_all();
             break;
         }
-        nextToEmit += chunk.size();
+        nextToEmit += chunkSize;
         cv.notify_all();
     }
 
@@ -1536,11 +1594,12 @@ bool fetchToDiskBuffered(RunContext& ctx, const std::string& url,
         return consumerStopped.load() || ctx.stop();
     };
     DebridStreamQueue queue(capacity, pacer, cancelled, ctx.spec.taskId);
-    auto fetch = [&](const std::function<bool(const uint8_t*, size_t)>& target) {
+    auto fetch = [&](const std::function<bool(const uint8_t*, size_t)>& target,
+                     const std::function<bool(std::vector<uint8_t>&&)>& moveTarget = {}) {
         return sequentialHttp(ctx.provider)
             ? fetchSequential(ctx.fetcher, url, offset, target, cancelled, error)
             : fetchOrdered(ctx.fetcher, url, offset, totalBytes,
-                           budget / 2, target, cancelled, error);
+                           budget / 2, target, cancelled, error, moveTarget);
     };
     bool sourceOk = false;
     std::thread producer;
@@ -1548,7 +1607,7 @@ bool fetchToDiskBuffered(RunContext& ctx, const std::string& url,
         producer = std::thread([&] {
             configureBackgroundThread(1, 0x32);
             try {
-                sourceOk = fetch([&](const uint8_t* data, size_t size) {
+                auto sliceSink = [&](const uint8_t* data, size_t size) {
                     while (size) {
                         const size_t part = std::min<size_t>(size, capacity);
                         if (!queue.push(data, part)) return false;
@@ -1556,7 +1615,11 @@ bool fetchToDiskBuffered(RunContext& ctx, const std::string& url,
                         size -= part;
                     }
                     return true;
-                });
+                };
+                auto moveSink = [&](std::vector<uint8_t>&& segment) {
+                    return queue.push(std::move(segment));
+                };
+                sourceOk = fetch(sliceSink, moveSink);
             } catch (const std::exception& exception) {
                 error = exception.what();
             } catch (...) {
@@ -1567,22 +1630,17 @@ bool fetchToDiskBuffered(RunContext& ctx, const std::string& url,
     } catch (const std::system_error&) {
         return fetch(sink); // Constrained applet: retain synchronous fallback.
     }
+    ProducerJoiner producerJoiner{queue, producer, &consumerStopped};
+    ScopedThreadAffinity consumerAffinity(2, 0x30);
     bool sinkOk = true;
-    try {
-        std::vector<uint8_t> chunk;
-        // A pause stops new input, but the accepted queue prefix must land
-        // on disk so the next HTTP request resumes from that exact offset.
-        while (queue.pop(chunk)) {
-            if (!sink(chunk.data(), chunk.size())) {
-                sinkOk = false;
-                break;
-            }
+    std::vector<uint8_t> chunk;
+    // A pause stops new input, but the accepted queue prefix must land
+    // on disk so the next HTTP request resumes from that exact offset.
+    while (queue.pop(chunk)) {
+        if (!sink(chunk.data(), chunk.size())) {
+            sinkOk = false;
+            break;
         }
-    } catch (...) {
-        consumerStopped = true;
-        queue.stop();
-        producer.join();
-        throw;
     }
     const bool stopped = ctx.stop();
     consumerStopped = true;
@@ -2191,100 +2249,124 @@ Step attemptStreamInstall(
     const bool isUltraNx = std::strcmp(ctx.provider.name(), "notUltraNX") == 0;
     std::thread producer([&] {
         configureBackgroundThread(1, 0x32);
-        uint64_t rateStartedMs = now_ms();
-        uint64_t rateBytes = 0;
-        uint64_t nextOffset = producerOffset;
-        bool queueRejected = false;
-        auto sink = [&](const uint8_t* data, size_t n) -> bool {
-            if (!queue.push(data, n)) {
-                queueRejected = true;
-                return false;
-            }
-            nextOffset += n;
-            ctx.packageDownloadedBytes.fetch_add(n);
-            rateBytes += n;
-            const uint64_t nowMs = now_ms();
-            if (nowMs >= rateStartedMs && nowMs - rateStartedMs >= 500) {
-                ctx.packageDownloadSpeed = rateBytes * 1000 / (nowMs - rateStartedMs);
-                ctx.packageDownloadSpeedAtMs = nowMs;
-                rateBytes = 0;
-                rateStartedMs = nowMs;
-            }
-            return true;
-        };
-        if (sequentialHttp(ctx.provider)) {
-            std::string currentUrl = url;
-            const bool allowInStreamResume =
-                !ctx.localSource && (isUltraNx || compressed);
-            int totalResumes = 0;
-            int consecutiveNoProgress = 0;
-            constexpr int kMaxTotalResumes = 20;
-            constexpr int kMaxNoProgressResumes = 4;
-            while (true) {
-                const uint64_t beforeOffset = nextOffset;
-                fetchError.clear();
-                fetchOk = fetchSequential(ctx.fetcher, currentUrl, nextOffset,
-                                          sink, *ctx.shouldStop, fetchError);
-                if (fetchOk || ctx.stop() || queueRejected ||
-                    !allowInStreamResume || nextOffset >= file.bytes) {
-                    break;
+        try {
+            uint64_t rateStartedMs = now_ms();
+            uint64_t rateBytes = 0;
+            uint64_t nextOffset = producerOffset;
+            bool queueRejected = false;
+            auto noteAccepted = [&](size_t n) {
+                nextOffset += n;
+                ctx.packageDownloadedBytes.fetch_add(n);
+                rateBytes += n;
+                const uint64_t nowMs = now_ms();
+                if (nowMs >= rateStartedMs && nowMs - rateStartedMs >= 500) {
+                    ctx.packageDownloadSpeed = rateBytes * 1000 / (nowMs - rateStartedMs);
+                    ctx.packageDownloadSpeedAtMs = nowMs;
+                    rateBytes = 0;
+                    rateStartedMs = nowMs;
                 }
-                if (fetchError == kDebridRangeNotSupported) {
-                    break;
+            };
+            auto sink = [&](const uint8_t* data, size_t n) -> bool {
+                if (!queue.push(data, n)) {
+                    queueRejected = true;
+                    return false;
                 }
-                const bool expired = resolveUrl && expiredUrlFetchError(fetchError);
-                const bool retryable = transientFetchError(fetchError) || expired;
-                if (!retryable) {
-                    break;
+                noteAccepted(n);
+                return true;
+            };
+            auto moveSink = [&](std::vector<uint8_t>&& segment) -> bool {
+                const size_t n = segment.size();
+                if (!queue.push(std::move(segment))) {
+                    queueRejected = true;
+                    return false;
                 }
-                if (nextOffset > beforeOffset) {
-                    consecutiveNoProgress = 0;
-                } else {
-                    ++consecutiveNoProgress;
-                }
-                if (totalResumes >= kMaxTotalResumes ||
-                    consecutiveNoProgress > kMaxNoProgressResumes) {
-                    break;
-                }
-                ++totalResumes;
-                ctx.packageDownloadSpeed = 0;
-                ctx.packageDownloadSpeedAtMs = 0;
-                log_msg("[debrid] stream fetch interrupted at %llu/%llu (%s); "
-                        "resuming in-place (retry %d)\n",
-                        static_cast<unsigned long long>(nextOffset),
-                        static_cast<unsigned long long>(file.bytes),
-                        fetchError.c_str(), totalResumes);
-                const int delayMs = std::min<int>(5000, 1000 * (consecutiveNoProgress + 1));
-                const auto until = Clock::now() + std::chrono::milliseconds(delayMs);
-                while (Clock::now() < until) {
+                noteAccepted(n);
+                return true;
+            };
+            if (sequentialHttp(ctx.provider)) {
+                std::string currentUrl = url;
+                const bool allowInStreamResume =
+                    !ctx.localSource && (isUltraNx || compressed);
+                int totalResumes = 0;
+                int consecutiveNoProgress = 0;
+                constexpr int kMaxTotalResumes = 20;
+                constexpr int kMaxNoProgressResumes = 4;
+                while (true) {
+                    const uint64_t beforeOffset = nextOffset;
+                    fetchError.clear();
+                    fetchOk = fetchSequential(ctx.fetcher, currentUrl, nextOffset,
+                                              sink, *ctx.shouldStop, fetchError);
+                    if (fetchOk || ctx.stop() || queueRejected ||
+                        !allowInStreamResume || nextOffset >= file.bytes) {
+                        break;
+                    }
+                    if (fetchError == kDebridRangeNotSupported) {
+                        break;
+                    }
+                    const bool expired = resolveUrl && expiredUrlFetchError(fetchError);
+                    const bool retryable = transientFetchError(fetchError) || expired;
+                    if (!retryable) {
+                        break;
+                    }
+                    if (nextOffset > beforeOffset) {
+                        consecutiveNoProgress = 0;
+                    } else {
+                        ++consecutiveNoProgress;
+                    }
+                    if (totalResumes >= kMaxTotalResumes ||
+                        consecutiveNoProgress > kMaxNoProgressResumes) {
+                        break;
+                    }
+                    ++totalResumes;
+                    ctx.packageDownloadSpeed = 0;
+                    ctx.packageDownloadSpeedAtMs = 0;
+                    log_msg("[debrid] stream fetch interrupted at %llu/%llu (%s); "
+                            "resuming in-place (retry %d)\n",
+                            static_cast<unsigned long long>(nextOffset),
+                            static_cast<unsigned long long>(file.bytes),
+                            fetchError.c_str(), totalResumes);
+                    const int delayMs = std::min<int>(5000, 1000 * (consecutiveNoProgress + 1));
+                    const auto until = Clock::now() + std::chrono::milliseconds(delayMs);
+                    while (Clock::now() < until) {
+                        if (ctx.stop())
+                            break;
+                        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+                    }
                     if (ctx.stop())
                         break;
-                    std::this_thread::sleep_for(std::chrono::milliseconds(100));
-                }
-                if (ctx.stop())
-                    break;
-                if (resolveUrl &&
-                    (expired || consecutiveNoProgress > 0 || isUltraNx)) {
-                    std::string freshUrl;
-                    std::string resolveErr;
-                    if (resolveUrl(freshUrl, resolveErr) && !freshUrl.empty() &&
-                        linkAllowed(ctx.provider, freshUrl)) {
-                        currentUrl = std::move(freshUrl);
+                    if (resolveUrl &&
+                        (expired || consecutiveNoProgress > 0 || isUltraNx)) {
+                        std::string freshUrl;
+                        std::string resolveErr;
+                        if (resolveUrl(freshUrl, resolveErr) && !freshUrl.empty() &&
+                            linkAllowed(ctx.provider, freshUrl)) {
+                            currentUrl = std::move(freshUrl);
+                        }
                     }
+                    rateStartedMs = now_ms();
+                    rateBytes = 0;
                 }
-                rateStartedMs = now_ms();
-                rateBytes = 0;
+            } else {
+                fetchOk = fetchOrdered(ctx.fetcher, url, producerOffset, file.bytes,
+                                       maximumBuffered / 2, sink, *ctx.shouldStop,
+                                       fetchError, moveSink);
             }
-        } else {
-            fetchOk = fetchOrdered(ctx.fetcher, url, producerOffset, file.bytes,
-                                   maximumBuffered / 2, sink, *ctx.shouldStop,
-                                   fetchError);
+        } catch (const std::exception& e) {
+            fetchOk = false;
+            if (fetchError.empty())
+                fetchError = e.what();
+        } catch (...) {
+            fetchOk = false;
+            if (fetchError.empty())
+                fetchError = "Download worker failed.";
         }
         // The installer can keep draining the buffer after HTTP has finished.
         ctx.packageDownloadSpeed = 0;
         ctx.packageDownloadSpeedAtMs = 0;
         queue.finish();
     });
+    ProducerJoiner producerJoiner{queue, producer};
+    ScopedThreadAffinity consumerAffinity(2, 0x30);
 
     if (!resumed) {
         if (!backend->beginPackage(ctx.spec.taskId, displayName)) {

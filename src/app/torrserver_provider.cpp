@@ -1,10 +1,13 @@
 #include "../core/client_identity.h"
 #include "torrserver_provider.hpp"
+#include "curl_handle_pool.hpp"
 #include "curl_https.hpp"
 
 #include <borealis/extern/nlohmann/json.hpp>
 
 #include <curl/curl.h>
+
+#include <memory>
 
 extern "C" {
 #include "../core/util.h"
@@ -29,11 +32,12 @@ std::string logPath(const std::string& url) {
     return path == std::string::npos ? "/" : url.substr(path);
 }
 
-bool curlTransport(const TsHttpRequest& request, TsHttpResponse& response,
-                   std::string& error) {
+bool curlTransport(CurlHandlePool<2>& pool, const TsHttpRequest& request,
+                   TsHttpResponse& response, std::string& error) {
     log_msg("[torrserver] %s %s\n", request.method.c_str(),
             logPath(request.url).c_str());
-    CURL* curl = curl_easy_init();
+    auto lease = pool.acquire();
+    CURL* curl = lease.get();
     if (!curl) {
         error = "Unable to initialize HTTP.";
         return false;
@@ -57,6 +61,7 @@ bool curlTransport(const TsHttpRequest& request, TsHttpResponse& response,
     } else if (request.method == "POST") {
         curl_easy_setopt(curl, CURLOPT_POSTFIELDS, "");
     }
+    curl_easy_setopt(curl, CURLOPT_MAXCONNECTS, 2L);
     curl_easy_setopt(curl, CURLOPT_URL, request.url.c_str());
     if (headers)
         curl_easy_setopt(curl, CURLOPT_HTTPHEADER, headers);
@@ -82,8 +87,15 @@ bool curlTransport(const TsHttpRequest& request, TsHttpResponse& response,
     if (result != CURLE_OK)
         error = std::string("TorrServer request failed: ") +
                 curl_easy_strerror(result);
-    curl_easy_cleanup(curl);
     return result == CURLE_OK;
+}
+
+TsTransport makeCurlTransport() {
+    auto pool = std::make_shared<CurlHandlePool<2>>();
+    return [pool](const TsHttpRequest& request,
+                  TsHttpResponse& response, std::string& error) {
+        return curlTransport(*pool, request, response, error);
+    };
 }
 
 bool statusOk(const TsHttpResponse& response, std::string& error) {
@@ -104,7 +116,7 @@ bool statusOk(const TsHttpResponse& response, std::string& error) {
 TorrserverProvider::TorrserverProvider(std::string baseUrl,
                                        TsTransport transport)
     : base_(normalizeBaseUrl(baseUrl)),
-      transport_(transport ? std::move(transport) : curlTransport) {}
+      transport_(transport ? std::move(transport) : makeCurlTransport()) {}
 
 std::string TorrserverProvider::normalizeBaseUrl(const std::string& raw) {
     size_t first = raw.find_first_not_of(" \t\r\n");

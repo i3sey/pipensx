@@ -143,6 +143,67 @@ int main() {
     stop.store(true);
     server.join();
     close(srv);
+
+    // Verify ~WebSeedSource() aborts stalled transfers quickly via
+    // CURLOPT_XFERINFOFUNCTION instead of blocking for the 60s timeout.
+    {
+        int stallSrv = socket(AF_INET, SOCK_STREAM, 0);
+        assert(stallSrv >= 0);
+        setsockopt(stallSrv, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+        sockaddr_in stallAddr{};
+        stallAddr.sin_family = AF_INET;
+        stallAddr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        stallAddr.sin_port = 0;
+        assert(bind(stallSrv, (sockaddr*)&stallAddr, sizeof(stallAddr)) == 0);
+        assert(listen(stallSrv, 16) == 0);
+        socklen_t salen = sizeof(stallAddr);
+        assert(getsockname(stallSrv, (sockaddr*)&stallAddr, &salen) == 0);
+        uint16_t stallPort = ntohs(stallAddr.sin_port);
+
+        std::atomic<bool> stallStop{false};
+        std::atomic<int> acceptedCount{0};
+        std::thread stallServer([&] {
+            std::vector<int> held;
+            while (!stallStop.load()) {
+                pollfd pfd{stallSrv, POLLIN, 0};
+                if (poll(&pfd, 1, 50) <= 0)
+                    continue;
+                int fd = accept(stallSrv, nullptr, nullptr);
+                if (fd >= 0) {
+                    char req[1024];
+                    (void)recv(fd, req, sizeof(req), 0);
+                    held.push_back(fd);
+                    acceptedCount.fetch_add(1);
+                }
+            }
+            for (int fd : held)
+                close(fd);
+        });
+
+        char stallUrl[64];
+        snprintf(stallUrl, sizeof(stallUrl), "http://127.0.0.1:%u/stall.bin",
+                 stallPort);
+        auto t0 = std::chrono::steady_clock::now();
+        {
+            pipensx::WebSeedSource src(stallUrl, "stall.bin", piece_length,
+                                       total, num_pieces, 2);
+            assert(src.enqueue(0));
+            assert(src.enqueue(1));
+            for (int i = 0; i < 200 && acceptedCount.load() == 0; ++i)
+                std::this_thread::sleep_for(std::chrono::milliseconds(10));
+            assert(acceptedCount.load() > 0);
+            t0 = std::chrono::steady_clock::now();
+        }
+        auto elapsedMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+                             std::chrono::steady_clock::now() - t0)
+                             .count();
+        assert(elapsedMs < 2000);
+
+        stallStop.store(true);
+        stallServer.join();
+        close(stallSrv);
+    }
+
     puts("web seed tests passed");
     return 0;
 }

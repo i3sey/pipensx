@@ -181,6 +181,21 @@ bool writeAtomic(const std::string& path, const std::vector<uint8_t>& data,
     return false;
 }
 
+thread_local CURL** tlsWorkerCurlSlot = nullptr;
+
+struct ScopedWorkerCurlSlot {
+    CURL* handle = nullptr;
+    CURL** previous = nullptr;
+    ScopedWorkerCurlSlot() : previous(tlsWorkerCurlSlot) {
+        tlsWorkerCurlSlot = &handle;
+    }
+    ~ScopedWorkerCurlSlot() {
+        tlsWorkerCurlSlot = previous;
+        if (handle)
+            curl_easy_cleanup(handle);
+    }
+};
+
 bool httpGetOnce(const std::string& url, size_t limit,
                  std::vector<uint8_t>& data, std::string& error,
                  bool followRedirects = true,
@@ -190,11 +205,33 @@ bool httpGetOnce(const std::string& url, size_t limit,
                  long maxRecvBytesPerSecond = 0,
                  const std::atomic<bool>* cancelled = nullptr) {
     data.clear();
-    CURL* curl = curl_easy_init();
+    const bool pooled = tlsWorkerCurlSlot != nullptr;
+    CURL* curl = nullptr;
+    if (pooled) {
+        if (!*tlsWorkerCurlSlot)
+            *tlsWorkerCurlSlot = curl_easy_init();
+        curl = *tlsWorkerCurlSlot;
+    } else {
+        curl = curl_easy_init();
+    }
     if (!curl) {
         error = "Unable to initialize HTTP.";
         return false;
     }
+    struct HandleGuard {
+        CURL* handle;
+        bool pooled;
+        ~HandleGuard() {
+            if (!handle)
+                return;
+            if (pooled)
+                curl_easy_reset(handle);
+            else
+                curl_easy_cleanup(handle);
+        }
+    } guard{curl, pooled};
+    if (pooled)
+        curl_easy_setopt(curl, CURLOPT_MAXCONNECTS, 2L);
     HttpBuffer buffer;
     buffer.limit = limit;
     curl_easy_setopt(curl, CURLOPT_URL, url.c_str());
@@ -241,7 +278,6 @@ bool httpGetOnce(const std::string& url, size_t limit,
     curl_easy_getinfo(curl, CURLINFO_EFFECTIVE_URL, &effective);
     if (effectiveUrl)
         *effectiveUrl = effective ? std::string(effective) : std::string();
-    curl_easy_cleanup(curl);
     if (result != CURLE_OK || status < 200 || status >= 300 ||
         buffer.overflow) {
         if (buffer.overflow)
@@ -2312,6 +2348,7 @@ void GameMetadataService::imageLocalWorkerMain() const {
 
 void GameMetadataService::imageNetworkWorkerMain() const {
     configureBackgroundThread(1, 0x38);
+    ScopedWorkerCurlSlot workerCurl;
     while (true) {
         ImageJob job;
         {
