@@ -20,6 +20,8 @@ extern "C" {
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <dirent.h>
+#include <unistd.h>
 #include <fstream>
 #include <map>
 #include <mutex>
@@ -399,6 +401,135 @@ void testDownloadOnlyFullRun() {
     std::string written((std::istreambuf_iterator<char>(check)),
                         std::istreambuf_iterator<char>());
     assert(written == content);
+}
+
+
+// Regression: a non-directory holding the download folder's name (on Switch a
+// FAT folder with the archive bit, which HOS treats as a concatenation file)
+// must fail at mkdir with a clear ENOTDIR, not later with a cryptic
+// "Unable to create download resume state: No such file or directory".
+void testBlockedDownloadDirectoryReportsNotDirectory(bool split) {
+    const std::string root = "/tmp/pipensx-blocked-dir-test";
+    system(("rm -rf " + root).c_str());
+    mkdir(root.c_str(), 0755);
+    const std::string data = root + "/data";
+    { std::ofstream blocker(data); blocker << "x"; }
+
+    std::string content(100000, 'x');
+    std::vector<std::pair<std::string, std::string>> script = {
+        {"createtorrent", "{\"success\":true,\"data\":{\"torrent_id\":42}}"},
+        {"mylist", infoReadyJson("Example/file.bin", content.size())},
+        {"requestdl", "{\"success\":true,\"data\":\"https://x/dl\"}"},
+    };
+    TorboxProvider provider("k", scriptedTransport(&script));
+    DebridTransfer transfer(provider, memoryFetcher(content));
+    DebridTaskSpec spec;
+    spec.taskId = "aabbccddaabbccddaabbccddaabbccddaabbccdd";
+    spec.magnet = "magnet:?xt=urn:btih:" + spec.taskId;
+    spec.dataPath = data;
+    spec.workingRoot = root;
+    spec.mode = TransferMode::DownloadOnly;
+    spec.forceSplitDownloads = split;
+    std::string debridId, error;
+    DebridRunResult result = transfer.run(
+        spec, [] { return false; }, [](const DebridProgress&) {}, debridId,
+        error);
+    assert(result == DebridRunResult::Failed);
+    std::fprintf(stderr, "[blocked-dir split=%d] %s\n", split ? 1 : 0,
+                 error.c_str());
+    assert(error.find("Unable to create the download directory") !=
+           std::string::npos);
+    assert(error.find(std::strerror(ENOTDIR)) != std::string::npos);
+}
+
+
+// Functional fix: non-ASCII (Cyrillic) remote names must never reach the SD
+// filesystem as-is (Horizon fails them with ENOENT, see debrid_resume log).
+// Verifies: download finishes, data intact, no non-ASCII on-disk component,
+// ASCII names untouched, distinct Unicode names stay distinct.
+bool treeHasNonAscii(const std::string& dir) {
+    DIR* d = opendir(dir.c_str());
+    if (!d) return false;
+    bool found = false;
+    while (dirent* e = readdir(d)) {
+        std::string n = e->d_name;
+        if (n == "." || n == "..") continue;
+        for (unsigned char c : n) if (c >= 0x80) found = true;
+        struct stat st {};
+        std::string p = dir + "/" + n;
+        if (stat(p.c_str(), &st) == 0 && S_ISDIR(st.st_mode) && treeHasNonAscii(p))
+            found = true;
+    }
+    closedir(d);
+    return found;
+}
+
+std::string runUnicodeDownload(const std::string& remoteName, bool split,
+                               const std::string& content) {
+    const std::string root = "/tmp/pipensx-unicode-name-test";
+    system(("rm -rf " + root).c_str());
+    mkdir(root.c_str(), 0755);
+    const std::string data = root + "/data";
+    mkdir(data.c_str(), 0755);
+    std::vector<std::pair<std::string, std::string>> script = {
+        {"createtorrent", "{\"success\":true,\"data\":{\"torrent_id\":42}}"},
+        {"mylist", infoReadyJson("Example/" + remoteName, content.size())},
+        {"requestdl", "{\"success\":true,\"data\":\"https://x/dl\"}"},
+    };
+    TorboxProvider provider("k", scriptedTransport(&script));
+    DebridTransfer transfer(provider, memoryFetcher(content));
+    DebridTaskSpec spec;
+    spec.taskId = "aabbccddaabbccddaabbccddaabbccddaabbccdd";
+    spec.magnet = "magnet:?xt=urn:btih:" + spec.taskId;
+    spec.dataPath = data;
+    spec.workingRoot = root;
+    spec.mode = TransferMode::DownloadOnly;
+    spec.forceSplitDownloads = split;
+    std::vector<DebridTaskSpec::ResolvedFile> resolved;
+    spec.filesResolved = [&resolved](const std::vector<DebridTaskSpec::ResolvedFile>& f) { resolved = f; };
+    std::string debridId, error;
+    DebridProgress last;
+    DebridRunResult result = transfer.run(
+        spec, [] { return false; }, [&last](const DebridProgress& p) { last = p; },
+        debridId, error);
+    if (result != DebridRunResult::Finished)
+        std::fprintf(stderr, "[unicode split=%d] error=%s\n", split ? 1 : 0, error.c_str());
+    assert(result == DebridRunResult::Finished);
+    assert(last.completedBytes == content.size());
+    assert(resolved.size() == 1);
+    const std::string local = resolved[0].localPath;
+    for (unsigned char c : local) assert(c < 0x80);
+    assert(!treeHasNonAscii(data));
+    if (!split) {
+        std::ifstream check(data + "/" + local, std::ios::binary);
+        std::string written((std::istreambuf_iterator<char>(check)), std::istreambuf_iterator<char>());
+        assert(written == content);
+    } else {
+        struct stat st {};
+        assert(stat((data + "/" + local).c_str(), &st) == 0);
+        assert(access((data + "/" + local + ".pipensx-partial").c_str(), F_OK) != 0);
+    }
+    std::fprintf(stderr, "[unicode split=%d] '%s' -> '%s'\n", split ? 1 : 0,
+                 remoteName.c_str(), local.c_str());
+    return local;
+}
+
+void testUnicodeRemoteNamesAreDiskSafe() {
+    setDiskSafeNamesForTesting(true);
+    const std::string content(100000, 'u');
+    const std::string mixed =
+        "[Nintendo Switch] Prueba de nombre (\xd0\xbf\xd0\xbe\xd1\x80\xd1\x82 ABC 5) [NRO][RUSMulti12].zip";
+    const std::string a = runUnicodeDownload(mixed, false, content);
+    const std::string b = runUnicodeDownload(mixed, true, content);   // >4 GiB code path
+    assert(a == b);                                                    // deterministic
+    assert(a.find("[Nintendo Switch] Prueba de nombre (_ ABC 5) [NRO][RUSMulti12]~") == 0);
+    assert(a.size() > 4 && a.compare(a.size() - 4, 4, ".zip") == 0);
+    const std::string c1 = runUnicodeDownload("\xd1\x82\xd0\xb5\xd1\x81\xd1\x82.bin", false, content);
+    const std::string c2 = runUnicodeDownload("\xd0\xbf\xd1\x80\xd0\xbe\xd0\xb1\xd0\xb0.bin", false, content);
+    assert(c1 != c2);                                                  // no collisions
+    assert(runUnicodeDownload("ubuntu-26.04.1-desktop-amd64.iso", true, content) ==
+           "ubuntu-26.04.1-desktop-amd64.iso");                        // ASCII untouched
+    setDiskSafeNamesForTesting(false);
 }
 
 void testDownloadReceivesWhileWriterIsBusy() {
@@ -3293,6 +3424,9 @@ void testHttpsOnlyProviderRejectsPlaintextLink() {
 }
 
 int main() {
+    testUnicodeRemoteNamesAreDiskSafe();
+    testBlockedDownloadDirectoryReportsNotDirectory(false);
+    testBlockedDownloadDirectoryReportsNotDirectory(true);
     testFourPackagesResumeAfterRepeatedInterruptions();
     assert(curl_global_init(CURL_GLOBAL_DEFAULT) == CURLE_OK);
     testHttpConnectionReuse(false);

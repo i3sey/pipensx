@@ -126,6 +126,25 @@ std::vector<uint8_t> actionsFromLegacySelection(
     return actions;
 }
 
+// One mkdir level where EEXIST only counts when the name is already a
+// directory (same rule as storage.c mkdir_one, B2). On Switch a FAT folder
+// with the archive bit set is a concatenation *file* to HOS: mkdir reports
+// EEXIST, yet opening a child later fails with a cryptic ENOENT.
+bool mkdirOneChecked(const char* path) {
+    if (mkdir(path, 0755) == 0)
+        return true;
+    if (errno != EEXIST)
+        return false;
+    struct stat st {};
+    if (stat(path, &st) != 0)
+        return false;
+    if (!S_ISDIR(st.st_mode)) {
+        errno = ENOTDIR;
+        return false;
+    }
+    return true;
+}
+
 bool makeDirectories(const std::string& path) {
     if (path.empty())
         return false;
@@ -148,12 +167,12 @@ bool makeDirectories(const std::string& path) {
     for (char* p = start; *p; ++p) {
         if (*p == '/') {
             *p = '\0';
-            if (mkdir(buffer, 0755) != 0 && errno != EEXIST)
+            if (!mkdirOneChecked(buffer))
                 return false;
             *p = '/';
         }
     }
-    return mkdir(buffer, 0755) == 0 || errno == EEXIST;
+    return mkdirOneChecked(buffer);
 }
 
 bool directoryEmpty(const std::string& path) {

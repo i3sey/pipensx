@@ -116,4 +116,10 @@ private:
     RangeFetcher fetcher_;
 };
 
+
+// On-disk names: map non-ASCII path components to ASCII-safe names (default on
+// Switch, where Horizon rejects them). Tests toggle it on PC.
+bool diskSafeNamesEnabled();
+void setDiskSafeNamesForTesting(bool enabled);
+
 } // namespace pipensx

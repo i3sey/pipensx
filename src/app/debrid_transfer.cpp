@@ -242,6 +242,25 @@ private:
     bool stopped_ = false;
 };
 
+// One mkdir level where EEXIST only counts when the name is already a
+// directory (same rule as storage.c mkdir_one, B2). On Switch a FAT folder
+// with the archive bit set is a concatenation *file* to HOS: mkdir reports
+// EEXIST, yet opening a child later fails with a cryptic ENOENT.
+bool mkdirOneChecked(const char* path) {
+    if (mkdir(path, 0755) == 0)
+        return true;
+    if (errno != EEXIST)
+        return false;
+    struct stat st {};
+    if (stat(path, &st) != 0)
+        return false;
+    if (!S_ISDIR(st.st_mode)) {
+        errno = ENOTDIR;
+        return false;
+    }
+    return true;
+}
+
 bool makeDirectories(const std::string& path) {
     if (path.empty())
         return false;
@@ -264,12 +283,12 @@ bool makeDirectories(const std::string& path) {
     for (char* p = start; *p; ++p) {
         if (*p == '/') {
             *p = '\0';
-            if (mkdir(buffer, 0755) != 0 && errno != EEXIST)
+            if (!mkdirOneChecked(buffer))
                 return false;
             *p = '/';
         }
     }
-    return mkdir(buffer, 0755) == 0 || errno == EEXIST;
+    return mkdirOneChecked(buffer);
 }
 
 std::string parentDir(const std::string& path) {
@@ -360,8 +379,11 @@ bool saveSplitResume(const std::string& localPath, uint64_t offset,
     std::remove(tmp.c_str());
     FILE* file = std::fopen(tmp.c_str(), "wb");
     if (!file) {
+        const int savedErrno = errno ? errno : EIO;
         error = std::string("Unable to create download resume state: ") +
-                std::strerror(errno ? errno : EIO);
+                std::strerror(savedErrno);
+        log_msg("[storage] resume state open failed '%s': %s\n", tmp.c_str(),
+                std::strerror(savedErrno));
         return false;
     }
     bool ok = std::fprintf(file, "%llu\n",
@@ -469,6 +491,79 @@ bool splitDownloadOffset(const std::string& localPath, uint64_t expected,
 
 namespace {
 
+// Horizon's SD filesystem rejects non-ASCII (e.g. Cyrillic) entry names with
+// "No such file or directory" (pipensx log: stage=storage tag=debrid_resume
+// on '[Nintendo Switch] ... (порт ...) ....zip'; same symptom as B2). The
+// remote name is kept for display; only the on-disk component is mapped:
+// every run of non-ASCII code points becomes '_' and an FNV-1a tag of the
+// original component keeps distinct names distinct. ASCII names are untouched.
+std::string diskSafeComponent(const std::string& comp) {
+    bool needs = false;
+    for (unsigned char c : comp)
+        if (c >= 0x80) { needs = true; break; }
+    if (!needs)
+        return comp;
+    std::string out;
+    out.reserve(comp.size());
+    bool lastUnderscore = false;
+    for (size_t i = 0; i < comp.size();) {
+        const unsigned char c = static_cast<unsigned char>(comp[i]);
+        if (c < 0x80) {
+            out.push_back(static_cast<char>(c));
+            lastUnderscore = c == '_';
+            ++i;
+            continue;
+        }
+        size_t len = c >= 0xF0 ? 4 : c >= 0xE0 ? 3 : c >= 0xC0 ? 2 : 1;
+        i += len;
+        if (!lastUnderscore) {
+            out.push_back('_');
+            lastUnderscore = true;
+        }
+    }
+    uint32_t h = 2166136261u;
+    for (unsigned char c : comp) {
+        h ^= c;
+        h *= 16777619u;
+    }
+    char tag[16];
+    std::snprintf(tag, sizeof(tag), "~%06x", h & 0xFFFFFFu);
+    const size_t dot = out.find_last_of('.');
+    if (dot != std::string::npos && dot > 0 && out.size() - dot <= 10)
+        out.insert(dot, tag);
+    else
+        out += tag;
+    return out;
+}
+
+std::string diskSafeRelative(const std::string& rel) {
+    std::string out;
+    size_t start = 0;
+    while (true) {
+        size_t slash = rel.find('/', start);
+        out += diskSafeComponent(slash == std::string::npos
+                                     ? rel.substr(start)
+                                     : rel.substr(start, slash - start));
+        if (slash == std::string::npos)
+            break;
+        out.push_back('/');
+        start = slash + 1;
+    }
+    return out;
+}
+
+} // namespace
+
+#ifdef __SWITCH__
+static std::atomic<bool> gDiskSafeNames{true};
+#else
+static std::atomic<bool> gDiskSafeNames{false};
+#endif
+bool diskSafeNamesEnabled() { return gDiskSafeNames.load(); }
+void setDiskSafeNamesForTesting(bool enabled) { gDiskSafeNames.store(enabled); }
+
+namespace {
+
 std::string sanitizeRelative(const std::string& name,
                              const std::string& torrentName, bool& ok) {
     ok = true;
@@ -495,7 +590,7 @@ std::string sanitizeRelative(const std::string& name,
             break;
         start = slash + 1;
     }
-    return rel;
+    return diskSafeNamesEnabled() ? diskSafeRelative(rel) : rel;
 }
 
 std::string baseName(const std::string& path) {
@@ -1869,7 +1964,10 @@ Step downloadPlainFile(RunContext& ctx, size_t kthSelected,
     std::string localPath = ctx.spec.dataPath + "/" + rel;
     std::string parent = parentDir(localPath);
     if (!parent.empty() && !makeDirectories(parent)) {
-        ctx.error = "Unable to create the download directory.";
+        ctx.error = std::string("Unable to create the download directory: ") +
+                    std::strerror(errno ? errno : EIO);
+        diagnostic_error("storage", "debrid_mkdir", "dir=%s error=%s",
+                         parent.c_str(), ctx.error.c_str());
         return Step::Failed;
     }
 
