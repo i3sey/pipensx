@@ -14,14 +14,10 @@ extern "C" {
 
 #include <algorithm>
 #include <array>
-#include <cerrno>
 #include <cstdlib>
 #include <cstdio>
 #include <cstring>
-#include <dirent.h>
-#include <sys/stat.h>
 #include <type_traits>
-#include <unistd.h>
 #include <utility>
 #include <vector>
 
@@ -35,8 +31,6 @@ static_assert(static_cast<int>(kMetaTypeApplication) == NcmContentMetaType_Appli
                   static_cast<int>(kMetaTypeAddOnContent) == NcmContentMetaType_AddOnContent,
               "content_meta.hpp meta type constants drifted from libnx");
 
-constexpr const char* TempRoot = "sdmc:/switch/pipensx/install-temp";
-
 // PERF_PLAN 7.4: install target is selectable so NAND (eMMC) can be measured
 // against the ~16 MB/s SD write ceiling. NcmContentStorage APIs act on the
 // opened handle, so free-space and placeholder writes follow the target with
@@ -49,55 +43,6 @@ NcmStorageId ncmStorageId(InstallStorageTarget target) {
 
 const char* targetName(InstallStorageTarget target) {
     return target == InstallStorageTarget::Nand ? "nand" : "sd";
-}
-
-bool makeDirectories(const std::string& path) {
-    char buffer[FS_MAX_PATH];
-    if (path.empty() || path.size() >= sizeof(buffer))
-        return false;
-    std::snprintf(buffer, sizeof(buffer), "%s", path.c_str());
-    char* start = buffer + 1;
-    char* colon = std::strchr(buffer, ':');
-    if (colon && colon[1] == '/')
-        start = colon + 2;
-    if (*start == '\0') {
-        struct stat st {};
-        return stat(buffer, &st) == 0 && S_ISDIR(st.st_mode);
-    }
-    size_t len = path.size();
-    while (len > 1 && buffer[len - 1] == '/' && (len < 2 || buffer[len - 2] != ':')) {
-        buffer[--len] = '\0';
-    }
-    for (char* p = start; *p; ++p) {
-        if (*p != '/')
-            continue;
-        *p = '\0';
-        if (mkdir(buffer, 0755) != 0 && errno != EEXIST)
-            return false;
-        *p = '/';
-    }
-    return mkdir(buffer, 0755) == 0 || errno == EEXIST;
-}
-
-bool removeTree(const std::string& path) {
-    struct stat st {};
-    if (lstat(path.c_str(), &st) != 0)
-        return errno == ENOENT;
-    if (!S_ISDIR(st.st_mode))
-        return unlink(path.c_str()) == 0;
-    DIR* dir = opendir(path.c_str());
-    if (!dir)
-        return false;
-    bool ok = true;
-    while (dirent* entry = readdir(dir)) {
-        if (!std::strcmp(entry->d_name, ".") ||
-            !std::strcmp(entry->d_name, ".."))
-            continue;
-        if (!removeTree(path + "/" + entry->d_name))
-            ok = false;
-    }
-    closedir(dir);
-    return ok && rmdir(path.c_str()) == 0;
 }
 
 bool parseContentId(const std::string& name, NcmContentId& id,
@@ -531,12 +476,6 @@ public:
         error_.clear();
         taskId_ = taskId;
         packageStartedMs_ = now_ms();
-        tempDirectory_ = std::string(TempRoot) + "/" + taskId;
-        removeTree(tempDirectory_);
-        if (!makeDirectories(tempDirectory_)) {
-            error_ = "Unable to create installation workspace.";
-            return false;
-        }
         Result rc = ncmOpenContentStorage(&storage_, storageId_);
         if (R_SUCCEEDED(rc))
             rc = ncmOpenContentMetaDatabase(&database_, storageId_);
@@ -1310,8 +1249,6 @@ public:
             }
         }
         closeServices();
-        if (!tempDirectory_.empty())
-            removeTree(tempDirectory_);
         resetState();
     }
 
@@ -1382,10 +1319,6 @@ public:
                 static_cast<unsigned long long>(installed_));
         hashActive_ = false;
         closeServices();
-        // The workspace is recreated on resume; placeholders live in ncm,
-        // not here.
-        if (!tempDirectory_.empty())
-            removeTree(tempDirectory_);
         resetState();
     }
 
@@ -1517,13 +1450,6 @@ public:
 
         taskId_ = taskId;
         packageName_ = packageName;
-        tempDirectory_ = std::string(TempRoot) + "/" + taskId;
-        if (!makeDirectories(tempDirectory_)) {
-            closeServices();
-            resetState();
-            error_ = "Unable to create installation workspace.";
-            return false;
-        }
         contents_ = std::move(contents);
         ticket_ = std::move(ticket);
         certificate_ = std::move(certificate);
@@ -1828,9 +1754,7 @@ private:
 
     void finishSuccess() {
         closeServices();
-        removeTree(tempDirectory_);
         active_ = false;
-        tempDirectory_.clear();
         contents_.clear();
         ticket_.clear();
         certificate_.clear();
@@ -1848,7 +1772,6 @@ private:
         certificate_.clear();
         auxiliary_.clear();
         auxiliaryKind_.clear();
-        tempDirectory_.clear();
         expected_ = 0;
         installed_ = 0;
         ignoredRemaining_ = 0;
@@ -1868,7 +1791,6 @@ private:
     const char* targetName_;
     std::string taskId_;
     std::string packageName_;
-    std::string tempDirectory_;
     std::string currentName_;
     std::string auxiliaryKind_;
     std::string error_;

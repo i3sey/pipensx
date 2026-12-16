@@ -32,12 +32,24 @@
    per-piece fopen/fflush/fclose/mkdirs overhead without exhausting Switch FDs
    on multi-file torrents. */
 #define STORAGE_MAX_OPEN_HANDLES 8
+/* 64 KiB stdio buffer per open handle (vs 1 KiB newlib default BUFSIZ) cuts
+   fsp-srv IPC overhead on sequential seeding reads while capping total buffer
+   RAM at 512 KiB across STORAGE_MAX_OPEN_HANDLES handles. */
+#define STORAGE_IO_BUF_SIZE (64 * 1024)
+
+enum storage_io_dir {
+    STORAGE_IO_NONE  = 0,
+    STORAGE_IO_READ  = 1,
+    STORAGE_IO_WRITE = 2,
+};
 
 static int use_flat_file_layout(const metainfo_t *mi);
 
 struct file_handle {
     char  path[STORAGE_PATH_MAX];
     FILE *fp;
+    int64_t fp_pos;
+    int     fp_dir;
     int64_t offset; /* start in torrent flat space */
     int64_t length;
     storage_file_config_t config;
@@ -47,6 +59,8 @@ struct file_handle {
     uint32_t part_size;
     FILE    *part_fp;
     uint32_t part_fp_index;
+    int64_t  part_fp_pos;
+    int      part_fp_dir;
     int      dirs_created;
     uint64_t last_used;
 };
@@ -55,13 +69,29 @@ struct storage {
     struct file_handle *files;
     uint32_t num_files;
     const metainfo_t *mi;
-    const char *outdir;
+    char outdir[STORAGE_PATH_MAX];
     uint32_t open_handles;
     uint64_t use_clock;
+    int large_file_support; /* -1 = unknown, 0 = FAT32/split, 1 = >4 GiB ok */
     char error[256];
 };
 
 static char g_open_error[256];
+static int g_probe_override = -1;
+static uint32_t g_probe_count = 0;
+
+void storage_set_large_file_probe_for_test(int mode) {
+    g_probe_override = mode;
+    g_probe_count = 0;
+}
+
+uint32_t storage_large_file_probe_count_for_test(void) {
+    return g_probe_count;
+}
+
+uint32_t storage_open_handle_count_for_test(const storage_t *s) {
+    return s ? s->open_handles : 0;
+}
 
 static void copy_open_error(const storage_t *s) {
     if (s && s->error[0])
@@ -239,31 +269,125 @@ int storage_locate_file_path(const metainfo_t *mi, const char *outdir,
     return 0;
 }
 
-/* Preallocate size bytes (sparse on PC) so later writes cannot fail with
-   ENOSPC/EFBIG unexpectedly. Returns 0 when the final byte cannot be
-   written — the FAT32 probe relies on that. */
-static int prealloc(FILE *fp, int64_t size) {
-    if (size <= 0)
-        return 1;
-    /* ponytail: FAT32 fseek+fflush per file dominates 8k-file ports; the
-       4 GiB probe only matters above 1 MiB. ENOSPC on tiny files surfaces
-       at write. */
-    if (size < 1024 * 1024)
-        return 1;
-    if (fseek(fp, (long)(size - 1), SEEK_SET) != 0)
+static void configure_file_stream(FILE *fp) {
+    if (fp)
+        setvbuf(fp, NULL, _IOFBF, STORAGE_IO_BUF_SIZE);
+}
+
+static int stream_write_at(FILE *fp, int64_t *pos, int *dir,
+                           int64_t target, const uint8_t *buf, size_t len) {
+    if (*dir != STORAGE_IO_WRITE || *pos != target) {
+        if (fseeko(fp, (off_t)target, SEEK_SET) != 0) {
+            *pos = -1;
+            *dir = STORAGE_IO_NONE;
+            return 0;
+        }
+        *pos = target;
+    }
+    size_t w = fwrite(buf, 1, len, fp);
+    if (w != len) {
+        *pos = -1;
+        *dir = STORAGE_IO_NONE;
         return 0;
-    if (fputc(0, fp) == EOF)
-        return 0;
-    if (fflush(fp) != 0)
-        return 0;
-    fseek(fp, 0, SEEK_SET);
+    }
+    *pos = target + (int64_t)w;
+    *dir = STORAGE_IO_WRITE;
     return 1;
 }
 
-static int64_t split_part_size_at(const struct file_handle *fh, uint32_t idx) {
-    int64_t left = fh->length - (int64_t)idx * fh->part_size;
-    return left < fh->part_size ? left : fh->part_size;
+static int stream_read_at(FILE *fp, int64_t *pos, int *dir,
+                          int64_t target, uint8_t *buf, size_t len) {
+    if (*dir != STORAGE_IO_READ || *pos != target) {
+        clearerr(fp);
+        if (fseeko(fp, (off_t)target, SEEK_SET) != 0) {
+            *pos = -1;
+            *dir = STORAGE_IO_NONE;
+            return 0;
+        }
+        *pos = target;
+    }
+    size_t r = fread(buf, 1, len, fp);
+    if (r != len) {
+        *pos = -1;
+        *dir = STORAGE_IO_NONE;
+        return 0;
+    }
+    *pos = target + (int64_t)r;
+    *dir = STORAGE_IO_READ;
+    return 1;
 }
+
+/* Probe once per storage output directory whether the filesystem supports
+   >4 GiB plain files without writing or zero-filling multi-GB data. */
+static int probe_large_file_support(storage_t *s, const char *file_path) {
+    if (s && s->large_file_support >= 0)
+        return s->large_file_support;
+
+    g_probe_count++;
+    if (g_probe_override >= 0) {
+        int supported = g_probe_override ? 1 : 0;
+        if (s)
+            s->large_file_support = supported;
+        return supported;
+    }
+
+    char probe_dir[STORAGE_PATH_MAX];
+    if (s && s->outdir[0]) {
+        snprintf(probe_dir, sizeof(probe_dir), "%s", s->outdir);
+    } else if (file_path) {
+        const char *slash = strrchr(file_path, '/');
+        if (slash && (size_t)(slash - file_path) < sizeof(probe_dir)) {
+            size_t dlen = (size_t)(slash - file_path);
+            memcpy(probe_dir, file_path, dlen);
+            probe_dir[dlen] = '\0';
+        } else {
+            snprintf(probe_dir, sizeof(probe_dir), ".");
+        }
+    } else {
+        snprintf(probe_dir, sizeof(probe_dir), ".");
+    }
+
+    if (!mkdirs(probe_dir))
+        return 0;
+
+    static unsigned g_probe_seq = 0;
+    char probe_path[STORAGE_PATH_MAX + 48];
+    int plen = snprintf(probe_path, sizeof(probe_path),
+                        "%s/.pipensx_4g_probe_%u", probe_dir, ++g_probe_seq);
+    if (plen < 0 || (size_t)plen >= sizeof(probe_path))
+        return 0;
+
+    int supported = 0;
+#ifdef __SWITCH__
+    bool exfat_driver = true;
+    if (strncmp(probe_dir, "sdmc:", 5) == 0 &&
+        R_SUCCEEDED(fsIsExFatSupported(&exfat_driver)) && !exfat_driver) {
+        supported = 0;
+    } else {
+        remove(probe_path);
+        Result rc = fsdevCreateFile(probe_path,
+                                    (size_t)(FAT32_FILE_MAX + 1), 0);
+        supported = R_SUCCEEDED(rc) ? 1 : 0;
+        remove(probe_path);
+    }
+#else
+    FILE *pf = fopen(probe_path, "w+b");
+    if (pf) {
+        supported =
+            (ftruncate(fileno(pf), (off_t)(FAT32_FILE_MAX + 1)) == 0) ? 1 : 0;
+        fclose(pf);
+        remove(probe_path);
+    }
+#endif
+
+    if (s)
+        s->large_file_support = supported;
+    log_msg("[storage] >4 GiB probe in '%s': %s\n", probe_dir,
+            supported ? "supported" : "split required");
+    return supported;
+}
+
+static void evict_lru_disk_handle(storage_t *s, const struct file_handle *keep);
 
 static int split_part_path(const struct file_handle *fh, uint32_t idx,
                            char *out, size_t out_size) {
@@ -283,6 +407,8 @@ static int split_setup(struct file_handle *fh) {
         (uint32_t)((fh->length + SPLIT_PART_SIZE - 1) / SPLIT_PART_SIZE);
     fh->part_fp = NULL;
     fh->part_fp_index = (uint32_t)-1;
+    fh->part_fp_pos = -1;
+    fh->part_fp_dir = STORAGE_IO_NONE;
     return 1;
 }
 
@@ -291,11 +417,14 @@ static int split_open(struct file_handle *fh) {
     return split_setup(fh);
 }
 
-/* Fresh session: the >4 GiB probe failed, store as a DBI split folder. */
+/* Fresh session: >4 GiB plain files are unsupported (or force_split is set),
+   store as a DBI split folder without zero-filling parts up front. */
 static int split_create(struct file_handle *fh, storage_t *s) {
     if (fh->fp) {
         fclose(fh->fp);
         fh->fp = NULL;
+        fh->fp_pos = -1;
+        fh->fp_dir = STORAGE_IO_NONE;
     }
     remove(fh->path);
     if (mkdir(fh->path, 0755) != 0) {
@@ -307,72 +436,93 @@ static int split_create(struct file_handle *fh, storage_t *s) {
         return 0;
     for (uint32_t i = 0; i < fh->num_parts; i++) {
         char ppath[STORAGE_PATH_MAX + 16];
-        if (!split_part_path(fh, i, ppath, sizeof(ppath)))
+        if (!split_part_path(fh, i, ppath, sizeof(ppath))) {
+            fh->split = 0;
+            fh->num_parts = 0;
+            fh->part_size = 0;
             return 0;
+        }
         FILE *p = fopen(ppath, "w+b");
         if (!p) {
             if (s)
                 set_path_errno(s, ppath, "cannot create split part");
+            fh->split = 0;
+            fh->num_parts = 0;
+            fh->part_size = 0;
             return 0;
-        }
-        int ok = prealloc(p, split_part_size_at(fh, i));
-        if (!ok) {
-            if (s) {
-                if (errno == ENOSPC)
-                    snprintf(s->error, sizeof(s->error),
-                             "not enough space for split part '%.200s'",
-                             ppath);
-                else
-                    snprintf(s->error, sizeof(s->error),
-                             "cannot allocate split part '%.200s'", ppath);
-            }
         }
         fclose(p);
-        if (!ok)
-            return 0;
     }
     log_msg("[storage] split '%s' into %u parts\n", fh->path, fh->num_parts);
     return 1;
 }
 
-static FILE *split_part_open(struct file_handle *fh, uint32_t idx) {
+static FILE *split_part_open(struct file_handle *fh, uint32_t idx,
+                             storage_t *s, int create_if_missing) {
     if (idx >= fh->num_parts)
         return NULL;
-    if (fh->part_fp && fh->part_fp_index == idx)
+    if (fh->part_fp && fh->part_fp_index == idx) {
+        if (s)
+            fh->last_used = ++s->use_clock;
         return fh->part_fp;
+    }
     if (fh->part_fp) {
+        fflush(fh->part_fp);
         fclose(fh->part_fp);
         fh->part_fp = NULL;
+        fh->part_fp_index = (uint32_t)-1;
+        fh->part_fp_pos = -1;
+        fh->part_fp_dir = STORAGE_IO_NONE;
+        if (s && s->open_handles > 0)
+            s->open_handles--;
     }
+
+    evict_lru_disk_handle(s, fh);
+
     char ppath[STORAGE_PATH_MAX + 16];
     if (!split_part_path(fh, idx, ppath, sizeof(ppath)))
         return NULL;
     FILE *p = fopen(ppath, "r+b");
-    if (!p) {
-        /* Missing part (deleted mid-resume): recreate preallocated; piece
-           hashes re-download whatever it held. */
+    if (!p && create_if_missing) {
+        /* Missing part (deleted mid-resume): recreate empty; piece hashes
+           re-download whatever it held. */
         p = fopen(ppath, "w+b");
-        if (p && !prealloc(p, split_part_size_at(fh, idx))) {
-            fclose(p);
-            p = NULL;
-        }
     }
     if (!p)
         return NULL;
+    configure_file_stream(p);
     fh->part_fp = p;
     fh->part_fp_index = idx;
+    fh->part_fp_pos = 0;
+    fh->part_fp_dir = STORAGE_IO_NONE;
+    if (s) {
+        fh->last_used = ++s->use_clock;
+        s->open_handles++;
+    }
     return p;
 }
 
 static int open_disk_file(struct file_handle *fh, storage_t *s) {
     fh->fp = fopen(fh->path, "r+b");
-    if (fh->fp)
+    if (fh->fp) {
+        configure_file_stream(fh->fp);
+        fh->fp_pos = 0;
+        fh->fp_dir = STORAGE_IO_NONE;
         return 1;
+    }
 
     /* Previous session's split folder? */
     struct stat st;
     if (stat(fh->path, &st) == 0 && S_ISDIR(st.st_mode))
         return split_open(fh);
+
+    /* Files above the FAT32 ceiling: probe >4 GiB support once per output
+       directory without zero-filling. When unsupported (FAT32) or forced,
+       store as a DBI split folder. */
+    if (fh->length > FAT32_FILE_MAX &&
+        (fh->config.force_split || !probe_large_file_support(s, fh->path))) {
+        return split_create(fh, s);
+    }
 
     fh->fp = fopen(fh->path, "w+b");
     if (!fh->fp) {
@@ -380,27 +530,9 @@ static int open_disk_file(struct file_handle *fh, storage_t *s) {
             set_path_errno(s, fh->path, "cannot open output file");
         return 0;
     }
-
-    /* Files above the FAT32 ceiling: preallocating the final byte probes
-       whether they can exist as one file. If it cannot land (FAT32) or the
-       caller forced it, store as a DBI split folder instead. exFAT and PC
-       filesystems pass the probe and stay a plain file.
-       ponytail: the probe can also fail for other reasons (full SD on
-       exFAT) and then splits too — harmless, parts are still correct. */
-    int probe_ok = prealloc(fh->fp, fh->length);
-    if (!probe_ok && fh->length <= FAT32_FILE_MAX && s) {
-        if (errno == ENOSPC)
-            snprintf(s->error, sizeof(s->error),
-                     "not enough space for '%.200s'", fh->path);
-        else
-            snprintf(s->error, sizeof(s->error),
-                     "cannot allocate '%.200s'", fh->path);
-    }
-    if (fh->length > FAT32_FILE_MAX &&
-        (fh->config.force_split || !probe_ok))
-        return split_create(fh, s);
-    if (!probe_ok)
-        return 0;
+    configure_file_stream(fh->fp);
+    fh->fp_pos = 0;
+    fh->fp_dir = STORAGE_IO_NONE;
     return 1;
 }
 
@@ -417,29 +549,36 @@ static void close_disk_handle(struct file_handle *fh, storage_t *s) {
         fclose(fh->part_fp);
         fh->part_fp = NULL;
         fh->part_fp_index = (uint32_t)-1;
+        fh->part_fp_pos = -1;
+        fh->part_fp_dir = STORAGE_IO_NONE;
     }
     if (fh->fp) {
         fflush(fh->fp);
         fclose(fh->fp);
         fh->fp = NULL;
+        fh->fp_pos = -1;
+        fh->fp_dir = STORAGE_IO_NONE;
     }
     if (was_open && s && s->open_handles > 0)
         s->open_handles--;
 }
 
 static void evict_lru_disk_handle(storage_t *s, const struct file_handle *keep) {
-    if (!s || s->open_handles < STORAGE_MAX_OPEN_HANDLES)
+    if (!s)
         return;
-    struct file_handle *victim = NULL;
-    for (uint32_t i = 0; i < s->num_files; i++) {
-        struct file_handle *cand = &s->files[i];
-        if (cand == keep || (!cand->fp && !cand->part_fp))
-            continue;
-        if (!victim || cand->last_used < victim->last_used)
-            victim = cand;
-    }
-    if (victim)
+    while (s->open_handles >= STORAGE_MAX_OPEN_HANDLES) {
+        struct file_handle *victim = NULL;
+        for (uint32_t i = 0; i < s->num_files; i++) {
+            struct file_handle *cand = &s->files[i];
+            if (cand == keep || (!cand->fp && !cand->part_fp))
+                continue;
+            if (!victim || cand->last_used < victim->last_used)
+                victim = cand;
+        }
+        if (!victim)
+            break;
         close_disk_handle(victim, s);
+    }
 }
 
 static void release_disk_handles(storage_t *s) {
@@ -505,7 +644,7 @@ static int ensure_disk_file_open(struct file_handle *fh, storage_t *s) {
         set_path_errno(s, fh->path, "cannot mkdir for");
     }
 
-    if (strstr(fh->path, "/_files/") || !s || !s->mi || !s->outdir ||
+    if (strstr(fh->path, "/_files/") || !s || !s->mi || !s->outdir[0] ||
         use_flat_file_layout(s->mi))
         return 0;
 
@@ -540,10 +679,19 @@ static int ensure_disk_file_open(struct file_handle *fh, storage_t *s) {
 storage_t *storage_open_ex(const metainfo_t *mi, const char *outdir,
                            const storage_file_config_t *configs) {
     g_open_error[0] = '\0';
+    if (!mi || !outdir)
+        return NULL;
     storage_t *s = (storage_t*)calloc(1, sizeof(*s));
     if (!s) return NULL;
     s->mi = mi;
-    s->outdir = outdir;
+    s->large_file_support = -1;
+    int outdir_len = snprintf(s->outdir, sizeof(s->outdir), "%s", outdir);
+    if (outdir_len < 0 || (size_t)outdir_len >= sizeof(s->outdir)) {
+        storage_set_error(s, "output directory path is too long");
+        copy_open_error(s);
+        free(s);
+        return NULL;
+    }
     s->num_files = mi->num_files;
     s->files = (struct file_handle*)calloc(mi->num_files, sizeof(struct file_handle));
     if (!s->files) { free(s); return NULL; }
@@ -674,12 +822,18 @@ int storage_write(storage_t *s, int64_t offset, const uint8_t *data, size_t len)
             written += can_write;
             continue;
         }
+        if (!ensure_disk_file_open(fh, s)) {
+            if (!s->error[0])
+                set_path_errno(s, fh->path, "cannot open output file");
+            release_disk_handles(s);
+            return 0;
+        }
         if (fh->split) {
             int64_t pos = local_off;
-            int64_t end = local_off + can_write;
+            int64_t end = local_off + (int64_t)can_write;
             while (pos < end) {
                 uint32_t part_idx = (uint32_t)(pos / fh->part_size);
-                FILE *fp = split_part_open(fh, part_idx);
+                FILE *fp = split_part_open(fh, part_idx, s, 1);
                 if (!fp) {
                     err_fh = fh;
                     goto write_fail;
@@ -689,36 +843,29 @@ int storage_write(storage_t *s, int64_t offset, const uint8_t *data, size_t len)
                 int64_t part_end = (int64_t)(part_idx + 1) * fh->part_size;
                 if (part_end - pos < chunk)
                     chunk = part_end - pos;
-                if (fseek(fp, (long)seek, SEEK_SET) != 0) {
+                if (!stream_write_at(fp, &fh->part_fp_pos, &fh->part_fp_dir,
+                                     seek, data + written, (size_t)chunk)) {
                     err_fh = fh;
                     goto write_fail;
                 }
-                size_t w = fwrite(data + written, 1, (size_t)chunk, fp);
-                if (w != (size_t)chunk) {
-                    err_fh = fh;
-                    goto write_fail;
-                }
-                pos += (int64_t)w;
-                written += w;
+                pos += chunk;
+                written += (size_t)chunk;
             }
             continue;
         }
-        if (!ensure_disk_file_open(fh, s)) {
+        if (!fh->fp) {
             if (!s->error[0])
-                set_path_errno(s, fh->path, "cannot open output file");
+                snprintf(s->error, sizeof(s->error),
+                         "output file not open '%.200s'", fh->path);
             release_disk_handles(s);
             return 0;
         }
-        if (fseek(fh->fp, (long)local_off, SEEK_SET) != 0) {
+        if (!stream_write_at(fh->fp, &fh->fp_pos, &fh->fp_dir,
+                             local_off, data + written, can_write)) {
             err_fh = fh;
             goto write_fail;
         }
-        size_t w = fwrite(data + written, 1, can_write, fh->fp);
-        if (w != can_write) {
-            err_fh = fh;
-            goto write_fail;
-        }
-        written += w;
+        written += can_write;
     }
     return 1;
 
@@ -742,10 +889,15 @@ int storage_flush(storage_t *s) {
         if (fh->split) {
             /* Parts closed by a switch were flushed on close; only the
                cached part can hold buffered data. */
-            if (fh->part_fp && fflush(fh->part_fp) != 0)
+            if (fh->part_fp) {
+                if (fflush(fh->part_fp) != 0)
+                    return 0;
+                fh->part_fp_dir = STORAGE_IO_NONE;
+            }
+        } else if (fh->fp) {
+            if (fflush(fh->fp) != 0)
                 return 0;
-        } else if (fh->fp && fflush(fh->fp) != 0) {
-            return 0;
+            fh->fp_dir = STORAGE_IO_NONE;
         }
     }
     return 1;
@@ -775,35 +927,34 @@ int storage_read(storage_t *s, int64_t offset, uint8_t *data, size_t len) {
         size_t can_read = (size_t)(fh->length - local_off);
         if (can_read > len - done) can_read = len - done;
         int64_t pos = local_off;
-        int64_t end = local_off + can_read;
+        int64_t end = local_off + (int64_t)can_read;
         while (pos < end) {
             FILE *fp = fh->fp;
+            int64_t *io_pos = &fh->fp_pos;
+            int *io_dir = &fh->fp_dir;
             int64_t seek = pos;
             int64_t chunk = end - pos;
             if (fh->split) {
                 uint32_t part_idx = (uint32_t)(pos / fh->part_size);
-                fp = split_part_open(fh, part_idx);
+                fp = split_part_open(fh, part_idx, s, 0);
                 if (!fp) {
                     release_disk_handles(s);
                     return -1;
                 }
+                io_pos = &fh->part_fp_pos;
+                io_dir = &fh->part_fp_dir;
                 seek = pos - (int64_t)part_idx * fh->part_size;
                 int64_t part_end = (int64_t)(part_idx + 1) * fh->part_size;
                 if (part_end - pos < chunk)
                     chunk = part_end - pos;
             }
-            clearerr(fp);
-            if (fseek(fp, (long)seek, SEEK_SET) != 0) {
+            if (!stream_read_at(fp, io_pos, io_dir,
+                                seek, data + done, (size_t)chunk)) {
                 release_disk_handles(s);
                 return -1;
             }
-            size_t r = fread(data + done, 1, (size_t)chunk, fp);
-            done += r;
-            if (r != (size_t)chunk) {
-                release_disk_handles(s);
-                return -1;
-            }
-            pos += (int64_t)r;
+            done += (size_t)chunk;
+            pos += chunk;
         }
     }
     return (int)done;
@@ -875,9 +1026,10 @@ void storage_close(storage_t *s) {
 void storage_finalize(storage_t *s) {
     if (!s) return;
     for (uint32_t i = 0; i < s->num_files; i++) {
-        const struct file_handle *fh = &s->files[i];
+        struct file_handle *fh = &s->files[i];
         if (fh->config.mode != STORAGE_FILE_DISK || !fh->split)
             continue;
+        close_disk_handle(fh, s);
 #ifdef __SWITCH__
         /* DBI archive trick: HOS then reads the whole folder as one file
            (concatenating 00..NN in name order). */

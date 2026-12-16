@@ -271,16 +271,19 @@ bool clearTemporaryFiles(const std::string& rootPath, std::string& error,
         error = "Unable to list application storage.";
         return false;
     }
+    std::vector<std::string> tempFiles;
     while (dirent* entry = readdir(dir)) {
         if (!isTempTorrentName(entry->d_name))
             continue;
-        const std::string path = rootPath + "/" + entry->d_name;
+        tempFiles.push_back(rootPath + "/" + entry->d_name);
+    }
+    closedir(dir);
+    for (const std::string& path : tempFiles) {
         uint64_t size = 0;
         accumulateSize(path, size);
         if (unlink(path.c_str()) == 0)
             addBytes(recovered, size);
     }
-    closedir(dir);
     return true;
 }
 
@@ -297,6 +300,7 @@ bool clearOrphanTorrents(const std::string& torrentRoot,
         error = "Unable to list torrent metadata.";
         return false;
     }
+    std::vector<std::string> orphanTorrents;
     while (dirent* entry = readdir(dir)) {
         const std::string name = entry->d_name;
         if (name.size() < 8 || name.rfind(".torrent") != name.size() - 8)
@@ -310,13 +314,15 @@ bool clearOrphanTorrents(const std::string& torrentRoot,
             }
         if (active)
             continue;
-        const std::string path = torrentRoot + "/" + name;
+        orphanTorrents.push_back(torrentRoot + "/" + name);
+    }
+    closedir(dir);
+    for (const std::string& path : orphanTorrents) {
         uint64_t size = 0;
         accumulateSize(path, size);
         if (unlink(path.c_str()) == 0)
             addBytes(recovered, size);
     }
-    closedir(dir);
     return true;
 }
 

@@ -97,6 +97,13 @@ bool makeDirs(const std::string& path) {
     return mkdir(buf, 0755) == 0 || errno == EEXIST;
 }
 
+bool renameReplace(const std::string& src, const std::string& dst) {
+    if (rename(src.c_str(), dst.c_str()) == 0)
+        return true;
+    return (unlink(dst.c_str()) == 0 || errno == ENOENT) &&
+           rename(src.c_str(), dst.c_str()) == 0;
+}
+
 bool writeBytesAtomic(const std::string& path,
                       const void* data,
                       size_t size,
@@ -123,12 +130,8 @@ bool writeBytesAtomic(const std::string& path,
             return false;
         }
     }
-    if (rename(tmp.c_str(), path.c_str()) == 0)
+    if (renameReplace(tmp, path))
         return true;
-    if ((unlink(path.c_str()) == 0 || errno == ENOENT) &&
-        rename(tmp.c_str(), path.c_str()) == 0) {
-        return true;
-    }
     unlink(tmp.c_str());
     error = "Unable to commit file atomically.";
     return false;
@@ -1143,7 +1146,7 @@ bool ArchiveService::archiveTitle(const std::string& titleId,
         std::string writeErr;
         const std::string tmp = torrentDst + ".tmp";
         if (writeTorrentFromInfoDict(magnet, src.infoDict, tmp, writeErr) &&
-            rename(tmp.c_str(), torrentDst.c_str()) == 0) {
+            renameReplace(tmp, torrentDst)) {
             hasTorrentBackup = true;
         } else {
             unlink(tmp.c_str());
