@@ -2167,8 +2167,6 @@ public:
         setPadding(20, 36, 20, 36);
 
         RetroSettings rSettings;
-        std::string ignored;
-        store_->loadSettings(rSettings, ignored);
         folder_ = rSettings.romDirFor(release_.platform);
         emulatorId_ = rSettings.emulatorFor(release_.platform);
         createForwarder_ = rSettings.autoCreateForwarder;
@@ -2397,7 +2395,7 @@ public:
         addView(scroll);
 
         refreshLocalUi();
-        refreshAsyncState();
+        refreshAsyncState(/*forceRequeue=*/true, /*refreshEnvironment=*/true);
     }
 
     ~RetroDetailView() override {
@@ -2411,7 +2409,7 @@ public:
             if (!busy_)
                 status_->setText("");
             refreshLocalUi();
-            refreshAsyncState();
+            refreshAsyncState(/*forceRequeue=*/true, /*refreshEnvironment=*/true);
         }
         appearedOnce_ = true;
     }
@@ -2472,44 +2470,68 @@ private:
         summaryLabel_->setText(line1 + "\nsdmc:/" + folder_);
     }
 
-    void refreshLocalUi() {
-        RetroSettings rSettings;
-        std::string ignored;
-        store_->loadSettings(rSettings, ignored);
-        folder_ = rSettings.romDirFor(release_.platform);
-        createForwarder_ = rSettings.autoCreateForwarder;
-        updateSummaryText();
+    static bool biosStatusEqual(const RetroBiosStatus& a, const RetroBiosStatus& b) {
+        return a.required == b.required && a.optional == b.optional &&
+               a.present == b.present && a.expectedPath == b.expectedPath &&
+               a.hintKey == b.hintKey;
+    }
+
+    void updateMeterFromStorage() {
+        if (!meter_)
+            return;
+        if (!storageReady_) {
+            meter_->setUnavailable();
+            return;
+        }
         const uint64_t needBytes = parseRetroSizeBytes(release_.size);
-        const auto storage = queryInstallStorageSpace(
-            install::InstallStorageTarget::SdCard, manager_ ? manager_->rootPath() : "sdmc:");
-        if (storage.available && storage.totalBytes > 0) {
+        if (storage_.available && storage_.totalBytes > 0) {
             if (needBytes > 0)
-                meter_->setEstimate(storage.totalBytes, storage.freeBytes, needBytes,
-                                    needBytes > storage.freeBytes);
+                meter_->setEstimate(storage_.totalBytes, storage_.freeBytes, needBytes,
+                                    needBytes > storage_.freeBytes);
             else
-                meter_->setStorage(storage.totalBytes, storage.freeBytes);
+                meter_->setStorage(storage_.totalBytes, storage_.freeBytes);
         } else {
             meter_->setUnavailable();
         }
     }
 
-    void refreshAsyncState(bool forceRequeue = true) {
+    void refreshLocalUi() {
+        updateSummaryText();
+        updateMeterFromStorage();
+    }
+
+    void refreshAsyncState(bool forceRequeue = true, bool refreshEnvironment = false) {
+        if (refreshEnvironment)
+            envRefreshDirty_ = true;
         if (refreshInFlight_.exchange(true)) {
             if (forceRequeue)
                 refreshQueued_ = true;
             return;
         }
+        const bool doEnvRefresh = envRefreshDirty_ || !biosCached_ || !storageReady_;
+        envRefreshDirty_ = false;
         const auto job = job_;
         const std::string emuId = emulatorId_;
+        const bool emuOverride = emulatorOverrideSet_;
         const std::string opId = release_.platform + "-" + release_.topicId;
         const std::string infoHash = catalogLower(release_.infoHash);
-        brls::async([this, job, emuId, opId, infoHash, installer = installer_,
+        const std::string storageRoot = manager_ ? manager_->rootPath() : "sdmc:";
+        brls::async([this, job, emuId, emuOverride, opId, infoHash, storageRoot,
+                     doEnvRefresh, installer = installer_,
                      store = store_, manager = manager_, plat = release_.platform] {
             std::string path, err;
             RetroSettings setup;
             store->loadSettings(setup, err);
-            const bool emuInstalled = !emuId.empty() && installer->detect(setup.detectionFor(plat, emuId), path, err);
-            const RetroBiosStatus bios = configuredBiosStatus(setup, plat, emuId);
+            const std::string effectiveEmu = emuOverride ? emuId : setup.emulatorFor(plat);
+            const bool emuInstalled = !effectiveEmu.empty() &&
+                installer->detect(setup.detectionFor(plat, effectiveEmu), path, err);
+            std::optional<RetroBiosStatus> bios;
+            std::optional<StorageSpaceSnapshot> storage;
+            if (doEnvRefresh) {
+                bios = configuredBiosStatus(setup, plat, effectiveEmu);
+                storage = queryInstallStorageSpace(
+                    install::InstallStorageTarget::SdCard, storageRoot);
+            }
             RetroRomOperation op;
             const bool hasOp = store->load(opId, op, err);
             std::vector<RetroRomOperation> lib;
@@ -2525,12 +2547,15 @@ private:
             const auto task = manager ? manager->snapshotUi(infoHash) : std::nullopt;
             const auto prepSnap = retroAutoPrepareSnapshot(infoHash);
             const bool autoPreparing = prepSnap.active || isRetroTaskAutoPreparing(infoHash);
-            brls::sync([this, job, emuId, emuInstalled, bios, hasOp, op, inLibrary, task,
-                        autoPreparing, prepSnap, folder = setup.romDirFor(plat),
+            brls::sync([this, job, effectiveEmu, emuOverride, emuInstalled, bios, storage,
+                        hasOp, op, inLibrary, task, autoPreparing, prepSnap,
+                        folder = setup.romDirFor(plat),
                         autoFwd = setup.autoCreateForwarder] {
                 if (!job->alive)
                     return;
                 refreshInFlight_ = false;
+                if (!emuOverride && !emulatorOverrideSet_)
+                    emulatorId_ = effectiveEmu;
                 emuInstalled_ = emuInstalled;
                 hasOp_ = hasOp;
                 op_ = op;
@@ -2541,16 +2566,28 @@ private:
                 taskCompleted_ = task && task->status == DownloadStatus::Completed;
                 taskActive_ = task.has_value() && !taskCompleted_;
 
+                if (storage) {
+                    storage_ = *storage;
+                    storageReady_ = true;
+                    updateMeterFromStorage();
+                }
                 updateSummaryText();
 
-                if (viewContains(biosSlot_, brls::Application::getCurrentFocus()))
-                    brls::Application::giveFocus(primaryBtn_);
-                biosSlot_->clearViews();
-                if ((bios.required || bios.optional) && !bios.present) {
-                    biosSlot_->addView(makeBiosBanner(bios));
-                    biosSlot_->setVisibility(brls::Visibility::VISIBLE);
-                } else {
-                    biosSlot_->setVisibility(brls::Visibility::GONE);
+                if (bios) {
+                    const bool changed = !biosCached_ || !biosStatusEqual(cachedBios_, *bios);
+                    cachedBios_ = *bios;
+                    biosCached_ = true;
+                    if (changed) {
+                        if (viewContains(biosSlot_, brls::Application::getCurrentFocus()))
+                            brls::Application::giveFocus(primaryBtn_);
+                        biosSlot_->clearViews();
+                        if ((bios->required || bios->optional) && !bios->present) {
+                            biosSlot_->addView(makeBiosBanner(*bios));
+                            biosSlot_->setVisibility(brls::Visibility::VISIBLE);
+                        } else {
+                            biosSlot_->setVisibility(brls::Visibility::GONE);
+                        }
+                    }
                 }
 
                 if (!busy_) {
@@ -2637,8 +2674,9 @@ private:
                 if (!job->alive)
                     return;
                 emulatorId_ = chosenEmulator;
+                emulatorOverrideSet_ = true;
                 refreshLocalUi();
-                refreshAsyncState();
+                refreshAsyncState(/*forceRequeue=*/true, /*refreshEnvironment=*/true);
             },
             [this, job] {
                 if (!job->alive)
@@ -3092,6 +3130,12 @@ private:
     bool emuInstalled_ = false, hasOp_ = false, inLibrary_ = false;
     bool taskCompleted_ = false, taskActive_ = false, autoPreparing_ = false, busy_ = false;
     bool appearedOnce_ = false, refreshQueued_ = false;
+    bool emulatorOverrideSet_ = false;
+    bool envRefreshDirty_ = true;
+    bool biosCached_ = false;
+    RetroBiosStatus cachedBios_;
+    bool storageReady_ = false;
+    StorageSpaceSnapshot storage_;
     std::atomic<bool> refreshInFlight_{false};
     std::chrono::steady_clock::time_point lastPoll_{};
     RetroRomOperation op_;

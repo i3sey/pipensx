@@ -221,32 +221,42 @@ public:
         const SwitchDeploySnapshot deployState = deploy_ ? deploy_->snapshot()
                                                          : SwitchDeploySnapshot{};
         const bool leased = deployState.active() && deployState.taskId == taskId;
-        const bool isRetro = isRetroDownloadTask(manager_->rootPath(), taskId);
-        const bool needInspect =
-            !isRetro && !leased &&
-            (task.status == DownloadStatus::Completed ||
-             task.status == DownloadStatus::Installed) &&
-            deploy_ && taskReadyForSwitchDeploy(task);
-        if (needInspect) {
+        const bool needAsyncProbe =
+            task.status == DownloadStatus::Completed ||
+            task.status == DownloadStatus::Installed;
+        if (needAsyncProbe) {
             SwitchDeployService* deploy = deploy_;
+            const std::string rootPath = manager_->rootPath();
             auto alive = alive_;
-            brls::async([this, alive, task = std::move(task), taskId, deploy,
-                         leased]() mutable {
-                SwitchDeployInspection inspection = deploy->inspect(taskId);
+            brls::async([this, alive, task = std::move(task), taskId, rootPath,
+                         deploy, leased]() mutable {
+                const bool isRetro = isRetroDownloadTask(rootPath, taskId);
+                std::optional<SwitchDeployInspection> inspection;
+                if (!isRetro && !leased && deploy &&
+                    taskReadyForSwitchDeploy(task)) {
+                    inspection = deploy->inspect(taskId);
+                }
+                const bool hasPortOrArchive =
+                    !isRetro && task.status == DownloadStatus::Completed &&
+                    (task.mode == TransferMode::DownloadOnly ||
+                     task.mode == TransferMode::PortInstall) &&
+                    taskHasPortOrArchiveFiles(rootPath, task);
                 brls::sync([this, alive, task = std::move(task), taskId, leased,
+                            isRetro, hasPortOrArchive,
                             inspection = std::move(inspection)]() mutable {
                     if (!alive->load())
                         return;
-                    showRowMenu(taskId, task, leased, false, &inspection);
+                    showRowMenu(taskId, task, leased, isRetro, hasPortOrArchive,
+                                inspection ? &*inspection : nullptr);
                 });
             });
             return;
         }
-        showRowMenu(taskId, task, leased, isRetro, nullptr);
+        showRowMenu(taskId, task, leased, false, false, nullptr);
     }
 
     void showRowMenu(const std::string& taskId, const DownloadTask& task,
-                     bool leased, bool isRetro,
+                     bool leased, bool isRetro, bool hasPortOrArchive,
                      const SwitchDeployInspection* inspection) {
         std::vector<std::string> labels;
         auto runners =
@@ -306,10 +316,7 @@ public:
                                                     deploy_));
             });
         }
-        if (!isRetro && task.status == DownloadStatus::Completed &&
-            (task.mode == TransferMode::DownloadOnly ||
-             task.mode == TransferMode::PortInstall) &&
-            taskHasPortOrArchiveFiles(manager_->rootPath(), task)) {
+        if (!isRetro && hasPortOrArchive) {
             add(tr("pipensx/port_install/how_to_install"), [this, taskId] {
                 openPortNoticeDialog([this, taskId] { openDetails(taskId); });
             });

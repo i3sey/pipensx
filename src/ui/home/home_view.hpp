@@ -309,106 +309,143 @@ private:
             return;
         }
 
-        slots_.clear();
-        selectionCached_ = true;
-        selectionCatalogGeneration_ = catalogGeneration;
-        selectionMetadataGeneration_ = metadataGeneration;
         if (!catalog_) {
+            slots_.clear();
+            rebuildInFlight_ = false;
+            selectionCached_ = true;
+            selectionCatalogGeneration_ = catalogGeneration;
+            selectionMetadataGeneration_ = metadataGeneration;
             presentSelection();
             return;
         }
-        auto snapshot = catalog_->sharedEntries();
-        const std::vector<CatalogEntry>& all = *snapshot;
-        std::vector<int> games;
-        std::vector<int> ports;
-        std::vector<int> autoruns;
-        games.reserve(all.size());
-        ports.reserve(all.size());
-        autoruns.reserve(all.size());
-        for (size_t i = 0; i < all.size(); ++i) {
-            const CatalogEntry& entry = all[i];
-            if (entry.isHiddenByDefault())
-                continue;
-            const GameMetadata* meta =
-                metadata_ ? metadata_->findByInfoHash(entry.infoHash) : nullptr;
-            if (entry.isAutorun())
-                autoruns.push_back(static_cast<int>(i));
-            else if (catalogEntryIsGame(entry, meta))
-                games.push_back(static_cast<int>(i));
-            else
-                ports.push_back(static_cast<int>(i));
-        }
-        std::unordered_set<std::string> used;
-        auto pushSlot = [&](int snapshotIndex, Slot::Kicker kicker,
-                            bool requireArt) {
-            if (slots_.size() >= kMaxSlots)
-                return;
-            const CatalogEntry& entry =
-                all[static_cast<size_t>(snapshotIndex)];
-            const GameMetadata* meta =
-                metadata_ ? metadata_->findByInfoHash(entry.infoHash) : nullptr;
-            if (requireArt && catalogFeaturedImageUrl(entry, meta).empty())
-                return;
-            std::string key = !entry.titleId.empty()
-                ? std::string("t:") + entry.titleId
-                : (meta && !meta->titleId.empty()
-                       ? std::string("t:") + meta->titleId
-                       : std::string("h:") + catalogLower(entry.infoHash));
-            if (!used.insert(key).second)
-                return;
-            slots_.push_back({entry, kicker});
-        };
-        auto fill = [&](const std::vector<int>& visible, bool popular,
-                        Slot::Kicker kicker, size_t want, bool requireArt) {
-            if (slots_.size() >= kMaxSlots)
-                return;
-            const size_t before = slots_.size();
 
-            // A heap exposes the next best entry without ordering the unused
-            // tail. Building it is O(n); only candidates actually inspected
-            // for the six hero slots pay O(log n) extraction cost.
-            std::vector<int> candidates = visible;
-            const bool hasPeers = popular && std::any_of(
-                visible.begin(), visible.end(), [&](int index) {
-                    return all[static_cast<size_t>(index)].peerCount > 0;
-                });
-            auto better = [&](int left, int right) {
-                const CatalogEntry& l = all[static_cast<size_t>(left)];
-                const CatalogEntry& r = all[static_cast<size_t>(right)];
-                if (popular && hasPeers && l.peerCount != r.peerCount)
-                    return l.peerCount > r.peerCount;
-                if (l.publishedAt != r.publishedAt)
-                    return l.publishedAt > r.publishedAt;
-                if (l.topicId != r.topicId)
-                    return l.topicId > r.topicId;
-                if (popular && !hasPeers && l.size != r.size)
-                    return l.size > r.size;
-                return left < right;
-            };
-            auto lessPreferred = [&](int left, int right) {
-                return better(right, left);
-            };
-            std::make_heap(candidates.begin(), candidates.end(), lessPreferred);
-            while (!candidates.empty() && slots_.size() < kMaxSlots &&
-                   slots_.size() - before < want) {
-                std::pop_heap(candidates.begin(), candidates.end(),
-                              lessPreferred);
-                const int snapshotIndex = candidates.back();
-                candidates.pop_back();
-                pushSlot(snapshotIndex, kicker, requireArt);
+        if (rebuildInFlight_ &&
+            catalogGeneration == inFlightCatalogGeneration_ &&
+            metadataGeneration == inFlightMetadataGeneration_) {
+            return;
+        }
+
+        const uint64_t seq = ++rebuildSeq_;
+        rebuildInFlight_ = true;
+        inFlightCatalogGeneration_ = catalogGeneration;
+        inFlightMetadataGeneration_ = metadataGeneration;
+        if (slots_.empty())
+            presentSelection();
+
+        auto alive = alive_;
+        auto snapshot = catalog_->sharedEntries();
+        auto metaIndex = metadata_ ? metadata_->sharedIndex() : nullptr;
+        brls::async([this, alive, seq, catalogGeneration, metadataGeneration,
+                     snapshot = std::move(snapshot),
+                     metaIndex = std::move(metaIndex)] {
+            std::vector<Slot> computed;
+            const std::vector<CatalogEntry>& all = *snapshot;
+            std::vector<int> games;
+            std::vector<int> ports;
+            std::vector<int> autoruns;
+            games.reserve(all.size());
+            ports.reserve(all.size());
+            autoruns.reserve(all.size());
+            for (size_t i = 0; i < all.size(); ++i) {
+                const CatalogEntry& entry = all[i];
+                if (entry.isHiddenByDefault())
+                    continue;
+                const GameMetadata* meta =
+                    metaIndex ? metaIndex->findByInfoHash(entry.infoHash)
+                              : nullptr;
+                if (entry.isAutorun())
+                    autoruns.push_back(static_cast<int>(i));
+                else if (catalogEntryIsGame(entry, meta))
+                    games.push_back(static_cast<int>(i));
+                else
+                    ports.push_back(static_cast<int>(i));
             }
-        };
-        fill(games, true, Slot::Kicker::Popular, 2, true);
-        fill(games, false, Slot::Kicker::New, 2, true);
-        fill(ports, true, Slot::Kicker::Ports, 1, true);
-        fill(autoruns, false, Slot::Kicker::AutoRun, 1, true);
-        fill(ports, false, Slot::Kicker::Ports, 1, true);
-        fill(games, true, Slot::Kicker::Popular, kMaxSlots, false);
-        fill(games, false, Slot::Kicker::New, kMaxSlots, false);
-        fill(autoruns, false, Slot::Kicker::AutoRun, kMaxSlots, false);
-        fill(ports, true, Slot::Kicker::Ports, kMaxSlots, false);
-        fill(ports, false, Slot::Kicker::Ports, kMaxSlots, false);
-        presentSelection();
+            std::unordered_set<std::string> used;
+            auto pushSlot = [&](int snapshotIndex, Slot::Kicker kicker,
+                                bool requireArt) {
+                if (computed.size() >= kMaxSlots)
+                    return;
+                const CatalogEntry& entry =
+                    all[static_cast<size_t>(snapshotIndex)];
+                const GameMetadata* meta =
+                    metaIndex ? metaIndex->findByInfoHash(entry.infoHash)
+                              : nullptr;
+                if (requireArt && catalogFeaturedImageUrl(entry, meta).empty())
+                    return;
+                std::string key = !entry.titleId.empty()
+                    ? std::string("t:") + entry.titleId
+                    : (meta && !meta->titleId.empty()
+                           ? std::string("t:") + meta->titleId
+                           : std::string("h:") + catalogLower(entry.infoHash));
+                if (!used.insert(key).second)
+                    return;
+                computed.push_back({entry, kicker});
+            };
+            auto fill = [&](const std::vector<int>& visible, bool popular,
+                            Slot::Kicker kicker, size_t want,
+                            bool requireArt) {
+                if (computed.size() >= kMaxSlots)
+                    return;
+                const size_t before = computed.size();
+
+                // A heap exposes the next best entry without ordering the
+                // unused tail. Building it is O(n); only candidates actually
+                // inspected for the six hero slots pay O(log n) extraction.
+                std::vector<int> candidates = visible;
+                const bool hasPeers = popular && std::any_of(
+                    visible.begin(), visible.end(), [&](int index) {
+                        return all[static_cast<size_t>(index)].peerCount > 0;
+                    });
+                auto better = [&](int left, int right) {
+                    const CatalogEntry& l = all[static_cast<size_t>(left)];
+                    const CatalogEntry& r = all[static_cast<size_t>(right)];
+                    if (popular && hasPeers && l.peerCount != r.peerCount)
+                        return l.peerCount > r.peerCount;
+                    if (l.publishedAt != r.publishedAt)
+                        return l.publishedAt > r.publishedAt;
+                    if (l.topicId != r.topicId)
+                        return l.topicId > r.topicId;
+                    if (popular && !hasPeers && l.size != r.size)
+                        return l.size > r.size;
+                    return left < right;
+                };
+                auto lessPreferred = [&](int left, int right) {
+                    return better(right, left);
+                };
+                std::make_heap(candidates.begin(), candidates.end(),
+                               lessPreferred);
+                while (!candidates.empty() && computed.size() < kMaxSlots &&
+                       computed.size() - before < want) {
+                    std::pop_heap(candidates.begin(), candidates.end(),
+                                  lessPreferred);
+                    const int snapshotIndex = candidates.back();
+                    candidates.pop_back();
+                    pushSlot(snapshotIndex, kicker, requireArt);
+                }
+            };
+            fill(games, true, Slot::Kicker::Popular, 2, true);
+            fill(games, false, Slot::Kicker::New, 2, true);
+            fill(ports, true, Slot::Kicker::Ports, 1, true);
+            fill(autoruns, false, Slot::Kicker::AutoRun, 1, true);
+            fill(ports, false, Slot::Kicker::Ports, 1, true);
+            fill(games, true, Slot::Kicker::Popular, kMaxSlots, false);
+            fill(games, false, Slot::Kicker::New, kMaxSlots, false);
+            fill(autoruns, false, Slot::Kicker::AutoRun, kMaxSlots, false);
+            fill(ports, true, Slot::Kicker::Ports, kMaxSlots, false);
+            fill(ports, false, Slot::Kicker::Ports, kMaxSlots, false);
+
+            brls::sync([this, alive, seq, catalogGeneration, metadataGeneration,
+                        computed = std::move(computed)]() mutable {
+                if (!alive->load() || seq != rebuildSeq_)
+                    return;
+                rebuildInFlight_ = false;
+                slots_ = std::move(computed);
+                selectionCached_ = true;
+                selectionCatalogGeneration_ = catalogGeneration;
+                selectionMetadataGeneration_ = metadataGeneration;
+                presentSelection();
+            });
+        });
     }
 
     void presentSelection() {
@@ -416,8 +453,9 @@ private:
             heroIndex_ = 0;
         const bool empty = slots_.empty();
         const bool waitingForCatalog =
-            empty && (!catalog_ || catalog_->entries().empty()) &&
-            catalogRefreshInFlight();
+            empty && (rebuildInFlight_ ||
+                      ((!catalog_ || catalog_->entries().empty()) &&
+                       catalogRefreshInFlight()));
         if (waitingForCatalog) {
             hero_->setLoadingPlaceholder(
                 tr("pipensx/catalog/featured"),
@@ -572,7 +610,11 @@ private:
     std::vector<Slot> slots_;
     uint64_t selectionCatalogGeneration_ = 0;
     uint64_t selectionMetadataGeneration_ = 0;
+    uint64_t inFlightCatalogGeneration_ = 0;
+    uint64_t inFlightMetadataGeneration_ = 0;
+    uint64_t rebuildSeq_ = 0;
     bool selectionCached_ = false;
+    bool rebuildInFlight_ = false;
     int heroIndex_ = 0;
     bool visible_ = false;
     bool autoplay_ = true;

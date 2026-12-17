@@ -1140,19 +1140,45 @@ private:
         rebuildEntries();
     }
 
+    const std::vector<std::string>& availableCollections() {
+        const uint64_t gen = catalog_ ? catalog_->generation() : 0;
+        if (cachedCollectionsValid_ && cachedCollectionsGen_ == gen)
+            return cachedAvailableCollections_;
+        cachedAvailableCollections_.clear();
+        cachedCollectionsGen_ = gen;
+        cachedCollectionsValid_ = true;
+        if (!catalog_)
+            return cachedAvailableCollections_;
+        const auto& allNames = catalogCollectionNames();
+        if (allNames.empty())
+            return cachedAvailableCollections_;
+        std::unordered_set<std::string> remaining(allNames.begin(),
+                                                  allNames.end());
+        std::unordered_set<std::string> found;
+        found.reserve(allNames.size());
+        for (const auto& entry : catalog_->entries()) {
+            for (const auto& col : entry.collections) {
+                if (remaining.erase(col) > 0)
+                    found.insert(col);
+            }
+            if (remaining.empty())
+                break;
+        }
+        cachedAvailableCollections_.reserve(found.size());
+        for (const auto& name : allNames) {
+            if (found.count(name) != 0)
+                cachedAvailableCollections_.push_back(name);
+        }
+        return cachedAvailableCollections_;
+    }
+
     void openCollectionSheet() {
         std::vector<std::string> names = {""};
         std::vector<std::string> labels = {tr("pipensx/catalog/collections_all")};
-        for (const auto& name : catalogCollectionNames()) {
-            bool available = false;
-            for (const auto& entry : catalog_->entries())
-                if (std::find(entry.collections.begin(), entry.collections.end(), name)
-                    != entry.collections.end()) { available = true; break; }
-            if (available) {
-                names.push_back(name);
-                const std::string key = "pipensx/catalog/collection_" + name;
-                labels.push_back(tr(key.c_str()));
-            }
+        for (const auto& name : availableCollections()) {
+            names.push_back(name);
+            const std::string key = "pipensx/catalog/collection_" + name;
+            labels.push_back(tr(key.c_str()));
         }
         if (names.size() == 1) {
             brls::Application::notify(tr("pipensx/catalog/collections_empty"));
@@ -2181,6 +2207,9 @@ private:
     PlayerFilter playerFilter_ = PlayerFilter::Any;
     LanguageFilter languageFilter_ = LanguageFilter::Any;
     std::unordered_set<std::string> genreFilters_;
+    uint64_t cachedCollectionsGen_ = 0;
+    bool cachedCollectionsValid_ = false;
+    std::vector<std::string> cachedAvailableCollections_;
     void syncPendingDebridChanges() {
         if (!manager_ || !dataSource_ || !recycler_)
             return;

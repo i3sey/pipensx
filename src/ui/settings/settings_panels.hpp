@@ -863,11 +863,16 @@ public:
                                 settings_, manager_, ultraNxIndex_,
                                 [this] { applyValues(); }));
                     } else if (ultraNxIndex_->count() == 0) {
-                        std::string loadErr;
-                        if (!ultraNxIndex_->load(loadErr)) {
-                            refreshUltraNxIndexAsync(
-                                settings_, ultraNxIndex_, alive_,
+                        if (!ultraNxRefreshing_) {
+                            ultraNxRefreshing_ = true;
+                            if (ultraNxIndexCell_)
+                                ultraNxIndexCell_->setDetailText(
+                                    tr("pipensx/ultranx/index_refreshing"));
+                            loadOrRefreshUltraNxIndexAsync(
+                                settings_, ultraNxIndex_, /*refreshOnMiss=*/true,
+                                alive_,
                                 [this](bool, const std::string&) {
+                                    ultraNxRefreshing_ = false;
                                     refreshDetail();
                                 });
                         }
@@ -2009,54 +2014,103 @@ private:
 
     void confirm(const std::string& message,
                  const std::function<void()>& action) {
+        auto alive = alive_;
         auto* dialog = new brls::Dialog(message);
-        dialog->addButton(tr("pipensx/common/clear"), [action] { action(); });
+        dialog->addButton(tr("pipensx/common/clear"), [alive, action] {
+            if (alive->load())
+                action();
+        });
         dialog->addButton(tr("pipensx/common/cancel"), [] {});
         dialog->open();
     }
 
     void clearCompleted() {
-        std::string error;
-        ClearCompletedResult result;
-        if (!manager_->clearCompleted(true, error, &result)) {
-            diagnostic_error("storage", "completed", "error=%s",
-                             error.c_str());
-            if (!error.empty())
-                brls::Application::notify(error);
+        if (refreshInFlight_)
             return;
-        }
-        brls::Application::notify(tr("pipensx/storage/clear_completed_done",
-                                     result.cleared, result.skippedBusy));
-        refresh();
+        refreshInFlight_ = true;
+        setLoading(true);
+        auto alive = alive_;
+        DownloadManager* manager = manager_;
+        brls::async([this, alive, manager] {
+            std::string error;
+            ClearCompletedResult result;
+            const bool ok = manager->clearCompleted(true, error, &result);
+            brls::sync([this, alive, ok, result, error = std::move(error)] {
+                if (!alive->load())
+                    return;
+                refreshInFlight_ = false;
+                if (!ok) {
+                    diagnostic_error("storage", "completed", "error=%s",
+                                     error.c_str());
+                    if (!error.empty())
+                        brls::Application::notify(error);
+                } else {
+                    brls::Application::notify(
+                        tr("pipensx/storage/clear_completed_done",
+                           result.cleared, result.skippedBusy));
+                }
+                refresh();
+            });
+        });
     }
 
     void clearImages() {
-        std::string error;
-        if (!metadata_->clearImageCache(error)) {
-            diagnostic_error("storage", "images", "error=%s", error.c_str());
-            brls::Application::notify(error);
+        if (refreshInFlight_)
             return;
-        }
-        brls::Application::notify(tr("pipensx/storage/cleared"));
-        refresh();
+        refreshInFlight_ = true;
+        setLoading(true);
+        auto alive = alive_;
+        GameMetadataService* metadata = metadata_;
+        brls::async([this, alive, metadata] {
+            std::string error;
+            const bool ok = metadata->clearImageCache(error);
+            brls::sync([this, alive, ok, error = std::move(error)] {
+                if (!alive->load())
+                    return;
+                refreshInFlight_ = false;
+                if (!ok) {
+                    diagnostic_error("storage", "images", "error=%s",
+                                     error.c_str());
+                    brls::Application::notify(error);
+                } else {
+                    brls::Application::notify(tr("pipensx/storage/cleared"));
+                }
+                refresh();
+            });
+        });
     }
 
     void clearTorrents() {
+        if (refreshInFlight_)
+            return;
+        refreshInFlight_ = true;
+        setLoading(true);
         std::vector<DownloadTask> tasks = manager_->snapshot();
         std::vector<std::string> active;
         active.reserve(tasks.size());
         for (const DownloadTask& task : tasks)
             active.push_back(task.id);
-        std::string error;
-        uint64_t recovered = 0;
-        if (!clearOrphanTorrents(manager_->torrentRoot(), active, error,
-                                 recovered)) {
-            diagnostic_error("storage", "torrents", "error=%s", error.c_str());
-            brls::Application::notify(error);
-            return;
-        }
-        brls::Application::notify(tr("pipensx/storage/cleared"));
-        refresh();
+        const std::string torrentRoot = manager_->torrentRoot();
+        auto alive = alive_;
+        brls::async([this, alive, torrentRoot, active = std::move(active)] {
+            std::string error;
+            uint64_t recovered = 0;
+            const bool ok = clearOrphanTorrents(torrentRoot, active, error,
+                                                recovered);
+            brls::sync([this, alive, ok, error = std::move(error)] {
+                if (!alive->load())
+                    return;
+                refreshInFlight_ = false;
+                if (!ok) {
+                    diagnostic_error("storage", "torrents", "error=%s",
+                                     error.c_str());
+                    brls::Application::notify(error);
+                } else {
+                    brls::Application::notify(tr("pipensx/storage/cleared"));
+                }
+                refresh();
+            });
+        });
     }
 
     void clearOrphanDownloads() {
@@ -2148,20 +2202,34 @@ private:
     }
 
     void clearTemporary() {
+        if (refreshInFlight_)
+            return;
         if (manager_->hasActiveTransfer()) {
             brls::Application::notify(tr("pipensx/storage/busy_transfer"));
             return;
         }
-        std::string error;
-        uint64_t recovered = 0;
-        if (!clearTemporaryFiles(manager_->rootPath(), error, recovered)) {
-            diagnostic_error("storage", "temporary", "error=%s",
-                             error.c_str());
-            brls::Application::notify(error);
-            return;
-        }
-        brls::Application::notify(tr("pipensx/storage/cleared"));
-        refresh();
+        refreshInFlight_ = true;
+        setLoading(true);
+        const std::string rootPath = manager_->rootPath();
+        auto alive = alive_;
+        brls::async([this, alive, rootPath] {
+            std::string error;
+            uint64_t recovered = 0;
+            const bool ok = clearTemporaryFiles(rootPath, error, recovered);
+            brls::sync([this, alive, ok, error = std::move(error)] {
+                if (!alive->load())
+                    return;
+                refreshInFlight_ = false;
+                if (!ok) {
+                    diagnostic_error("storage", "temporary", "error=%s",
+                                     error.c_str());
+                    brls::Application::notify(error);
+                } else {
+                    brls::Application::notify(tr("pipensx/storage/cleared"));
+                }
+                refresh();
+            });
+        });
     }
 
     DownloadManager* manager_;

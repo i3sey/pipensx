@@ -244,12 +244,29 @@ public:
         else
             setCheckNeutral();
 
-        const std::string tail = fixture
-            ? fixture->summary.diagnosticTail
-            : readApplicationLogTail(kBugReportMaxTailBytes);
-        const DiagnosticSummary diagnostics = summarizeDiagnostics(tail);
-        summary_->setDiagnostics(setupDiagnosticText(diagnostics),
-                                 setupDiagnosticColor(diagnostics));
+        if (fixture) {
+            const DiagnosticSummary diagnostics =
+                summarizeDiagnostics(fixture->summary.diagnosticTail);
+            summary_->setDiagnostics(setupDiagnosticText(diagnostics),
+                                     setupDiagnosticColor(diagnostics));
+        } else {
+            summary_->setDiagnostics(tr("pipensx/settings/checking"),
+                                     theme::textSecondary());
+            auto alive = alive_;
+            brls::async([this, alive] {
+                const std::string tail =
+                    readApplicationLogTail(kBugReportMaxTailBytes);
+                const DiagnosticSummary diagnostics =
+                    summarizeDiagnostics(tail);
+                brls::sync([this, alive, diagnostics] {
+                    if (!alive->load())
+                        return;
+                    summary_->setDiagnostics(
+                        setupDiagnosticText(diagnostics),
+                        setupDiagnosticColor(diagnostics));
+                });
+            });
+        }
         refresh();
     }
 

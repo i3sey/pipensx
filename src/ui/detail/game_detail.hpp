@@ -1300,32 +1300,6 @@ private:
             startDebridInstall(TransferMode::StreamInstall, forcePicker);
             return;
         }
-        std::string existingMetainfo;
-        const DownloadTask* existing = currentTask();
-        if (existing && !existing->metainfoPath.empty() &&
-            ::access(existing->metainfoPath.c_str(), R_OK) == 0) {
-            existingMetainfo = existing->metainfoPath;
-        } else {
-            for (int s = 0; s < 10; ++s) {
-                std::string candidate = manager_->rootPath() + "/_catalog_tmp_" +
-                                        catalogLower(entry_.infoHash) + "_" +
-                                        std::to_string(s) + ".torrent";
-                if (::access(candidate.c_str(), R_OK) == 0) {
-                    existingMetainfo = candidate;
-                    break;
-                }
-            }
-        }
-        if (!existingMetainfo.empty()) {
-            uint32_t serial = gCatalogTempSerial.fetch_add(1);
-            std::string tmp = manager_->rootPath() + "/_catalog_tmp_" +
-                              catalogLower(entry_.infoHash) + "_" +
-                              std::to_string(serial) + ".torrent";
-            if (copyMetainfoFile(existingMetainfo, tmp)) {
-                finishImport(tmp, forcePicker, {});
-                return;
-            }
-        }
         setBusy(true);
         operationMessage_.clear();
         cancelled_->store(false);
@@ -1337,58 +1311,96 @@ private:
 
         auto alive = alive_;
         auto cancelled = cancelled_;
+        const std::string rootPath = manager_->rootPath();
+        const std::string lowerHash = catalogLower(entry_.infoHash);
+        const DownloadTask* existing = currentTask();
+        std::string existingHint =
+            (existing && !existing->metainfoPath.empty())
+                ? existing->metainfoPath
+                : std::string();
         uint32_t serial = gCatalogTempSerial.fetch_add(1);
-        std::string tmp = manager_->rootPath() + "/_catalog_tmp_" +
-                          catalogLower(entry_.infoHash) + "_" +
+        std::string tmp = rootPath + "/_catalog_tmp_" + lowerHash + "_" +
                           std::to_string(serial) + ".torrent";
         std::string magnet = entry_.magnetUri;
         std::vector<uint8_t> infoDict = entry_.infoDict;
-        std::string telemetryTag = catalogLower(entry_.infoHash);
         uint64_t startedMs = now_ms();
-        brls::async([this, alive, cancelled, magnet, infoDict, tmp,
-                     forcePicker, telemetryTag, startedMs] {
-            std::string err;
-            MagnetResolver resolver;
-            auto progress = [this, alive, last = std::string()](
-                                const pipensx::MagnetProgress& p) mutable {
-                std::string text;
-                switch (p.stage) {
-                    case pipensx::MagnetProgress::Stage::FindingPeers:
-                        text = tr("pipensx/detail/finding_peers");
+        brls::async([this, alive, cancelled, rootPath, lowerHash, existingHint,
+                     magnet, infoDict, tmp, forcePicker, startedMs] {
+            std::string existingMetainfo;
+            if (!existingHint.empty() &&
+                ::access(existingHint.c_str(), R_OK) == 0) {
+                existingMetainfo = existingHint;
+            } else {
+                for (int s = 0; s < 10; ++s) {
+                    std::string candidate = rootPath + "/_catalog_tmp_" +
+                                            lowerHash + "_" +
+                                            std::to_string(s) + ".torrent";
+                    if (::access(candidate.c_str(), R_OK) == 0) {
+                        existingMetainfo = std::move(candidate);
                         break;
-                    case pipensx::MagnetProgress::Stage::Connecting:
-                        text = tr("pipensx/detail/contacting_peer",
-                                  p.peerIndex, p.peerCount);
-                        break;
-                    case pipensx::MagnetProgress::Stage::FetchingMetadata:
-                        text = tr("pipensx/detail/fetching_metadata",
-                                  p.completedPieces, p.totalPieces);
-                        break;
-                    case pipensx::MagnetProgress::Stage::Validating:
-                        text = tr("pipensx/detail/validating");
-                        break;
-                }
-                if (text == last)
-                    return;
-                last = text;
-                brls::sync([this, alive, text] {
-                    if (alive->load() && busy_) {
-                        primary_->setText(text);
-                        statusLabel_->setText(text + tr("pipensx/detail/cancel_hint"));
                     }
-                });
-            };
+                }
+            }
+
+            std::string err;
             std::vector<uint8_t> initialPeers;
-            bool ok = resolver.resolveToFile(
-                magnet, tmp, *cancelled, progress, err, &initialPeers,
-                infoDict.empty() ? nullptr : &infoDict);
-            telemetry_log("magnet", telemetryTag.c_str(),
-                          "event=resolve ok=%d cancelled=%d duration_ms=%llu "
-                          "verified_peers=%u",
-                          ok ? 1 : 0, cancelled->load() ? 1 : 0,
-                          (unsigned long long)(now_ms() - startedMs),
-                          static_cast<unsigned>(initialPeers.size() / 6));
-            brls::sync([this, alive, ok, err, tmp, forcePicker,
+            bool ok = false;
+            if (!existingMetainfo.empty() &&
+                copyMetainfoFile(existingMetainfo, tmp)) {
+                ok = true;
+            } else {
+                MagnetResolver resolver;
+                auto progress = [this, alive, last = std::string()](
+                                    const pipensx::MagnetProgress& p) mutable {
+                    std::string text;
+                    switch (p.stage) {
+                        case pipensx::MagnetProgress::Stage::FindingPeers:
+                            text = tr("pipensx/detail/finding_peers");
+                            break;
+                        case pipensx::MagnetProgress::Stage::Connecting:
+                            text = tr("pipensx/detail/contacting_peer",
+                                      p.peerIndex, p.peerCount);
+                            break;
+                        case pipensx::MagnetProgress::Stage::FetchingMetadata:
+                            text = tr("pipensx/detail/fetching_metadata",
+                                      p.completedPieces, p.totalPieces);
+                            break;
+                        case pipensx::MagnetProgress::Stage::Validating:
+                            text = tr("pipensx/detail/validating");
+                            break;
+                    }
+                    if (text == last)
+                        return;
+                    last = text;
+                    brls::sync([this, alive, text] {
+                        if (alive->load() && busy_) {
+                            primary_->setText(text);
+                            statusLabel_->setText(
+                                text + tr("pipensx/detail/cancel_hint"));
+                        }
+                    });
+                };
+                ok = resolver.resolveToFile(
+                    magnet, tmp, *cancelled, progress, err, &initialPeers,
+                    infoDict.empty() ? nullptr : &infoDict);
+                telemetry_log("magnet", lowerHash.c_str(),
+                              "event=resolve ok=%d cancelled=%d "
+                              "duration_ms=%llu verified_peers=%u",
+                              ok ? 1 : 0, cancelled->load() ? 1 : 0,
+                              (unsigned long long)(now_ms() - startedMs),
+                              static_cast<unsigned>(initialPeers.size() / 6));
+            }
+
+            pipensx::TorrentPreview preview;
+            std::string previewError;
+            bool previewOk = false;
+            if (ok)
+                previewOk = DownloadManager::previewTorrent(tmp, preview,
+                                                            previewError);
+
+            brls::sync([this, alive, ok, err = std::move(err), previewOk,
+                        previewError = std::move(previewError),
+                        preview = std::move(preview), tmp, forcePicker,
                         initialPeers = std::move(initialPeers)]() mutable {
                 if (!alive->load()) {
                     ::unlink(tmp.c_str());
@@ -1410,7 +1422,17 @@ private:
                 }
                 if (onFailure_)
                     onFailure_(hash, "");  // clear stale failure
-                finishImport(tmp, forcePicker, std::move(initialPeers));
+                if (!previewOk) {
+                    diagnostic_error("catalog", "preview", "error=%s",
+                                     previewError.c_str());
+                    operationMessage_ = previewError;
+                    refreshButtons();
+                    brls::Application::notify(previewError);
+                    ::unlink(tmp.c_str());
+                    return;
+                }
+                finishImport(tmp, std::move(preview), forcePicker,
+                             std::move(initialPeers));
             });
         });
     }
@@ -1913,20 +1935,9 @@ private:
             tr("pipensx/port_install/choose_manually"));
     }
 
-    void finishImport(const std::string& path, bool forcePicker,
-                      std::vector<uint8_t> initialPeers, bool extrasAcknowledged = false) {
-        pipensx::TorrentPreview preview;
-        std::string error;
-        if (!DownloadManager::previewTorrent(path, preview, error)) {
-            diagnostic_error("catalog", "preview", "error=%s",
-                             error.c_str());
-            operationMessage_ = error;
-            refreshButtons();
-            brls::Application::notify(error);
-            ::unlink(path.c_str());
-            return;
-        }
-
+    void finishImport(const std::string& path, pipensx::TorrentPreview preview,
+                      bool forcePicker, std::vector<uint8_t> initialPeers,
+                      bool extrasAcknowledged = false) {
         // Picker path: the per-file picker owns the temp file and unlinks it
         // on cancel. Each row chooses Skip, Download, or Install directly.
         if (forcePicker) {
@@ -1938,8 +1949,14 @@ private:
         if (!extrasAcknowledged && !entry_.isAutorun() &&
             !cardOneTapUsesPortInstall(preview) && torrentHasInstallableExtras(preview)) {
             showExtrasChoice(
-                [this, path, initialPeers] { finishImport(path, false, initialPeers, true); },
-                [this, path, preview, initialPeers] { openSelection(path, preview, initialPeers); },
+                [this, path, preview, initialPeers]() mutable {
+                    finishImport(path, std::move(preview), false,
+                                 std::move(initialPeers), true);
+                },
+                [this, path, preview, initialPeers]() mutable {
+                    openSelection(path, std::move(preview),
+                                  std::move(initialPeers));
+                },
                 [path] { ::unlink(path.c_str()); });
             return;
         }
@@ -2227,69 +2244,98 @@ private:
         const std::string displayTitle = !presentation_.title.empty()
             ? presentation_.title : entry_.title;
         const bool hasTitle = installed_ && !titleId_.empty() && installed_->contains(titleId_);
-        PortUninstallPlan portPlan;
-        bool hasPortPlan = false;
-        if (portUninstall_) {
-            std::vector<std::string> hashes;
-            const std::string ownHash = lowerInfoHash();
-            if (!ownHash.empty())
-                hashes.push_back(ownHash);
-            if (metadata_ && !titleId_.empty()) {
-                std::vector<const GameMetadata*> entries;
-                metadata_->findByTitleId(titleId_, entries);
-                for (const GameMetadata* meta : entries) {
-                    if (meta && !meta->infoHash.empty() && meta->infoHash != ownHash)
-                        hashes.push_back(meta->infoHash);
-                }
+        if (!portUninstall_) {
+            if (!hasTitle)
+                return;
+            openPlainUninstallDialog(displayTitle);
+            return;
+        }
+        std::vector<std::string> hashes;
+        const std::string ownHash = lowerInfoHash();
+        if (!ownHash.empty())
+            hashes.push_back(ownHash);
+        if (metadata_ && !titleId_.empty()) {
+            std::vector<const GameMetadata*> entries;
+            metadata_->findByTitleId(titleId_, entries);
+            for (const GameMetadata* meta : entries) {
+                if (meta && !meta->infoHash.empty() && meta->infoHash != ownHash)
+                    hashes.push_back(meta->infoHash);
             }
-            hasPortPlan = portUninstall_->plan(titleId_, hashes, portPlan);
         }
-        if (hasPortPlan) {
-            auto* box = new brls::Box(brls::Axis::COLUMN);
-            box->setPadding(
-                brls::Application::getStyle()["brls/dialog/paddingTopBottom"],
-                brls::Application::getStyle()["brls/dialog/paddingLeftRight"],
-                brls::Application::getStyle()["brls/dialog/paddingTopBottom"],
-                brls::Application::getStyle()["brls/dialog/paddingLeftRight"]);
-            auto addLine = [box](const std::string& text, bool primary) {
-                auto* lbl = new brls::Label();
-                lbl->setFontSize(primary
-                    ? brls::Application::getStyle()["brls/dialog/fontSize"]
-                    : theme::kFontSmall);
-                lbl->setHorizontalAlign(brls::HorizontalAlign::CENTER);
-                lbl->setSingleLine(false);
-                if (!primary) {
-                    lbl->setTextColor(theme::textSecondary());
-                    lbl->setMarginTop(12);
+        uninstallInFlight_ = true;
+        operationMessage_ = tr("pipensx/settings/checking");
+        refreshButtons();
+        auto alive = alive_;
+        PortUninstallService* portUninstall = portUninstall_;
+        const std::string titleId = titleId_;
+        brls::async([this, alive, portUninstall, titleId, hashes = std::move(hashes),
+                     displayTitle, hasTitle] {
+            PortUninstallPlan portPlan;
+            const bool hasPortPlan = portUninstall->plan(titleId, hashes, portPlan);
+            brls::sync([this, alive, hasPortPlan, portPlan = std::move(portPlan),
+                        displayTitle, hasTitle]() mutable {
+                if (!alive->load())
+                    return;
+                uninstallInFlight_ = false;
+                operationMessage_.clear();
+                refreshButtons();
+                if (hasPortPlan) {
+                    openPortUninstallDialog(displayTitle, hasTitle, std::move(portPlan));
+                    return;
                 }
-                lbl->setText(text);
-                box->addView(lbl);
-            };
-            addLine(tr("pipensx/installed/uninstall_confirm", displayTitle), true);
-            if (!portPlan.switchFiles.empty())
-                addLine(tr("pipensx/installed/uninstall_port_files",
-                           portPlan.switchFiles.size(), formatBytes(portPlan.switchBytes)), false);
-            if (!portPlan.sdRootFiles.empty())
-                addLine(tr("pipensx/installed/uninstall_layered_files",
-                           portPlan.sdRootFiles.size(), formatBytes(portPlan.sdRootBytes)), false);
-            for (const std::string& folder : portPlan.wholeFolders)
-                addLine(tr("pipensx/installed/uninstall_port_folder", folder), false);
-            if (portPlan.hasTask)
-                addLine(tr("pipensx/installed/uninstall_port_task"), false);
-            addLine(tr("pipensx/installed/uninstall_saves_preserved"), false);
-            auto* dialog = new brls::Dialog(box);
-            auto alive = alive_;
-            dialog->addButton(tr("pipensx/installed/uninstall_action"),
-                              [this, alive, displayTitle, hasTitle, portPlan = std::move(portPlan)] {
-                if (alive->load())
-                    beginPortUninstall(displayTitle, hasTitle, portPlan);
+                if (!hasTitle)
+                    return;
+                openPlainUninstallDialog(displayTitle);
             });
-            dialog->addButton(tr("pipensx/common/cancel"), [] {});
-            dialog->open();
-            return;
-        }
-        if (!hasTitle)
-            return;
+        });
+    }
+
+    void openPortUninstallDialog(const std::string& displayTitle, bool hasTitle,
+                                 PortUninstallPlan portPlan) {
+        auto* box = new brls::Box(brls::Axis::COLUMN);
+        box->setPadding(
+            brls::Application::getStyle()["brls/dialog/paddingTopBottom"],
+            brls::Application::getStyle()["brls/dialog/paddingLeftRight"],
+            brls::Application::getStyle()["brls/dialog/paddingTopBottom"],
+            brls::Application::getStyle()["brls/dialog/paddingLeftRight"]);
+        auto addLine = [box](const std::string& text, bool primary) {
+            auto* lbl = new brls::Label();
+            lbl->setFontSize(primary
+                ? brls::Application::getStyle()["brls/dialog/fontSize"]
+                : theme::kFontSmall);
+            lbl->setHorizontalAlign(brls::HorizontalAlign::CENTER);
+            lbl->setSingleLine(false);
+            if (!primary) {
+                lbl->setTextColor(theme::textSecondary());
+                lbl->setMarginTop(12);
+            }
+            lbl->setText(text);
+            box->addView(lbl);
+        };
+        addLine(tr("pipensx/installed/uninstall_confirm", displayTitle), true);
+        if (!portPlan.switchFiles.empty())
+            addLine(tr("pipensx/installed/uninstall_port_files",
+                       portPlan.switchFiles.size(), formatBytes(portPlan.switchBytes)), false);
+        if (!portPlan.sdRootFiles.empty())
+            addLine(tr("pipensx/installed/uninstall_layered_files",
+                       portPlan.sdRootFiles.size(), formatBytes(portPlan.sdRootBytes)), false);
+        for (const std::string& folder : portPlan.wholeFolders)
+            addLine(tr("pipensx/installed/uninstall_port_folder", folder), false);
+        if (portPlan.hasTask)
+            addLine(tr("pipensx/installed/uninstall_port_task"), false);
+        addLine(tr("pipensx/installed/uninstall_saves_preserved"), false);
+        auto* dialog = new brls::Dialog(box);
+        auto alive = alive_;
+        dialog->addButton(tr("pipensx/installed/uninstall_action"),
+                          [this, alive, displayTitle, hasTitle, portPlan = std::move(portPlan)] {
+            if (alive->load())
+                beginPortUninstall(displayTitle, hasTitle, portPlan);
+        });
+        dialog->addButton(tr("pipensx/common/cancel"), [] {});
+        dialog->open();
+    }
+
+    void openPlainUninstallDialog(const std::string& displayTitle) {
         auto* dialog = new brls::Dialog(tr("pipensx/installed/uninstall_confirm", displayTitle));
         auto alive = alive_;
         dialog->addButton(tr("pipensx/installed/uninstall_action"), [this, alive, displayTitle] {

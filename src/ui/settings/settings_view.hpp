@@ -201,15 +201,13 @@ private:
                     activeDebridKey(vals).empty();
                 if (vals.ultraNxEnabled && ultraNxIndex_ &&
                     ultraNxIndex_->count() == 0) {
-                    std::string loadErr;
-                    if (!ultraNxIndex_->load(loadErr) && !needUltraNxLogin) {
-                        refreshUltraNxIndexAsync(
-                            settings_, ultraNxIndex_, alive_,
-                            [this, alive](bool, const std::string&) {
-                                if (alive->load())
-                                    applyValues();
-                            });
-                    }
+                    loadOrRefreshUltraNxIndexAsync(
+                        settings_, ultraNxIndex_,
+                        /*refreshOnMiss=*/!needUltraNxLogin, alive_,
+                        [this, alive](bool, const std::string&) {
+                            if (alive->load())
+                                applyValues();
+                        });
                 }
                 if (needUltraNxLogin) {
                     brls::Application::pushActivity(

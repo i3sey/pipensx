@@ -477,7 +477,8 @@ public:
             selectTitle(title);
         });
 
-        dataSource_->setResults(&updates_->results());
+        resultsSnapshot_ = updates_->results();
+        dataSource_->setResults(&resultsSnapshot_);
         dataSource_->setUpdates(updates_);
         dataSource_->setPrimaryAction([this](InstalledTitle title) {
             if (title.isArchived) {
@@ -485,8 +486,8 @@ public:
                 return;
             }
             const bool ignored = updates_->isIgnored(title.titleId);
-            auto it = updates_->results().find(title.titleId);
-            if (!ignored && it != updates_->results().end() &&
+            auto it = resultsSnapshot_.find(title.titleId);
+            if (!ignored && it != resultsSnapshot_.end() &&
                 it->second.state == GameUpdateState::UpdateAvailable) {
                 installUpdate(title.titleId, it->second.foundVersion);
             } else {
@@ -571,8 +572,8 @@ private:
             });
         } else {
             const bool ignored = updates_->isIgnored(title.titleId);
-            auto result = updates_->results().find(title.titleId);
-            if (!ignored && result != updates_->results().end() &&
+            auto result = resultsSnapshot_.find(title.titleId);
+            if (!ignored && result != resultsSnapshot_.end() &&
                 result->second.state == GameUpdateState::UpdateAvailable) {
                 add(tr("pipensx/installed/update_action"),
                     [this, title, version = result->second.foundVersion] {
@@ -596,14 +597,8 @@ private:
                 toggleIgnoreSelectedTitle();
             });
             if (!portsOnly_ && archive_) {
-                const ArchiveInspection insp =
-                    archive_->inspectArchive(title.titleId);
-                add(tr("pipensx/installed/archive_action"), [this, title, insp] {
-                    if (insp.canArchive) {
-                        confirmArchive(title, insp);
-                    } else {
-                        showArchiveUnavailable(title, insp);
-                    }
+                add(tr("pipensx/installed/archive_action"), [this, title] {
+                    beginArchiveInspection(title);
                 });
             }
             add(tr("pipensx/installed/uninstall_action"), [this, title] {
@@ -660,8 +655,10 @@ private:
     // changes — this is what drops an installed update out of the Updates
     // section without a manual refresh.
     void pollUpdateResults() {
-        if (updates_->generation() != observedUpdateGeneration_) {
+        if (!checkAllInFlight_ &&
+            updates_->generation() != observedUpdateGeneration_) {
             observedUpdateGeneration_ = updates_->generation();
+            resultsSnapshot_ = updates_->results();
             reload();
             return;
         }
@@ -669,21 +666,47 @@ private:
             flushPendingReload();
     }
 
-    // "Проверить всё": synchronous in-memory check of every installed
-    // title, then persist and re-render. Re-entrancy is guarded by the
-    // service itself; the work is microseconds, so no spinner is shown.
+    // Offload update check and its SD JSON persistence off the UI thread.
     void checkAllTitles() {
-        std::string saveError;
-        updates_->checkAll(installed_->titles(), installed_->generation(),
-                           settings_->get().lastMetadataRefreshMs, saveError);
-        if (!saveError.empty())
-            diagnostic_error("game_updates", "save", "error=%s",
-                             saveError.c_str());
-        reload();
+        if (!updates_ || !installed_ || !settings_)
+            return;
+        if (checkAllInFlight_) {
+            checkAllPending_ = true;
+            return;
+        }
+        checkAllInFlight_ = true;
+        if (status_)
+            status_->setText(tr("pipensx/settings/checking"));
+        std::vector<InstalledTitle> titles = installed_->titles();
+        const uint64_t instGen = installed_->generation();
+        const uint64_t metaMs = settings_->get().lastMetadataRefreshMs;
+        auto alive = alive_;
+        GameUpdateService* updates = updates_;
+        brls::async([this, alive, updates, titles = std::move(titles), instGen,
+                     metaMs] {
+            std::string saveError;
+            updates->checkAll(titles, instGen, metaMs, saveError);
+            brls::sync([this, alive, saveError = std::move(saveError)] {
+                if (!alive->load())
+                    return;
+                checkAllInFlight_ = false;
+                if (!saveError.empty())
+                    diagnostic_error("game_updates", "save", "error=%s",
+                                     saveError.c_str());
+                resultsSnapshot_ = updates_->results();
+                observedUpdateGeneration_ = updates_->generation();
+                if (checkAllPending_) {
+                    checkAllPending_ = false;
+                    checkAllTitles();
+                    return;
+                }
+                reload();
+            });
+        });
     }
 
     void toggleIgnoreSelectedTitle() {
-        if (selectedTitle_.titleId.empty() || !updates_)
+        if (selectedTitle_.titleId.empty() || !updates_ || checkAllInFlight_)
             return;
         const bool ignored = updates_->isIgnored(selectedTitle_.titleId);
         std::string saveError;
@@ -997,8 +1020,8 @@ private:
             if (updates_->isIgnored(title.titleId))
                 continue;
             std::string foundVersion;
-            const auto it = updates_->results().find(title.titleId);
-            if (it != updates_->results().end())
+            const auto it = resultsSnapshot_.find(title.titleId);
+            if (it != resultsSnapshot_.end())
                 foundVersion = it->second.foundVersion;
             const CatalogEntry* entry =
                 catalogEntryForTitle(title.titleId, foundVersion);
@@ -1101,42 +1124,66 @@ private:
     }
 
     void confirmUninstall(InstalledTitle title) {
-        if (refreshing_ || uninstallInFlight_)
+        if (refreshing_ || uninstallInFlight_ || uninstallPlanInFlight_ ||
+            archiveInFlight_ || archiveInspectInFlight_)
             return;
         if (hasActiveStreamInstall()) {
             brls::Application::notify(tr("pipensx/installed/busy"));
             return;
         }
-        PortUninstallPlan portPlan;
-        if (planPortUninstall(title, portPlan)) {
-            // Removing a port means deleting deployed files, so a copy or
-            // extraction running against /switch would race the deletion.
-            if (deploy_ && deploy_->snapshot().active()) {
-                brls::Application::notify(tr("pipensx/installed/busy"));
-                return;
-            }
-            openPortUninstallDialog(std::move(title), std::move(portPlan));
+        if (!portUninstall_) {
+            openPlainUninstallDialog(std::move(title));
             return;
         }
+        uninstallPlanInFlight_ = true;
+        if (status_)
+            status_->setText(tr("pipensx/settings/checking"));
+        std::vector<std::string> hashes = collectPortUninstallHashes(title);
+        auto alive = alive_;
+        PortUninstallService* portUninstall = portUninstall_;
+        brls::async([this, alive, portUninstall, title = std::move(title),
+                     hashes = std::move(hashes)]() mutable {
+            PortUninstallPlan portPlan;
+            const bool hasPortPlan =
+                portUninstall->plan(title.titleId, hashes, portPlan);
+            brls::sync([this, alive, hasPortPlan, title = std::move(title),
+                        portPlan = std::move(portPlan)]() mutable {
+                if (!alive->load())
+                    return;
+                uninstallPlanInFlight_ = false;
+                refreshStatusText();
+                if (hasPortPlan) {
+                    // Removing a port means deleting deployed files, so a copy
+                    // or extraction running against /switch would race the
+                    // deletion.
+                    if (deploy_ && deploy_->snapshot().active()) {
+                        brls::Application::notify(tr("pipensx/installed/busy"));
+                        return;
+                    }
+                    openPortUninstallDialog(std::move(title),
+                                            std::move(portPlan));
+                    return;
+                }
+                openPlainUninstallDialog(std::move(title));
+            });
+        });
+    }
+
+    void openPlainUninstallDialog(InstalledTitle title) {
+        auto alive = alive_;
         auto* dialog = new brls::Dialog(
             tr("pipensx/installed/uninstall_confirm", title.name));
         dialog->addButton(tr("pipensx/installed/uninstall_action"),
-                          [this, title = std::move(title)] {
-            beginUninstall(title);
+                          [this, alive, title = std::move(title)] {
+            if (alive->load())
+                beginUninstall(title);
         });
         dialog->addButton(tr("pipensx/common/cancel"), [] {});
         dialog->open();
     }
 
-    // Port detection: the service matches receipts under
-    // appRoot/deployments/ by the recorded title ids (or the forwarder
-    // package name in the task manifest for older receipts); the metadata
-    // infohashes only back ordinary NSP titles. No match means an ordinary
-    // install, and Uninstall keeps its plain behaviour.
-    bool planPortUninstall(const InstalledTitle& title,
-                           PortUninstallPlan& plan) {
-        if (!portUninstall_)
-            return false;
+    std::vector<std::string> collectPortUninstallHashes(
+        const InstalledTitle& title) const {
         std::vector<std::string> hashes;
         if (metadata_) {
             std::vector<const GameMetadata*> entries;
@@ -1145,7 +1192,7 @@ private:
                 if (meta && !meta->infoHash.empty())
                     hashes.push_back(meta->infoHash);
         }
-        return portUninstall_->plan(title.titleId, hashes, plan);
+        return hashes;
     }
 
     // One confirmation dialog with the full breakdown: the ncm shortcut, the
@@ -1257,6 +1304,32 @@ private:
         openInCatalog(title.titleId, {}, title.name);
     }
 
+    void beginArchiveInspection(InstalledTitle title) {
+        if (!archive_ || refreshing_ || uninstallInFlight_ ||
+            uninstallPlanInFlight_ || archiveInFlight_ ||
+            archiveInspectInFlight_)
+            return;
+        archiveInspectInFlight_ = true;
+        if (status_)
+            status_->setText(tr("pipensx/settings/checking"));
+        auto alive = alive_;
+        ArchiveService* archive = archive_;
+        brls::async([this, alive, archive, title = std::move(title)]() mutable {
+            const ArchiveInspection insp =
+                archive->inspectArchive(title.titleId);
+            brls::sync([this, alive, title = std::move(title), insp]() mutable {
+                if (!alive->load())
+                    return;
+                archiveInspectInFlight_ = false;
+                refreshStatusText();
+                if (insp.canArchive)
+                    confirmArchive(std::move(title), insp);
+                else
+                    showArchiveUnavailable(title, insp);
+            });
+        });
+    }
+
     void showArchiveUnavailable(const InstalledTitle& title,
                                 const ArchiveInspection& insp) {
         std::string message;
@@ -1282,12 +1355,14 @@ private:
         char freedBuf[32] {};
         fmt_bytes(totalBuf, sizeof(totalBuf), insp.installedBytes);
         fmt_bytes(freedBuf, sizeof(freedBuf), insp.estimatedFreedBytes);
+        auto alive = alive_;
         auto* dialog = new brls::Dialog(tr(
             "pipensx/installed/archive_confirm_body",
             title.name, std::string(totalBuf), std::string(freedBuf)));
         dialog->addButton(tr("pipensx/installed/archive_action"),
-                          [this, title = std::move(title)] {
-            beginArchive(title);
+                          [this, alive, title = std::move(title)] {
+            if (alive->load())
+                beginArchive(title);
         });
         dialog->addButton(tr("pipensx/common/cancel"), [] {});
         dialog->open();
@@ -1422,12 +1497,13 @@ private:
                 selectTitle(title);
                 break;
             }
-        if (empty)
+        const bool showEmpty = empty && !dataSource_->isLoading();
+        if (showEmpty)
             ensureEmptyState()->setVisibility(brls::Visibility::VISIBLE);
         else if (emptyState_)
             emptyState_->setVisibility(brls::Visibility::GONE);
-        recyclerHost_->setVisibility(empty ? brls::Visibility::GONE
-                                           : brls::Visibility::VISIBLE);
+        recyclerHost_->setVisibility(showEmpty ? brls::Visibility::GONE
+                                               : brls::Visibility::VISIBLE);
         const size_t updateCount = dataSource_->updateTitles().size();
         if (updatesButton_) {
             updatesButton_->setVisibility(updateCount > 0
@@ -1439,17 +1515,11 @@ private:
             }
         }
         setAncestorActionHidden(this, brls::BUTTON_X, updateCount == 0);
-        std::string text = tr("pipensx/installed/count", count);
-        if (updateCount > 0)
-            text += "   " + tr("pipensx/updates/count", updateCount);
-        if (updates_->stale(installed_->generation(),
-                            settings_->get().lastMetadataRefreshMs))
-            text += "   " + tr("pipensx/installed/update_stale");
-        status_->setText(text);
+        refreshStatusText();
         if (onUpdateCount_)
             onUpdateCount_(allUpdateCount());
         if (ownsFocus) {
-            if (empty) {
+            if (showEmpty) {
                 brls::Application::giveFocus(ensureEmptyState());
             } else {
                 recycler_->selectRowAt(focusedIndex, false);
@@ -1458,59 +1528,114 @@ private:
         }
     }
 
+    void refreshStatusText() {
+        if (!status_)
+            return;
+        if (refreshing_) {
+            status_->setText(tr("pipensx/installed/refreshing"));
+            return;
+        }
+        if (checkAllInFlight_ || uninstallPlanInFlight_ ||
+            archiveInspectInFlight_ ||
+            (portScanInFlight_ && portsOnly_ && !cachedPortIdsValid_)) {
+            status_->setText(tr("pipensx/settings/checking"));
+            return;
+        }
+        const size_t count = dataSource_ ? dataSource_->titleCount() : 0;
+        const size_t updateCount =
+            dataSource_ ? dataSource_->updateTitles().size() : 0;
+        std::string text = tr("pipensx/installed/count", count);
+        if (updateCount > 0)
+            text += "   " + tr("pipensx/updates/count", updateCount);
+        if (!checkAllInFlight_ &&
+            updates_->stale(installed_->generation(),
+                            settings_->get().lastMetadataRefreshMs))
+            text += "   " + tr("pipensx/installed/update_stale");
+        status_->setText(text);
+    }
+
     size_t allUpdateCount() const {
         size_t count = 0;
         for (const auto& title : installed_->titles()) {
             if (title.isArchived || title.publisher == "pipensx Retro")
                 continue;
-            const auto found = updates_->results().find(title.titleId);
+            const auto found = resultsSnapshot_.find(title.titleId);
             if (!updates_->isIgnored(title.titleId) &&
-                found != updates_->results().end() &&
+                found != resultsSnapshot_.end() &&
                 found->second.state == GameUpdateState::UpdateAvailable)
                 ++count;
         }
         return count;
     }
 
-    const std::unordered_set<std::string>& portTitleIds() const {
+    void ensurePortTitleIdsFresh() {
         const uint64_t gen = catalog_ ? catalog_->generation() : 0;
         const uint64_t instGen = installed_ ? installed_->generation() : 0;
-        if (cachedPortCatalogGen_ == gen && cachedPortInstalledGen_ == instGen &&
-            cachedPortIdsValid_)
-            return cachedPortTitleIds_;
-        cachedPortTitleIds_.clear();
-        cachedPortCatalogGen_ = gen;
-        cachedPortInstalledGen_ = instGen;
-        cachedPortIdsValid_ = true;
-        if (catalog_) {
-            for (const auto& entry : catalog_->entries()) {
-                if (!catalogEntryIsPort(entry, nullptr))
-                    continue;
-                if (!entry.titleId.empty())
-                    cachedPortTitleIds_.insert(catalogLower(entry.titleId));
-                for (const auto& item : entry.titles) {
-                    if (!item.titleId.empty())
-                        cachedPortTitleIds_.insert(catalogLower(item.titleId));
+        if (cachedPortIdsValid_ && cachedPortCatalogGen_ == gen &&
+            cachedPortInstalledGen_ == instGen)
+            return;
+        if (portScanInFlight_) {
+            portScanQueued_ = true;
+            return;
+        }
+        portScanInFlight_ = true;
+        if (!cachedPortIdsValid_ && portsOnly_ && dataSource_)
+            dataSource_->setLoading(true);
+        auto alive = alive_;
+        auto catalogEntries = catalog_ ? catalog_->sharedEntries() : nullptr;
+        PortUninstallService* portUninstall = portUninstall_;
+        brls::async([this, alive, catalogEntries = std::move(catalogEntries),
+                     portUninstall, gen, instGen] {
+            std::unordered_set<std::string> ids;
+            if (catalogEntries) {
+                for (const auto& entry : *catalogEntries) {
+                    if (!catalogEntryIsPort(entry, nullptr))
+                        continue;
+                    if (!entry.titleId.empty())
+                        ids.insert(catalogLower(entry.titleId));
+                    for (const auto& item : entry.titles) {
+                        if (!item.titleId.empty())
+                            ids.insert(catalogLower(item.titleId));
+                    }
                 }
             }
-        }
-        if (portUninstall_) {
-            for (const auto& id : portUninstall_->deployedTitleIds()) {
-                if (!id.empty())
-                    cachedPortTitleIds_.insert(catalogLower(id));
+            if (portUninstall) {
+                for (const auto& id : portUninstall->deployedTitleIds()) {
+                    if (!id.empty())
+                        ids.insert(catalogLower(id));
+                }
             }
-        }
-        return cachedPortTitleIds_;
+            brls::sync([this, alive, ids = std::move(ids), gen,
+                        instGen]() mutable {
+                if (!alive->load())
+                    return;
+                portScanInFlight_ = false;
+                const bool changed =
+                    !cachedPortIdsValid_ || cachedPortTitleIds_ != ids;
+                cachedPortTitleIds_ = std::move(ids);
+                cachedPortCatalogGen_ = gen;
+                cachedPortInstalledGen_ = instGen;
+                cachedPortIdsValid_ = true;
+                if (dataSource_)
+                    dataSource_->setLoading(false);
+                const bool requeue = portScanQueued_;
+                portScanQueued_ = false;
+                if (changed || portsOnly_)
+                    reload();
+                if (requeue)
+                    ensurePortTitleIdsFresh();
+            });
+        });
     }
 
-    std::vector<InstalledTitle> sectionTitles() const {
+    std::vector<InstalledTitle> sectionTitles() {
+        ensurePortTitleIdsFresh();
         std::vector<InstalledTitle> titles;
-        const auto& portIds = portTitleIds();
         for (const auto& title : installed_->titles()) {
             if (title.publisher == "pipensx Retro")
                 continue;
             const bool port = !title.isArchived &&
-                portIds.count(catalogLower(title.titleId)) != 0;
+                cachedPortTitleIds_.count(catalogLower(title.titleId)) != 0;
             if (port == portsOnly_)
                 titles.push_back(title);
         }
@@ -1609,10 +1734,13 @@ private:
     RestoreStartedCallback onRestoreStarted_;
     bool checkOnEntry_ = true;
     bool portsOnly_ = false;
-    mutable std::unordered_set<std::string> cachedPortTitleIds_;
-    mutable uint64_t cachedPortCatalogGen_ = 0;
-    mutable uint64_t cachedPortInstalledGen_ = 0;
-    mutable bool cachedPortIdsValid_ = false;
+    std::unordered_set<std::string> cachedPortTitleIds_;
+    uint64_t cachedPortCatalogGen_ = 0;
+    uint64_t cachedPortInstalledGen_ = 0;
+    bool cachedPortIdsValid_ = false;
+    bool portScanInFlight_ = false;
+    bool portScanQueued_ = false;
+    GameUpdateResults resultsSnapshot_;
     std::function<void(size_t)> onUpdateCount_;
     brls::Button* updatesButton_ = nullptr;
     InstalledTitle selectedTitle_;
@@ -1623,8 +1751,12 @@ private:
     InstalledDataSource* dataSource_ = nullptr;
     std::shared_ptr<std::atomic<bool>> alive_;
     bool refreshing_ = false;
+    bool checkAllInFlight_ = false;
+    bool checkAllPending_ = false;
     bool uninstallInFlight_ = false;
+    bool uninstallPlanInFlight_ = false;
     bool archiveInFlight_ = false;
+    bool archiveInspectInFlight_ = false;
     bool updateAllInFlight_ = false;
     bool pendingReload_ = false;
     std::string pendingFocusedTitleId_;

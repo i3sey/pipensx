@@ -565,7 +565,7 @@ private:
     }
 
     void refreshDeploy(const DownloadTask& task) {
-        if (!deploy_ || (manager_ && isRetroDownloadTask(manager_->rootPath(), taskId_))) {
+        if (!deploy_ || cachedIsRetro_) {
             setSwitchFilesVisible(false);
             return;
         }

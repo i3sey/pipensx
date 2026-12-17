@@ -63,7 +63,7 @@ private:
 
     RetroSettings retroSettings_;
     std::string activeConsole_ = "gba";
-    RetroCatalogSnapshot snapshot_;
+    std::shared_ptr<const RetroCatalogSnapshot> snapshot_;
     bool sharedLoaded_ = false;
     std::string query_, failure_;
     SortMode sortMode_ = SortMode::SeedsDesc;

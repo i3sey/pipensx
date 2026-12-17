@@ -114,6 +114,39 @@ inline void refreshUltraNxIndexAsync(
     });
 }
 
+inline void loadOrRefreshUltraNxIndexAsync(
+    AppSettings* settings, UltraNxIndexService* index, bool refreshOnMiss,
+    std::shared_ptr<std::atomic<bool>> alive = {},
+    std::function<void(bool ok, const std::string& error)> onDone = {}) {
+    if (!index)
+        return;
+    UltraNxCredentials creds;
+    if (settings) {
+        const AppSettingsData v = settings->get();
+        creds.username = v.ultraNxUsername;
+        creds.password = v.ultraNxPassword;
+        creds.accessToken = v.ultraNxAccessToken;
+    }
+    brls::async([index, creds = std::move(creds), refreshOnMiss,
+                 alive = std::move(alive),
+                 onDone = std::move(onDone)]() mutable {
+        std::string err;
+        bool ok = index->load(err);
+        if (!ok && refreshOnMiss) {
+            err.clear();
+            UltraNxClient client(creds);
+            ok = index->refresh(client, err);
+        }
+        brls::sync([ok, err = std::move(err), alive = std::move(alive),
+                    onDone = std::move(onDone)]() {
+            if (alive && !alive->load())
+                return;
+            if (onDone)
+                onDone(ok, err);
+        });
+    });
+}
+
 // File picker activity for choosing Base / Update / DLCs and Install vs Download.
 class UltraNxFilePickerActivity : public brls::Activity {
 public:

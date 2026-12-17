@@ -285,7 +285,8 @@ public:
     ~BatchInstallActivity() override {
         alive_->store(false);
         cancelled_->store(true);
-        if (debridMode_ && !enqueueFinished_ && prepared_ && manager_) {
+        if (debridMode_ && !enqueueFinished_ && !enqueueInFlight_ &&
+            prepared_ && manager_) {
             for (const PreparedCatalogInstall& item : prepared_->items())
                 if (!item.debridId.empty())
                     manager_->cleanupDebridAsync(debridProviderKind_,
@@ -306,7 +307,7 @@ public:
     }
 
     void togglePrepared(size_t index) {
-        if (!prepared_ || enqueueValidationInFlight_ ||
+        if (!prepared_ || enqueueValidationInFlight_ || enqueueInFlight_ ||
             index >= prepared_->items().size())
             return;
         prepared_->items()[index].selected =
@@ -385,7 +386,7 @@ private:
     }
 
     void setAllPrepared(bool selected) {
-        if (!prepared_ || enqueueValidationInFlight_)
+        if (!prepared_ || enqueueValidationInFlight_ || enqueueInFlight_)
             return;
         for (PreparedCatalogInstall& item : prepared_->items())
             item.selected = selected;
@@ -454,7 +455,7 @@ private:
             meter_->setUnavailable();
 
         const bool enabled = storageReady_ && !enqueueValidationInFlight_ &&
-            selected > 0 && !estimate.overflow &&
+            !enqueueInFlight_ && selected > 0 && !estimate.overflow &&
             check.status != InstallSpaceCheckStatus::Insufficient;
         enqueue_->setState(enabled ? brls::ButtonState::ENABLED
                                    : brls::ButtonState::DISABLED);
@@ -463,7 +464,7 @@ private:
 
     void enqueuePrepared() {
         if (!prepared_ || enqueueFinished_ || enqueueValidationInFlight_ ||
-            !storageReady_)
+            enqueueInFlight_ || !storageReady_)
             return;
         const auto estimate = prepared_->selectedSpace();
         if (estimate.selectedFiles == 0 || estimate.overflow) {
@@ -514,46 +515,71 @@ private:
     }
 
     void enqueueValidated() {
-        pipensx::BatchEnqueueResult result =
-            debridMode_ && debridProvider_
-                ? installer_->enqueueViaDebrid(
-                      *prepared_, *manager_, settings_->get().debridProvider,
-                      *debridProvider_)
-                : installer_->enqueue(*prepared_, *manager_);
-        for (const std::string& hash : result.queuedInfoHashes)
-            remaining_.erase(catalogLower(hash));
-        if (completion_)
-            completion_(remaining_);
-        enqueueFinished_ = true;
-        std::string message = tr("pipensx/batch/added",
-                                 result.taskIds.size());
-        const size_t failures = prepared_->failures().size() +
-                                result.failures.size();
-        if (failures)
-            message += tr("pipensx/batch/added_failed", failures);
-        if (result.skipped)
-            message += tr("pipensx/batch/added_skipped", result.skipped);
-        if (!remaining_.empty())
-            message += tr("pipensx/batch/retry_note");
-        size_t shown = 0;
-        for (const pipensx::BatchItemFailure& failure :
-             prepared_->failures()) {
-            if (shown++ == 3)
-                break;
-            message += "\n" + failure.entry.title + ": " + failure.error;
-        }
-        for (const pipensx::BatchItemFailure& failure : result.failures) {
-            if (shown++ == 3)
-                break;
-            message += "\n" + failure.entry.title + ": " + failure.error;
-        }
-        status_->setText(message);
-        recyclerHost_->setVisibility(brls::Visibility::GONE);
-        controls_->setVisibility(brls::Visibility::GONE);
-        resultControls_->setVisibility(brls::Visibility::VISIBLE);
-        resultBack_->setText(remaining_.empty()
-                                 ? tr("pipensx/batch/back_to_catalog")
-                                 : tr("pipensx/batch/back_to_selected"));
+        if (!prepared_ || enqueueFinished_ || enqueueInFlight_)
+            return;
+        enqueueInFlight_ = true;
+        enqueue_->setState(brls::ButtonState::DISABLED);
+        status_->setText(tr("pipensx/batch/preparing"));
+        auto alive = alive_;
+        auto installer = installer_;
+        auto prepared = prepared_;
+        auto provider = debridProvider_;
+        DownloadManager* manager = manager_;
+        const bool debridMode = debridMode_;
+        const DebridProviderKind providerKind =
+            settings_ ? settings_->get().debridProvider : debridProviderKind_;
+        brls::async([this, alive, installer, prepared, provider, manager,
+                     debridMode, providerKind] {
+            pipensx::BatchEnqueueResult result =
+                debridMode && provider
+                    ? installer->enqueueViaDebrid(*prepared, *manager,
+                                                  providerKind, *provider)
+                    : installer->enqueue(*prepared, *manager);
+            brls::sync([this, alive, result = std::move(result)]() mutable {
+                if (!alive->load())
+                    return;
+                enqueueInFlight_ = false;
+                for (const std::string& hash : result.queuedInfoHashes)
+                    remaining_.erase(catalogLower(hash));
+                if (completion_)
+                    completion_(remaining_);
+                enqueueFinished_ = true;
+                std::string message = tr("pipensx/batch/added",
+                                         result.taskIds.size());
+                const size_t failures = prepared_->failures().size() +
+                                        result.failures.size();
+                if (failures)
+                    message += tr("pipensx/batch/added_failed", failures);
+                if (result.skipped)
+                    message += tr("pipensx/batch/added_skipped",
+                                  result.skipped);
+                if (!remaining_.empty())
+                    message += tr("pipensx/batch/retry_note");
+                size_t shown = 0;
+                for (const pipensx::BatchItemFailure& failure :
+                     prepared_->failures()) {
+                    if (shown++ == 3)
+                        break;
+                    message += "\n" + failure.entry.title + ": " +
+                               failure.error;
+                }
+                for (const pipensx::BatchItemFailure& failure :
+                     result.failures) {
+                    if (shown++ == 3)
+                        break;
+                    message += "\n" + failure.entry.title + ": " +
+                               failure.error;
+                }
+                status_->setText(message);
+                resultControls_->setVisibility(brls::Visibility::VISIBLE);
+                resultBack_->setText(remaining_.empty()
+                                         ? tr("pipensx/batch/back_to_catalog")
+                                         : tr("pipensx/batch/back_to_selected"));
+                brls::Application::giveFocus(resultBack_);
+                recyclerHost_->setVisibility(brls::Visibility::GONE);
+                controls_->setVisibility(brls::Visibility::GONE);
+            });
+        });
     }
 
     void refreshStorageSnapshots() {
@@ -610,6 +636,7 @@ private:
     bool storageQueryInFlight_ = false;
     bool storageReady_ = false;
     bool enqueueValidationInFlight_ = false;
+    bool enqueueInFlight_ = false;
     bool enqueueFinished_ = false;
     bool debridMode_ = false;
 };

@@ -114,10 +114,6 @@ public:
             return;
         }
 
-        const bool isRetro = retroPrep.active ||
-            (!appRoot.empty() && task.status == DownloadStatus::Completed &&
-             isRetroDownloadTask(appRoot, task.id));
-
         paintedId_ = task.id;
         paintedStatus_ = task.status;
         painted_ = nextPaint;
@@ -217,7 +213,7 @@ public:
                 setTextIfChanged(status_, tr("pipensx/deploy/cancelled"));
             }
         }
-        const bool retroPrepActive = isRetro && retroPrep.active;
+        const bool retroPrepActive = retroPrep.active;
         if (retroPrepActive) {
             const char* phaseKey = retroPrep.creatingForwarder
                 ? "pipensx/retro/home_working"
