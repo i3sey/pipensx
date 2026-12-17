@@ -118,8 +118,8 @@ public:
         bar_->setData(0, 0, 0, false);
         installDot_->setInsufficient(false);
         refreshHeader();
-        value_->setText("");
-        caption_->setText(tr("pipensx/storage/unavailable"));
+        setLabelTextIfChanged(value_, "");
+        setLabelTextIfChanged(caption_, tr("pipensx/storage/unavailable"));
     }
 
     // Footer: just used vs free of the whole card.
@@ -131,8 +131,9 @@ public:
         bar_->setData(total, free, 0, false);
         installDot_->setInsufficient(false);
         refreshHeader();
-        value_->setText(formatBytesShort(free));
-        caption_->setText(tr("pipensx/storage/free", formatBytesShort(free)));
+        setLabelTextIfChanged(value_, formatBytesShort(free));
+        setLabelTextIfChanged(
+            caption_, tr("pipensx/storage/free", formatBytesShort(free)));
     }
 
     void setGamePending(uint64_t total, uint64_t free) {
@@ -144,8 +145,9 @@ public:
         installDot_->setInsufficient(false);
         refreshHeader();
         value_->setTextColor(theme::textPrimary());
-        value_->setText(tr("pipensx/storage/preliminary"));
-        caption_->setText(tr("pipensx/storage/free", formatBytesShort(free)));
+        setLabelTextIfChanged(value_, tr("pipensx/storage/preliminary"));
+        setLabelTextIfChanged(
+            caption_, tr("pipensx/storage/free", formatBytesShort(free)));
     }
 
     void setGameEstimate(uint64_t total, uint64_t free,
@@ -165,10 +167,12 @@ public:
         const std::string sizeStr =
             (approximate ? "≈" : "") + formatBytes(installBytes);
         value_->setTextColor(insufficient ? theme::error() : theme::success());
-        value_->setText(tr(insufficient ? "pipensx/storage/no_space_short"
-                                        : "pipensx/storage/fits_short",
-                           sizeStr));
-        caption_->setText(tr("pipensx/storage/free", formatBytesShort(free)));
+        setLabelTextIfChanged(
+            value_, tr(insufficient ? "pipensx/storage/no_space_short"
+                                    : "pipensx/storage/fits_short",
+                       sizeStr));
+        setLabelTextIfChanged(
+            caption_, tr("pipensx/storage/free", formatBytesShort(free)));
     }
 
     void setSelectionEstimate(uint64_t total, uint64_t free,
@@ -188,7 +192,8 @@ public:
         bar_->setData(total, free, required, insufficient);
         installDot_->setInsufficient(insufficient);
         refreshHeader();
-        value_->setText(tr("pipensx/storage/free", formatBytes(free)));
+        setLabelTextIfChanged(value_,
+                              tr("pipensx/storage/free", formatBytes(free)));
         caption_->setSingleLine(false);
         std::string text = tr("pipensx/storage/selection_totals",
             formatBytes(estimate.selectedBytes),
@@ -202,7 +207,7 @@ public:
         if (insufficient)
             text += tr("pipensx/storage/caption_need",
                        formatBytes(check.shortfallBytes));
-        caption_->setText(text);
+        setLabelTextIfChanged(caption_, text);
     }
 
     // Pre-install: overlay how much this install will take on top of used space.
@@ -215,8 +220,8 @@ public:
         bar_->setData(total, free, installBytes, insufficient);
         installDot_->setInsufficient(insufficient);
         refreshHeader();
-        value_->setText(tr("pipensx/storage/install_bytes",
-                           formatBytes(installBytes)));
+        setLabelTextIfChanged(value_, tr("pipensx/storage/install_bytes",
+                                         formatBytes(installBytes)));
         caption_->setSingleLine(!stackedHeader_);
         const uint64_t used = total >= free ? total - free : 0;
         std::string text = tr("pipensx/storage/caption", formatBytes(used),
@@ -229,7 +234,7 @@ public:
         } else if (nszUnknown) {
             text += tr("pipensx/storage/caption_nsz");
         }
-        caption_->setText(text);
+        setLabelTextIfChanged(caption_, text);
     }
 
 private:
@@ -442,21 +447,26 @@ private:
         return dot;
     }
 
+    static void setLabelTextIfChanged(brls::Label* label,
+                                      const std::string& text) {
+        if (label && label->getFullText() != text)
+            label->setText(text);
+    }
+
     void refreshHeader() {
         // Storage polling also calls setHeader(); keep unchanged text stable.
-        if (title_->getFullText() != headerTitle_)
-            title_->setText(headerTitle_);
+        setLabelTextIfChanged(title_, headerTitle_);
     }
 
     void applyVisibility() {
-        head_->setVisibility(hasHeader_ && !compact_
-                                 ? brls::Visibility::VISIBLE
-                                 : brls::Visibility::GONE);
-        foot_->setVisibility(compact_ ? brls::Visibility::GONE
-                                      : brls::Visibility::VISIBLE);
-        legend_->setVisibility(hasLegend_ && !compact_
-                                   ? brls::Visibility::VISIBLE
-                                   : brls::Visibility::GONE);
+        setVisibilityIfChanged(head_, hasHeader_ && !compact_
+                                          ? brls::Visibility::VISIBLE
+                                          : brls::Visibility::GONE);
+        setVisibilityIfChanged(foot_, compact_ ? brls::Visibility::GONE
+                                               : brls::Visibility::VISIBLE);
+        setVisibilityIfChanged(legend_, hasLegend_ && !compact_
+                                            ? brls::Visibility::VISIBLE
+                                            : brls::Visibility::GONE);
     }
 
     brls::Box* head_ = nullptr;

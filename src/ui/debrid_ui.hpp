@@ -191,7 +191,6 @@ public:
             pairingAvailable = server_->start(error);
             if (pairingAvailable) {
                 timer_.setCallback([this] { pollPairing(); });
-                timer_.start(500);
             } else {
                 server_.reset();
             }
@@ -268,6 +267,17 @@ public:
             });
         }
         refresh();
+    }
+
+    void willAppear(bool resetState) override {
+        brls::Box::willAppear(resetState);
+        if (server_)
+            timer_.start(500);
+    }
+
+    void willDisappear(bool resetState) override {
+        timer_.stop();
+        brls::Box::willDisappear(resetState);
     }
 
     ~DebridLinkView() override {

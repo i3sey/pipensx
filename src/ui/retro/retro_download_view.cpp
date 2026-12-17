@@ -1173,34 +1173,46 @@ public:
         addView(scroll_);
 
         refreshList();
+        timer_.setCallback([this] { pollProgress(); });
+    }
+
+    void willAppear(bool resetState) override {
+        brls::Box::willAppear(resetState);
+        pollProgress();
+        timer_.start(150);
+    }
+
+    void willDisappear(bool resetState) override {
+        timer_.stop();
+        brls::Box::willDisappear(resetState);
     }
 
     ~RetroEmulatorsView() override {
+        timer_.stop();
         job_->alive = false;
         job_->cancelled = true;
     }
 
-    void draw(NVGcontext* vg, float x, float y, float w, float h, brls::Style style,
-              brls::FrameContext* ctx) override {
-        if (busy_ && !job_->cancelled) {
-            const uint64_t rec = job_->received;
-            const uint64_t tot = job_->total;
-            if (rec != lastRec_) {
-                lastRec_ = rec;
-                if (tot > 0) {
-                    const int pct = static_cast<int>(std::min<uint64_t>(100, rec * 100 / tot));
-                    status_->setText(pct < 100
-                                         ? tr("pipensx/retro/downloading", pct)
-                                         : tr("pipensx/retro/installing"));
-                } else if (rec > 0) {
-                    status_->setText(tr("pipensx/retro/downloading_bytes", formatBytes(rec)));
-                }
-            }
-        }
-        brls::Box::draw(vg, x, y, w, h, style, ctx);
-    }
-
 private:
+    void pollProgress() {
+        if (!busy_ || job_->cancelled)
+            return;
+        const uint64_t rec = job_->received;
+        const uint64_t tot = job_->total;
+        if (rec == lastRec_)
+            return;
+        lastRec_ = rec;
+        if (tot > 0) {
+            const int pct =
+                static_cast<int>(std::min<uint64_t>(100, rec * 100 / tot));
+            setTextIfChanged(status_, pct < 100
+                                          ? tr("pipensx/retro/downloading", pct)
+                                          : tr("pipensx/retro/installing"));
+        } else if (rec > 0) {
+            setTextIfChanged(
+                status_, tr("pipensx/retro/downloading_bytes", formatBytes(rec)));
+        }
+    }
     static void addStatusBadge(brls::Box* parent, const std::string& text,
                                NVGcolor fg, NVGcolor bg) {
         auto* pill = new brls::Box(brls::Axis::ROW);
@@ -1553,6 +1565,7 @@ private:
     brls::Label* status_ = nullptr;
     StickScrollingFrame* scroll_ = nullptr;
     brls::Box* list_ = nullptr;
+    brls::RepeatingTimer timer_;
     bool busy_ = false;
     bool initialFocused_ = false;
     uint64_t lastRec_ = UINT64_MAX;
@@ -1604,21 +1617,28 @@ public:
         scroll->setContentView(content);
         addView(scroll);
         refresh();
+        timer_.setCallback([this] {
+            if (!busy_ && !failed_)
+                refresh();
+        });
+    }
+
+    void willAppear(bool resetState) override {
+        brls::Box::willAppear(resetState);
+        if (!busy_ && !failed_)
+            refresh();
+        timer_.start(1000);
+    }
+
+    void willDisappear(bool resetState) override {
+        timer_.stop();
+        brls::Box::willDisappear(resetState);
     }
 
     ~OperationView() override {
+        timer_.stop();
         job_->alive = false;
         job_->cancelled = true;
-    }
-
-    void draw(NVGcontext* vg, float x, float y, float w, float h, brls::Style style,
-              brls::FrameContext* context) override {
-        const auto now = std::chrono::steady_clock::now();
-        if (!busy_ && !failed_ && now - lastPoll_ > std::chrono::seconds(1)) {
-            lastPoll_ = now;
-            refresh();
-        }
-        brls::Box::draw(vg, x, y, w, h, style, context);
     }
 
 private:
@@ -1673,7 +1693,7 @@ private:
             prepare_->setState(busy_ ? brls::ButtonState::DISABLED : brls::ButtonState::ENABLED);
             const auto count = std::count_if(operation_.games.begin(), operation_.games.end(),
                                              [](const auto& g) { return g.selected; });
-            status_->setText(tr("pipensx/retro/prepared", operation_.games.size(), count));
+            setTextIfChanged(status_, tr("pipensx/retro/prepared", operation_.games.size(), count));
             return;
         }
         const auto task = manager_ ? manager_->snapshotUi(operation_.taskId) : std::nullopt;
@@ -1681,9 +1701,9 @@ private:
                               task->status == DownloadStatus::Completed;
         prepare_->setState(!busy_ && (complete || !task) ? brls::ButtonState::ENABLED
                                                          : brls::ButtonState::DISABLED);
-        status_->setText(tr(!task      ? "pipensx/retro/task_missing"
-                            : complete ? "pipensx/retro/download_ready"
-                                       : "pipensx/retro/wait_download"));
+        setTextIfChanged(status_, tr(!task      ? "pipensx/retro/task_missing"
+                                     : complete ? "pipensx/retro/download_ready"
+                                                : "pipensx/retro/wait_download"));
     }
 
     void prepare() {
@@ -1823,8 +1843,8 @@ private:
     brls::Label* status_ = nullptr;
     RetroActionButton *prepare_ = nullptr, *cancelBtn_ = nullptr, *games_ = nullptr,
                       *library_ = nullptr, *deleteBtn_ = nullptr;
+    brls::RepeatingTimer timer_;
     bool busy_ = false, failed_ = false;
-    std::chrono::steady_clock::time_point lastPoll_{};
 };
 
 // ============================================================================

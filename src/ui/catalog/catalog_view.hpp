@@ -350,8 +350,8 @@ public:
             return true;
         });
         autorunBanner_->addView(autorunInstallButton_);
+        autorunBanner_->setVisibility(brls::Visibility::GONE);
         addView(autorunBanner_);
-        updateAutorunBanner();
 
         recyclerHost_ = recyclerHost(recycler_);
         addView(recyclerHost_);
@@ -397,13 +397,12 @@ public:
         observedPendingDebridGeneration_ =
             manager_ ? manager_->pendingDebrid().generation() : 0;
         timer_.setCallback([this] { refreshLiveState(); });
-        scheduleStorageRefresh();
         refreshCatalogIfDue();
     }
 
     void willAppear(bool resetState) override {
         brls::Box::willAppear(resetState);
-        updateAutorunBanner();
+        updateAutorunBanner(true);
         syncPendingDebridChanges();
         timer_.start(1000);
         if (deferredBrowse_ && !activityStackHasOverlay()) {
@@ -1641,8 +1640,8 @@ private:
     }
 
     void refreshLiveState() {
-        scheduleStorageRefresh();
-        updateAutorunBanner();
+        if (fitsOnly_)
+            scheduleStorageRefresh();
         if (deferredBrowse_ && !activityStackHasOverlay()) {
             auto ready = std::move(deferredBrowse_);
             const bool preserve = deferredPreserveViewport_;
@@ -1706,6 +1705,8 @@ private:
     }
 
     void scheduleStorageRefresh() {
+        if (!fitsOnly_)
+            return;
         const uint64_t now = now_ms();
         if (storageRefreshInFlight_ ||
             (lastStorageRefreshMs_ &&
@@ -1920,7 +1921,21 @@ private:
                 });
             }
             if (fetchCatalog) {
-                auto progressCb = [this, alive, cancelled](float p) {
+                auto lastProgressPct = std::make_shared<int>(-1);
+                auto lastProgressMs = std::make_shared<uint64_t>(0);
+                auto progressCb = [this, alive, cancelled, lastProgressPct,
+                                   lastProgressMs](float p) {
+                    const int pct =
+                        std::clamp(static_cast<int>(p * 100.0f), 0, 100);
+                    const uint64_t now = now_ms();
+                    const bool finished = p >= 1.0f;
+                    if (!finished && pct == *lastProgressPct)
+                        return;
+                    if (!finished && *lastProgressMs != 0 &&
+                        now - *lastProgressMs < 100)
+                        return;
+                    *lastProgressPct = pct;
+                    *lastProgressMs = now;
                     brls::sync([this, alive, cancelled, p] {
                         if (!alive->load() || refreshCancellation_ != cancelled ||
                             cancelled->load(std::memory_order_relaxed))
@@ -2046,24 +2061,30 @@ private:
         return isAutorunInstalled("sdmc:");
     }
 
-    void updateAutorunBanner() {
+    void updateAutorunBanner(bool recheck = false) {
         if (!autorunBanner_)
             return;
         if (section_ == CatalogSection::AutoRun &&
-            (runtimeInstallInFlight_->load() || !isAutorunRuntimeInstalled())) {
-            autorunBanner_->setVisibility(brls::Visibility::VISIBLE);
+            (recheck || !autorunRuntimeChecked_)) {
+            autorunRuntimeInstalled_ = isAutorunRuntimeInstalled();
+            autorunRuntimeChecked_ = true;
+        }
+        if (section_ == CatalogSection::AutoRun &&
+            (runtimeInstallInFlight_->load() || !autorunRuntimeInstalled_)) {
+            setVisibilityIfChanged(autorunBanner_, brls::Visibility::VISIBLE);
         } else {
             if (autorunInstallButton_ &&
                 brls::Application::getCurrentFocus() == autorunInstallButton_) {
                 brls::Application::giveFocus(searchField_);
             }
-            autorunBanner_->setVisibility(brls::Visibility::GONE);
+            setVisibilityIfChanged(autorunBanner_, brls::Visibility::GONE);
         }
     }
 
     void startRuntimeInstallation() {
         if (runtimeInstallInFlight_->exchange(true))
             return;
+        updateAutorunBanner(false);
         if (autorunInstallButton_) {
             autorunInstallButton_->setState(brls::ButtonState::DISABLED);
             autorunInstallButton_->setAlpha(1.0f);
@@ -2075,17 +2096,37 @@ private:
         auto inFlight = runtimeInstallInFlight_;
         AutorunService* autorun = autorun_;
         brls::async([this, alive, inFlight, autorun]() {
-            auto progress = [this, alive](bool extracting, uint64_t current, uint64_t total) {
+            struct ProgressThrottle {
+                bool hasLast = false;
+                bool lastExtracting = false;
+                uint64_t lastSyncMs = 0;
+                std::string lastText;
+            };
+            auto throttle = std::make_shared<ProgressThrottle>();
+            auto progress = [this, alive, throttle](bool extracting, uint64_t current, uint64_t total) {
+                const uint64_t now = now_ms();
+                const bool phaseChanged =
+                    !throttle->hasLast || throttle->lastExtracting != extracting;
+                const bool finished = total > 0 && current >= total;
+                if (!phaseChanged && !finished &&
+                    (now - throttle->lastSyncMs < 100))
+                    return;
                 const float fill = total ? std::min(1.0f, float(current) / total) : 0.0f;
                 const auto text = extracting
                     ? tr("pipensx/autorun/runtime_extracting", current / (1024 * 1024))
                     : (total ? tr("pipensx/autorun/runtime_downloading", int(fill * 100))
                              : tr("pipensx/autorun/runtime_downloading_bytes", current / (1024 * 1024)));
+                if (!phaseChanged && text == throttle->lastText)
+                    return;
+                throttle->hasLast = true;
+                throttle->lastExtracting = extracting;
+                throttle->lastSyncMs = now;
+                throttle->lastText = text;
                 brls::sync([this, alive, fill, text] {
                     if (!alive->load()) return;
-                    autorunInstallButton_->setText(text);
+                    setTextIfChanged(autorunInstallButton_, text);
                     autorunInstallButton_->setProgress(fill);
-                    autorunBannerLabel_->setText(text);
+                    setTextIfChanged(autorunBannerLabel_, text);
                 });
             };
             std::string error;
@@ -2117,7 +2158,7 @@ private:
                 autorunBannerLabel_->setText(ok
                     ? tr("pipensx/autorun/runtime_installed")
                     : tr("pipensx/autorun/runtime_install_failed", error));
-                updateAutorunBanner();
+                updateAutorunBanner(true);
                 if (ok) {
                     brls::Application::notify(tr("pipensx/autorun/runtime_installed"));
                 } else {
@@ -2273,6 +2314,8 @@ private:
     StorageSpaceSnapshot storage_;
     uint64_t lastStorageRefreshMs_ = 0;
     bool storageRefreshInFlight_ = false;
+    bool autorunRuntimeChecked_ = false;
+    bool autorunRuntimeInstalled_ = false;
     brls::Button* randomButton_ = nullptr;
     std::optional<size_t> lastRandomRow_;
 };

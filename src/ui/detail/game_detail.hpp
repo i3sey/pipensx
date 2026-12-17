@@ -181,6 +181,7 @@ public:
 
     void willAppear(bool resetState) override {
         brls::Activity::willAppear(resetState);
+        receiptCacheValid_ = false;
         timer_.start(500);
     }
 
@@ -972,8 +973,24 @@ private:
             return;
         const bool starred = favorites_ &&
                              favorites_->contains(entry_.infoHash);
+        const int state = starred ? 1 : 0;
+        if (lastFavoriteStarred_ == state)
+            return;
+        lastFavoriteStarred_ = state;
         favorite_->setStyle(starred ? &brls::BUTTONSTYLE_PRIMARY
                                     : &brls::BUTTONSTYLE_DEFAULT);
+    }
+
+    static void setButtonStateIfChanged(brls::Button* button,
+                                        brls::ButtonState state,
+                                        int& cached) {
+        if (!button)
+            return;
+        const int next = state == brls::ButtonState::ENABLED ? 1 : 0;
+        if (cached == next)
+            return;
+        cached = next;
+        button->setState(state);
     }
 
     // Reflect live task state on the buttons. Skipped while resolving so the
@@ -987,9 +1004,11 @@ private:
             deploy_ ? deploy_->snapshot() : SwitchDeploySnapshot{};
         const bool deploying = task && deployState.active() &&
                                deployState.taskId == task->id;
+        if (wasDeploying_ && !deploying)
+            receiptCacheValid_ = false;
+        wasDeploying_ = deploying;
         if (task) {
-            if (uninstallBtn_)
-                uninstallBtn_->setVisibility(brls::Visibility::GONE);
+            setVisibilityIfChanged(uninstallBtn_, brls::Visibility::GONE);
             operationMessage_.clear();
             // O5: the button is the status surface — it stays vivid (enabled)
             // and shows a progress fill instead of greying out. Paused/Error
@@ -1010,11 +1029,15 @@ private:
                 setTextIfChanged(primary_, installButtonLabel(*task));
                 primary_->setProgress(progressForButton(*task));
             }
-            primary_->setState(brls::ButtonState::ENABLED);
+            setButtonStateIfChanged(primary_, brls::ButtonState::ENABLED,
+                                    lastPrimaryState_);
             setTextIfChanged(secondary_, tr("pipensx/torrent/frame_title"));
-            secondary_->setState((deploying || task->status == DownloadStatus::Committing)
-                                     ? brls::ButtonState::DISABLED
-                                     : brls::ButtonState::ENABLED);
+            setButtonStateIfChanged(
+                secondary_,
+                (deploying || task->status == DownloadStatus::Committing)
+                    ? brls::ButtonState::DISABLED
+                    : brls::ButtonState::ENABLED,
+                lastSecondaryState_);
             // B6: an install/update failure used to leave only the raw
             // backend line; append the actionable hint (mods / firmware /
             // sigpatches) so a post-update "won't boot" names the fix.
@@ -1028,8 +1051,7 @@ private:
                                  tr("pipensx/downloads/status_completed_saved"));
         } else {
             if (auto pending = currentPendingDebrid()) {
-                if (uninstallBtn_)
-                    uninstallBtn_->setVisibility(brls::Visibility::GONE);
+                setVisibilityIfChanged(uninstallBtn_, brls::Visibility::GONE);
                 const char* providerName =
                     debridProviderName(pending->provider);
                 if (pending->ready) {
@@ -1057,34 +1079,47 @@ private:
                             : tr("pipensx/debrid/caching_status",
                                  providerName, pct));
                 }
-                primary_->setState(brls::ButtonState::ENABLED);
+                setButtonStateIfChanged(primary_, brls::ButtonState::ENABLED,
+                                        lastPrimaryState_);
                 setTextIfChanged(secondary_, tr("pipensx/torrent/frame_title"));
-                secondary_->setState(brls::ButtonState::ENABLED);
+                setButtonStateIfChanged(secondary_, brls::ButtonState::ENABLED,
+                                        lastSecondaryState_);
                 return;
             }
-            const bool isArchived = installed_ && installed_->isArchived(titleId_);
-            const bool isInstalled = installed_ && installed_->contains(titleId_);
+            ensureInstalledCache();
+            const bool isArchived = cachedTitleArchived_;
+            const bool isInstalled = cachedTitleInstalled_;
             const bool canRemove = canUninstallCurrent();
             const bool showRemove = canRemove && !busy_ && !uninstallInFlight_;
             if (uninstallBtn_) {
                 if (!showRemove && brls::Application::getCurrentFocus() == uninstallBtn_)
                     brls::Application::giveFocus(primary_);
-                uninstallBtn_->setVisibility(showRemove ? brls::Visibility::VISIBLE
-                                                        : brls::Visibility::GONE);
-                uninstallBtn_->setState(uninstallInFlight_ ? brls::ButtonState::DISABLED
-                                                           : brls::ButtonState::ENABLED);
+                setVisibilityIfChanged(uninstallBtn_,
+                                       showRemove ? brls::Visibility::VISIBLE
+                                                  : brls::Visibility::GONE);
+                setButtonStateIfChanged(
+                    uninstallBtn_,
+                    uninstallInFlight_ ? brls::ButtonState::DISABLED
+                                       : brls::ButtonState::ENABLED,
+                    lastUninstallState_);
             }
             setTextIfChanged(primary_, tr(isArchived
                 ? "pipensx/installed/restore_action"
                 : (isInstalled ? "pipensx/detail/install_extras"
                                : "pipensx/common/install")));
             primary_->setProgress(-1.0f);
-            primary_->setState(uninstallInFlight_ ? brls::ButtonState::DISABLED
-                                                  : brls::ButtonState::ENABLED);
+            setButtonStateIfChanged(
+                primary_,
+                uninstallInFlight_ ? brls::ButtonState::DISABLED
+                                   : brls::ButtonState::ENABLED,
+                lastPrimaryState_);
             setTextIfChanged(secondary_, tr(showRemove ? "pipensx/torrent/files_short"
                                                        : "pipensx/torrent/frame_title"));
-            secondary_->setState(uninstallInFlight_ ? brls::ButtonState::DISABLED
-                                                    : brls::ButtonState::ENABLED);
+            setButtonStateIfChanged(
+                secondary_,
+                uninstallInFlight_ ? brls::ButtonState::DISABLED
+                                   : brls::ButtonState::ENABLED,
+                lastSecondaryState_);
             if (!operationMessage_.empty())
                 setTextIfChanged(statusLabel_, operationMessage_);
             else if (isArchived)
@@ -1095,7 +1130,7 @@ private:
                     formatTitleVersion(latestVersionForEntry());
                 if (!latestXyz.empty() &&
                     titleVersionIsNewer(latestVersionForEntry(),
-                                        installedVersionForTitle()))
+                                        cachedInstalledVersion_))
                     setTextIfChanged(
                         statusLabel_,
                         tr("pipensx/detail/update_available_hint", latestXyz));
@@ -1140,23 +1175,45 @@ private:
                     cancelled_->store(false);
                     primary_->setText(tr("pipensx/autorun/runtime_checking"));
                     primary_->setProgress(0.0f);
-                    primary_->setState(brls::ButtonState::DISABLED);
-                    secondary_->setState(brls::ButtonState::DISABLED);
+                    setButtonStateIfChanged(primary_, brls::ButtonState::DISABLED,
+                                            lastPrimaryState_);
+                    setButtonStateIfChanged(secondary_, brls::ButtonState::DISABLED,
+                                            lastSecondaryState_);
                     auto alive = alive_;
                     auto cancelled = cancelled_;
                     AutorunService* autorun = autorun_;
                     brls::async([this, alive, autorun, cancelled] {
-                        auto progress = [this, alive](bool extracting, uint64_t current, uint64_t total) {
+                        struct ProgressThrottle {
+                            bool hasLast = false;
+                            bool lastExtracting = false;
+                            uint64_t lastSyncMs = 0;
+                            std::string lastText;
+                        };
+                        auto throttle = std::make_shared<ProgressThrottle>();
+                        auto progress = [this, alive, throttle](bool extracting, uint64_t current, uint64_t total) {
+                            const uint64_t now = now_ms();
+                            const bool phaseChanged =
+                                !throttle->hasLast || throttle->lastExtracting != extracting;
+                            const bool finished = total > 0 && current >= total;
+                            if (!phaseChanged && !finished &&
+                                (now - throttle->lastSyncMs < 100))
+                                return;
                             const float fill = total ? std::min(1.0f, float(current) / total) : 0.0f;
                             const auto text = extracting
                                 ? tr("pipensx/autorun/runtime_extracting", current / (1024 * 1024))
                                 : (total ? tr("pipensx/autorun/runtime_downloading", percentOf(fill))
                                          : tr("pipensx/autorun/runtime_downloading_bytes", current / (1024 * 1024)));
+                            if (!phaseChanged && text == throttle->lastText)
+                                return;
+                            throttle->hasLast = true;
+                            throttle->lastExtracting = extracting;
+                            throttle->lastSyncMs = now;
+                            throttle->lastText = text;
                             brls::sync([this, alive, fill, text] {
                                 if (!alive->load()) return;
-                                primary_->setText(text);
+                                setTextIfChanged(primary_, text);
                                 primary_->setProgress(fill);
-                                statusLabel_->setText(text + tr("pipensx/detail/cancel_hint"));
+                                setTextIfChanged(statusLabel_, text + tr("pipensx/detail/cancel_hint"));
                             });
                         };
                         std::string error;
@@ -1303,8 +1360,10 @@ private:
         setBusy(true);
         operationMessage_.clear();
         cancelled_->store(false);
-        primary_->setState(brls::ButtonState::DISABLED);
-        secondary_->setState(brls::ButtonState::DISABLED);
+        setButtonStateIfChanged(primary_, brls::ButtonState::DISABLED,
+                                lastPrimaryState_);
+        setButtonStateIfChanged(secondary_, brls::ButtonState::DISABLED,
+                                lastSecondaryState_);
         primary_->setText(tr("pipensx/detail/resolving"));
         statusLabel_->setText(tr("pipensx/detail/finding_peers") +
                               tr("pipensx/detail/cancel_hint"));
@@ -1680,8 +1739,10 @@ private:
             return;
         setBusy(true);
         cancelled_->store(false);
-        primary_->setState(brls::ButtonState::DISABLED);
-        secondary_->setState(brls::ButtonState::DISABLED);
+        setButtonStateIfChanged(primary_, brls::ButtonState::DISABLED,
+                                lastPrimaryState_);
+        setButtonStateIfChanged(secondary_, brls::ButtonState::DISABLED,
+                                lastSecondaryState_);
         primary_->setText(tr("pipensx/debrid/submitting"));
         statusLabel_->setText(tr("pipensx/debrid/sending_magnet") +
                               tr("pipensx/detail/cancel_hint"));
@@ -2095,14 +2156,35 @@ private:
         return tr("pipensx/detail/no_installable");
     }
 
-    std::string installedVersionForTitle() const {
-        if (!installed_ || !installed_->contains(titleId_))
-            return {};
-        for (const InstalledTitle& title : installed_->titles()) {
-            if (catalogLower(title.titleId) == catalogLower(titleId_))
-                return title.version;
+    void ensureInstalledCache() const {
+        if (!installed_) {
+            cachedInstalledGeneration_ = 0;
+            cachedTitleInstalled_ = false;
+            cachedTitleArchived_ = false;
+            cachedInstalledVersion_.clear();
+            return;
         }
-        return {};
+        const uint64_t gen = installed_->generation();
+        if (gen == cachedInstalledGeneration_)
+            return;
+        cachedInstalledGeneration_ = gen;
+        cachedTitleInstalled_ = !titleId_.empty() && installed_->contains(titleId_);
+        cachedTitleArchived_ = !titleId_.empty() && installed_->isArchived(titleId_);
+        cachedInstalledVersion_.clear();
+        if (cachedTitleInstalled_) {
+            const std::string lowerId = catalogLower(titleId_);
+            for (const InstalledTitle& title : installed_->titles()) {
+                if (catalogLower(title.titleId) == lowerId) {
+                    cachedInstalledVersion_ = title.version;
+                    break;
+                }
+            }
+        }
+    }
+
+    std::string installedVersionForTitle() const {
+        ensureInstalledCache();
+        return cachedInstalledVersion_;
     }
 
     bool installedTitleCopy(InstalledTitle& out) const {
@@ -2209,13 +2291,21 @@ private:
         return h;
     }
 
+    bool hasPortReceiptCached() const {
+        if (!receiptCacheValid_) {
+            const std::string h = lowerInfoHash();
+            cachedReceiptExists_ =
+                portUninstall_ && !h.empty() && portUninstall_->receiptExists(h);
+            receiptCacheValid_ = true;
+        }
+        return cachedReceiptExists_;
+    }
+
     bool canUninstallCurrent() const {
         if (!allowUninstall_)
             return false;
-        const bool hasTitle = installed_ && !titleId_.empty() && installed_->contains(titleId_);
-        const std::string h = lowerInfoHash();
-        const bool hasPortReceipt = portUninstall_ && !h.empty() && portUninstall_->receiptExists(h);
-        return hasTitle || hasPortReceipt;
+        ensureInstalledCache();
+        return cachedTitleInstalled_ || hasPortReceiptCached();
     }
 
     bool hasActiveStreamInstall() const {
@@ -2372,6 +2462,7 @@ private:
                 if (!alive->load())
                     return;
                 uninstallInFlight_ = false;
+                receiptCacheValid_ = false;
                 if (ok) {
                     operationMessage_.clear();
                     brls::Application::notify(tr("pipensx/installed/uninstall_port_done", displayTitle));
@@ -2409,6 +2500,7 @@ private:
                 if (!alive->load())
                     return;
                 uninstallInFlight_ = false;
+                receiptCacheValid_ = false;
                 if (ok) {
                     operationMessage_.clear();
                     brls::Application::notify(tr("pipensx/installed/uninstall_done"));
@@ -2470,6 +2562,17 @@ private:
     uint64_t observedPendingGeneration_ = 0;
     uint64_t lastTimerTickMs_ = 0;
     bool allowUninstall_ = false;
+    bool wasDeploying_ = false;
+    int lastFavoriteStarred_ = -1;
+    int lastPrimaryState_ = -1;
+    int lastSecondaryState_ = -1;
+    int lastUninstallState_ = -1;
+    mutable uint64_t cachedInstalledGeneration_ = UINT64_MAX;
+    mutable bool cachedTitleInstalled_ = false;
+    mutable bool cachedTitleArchived_ = false;
+    mutable std::string cachedInstalledVersion_;
+    mutable bool receiptCacheValid_ = false;
+    mutable bool cachedReceiptExists_ = false;
 };
 
 }  // namespace pipensx::ui

@@ -139,6 +139,18 @@ public:
         scroll->setMinWidth(0);
         scroll->setContentView(content);
         addView(scroll);
+        timer_.setCallback([this] { pollProgress(); });
+    }
+
+    void willAppear(bool resetState) override {
+        brls::Box::willAppear(resetState);
+        pollProgress();
+        timer_.start(150);
+    }
+
+    void willDisappear(bool resetState) override {
+        timer_.stop();
+        brls::Box::willDisappear(resetState);
     }
 
     void dismiss(std::function<void()> callback) override {
@@ -146,24 +158,28 @@ public:
         brls::Application::popActivity(brls::TransitionAnimation::NONE, std::move(callback));
     }
 
-    ~HomebrewDetail() override { job_->alive = false; job_->cancelled = true; }
-
-    void draw(NVGcontext* vg, float x, float y, float width, float height,
-              brls::Style style, brls::FrameContext* context) override {
-        if (busy_ && !job_->cancelled) {
-            const uint64_t total = job_->total;
-            const uint64_t received = job_->received;
-            const int percent = total ? static_cast<int>(std::min<uint64_t>(100, received * 100 / total)) : 0;
-            if (percent != percent_) {
-                percent_ = percent;
-                status_->setText(percent < 100 ? tr("pipensx/homebrew/downloading", percent)
-                                              : tr("pipensx/homebrew/installing"));
-            }
-        }
-        brls::Box::draw(vg, x, y, width, height, style, context);
+    ~HomebrewDetail() override {
+        timer_.stop();
+        job_->alive = false;
+        job_->cancelled = true;
     }
 
 private:
+    void pollProgress() {
+        if (!busy_ || job_->cancelled)
+            return;
+        const uint64_t total = job_->total;
+        const uint64_t received = job_->received;
+        const int percent =
+            total ? static_cast<int>(std::min<uint64_t>(100, received * 100 / total))
+                  : 0;
+        if (percent != percent_) {
+            percent_ = percent;
+            status_->setText(percent < 100
+                                 ? tr("pipensx/homebrew/downloading", percent)
+                                 : tr("pipensx/homebrew/installing"));
+        }
+    }
     bool canUninstall() const {
         return installedOnly_ &&
                (!package_.installedVersion.empty() || !package_.installedPath.empty()) &&
@@ -276,6 +292,7 @@ private:
     std::function<void(const HomebrewPackage&, bool)> onChanged_;
     brls::Label* status_;
     theme::Button *install_, *uninstall_, *cancel_;
+    brls::RepeatingTimer timer_;
     bool busy_ = false;
     int percent_ = -1;
 };

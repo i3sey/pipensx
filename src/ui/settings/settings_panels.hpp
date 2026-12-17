@@ -1354,6 +1354,25 @@ class CatalogMirrorCell : public brls::SelectorCell {
 public:
     CatalogMirrorCell() = default;
 
+    void init(std::string cellTitle, std::vector<std::string> values,
+              int selected, brls::Event<int>::Callback callback,
+              brls::Event<int>::Callback dismissCb = [](int) {}) {
+        brls::SelectorCell::init(
+            std::move(cellTitle), std::move(values), selected,
+            [this, cb = std::move(callback)](int sel) {
+                updateFlagMargin();
+                if (cb)
+                    cb(sel);
+            },
+            std::move(dismissCb));
+        updateFlagMargin();
+    }
+
+    void setSelection(int sel, bool silent = false) {
+        brls::SelectorCell::setSelection(sel, silent);
+        updateFlagMargin();
+    }
+
     void updateFlagMargin() {
         const float margin = getSelection() == 2 ? 34.0f : 0.0f;
         if (lastFlagMargin_ != margin) {
@@ -1364,7 +1383,6 @@ public:
 
     void draw(NVGcontext* vg, float x, float y, float width, float height,
               brls::Style style, brls::FrameContext* ctx) override {
-        updateFlagMargin();
         brls::SelectorCell::draw(vg, x, y, width, height, style, ctx);
         if (getSelection() != 2) return;
         for (int stripe = 0; stripe < 3; ++stripe) {
@@ -1590,7 +1608,7 @@ private:
     std::function<void()> onMetadataRefreshed_;
     brls::BooleanCell* refreshCatalog_ = nullptr;
     brls::BooleanCell* catalogUltraNxOnly_ = nullptr;
-    brls::SelectorCell* catalogPreset_ = nullptr;
+    CatalogMirrorCell* catalogPreset_ = nullptr;
     brls::DetailCell* catalogSource_ = nullptr;
     bool refreshInFlight_ = false;
 };
