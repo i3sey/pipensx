@@ -470,9 +470,13 @@ private:
                                 presentation_.title));
                         return true;
                     });
+                constexpr size_t kVisibleScreenshotCount = 3;
+                const auto shotPriority = i < kVisibleScreenshotCount
+                    ? GameMetadataService::ImagePriority::Visible
+                    : GameMetadataService::ImagePriority::Prefetch;
                 loadImageInto(image, metadata_, screenshots[i],
                               GameMetadataService::kImageDimCard,
-                              GameMetadataService::ImagePriority::Current);
+                              shotPriority);
                 rail->addView(image);
             }
             auto* gallery = new brls::HScrollingFrame();

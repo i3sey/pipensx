@@ -174,8 +174,7 @@ private:
                        ? result_->iconUrls[static_cast<size_t>(i)]
                        : std::string());
             if (!url.empty())
-                metadata_->prefetchImage(url,
-                                         GameMetadataService::kImageDimCard);
+                metadata_->prefetchImage(url, grid::kCoverDecodeDim);
         }
     }
 

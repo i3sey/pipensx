@@ -2193,7 +2193,9 @@ public:
         cover->setHeight(152);
         cover->setScalingType(brls::ImageScalingType::FIT);
         cover->setCornerRadius(theme::kRadiusSmall);
-        loadImageInto(cover, metadata_, release_.coverUrl);
+        loadImageInto(cover, metadata_, release_.coverUrl,
+                      GameMetadataService::kImageDimCard,
+                      GameMetadataService::ImagePriority::Current);
         coverBox->addView(cover);
         left->addView(coverBox);
 
@@ -2305,6 +2307,10 @@ public:
                 shot->setScalingType(brls::ImageScalingType::FIT);
                 shot->setCornerRadius(theme::kRadiusSmall);
 
+                constexpr size_t kVisibleRetroThumbs = 3;
+                const auto shotPriority = i < kVisibleRetroThumbs
+                    ? GameMetadataService::ImagePriority::Visible
+                    : GameMetadataService::ImagePriority::Prefetch;
                 const std::string& shotUrl = release_.screenshots[i];
                 if (auto cached = metadata_->cachedImage(shotUrl, GameMetadataService::kImageDimCard);
                     cached && !cached->pixels.empty()) {
@@ -2314,7 +2320,7 @@ public:
                     shot->setRgbaNow(std::move(pixels), cached->width, cached->height);
                 } else {
                     shot->setRgbaAsync(
-                        [job = job_, metadata = metadata_, shotUrl, shotSection, btn](
+                        [job = job_, metadata = metadata_, shotUrl, shotSection, btn, shotPriority](
                             std::function<void(std::shared_ptr<const std::vector<uint8_t>>, int, int)> done) {
                             metadata->requestImage(
                                 shotUrl,
@@ -2334,7 +2340,7 @@ public:
                                     done(std::move(pixels), bytes->width, bytes->height);
                                 },
                                 GameMetadataService::kImageDimCard,
-                                GameMetadataService::ImagePriority::Visible,
+                                shotPriority,
                                 [job] { return job->alive.load(); });
                         },
                         [job = job_] { return job->alive.load(); });

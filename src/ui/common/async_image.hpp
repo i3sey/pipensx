@@ -12,6 +12,7 @@
 #include <vector>
 
 #include <borealis.hpp>
+#include <yoga/Yoga.h>
 
 #include "app/game_metadata_service.hpp"
 #include "app/stream_install_flag.hpp"
@@ -91,6 +92,30 @@ public:
         lifetime_->image = nullptr;
     }
 
+    void setDrawScale(float scale) { drawScale_ = scale; }
+
+    void innerSetImage(int tex) override {
+        if (hasFixedYogaDimensions()) {
+            if (tex == 0) {
+                brls::Logger::error("Cannot set texture: 0");
+                return;
+            }
+            NVGcontext* vg = brls::Application::getNVGContext();
+            if (this->texture != 0 && this->freeTexture)
+                nvgDeleteImage(vg, this->texture);
+            this->texture = tex;
+            int w = 0;
+            int h = 0;
+            nvgImageSize(vg, this->texture, &w, &h);
+            this->originalImageWidth = static_cast<float>(w);
+            this->originalImageHeight = static_cast<float>(h);
+            if (this->getWidth() > 0.0f && this->getHeight() > 0.0f)
+                this->invalidateImageBounds();
+            return;
+        }
+        brls::Image::innerSetImage(tex);
+    }
+
     void draw(NVGcontext* vg, float x, float y, float width, float height,
               brls::Style style, brls::FrameContext* ctx) override {
         scheduleDeferredUpload();
@@ -103,6 +128,15 @@ public:
             setAlpha(std::max(0.001f, t * (2.0f - t)));
             if (t >= 1.0f)
                 artworkFadeStartedUs_ = 0;
+        }
+        const bool scaled = drawScale_ != 1.0f;
+        if (scaled) {
+            nvgSave(vg);
+            const float cx = x + width * 0.5f;
+            const float cy = y + height * 0.5f;
+            nvgTranslate(vg, cx, cy);
+            nvgScale(vg, drawScale_, drawScale_);
+            nvgTranslate(vg, -cx, -cy);
         }
         if (this->scalingType == brls::ImageScalingType::FIT) {
             float coordX = x + this->imageX;
@@ -117,6 +151,8 @@ public:
         } else {
             brls::Image::draw(vg, x, y, width, height, style, ctx);
         }
+        if (scaled)
+            nvgRestore(vg);
     }
 
     void resetArtwork() {
@@ -192,8 +228,17 @@ private:
         std::vector<uint8_t> preview;
         int previewWidth = 0;
         int previewHeight = 0;
-        bool previewUploaded = false;
     };
+
+    bool hasFixedYogaDimensions() {
+        YGNodeRef node = getYGNode();
+        if (!node)
+            return false;
+        const YGUnit wUnit = YGNodeStyleGetWidth(node).unit;
+        const YGUnit hUnit = YGNodeStyleGetHeight(node).unit;
+        return (wUnit == YGUnitPoint || wUnit == YGUnitPercent) &&
+               (hUnit == YGUnitPoint || hUnit == YGUnitPercent);
+    }
 
     bool uploadRgba(const uint8_t* pixels, int width, int height,
                     bool deferred, const RequestCurrent& current) {
@@ -210,12 +255,14 @@ private:
         const uint64_t startedUs = now_us();
         NVGcontext* vg = brls::Application::getNVGContext();
         const bool firstArtwork = this->texture == 0;
+        const bool fixedDims = hasFixedYogaDimensions();
         innerSetImage(nvgCreateImageRGBA(vg, width, height, 0, pixels));
         if (firstArtwork && this->texture != 0) {
             artworkFadeStartedUs_ = now_us();
             setAlpha(0.001f);
         }
-        invalidateImageBounds();
+        if (!fixedDims)
+            invalidateImageBounds();
         const uint64_t durationUs = now_us() - startedUs;
         budget.recordUpload(frameNumber, bytes, durationUs);
         if (telemetry_enabled())
@@ -243,8 +290,6 @@ private:
             deferred_.reset();
             return;
         }
-        if (streamInstallActive() && deferred_->previewUploaded)
-            return;
         uploadScheduled_ = true;
         std::weak_ptr<AsyncImageLifetime> weakLifetime = lifetime_;
         // Upload textures via brls::sync() before the next nvgBeginFrame() so
@@ -270,33 +315,51 @@ private:
         }
 
         if (streamInstallActive()) {
-            if (deferred_->previewUploaded)
+            if (deferred_->pixels &&
+                std::max(deferred_->width, deferred_->height) <=
+                    kStreamInstallPreviewDim) {
+                if (uploadRgba(deferred_->pixels->data(), deferred_->width,
+                               deferred_->height, true, deferred_->current))
+                    deferred_.reset();
                 return;
-            // The preview uses this same frame budget. Retain the full decode
-            // so a later visible frame can upgrade it after installation.
-            if (deferred_->preview.empty())
+            }
+            if (deferred_->preview.empty() && deferred_->pixels) {
                 nearestDownscaleRgba(
                     deferred_->pixels->data(), deferred_->width,
                     deferred_->height, deferred_->preview,
                     deferred_->previewWidth, deferred_->previewHeight,
                     kStreamInstallPreviewDim);
-            if (uploadRgba(deferred_->preview.data(),
+                // Drop the full-res buffer immediately so active stream-installs
+                // never pin megabytes of decoded RGBA on the UI heap.
+                deferred_->pixels.reset();
+            }
+            if (!deferred_->preview.empty() &&
+                uploadRgba(deferred_->preview.data(),
                            deferred_->previewWidth,
                            deferred_->previewHeight, true,
                            deferred_->current)) {
-                deferred_->previewUploaded = true;
-                deferred_->preview.clear();
-                deferred_->preview.shrink_to_fit();
+                deferred_.reset();
             }
             return;
         }
 
-        if (uploadRgba(deferred_->pixels->data(), deferred_->width,
-                       deferred_->height, true, deferred_->current))
+        if (deferred_->pixels) {
+            if (uploadRgba(deferred_->pixels->data(), deferred_->width,
+                           deferred_->height, true, deferred_->current))
+                deferred_.reset();
+        } else if (!deferred_->preview.empty()) {
+            if (uploadRgba(deferred_->preview.data(),
+                           deferred_->previewWidth,
+                           deferred_->previewHeight, true,
+                           deferred_->current))
+                deferred_.reset();
+        } else {
             deferred_.reset();
+        }
     }
 
     uint64_t artworkFadeStartedUs_ = 0;
+    float drawScale_ = 1.0f;
     bool uploadScheduled_ = false;
     std::shared_ptr<AsyncImageLifetime> lifetime_;
     std::optional<DeferredRgba> deferred_;
@@ -316,10 +379,13 @@ inline void loadImageInto(AsyncRgbaImage* image, GameMetadataService* service,
         state->pending = false;
         return;
     }
+    const int requestDim = streamInstallActive()
+        ? std::min(maxDim, kStreamInstallPreviewDim)
+        : maxDim;
     // UI_PLAN F6: memory-cache hit → texture in the first frame, skipping
     // the worker queue (disk read + decode) and the placeholder flash.
     if (GameMetadataService::ImageData cached =
-            service->cachedImage(url, maxDim)) {
+            service->cachedImage(url, requestDim)) {
         state->pending = false;
         std::shared_ptr<const std::vector<uint8_t>> pixels(
             cached, &cached->pixels);
@@ -331,7 +397,7 @@ inline void loadImageInto(AsyncRgbaImage* image, GameMetadataService* service,
     }
     image->resetArtwork();
     state->pending = true;
-    image->setRgbaAsync([service, url, state, generation, maxDim, priority](
+    image->setRgbaAsync([service, url, state, generation, requestDim, priority](
         std::function<void(std::shared_ptr<const std::vector<uint8_t>>,
                            int, int)> done) {
         service->requestImage(url, [done, state, generation](
@@ -348,7 +414,7 @@ inline void loadImageInto(AsyncRgbaImage* image, GameMetadataService* service,
             std::shared_ptr<const std::vector<uint8_t>> pixels(
                 bytes, &bytes->pixels);
             done(std::move(pixels), bytes->width, bytes->height);
-        }, maxDim, priority, [state, generation] {
+        }, requestDim, priority, [state, generation] {
             return state->generation.load() == generation;
         });
     }, [state, generation] {
