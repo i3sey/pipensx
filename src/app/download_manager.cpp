@@ -2369,7 +2369,8 @@ std::string DownloadManager::serializeStateLocked() const {
 }
 
 bool DownloadManager::writeStateFile(const std::string& payload,
-                                     std::string& error) const {
+                                     std::string& error,
+                                     bool syncFile) const {
     const std::string temporary = statePath_ + ".tmp";
     std::FILE* file = std::fopen(temporary.c_str(), "wb");
     if (!file) {
@@ -2382,12 +2383,15 @@ bool DownloadManager::writeStateFile(const std::string& payload,
         errno = EIO;
     ok = std::fflush(file) == 0 && ok;
 #if !defined(_WIN32)
-    // F5: a console reboot mid-install must not swallow the queue state; the
-    // task has to survive on disk for the journaled resume to be found.
-    // Best effort (some FAT paths reject fsync) — the stream was already
-    // flushed, so a failure only costs the durability promise.
-    if (ok)
+    // F5: durable transitions (add, pause, commit, error, completion, exit)
+    // fsync so a reboot cannot swallow queue state. Periodic progress
+    // checkpoints omit fsync to avoid SD contention during active transfers.
+    if (ok && syncFile) {
         fsync(fileno(file));
+        persistenceFsyncCount_.fetch_add(1, std::memory_order_relaxed);
+    }
+#else
+    (void)syncFile;
 #endif
     ok = std::fclose(file) == 0 && ok;
     if (!ok) {
@@ -2419,11 +2423,13 @@ bool DownloadManager::writeStateFile(const std::string& payload,
     return true;
 }
 
-void DownloadManager::requestStateSaveLocked() const {
+void DownloadManager::requestStateSaveLocked(bool durable) const {
     queueGeneration_.fetch_add(1, std::memory_order_release);
     {
         std::lock_guard<std::mutex> persistenceLock(persistenceMutex_);
         ++persistenceRequested_;
+        if (durable)
+            persistenceDurableRequested_ = persistenceRequested_;
     }
     persistenceCondition_.notify_one();
 }
@@ -2435,6 +2441,7 @@ bool DownloadManager::persistState(std::unique_lock<std::mutex>& lock,
     {
         std::lock_guard<std::mutex> persistenceLock(persistenceMutex_);
         requested = ++persistenceRequested_;
+        persistenceDurableRequested_ = requested;
     }
     persistenceCondition_.notify_one();
 
@@ -2457,9 +2464,10 @@ bool DownloadManager::persistState(std::unique_lock<std::mutex>& lock,
     return ok;
 }
 
-void DownloadManager::persistState(std::unique_lock<std::mutex>& lock) const {
+void DownloadManager::persistState(std::unique_lock<std::mutex>& lock,
+                                   bool durable) const {
     (void)lock;
-    requestStateSaveLocked();
+    requestStateSaveLocked(durable);
 }
 
 void DownloadManager::persistPackageCheckpoint(
@@ -2499,6 +2507,8 @@ void DownloadManager::persistenceMain() {
         }
 
         uint64_t generation;
+        uint64_t durableTarget;
+        bool syncFile = false;
         std::string payload;
         {
             // Producers can continue advancing the generation until this
@@ -2509,17 +2519,21 @@ void DownloadManager::persistenceMain() {
                 std::lock_guard<std::mutex> persistenceLock(
                     persistenceMutex_);
                 generation = persistenceRequested_;
+                durableTarget = persistenceDurableRequested_;
+                syncFile = durableTarget > persistenceDurableCompleted_;
             }
             payload = serializeStateLocked();
         }
 
         std::string error;
-        const bool ok = writeStateFile(payload, error);
+        const bool ok = writeStateFile(payload, error, syncFile);
         {
             std::lock_guard<std::mutex> persistenceLock(persistenceMutex_);
             persistenceCompleted_ = generation;
             if (ok) {
                 persistenceSuccessful_ = generation;
+                if (syncFile)
+                    persistenceDurableCompleted_ = generation;
                 // A newer durable snapshot has recovered any older failure;
                 // do not surface that stale error after recovery.
                 if (persistenceFailed_ < generation)
@@ -2539,19 +2553,21 @@ void DownloadManager::persistenceMain() {
 void DownloadManager::shutdownPersistence() {
     if (!persistenceWorkerStarted_)
         return;
-    bool retryFailedSave = false;
+    bool needFinalDurableSave = false;
     {
         std::unique_lock<std::mutex> lock(persistenceMutex_);
         const uint64_t requested = persistenceRequested_;
         persistenceCondition_.wait(lock, [this, requested] {
             return persistenceCompleted_ >= requested;
         });
-        retryFailedSave = persistenceSuccessful_ < requested;
+        needFinalDurableSave =
+            persistenceSuccessful_ < requested ||
+            persistenceDurableCompleted_ < requested;
     }
-    // Every mutation already requested a generation. Avoid another SD write
-    // on a clean shutdown, but give the latest failed generation one final
-    // recovery attempt while the application storage is still mounted.
-    if (retryFailedSave) {
+    // Every durable transition already fsynced. Avoid another SD write on a
+    // clean idle shutdown, but flush durably if a non-fsync periodic
+    // checkpoint or failed save is the latest generation.
+    if (needFinalDurableSave) {
         std::string error;
         if (!save(error))
             diagnostic_error("manager", "queue_save_shutdown", "error=%s",
@@ -3252,12 +3268,15 @@ void DownloadManager::runDebridTask(const ClaimedTask& claim) {
     };
     // Crash checkpoint (B1): per-chunk progress used to stay in-memory until
     // a package boundary — a kill mid-package reopened the bar from stale
-    // bytes. A throttled persist bounds the loss to one interval.
-    constexpr uint64_t kDebridCheckpointMs = 5000;
+    // bytes. A throttled non-fsync checkpoint every 25s bounds loss without
+    // competing with active SD/install I/O; package boundaries still fsync.
+    const uint64_t debridCheckpointMs =
+        periodicCheckpointIntervalMs_.load(std::memory_order_relaxed);
     uint64_t lastDebridPersistMs = 0;
     uint64_t lastDebridPersistedBytes = 0;
     auto onProgress = [this, &activeId, &lastDebridPersistMs,
-                       &lastDebridPersistedBytes](const DebridProgress& p) {
+                       &lastDebridPersistedBytes,
+                       debridCheckpointMs](const DebridProgress& p) {
         std::unique_lock<std::mutex> lock(mutex_);
         DownloadTask* task = findLocked(activeId);
         if (!task || task->status == DownloadStatus::Removing ||
@@ -3296,13 +3315,13 @@ void DownloadManager::runDebridTask(const ClaimedTask& claim) {
         const uint64_t progressNowMs = now_ms();
         if (packageCommitted ||
             (task->completedBytes != lastDebridPersistedBytes &&
-             progressNowMs - lastDebridPersistMs >= kDebridCheckpointMs)) {
+             progressNowMs - lastDebridPersistMs >= debridCheckpointMs)) {
             lastDebridPersistMs = progressNowMs;
             lastDebridPersistedBytes = task->completedBytes;
             if (packageCommitted)
                 persistPackageCheckpoint(lock, activeId, p.packagesInstalled);
             else
-                persistState(lock);
+                persistState(lock, false);
         }
     };
 
@@ -3604,10 +3623,11 @@ void DownloadManager::runTask(RunnerSlot* slot, ClaimedTask claim) {
     // and the tick loop below only kept progress in memory until a
     // pause/error/finish teardown — a kill mid-transfer lost both, so the
     // next boot did a full rehash with the bar rebuilt from stale bytes.
-    // Re-arm a fresh bitfield and persist progress on a throttle: one small
-    // queue-file write every few seconds is nothing next to torrent I/O,
-    // and it bounds post-crash resume work to a single interval.
-    constexpr uint64_t kResumeCheckpointMs = 5000;
+    // Re-arm a fresh bitfield and persist progress every 25s without fsync
+    // so post-crash resume work stays bounded without SD fsync churn during
+    // active transfers; durable state transitions still fsync immediately.
+    const uint64_t resumeCheckpointMs =
+        periodicCheckpointIntervalMs_.load(std::memory_order_relaxed);
     uint64_t lastCheckpointMs = now_ms();
     uint32_t lastCheckpointPieces = 0;
     // F1: name the freeze reason in the [torrent] log when the install
@@ -3799,7 +3819,7 @@ void DownloadManager::runTask(RunnerSlot* slot, ClaimedTask claim) {
         // engine lock (same seam as the teardown below) and persist it with
         // the in-memory progress, so a kill loses at most one interval.
         // An error teardown re-arms right after this, so skip it there.
-        if (running > 0 && now_ms() - lastCheckpointMs >= kResumeCheckpointMs) {
+        if (running > 0 && now_ms() - lastCheckpointMs >= resumeCheckpointMs) {
             std::vector<uint8_t> checkpointBitfield;
             if (uint32_t need =
                     torrent_copy_have_bitfield(torrent, nullptr, 0)) {
@@ -3830,7 +3850,7 @@ void DownloadManager::runTask(RunnerSlot* slot, ClaimedTask claim) {
                     lastCheckpointMs = now_ms();
                     lastCheckpointPieces = task->piecesDone;
                     lastCheckpointBytes = task->completedBytes;
-                    persistState(lock);
+                    persistState(lock, false);
                 }
             }
         }
@@ -3949,11 +3969,11 @@ void DownloadManager::runTask(RunnerSlot* slot, ClaimedTask claim) {
                 task->piecesDone = upload.num_pieces_done;
                 task->piecesTotal = upload.num_pieces;
                 task->piecesVerified = upload.num_pieces_verified;
-                if (now_ms() - lastCheckpointMs >= kResumeCheckpointMs &&
+                if (now_ms() - lastCheckpointMs >= resumeCheckpointMs &&
                     task->uploadedBytes != lastCheckpointBytes) {
                     lastCheckpointBytes = task->uploadedBytes;
                     lastCheckpointMs = now_ms();
-                    persistState(lock);
+                    persistState(lock, false);
                 }
             }
         }
@@ -4049,6 +4069,25 @@ void DownloadManager::shutdown() {
     // A manager built without the scheduler (tests and a few tools) can still
     // queue debrid cleanup, so this join is intentionally outside the branch.
     shutdownDebridCleanup();
+    if (persistenceWorkerStarted_) {
+        bool needDurableFlush = false;
+        {
+            std::unique_lock<std::mutex> lock(persistenceMutex_);
+            const uint64_t requested = persistenceRequested_;
+            persistenceCondition_.wait(lock, [this, requested] {
+                return persistenceCompleted_ >= requested;
+            });
+            needDurableFlush =
+                persistenceSuccessful_ < requested ||
+                persistenceDurableCompleted_ < requested;
+        }
+        if (needDurableFlush) {
+            std::string error;
+            if (!save(error))
+                diagnostic_error("manager", "queue_save_shutdown", "error=%s",
+                                 error.c_str());
+        }
+    }
 }
 
 } // namespace pipensx

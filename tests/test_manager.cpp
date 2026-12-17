@@ -1306,6 +1306,10 @@ int main() {
     {
         std::string crashRoot = std::string(root) + "/crash-checkpoint-app";
         DownloadManager manager(crashRoot, true);
+        // Default periodic checkpoint cadence is 20-30s (25s) without fsync.
+        assert(manager.periodicCheckpointIntervalMs() >= 20000 &&
+               manager.periodicCheckpointIntervalMs() <= 30000);
+        manager.setPeriodicCheckpointIntervalMs(250);
         manager.setTorrentingEnabled(true);  // torrenting is off by default
         std::string crashId;
         assert(manager.importTorrent(downloadOnlySource,
@@ -1318,8 +1322,12 @@ int main() {
             usleep(10000);
         }
         assert(manager.snapshot()[0].status == DownloadStatus::Downloading);
+        // Wait briefly for the initial Downloading transition save to settle,
+        // then observe a periodic checkpoint firing without an fsync().
+        usleep(50000);
+        const uint64_t fsyncBeforeCheckpoint = manager.persistenceFsyncCount();
         bool checkpointed = false;
-        for (int i = 0; i < 1500; ++i) {
+        for (int i = 0; i < 500; ++i) {
             auto task = manager.snapshot()[0];
             if (task.status == DownloadStatus::Downloading &&
                 !task.resumeBitfield.empty()) {
@@ -1329,7 +1337,11 @@ int main() {
             usleep(10000);
         }
         assert(checkpointed);
+        usleep(50000);
+        assert(manager.persistenceFsyncCount() == fsyncBeforeCheckpoint);
         manager.shutdown();
+        // Clean shutdown must fsync the latest non-fsync checkpoint durably.
+        assert(manager.persistenceFsyncCount() > fsyncBeforeCheckpoint);
         {
             DownloadManager reloaded(crashRoot, false);
             assert(reloaded.snapshot()[0].resumeBitfield ==

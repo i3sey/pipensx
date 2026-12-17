@@ -53,6 +53,7 @@ extern "C" {
 #include <memory>
 #include <sys/stat.h>
 #include <unistd.h>
+#include <unordered_set>
 #include <utility>
 
 namespace pipensx {
@@ -186,10 +187,30 @@ bool pathLooksExcludedRelease(const std::string& titleLower) {
            titleLower.find("cheats") != std::string::npos;
 }
 
+std::unordered_set<std::string> listCachedTorrents(const std::string& appRoot) {
+    std::unordered_set<std::string> out;
+    const std::string dirPath = appRoot + "/torrents";
+    DIR* dir = opendir(dirPath.c_str());
+    if (!dir)
+        return out;
+    while (struct dirent* ent = readdir(dir)) {
+        const std::string name = lowerAscii(ent->d_name);
+        constexpr const char kSuffix[] = ".torrent";
+        constexpr size_t kSuffixLen = sizeof(kSuffix) - 1;
+        if (name.size() <= kSuffixLen ||
+            name.compare(name.size() - kSuffixLen, kSuffixLen, kSuffix) != 0)
+            continue;
+        out.insert(name.substr(0, name.size() - kSuffixLen));
+    }
+    closedir(dir);
+    return out;
+}
+
 int scoreCatalogCandidate(const CatalogEntry& entry,
                           const GameMetadata* meta,
                           const std::string& upperId,
-                          const std::string& appRoot) {
+                          const std::string& appRoot,
+                          const std::unordered_set<std::string>* cachedTorrents = nullptr) {
     int score = 0;
     if (entry.titles.size() <= 1)
         score += 1000;
@@ -204,11 +225,20 @@ int scoreCatalogCandidate(const CatalogEntry& entry,
     if (!entry.infoDict.empty())
         score += 300;
 
-    struct stat st {};
-    const std::string cachedTorrent =
-        appRoot + "/torrents/" + lowerAscii(entry.infoHash) + ".torrent";
-    if (!entry.infoHash.empty() && stat(cachedTorrent.c_str(), &st) == 0)
-        score += 200;
+    if (!entry.infoHash.empty()) {
+        const std::string hashLower = lowerAscii(entry.infoHash);
+        bool hasCached = false;
+        if (cachedTorrents) {
+            hasCached = cachedTorrents->count(hashLower) != 0;
+        } else {
+            struct stat st {};
+            const std::string cachedTorrent =
+                appRoot + "/torrents/" + hashLower + ".torrent";
+            hasCached = stat(cachedTorrent.c_str(), &st) == 0;
+        }
+        if (hasCached)
+            score += 200;
+    }
 
     if (entry.health == CatalogHealth::Ok)
         score += 120;
@@ -955,6 +985,25 @@ ArchiveService::inspectLibrary(const std::vector<InstalledTitle>& titles) const 
     std::unordered_map<std::string, ArchiveInspection> out;
     out.reserve(titles.size());
 
+    // Pre-filter to installed, archivable base title IDs so we skip scoring
+    // and SD probing for the thousands of uninstalled catalog entries.
+    std::unordered_set<std::string> wantedTitleIds;
+    wantedTitleIds.reserve(titles.size());
+    for (const auto& title : titles) {
+        const std::string upper = normalizeArchiveTitleId(title.titleId);
+        uint64_t appId = title.applicationId;
+        if (appId == 0 && !upper.empty())
+            InstalledTitleService::parseTitleId(upper, appId);
+        if (!upper.empty() && installed_ && !installed_->isArchived(upper) &&
+            isArchivableBaseGameId(appId)) {
+            wantedTitleIds.insert(upper);
+        }
+    }
+
+    const std::vector<DownloadTask> tasks = (!wantedTitleIds.empty() && downloads_)
+        ? downloads_->snapshot() : std::vector<DownloadTask>{};
+
+    std::unordered_set<std::string> cachedTorrents;
     std::unordered_map<std::string, const CatalogEntry*> catalogByHash;
     struct RankedEntry {
         const CatalogEntry* entry = nullptr;
@@ -962,43 +1011,131 @@ ArchiveService::inspectLibrary(const std::vector<InstalledTitle>& titles) const 
     };
     std::unordered_map<std::string, RankedEntry> bestCatalogByTitle;
 
-    std::shared_ptr<const std::vector<CatalogEntry>> entries;
-    if (catalog_)
-        entries = catalog_->sharedEntries();
     std::shared_ptr<const GameMetadataIndexSnapshot> metaIndex;
-    if (metadata_)
-        metaIndex = metadata_->sharedIndex();
-    if (entries) {
-        catalogByHash.reserve(entries->size());
-        for (const auto& entry : *entries) {
-            if (!entry.infoHash.empty())
-                catalogByHash.emplace(lowerAscii(entry.infoHash), &entry);
-            const GameMetadata* meta = metaIndex
-                ? metaIndex->findByInfoHash(entry.infoHash)
-                : nullptr;
-            if (!isEligibleBaseCatalogEntry(entry, meta))
-                continue;
+    if (!wantedTitleIds.empty()) {
+        // Single opendir() over torrents/ instead of per-entry stat() calls.
+        cachedTorrents = listCachedTorrents(appRoot_);
 
-            auto considerId = [&](const std::string& rawId) {
-                const std::string upper = normalizeArchiveTitleId(rawId);
-                if (upper.empty())
-                    return;
-                const int score = scoreCatalogCandidate(entry, meta, upper, appRoot_);
-                auto it = bestCatalogByTitle.find(upper);
-                if (it == bestCatalogByTitle.end() || score > it->second.score)
-                    bestCatalogByTitle[upper] = RankedEntry{&entry, score};
-            };
-            if (!entry.titleId.empty())
-                considerId(entry.titleId);
-            for (const auto& t : entry.titles)
-                considerId(t.titleId);
-            if (meta && !meta->titleId.empty())
-                considerId(meta->titleId);
+        std::unordered_set<std::string> taskHashes;
+        taskHashes.reserve(tasks.size());
+        for (const auto& task : tasks) {
+            if (task.mode == TransferMode::PortInstall ||
+                task.mode == TransferMode::AutoRunInstall)
+                continue;
+            const std::string lowerId = lowerAscii(task.id);
+            if (!lowerId.empty())
+                taskHashes.insert(lowerId);
+        }
+
+        std::shared_ptr<const std::vector<CatalogEntry>> entries;
+        if (catalog_)
+            entries = catalog_->sharedEntries();
+        if (metadata_)
+            metaIndex = metadata_->sharedIndex();
+        if (entries) {
+            catalogByHash.reserve(taskHashes.size());
+            bestCatalogByTitle.reserve(wantedTitleIds.size());
+            for (const auto& entry : *entries) {
+                if (!entry.infoHash.empty() && !taskHashes.empty()) {
+                    const std::string lowerHash = lowerAscii(entry.infoHash);
+                    if (taskHashes.count(lowerHash) != 0)
+                        catalogByHash.emplace(lowerHash, &entry);
+                }
+
+                // Collect only title IDs that match an installed archivable title
+                // before invoking eligibility or scoring logic.
+                const GameMetadata* meta = metaIndex
+                    ? metaIndex->findByInfoHash(entry.infoHash)
+                    : nullptr;
+                std::vector<std::string> matchedIds;
+                auto checkId = [&](const std::string& rawId) {
+                    if (rawId.empty())
+                        return;
+                    const std::string upper = normalizeArchiveTitleId(rawId);
+                    if (!upper.empty() && wantedTitleIds.count(upper) != 0)
+                        matchedIds.push_back(upper);
+                };
+                checkId(entry.titleId);
+                for (const auto& t : entry.titles)
+                    checkId(t.titleId);
+                if (meta)
+                    checkId(meta->titleId);
+                if (matchedIds.empty())
+                    continue;
+
+                if (!isEligibleBaseCatalogEntry(entry, meta))
+                    continue;
+
+                for (const std::string& upper : matchedIds) {
+                    const int score = scoreCatalogCandidate(
+                        entry, meta, upper, appRoot_, &cachedTorrents);
+                    auto it = bestCatalogByTitle.find(upper);
+                    if (it == bestCatalogByTitle.end() || score > it->second.score)
+                        bestCatalogByTitle[upper] = RankedEntry{&entry, score};
+                }
+            }
         }
     }
 
-    const std::vector<DownloadTask> tasks = downloads_
-        ? downloads_->snapshot() : std::vector<DownloadTask>{};
+    // Pre-load per-task manifest and torrent metadata once (newest first) so
+    // matching N titles against M tasks does O(M) disk reads instead of O(N*M).
+    struct PreparedTask {
+        const DownloadTask* task = nullptr;
+        const CatalogEntry* catMatch = nullptr;
+        std::string lowerId;
+        std::string torrentPath;
+        bool hasManifest = false;
+        std::vector<std::string> packagePathsUpper;
+    };
+    std::vector<PreparedTask> preparedTasks;
+    preparedTasks.reserve(tasks.size());
+    for (auto it = tasks.rbegin(); it != tasks.rend(); ++it) {
+        if (it->mode == TransferMode::PortInstall ||
+            it->mode == TransferMode::AutoRunInstall)
+            continue;
+        PreparedTask prep;
+        prep.task = &(*it);
+        prep.lowerId = lowerAscii(it->id);
+        auto hashIt = catalogByHash.find(prep.lowerId);
+        if (hashIt != catalogByHash.end())
+            prep.catMatch = hashIt->second;
+
+        TaskFileManifest manifest;
+        std::string ignoreErr;
+        prep.hasManifest = loadTaskFileManifest(appRoot_, it->id, manifest, ignoreErr);
+        if (prep.hasManifest) {
+            for (const auto& f : manifest.files) {
+                if (!f.package)
+                    continue;
+                if (!f.logicalPath.empty())
+                    prep.packagePathsUpper.push_back(upperAscii(f.logicalPath));
+                if (!f.localPath.empty())
+                    prep.packagePathsUpper.push_back(upperAscii(f.localPath));
+            }
+        }
+
+        struct stat st {};
+        if (!it->metainfoPath.empty() &&
+            stat(it->metainfoPath.c_str(), &st) == 0 && st.st_size > 0) {
+            prep.torrentPath = it->metainfoPath;
+        } else if (cachedTorrents.count(prep.lowerId) != 0) {
+            const std::string fallback =
+                appRoot_ + "/torrents/" + prep.lowerId + ".torrent";
+            if (stat(fallback.c_str(), &st) == 0 && st.st_size > 0)
+                prep.torrentPath = fallback;
+        }
+
+        if (!prep.hasManifest && !prep.torrentPath.empty()) {
+            TorrentPreview preview;
+            if (DownloadManager::previewTorrent(prep.torrentPath, preview, ignoreErr)) {
+                for (const auto& f : preview.files) {
+                    if (f.package && !f.path.empty())
+                        prep.packagePathsUpper.push_back(upperAscii(f.path));
+                }
+            }
+        }
+        preparedTasks.push_back(std::move(prep));
+    }
 
     for (const auto& title : titles) {
         const std::string upper = normalizeArchiveTitleId(title.titleId);
@@ -1009,17 +1146,32 @@ ArchiveService::inspectLibrary(const std::vector<InstalledTitle>& titles) const 
             continue;
 
         ResolvedSource src;
-        if (installed_ && !installed_->isArchived(upper) &&
-            isArchivableBaseGameId(appId)) {
-            for (auto it = tasks.rbegin(); it != tasks.rend(); ++it) {
-                const CatalogEntry* catMatch = nullptr;
-                auto hashIt = catalogByHash.find(lowerAscii(it->id));
-                if (hashIt != catalogByHash.end())
-                    catMatch = hashIt->second;
-                if (matchTaskSourceForTitle(
-                        *it, upper, appRoot_, catMatch, metaIndex.get(),
-                        src.kind, src.infoHash, src.magnetUri,
-                        src.releaseTitle, src.localTorrentPath, src.infoDict)) {
+        if (wantedTitleIds.count(upper) != 0) {
+            for (const auto& prep : preparedTasks) {
+                bool matchesBase = false;
+                for (const std::string& p : prep.packagePathsUpper) {
+                    if (p.find(upper) != std::string::npos) {
+                        matchesBase = true;
+                        break;
+                    }
+                }
+                if (!matchesBase && prep.catMatch) {
+                    const GameMetadata* meta = metaIndex
+                        ? metaIndex->findByInfoHash(prep.catMatch->infoHash, upper)
+                        : nullptr;
+                    if (isEligibleBaseCatalogEntry(*prep.catMatch, meta) &&
+                        entryMatchesTitle(*prep.catMatch, meta, upper)) {
+                        matchesBase = true;
+                    }
+                }
+                if (matchesBase) {
+                    src.kind = ArchiveSourceKind::TaskHistory;
+                    src.infoHash = prep.lowerId;
+                    src.localTorrentPath = prep.torrentPath;
+                    src.releaseTitle = prep.task->name;
+                    src.magnetUri = updateMagnetFor(src.infoHash, prep.catMatch);
+                    if (prep.catMatch)
+                        src.infoDict = prep.catMatch->infoDict;
                     break;
                 }
             }
@@ -1034,12 +1186,13 @@ ArchiveService::inspectLibrary(const std::vector<InstalledTitle>& titles) const 
                         : best->magnetUri;
                     src.releaseTitle = best->title;
                     src.infoDict = best->infoDict;
-                    struct stat st {};
-                    const std::string cachedTorrent =
-                        appRoot_ + "/torrents/" + src.infoHash + ".torrent";
                     if (!src.infoHash.empty() &&
-                        stat(cachedTorrent.c_str(), &st) == 0 && st.st_size > 0) {
-                        src.localTorrentPath = cachedTorrent;
+                        cachedTorrents.count(src.infoHash) != 0) {
+                        struct stat st {};
+                        const std::string cachedTorrent =
+                            appRoot_ + "/torrents/" + src.infoHash + ".torrent";
+                        if (stat(cachedTorrent.c_str(), &st) == 0 && st.st_size > 0)
+                            src.localTorrentPath = cachedTorrent;
                     }
                 }
             }

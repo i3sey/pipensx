@@ -173,6 +173,76 @@ bool readFileBinary(const std::string& path, std::string& out) {
     return true;
 }
 
+class GzipStreamWriter {
+public:
+    GzipStreamWriter() {
+        ok_ = deflateInit2(&stream_, Z_DEFAULT_COMPRESSION, Z_DEFLATED,
+                           15 + 16, 8, Z_DEFAULT_STRATEGY) == Z_OK;
+        initialized_ = ok_;
+        outBuf_.resize(16 * 1024);
+    }
+
+    ~GzipStreamWriter() {
+        if (initialized_) deflateEnd(&stream_);
+    }
+
+    GzipStreamWriter(const GzipStreamWriter&) = delete;
+    GzipStreamWriter& operator=(const GzipStreamWriter&) = delete;
+
+    bool ok() const { return ok_; }
+
+    bool write(const char* data, size_t len) {
+        if (!ok_ || len == 0) return ok_;
+        stream_.next_in = reinterpret_cast<Bytef*>(const_cast<char*>(data));
+        stream_.avail_in = static_cast<uInt>(len);
+        while (stream_.avail_in > 0) {
+            stream_.next_out = outBuf_.data();
+            stream_.avail_out = static_cast<uInt>(outBuf_.size());
+            const int r = deflate(&stream_, Z_NO_FLUSH);
+            if (r != Z_OK && r != Z_BUF_ERROR) {
+                ok_ = false;
+                return false;
+            }
+            const size_t produced = outBuf_.size() - stream_.avail_out;
+            if (produced > 0)
+                out_.append(reinterpret_cast<const char*>(outBuf_.data()),
+                            produced);
+        }
+        return true;
+    }
+
+    bool finish(std::string& result) {
+        if (!ok_) return false;
+        stream_.next_in = nullptr;
+        stream_.avail_in = 0;
+        for (;;) {
+            stream_.next_out = outBuf_.data();
+            stream_.avail_out = static_cast<uInt>(outBuf_.size());
+            const int r = deflate(&stream_, Z_FINISH);
+            const size_t produced = outBuf_.size() - stream_.avail_out;
+            if (produced > 0)
+                out_.append(reinterpret_cast<const char*>(outBuf_.data()),
+                            produced);
+            if (r == Z_STREAM_END) break;
+            if (r != Z_OK && r != Z_BUF_ERROR) {
+                ok_ = false;
+                return false;
+            }
+        }
+        deflateEnd(&stream_);
+        initialized_ = false;
+        result = std::move(out_);
+        return true;
+    }
+
+private:
+    z_stream stream_{};
+    bool initialized_ = false;
+    bool ok_ = false;
+    std::vector<uint8_t> outBuf_;
+    std::string out_;
+};
+
 }  // namespace
 
 std::string gzipCompress(const std::string& input) {
@@ -336,20 +406,40 @@ HttpResponse WebServer::handleLibrary(const HttpRequest& req) {
     LibraryGetter getter;
     { std::lock_guard<std::mutex> lock(configMutex_); getter = libraryGetter_; }
     if (!getter) return jsonError(501, "installed library unavailable");
-    std::string data, error;
-    if (!getter(data, error)) return jsonError(503, error);
-    Json response = Json::parse(data, nullptr, false);
-    if (response.is_discarded() || !response.is_object())
-        return jsonError(500, "invalid library snapshot");
-    response["jobs"] = Json::array();
-    {
-        std::lock_guard<std::mutex> lock(configMutex_);
-        for (const auto& job : libraryJobs_)
-            if (job.action.compare(0, 8, "storage-") != 0)
-            response["jobs"].push_back({{"jobId", job.id}, {"action", job.action},
-                {"titleId", job.titleId}, {"state", job.state}, {"error", job.error}});
-    }
-    return HttpResponse::text(200, dumpJson(response));
+    return HttpResponse::defer(
+        [this, getter = std::move(getter)](std::string,
+                                            std::atomic<bool>&) -> HttpResponse {
+            std::string data, error;
+            if (!getter(data, error)) return jsonError(503, error);
+            size_t end = data.size();
+            while (end > 0 && std::isspace(static_cast<unsigned char>(data[end - 1])))
+                --end;
+            size_t start = 0;
+            while (start < end && std::isspace(static_cast<unsigned char>(data[start])))
+                ++start;
+            if (end - start < 2 || data[start] != '{' || data[end - 1] != '}')
+                return jsonError(500, "invalid library snapshot");
+            size_t innerEnd = end - 1;
+            while (innerEnd > start + 1 &&
+                   std::isspace(static_cast<unsigned char>(data[innerEnd - 1])))
+                --innerEnd;
+            const bool emptyObj = (innerEnd == start + 1);
+            Json jobs = Json::array();
+            {
+                std::lock_guard<std::mutex> lock(configMutex_);
+                for (const auto& job : libraryJobs_)
+                    if (job.action.compare(0, 8, "storage-") != 0)
+                        jobs.push_back({{"jobId", job.id}, {"action", job.action},
+                            {"titleId", job.titleId}, {"state", job.state}, {"error", job.error}});
+            }
+            const std::string jobsField =
+                (emptyObj ? "\"jobs\":" : ",\"jobs\":") + dumpJson(jobs);
+            data.resize(end - 1);
+            data.reserve(data.size() + jobsField.size() + 1);
+            data.append(jobsField);
+            data.push_back('}');
+            return HttpResponse::text(200, std::move(data));
+        });
 }
 
 void WebServer::setCatalogUploader(CatalogUploader uploader) {
@@ -852,20 +942,26 @@ HttpResponse WebServer::routeApi(const HttpRequest& req) {
     if (req.method == "POST" && req.path == "/api/catalog/upload") {
         if (req.body.empty() || req.body.size() > 48 * 1024 * 1024)
             return jsonError(413, "catalog must be between 1 byte and 48 MiB");
-        const auto expected = req.header("x-pipensx-sha256");
-        if (!expected.empty()) {
-            uint8_t digest[32];
-            sha256(req.body.data(), req.body.size(), digest);
-            char hex[65];
-            for (size_t i = 0; i < 32; ++i) std::snprintf(hex + i * 2, 3, "%02x", digest[i]);
-            if (expected != hex) return jsonError(400, "catalog checksum mismatch");
-        }
         CatalogUploader upload;
         { std::lock_guard<std::mutex> lock(configMutex_); upload = catalogUploader_; }
         if (!upload) return jsonError(501, "catalog upload unavailable");
-        std::string error;
-        if (!upload(req.body, error)) return jsonError(409, error);
-        return HttpResponse::text(200, "{}");
+        const std::string expected = req.header("x-pipensx-sha256");
+        return HttpResponse::defer(
+            [expected, upload = std::move(upload)](
+                std::string body, std::atomic<bool>&) -> HttpResponse {
+                if (!expected.empty()) {
+                    uint8_t digest[32];
+                    sha256(body.data(), body.size(), digest);
+                    char hex[65];
+                    for (size_t i = 0; i < 32; ++i)
+                        std::snprintf(hex + i * 2, 3, "%02x", digest[i]);
+                    if (expected != hex)
+                        return jsonError(400, "catalog checksum mismatch");
+                }
+                std::string error;
+                if (!upload(body, error)) return jsonError(409, error);
+                return HttpResponse::text(200, "{}");
+            });
     }
     if (req.method == "POST" && parts[0] == "favorites" && parts.size() == 1)
         return handleFavorites(req, true);
@@ -932,9 +1028,22 @@ HttpResponse WebServer::routeApi(const HttpRequest& req) {
                     return jsonError(400, "invalid JSON body");
                 deleteData = body.value("deleteData", false);
             }
+            if (deleteData) {
+                return HttpResponse::defer(
+                    [this](std::string, std::atomic<bool>&) -> HttpResponse {
+                        std::string error;
+                        ClearCompletedResult result;
+                        if (!manager_.clearCompleted(true, error, &result))
+                            return jsonError(409, error.empty() ? "rejected" : error);
+                        Json body;
+                        body["cleared"] = result.cleared;
+                        body["skippedBusy"] = result.skippedBusy;
+                        return HttpResponse::text(200, dumpJson(body));
+                    });
+            }
             std::string error;
             ClearCompletedResult result;
-            if (!manager_.clearCompleted(deleteData, error, &result))
+            if (!manager_.clearCompleted(false, error, &result))
                 return jsonError(409, error.empty() ? "rejected" : error);
             Json body;
             body["cleared"] = result.cleared;
@@ -1283,10 +1392,18 @@ HttpResponse WebServer::handleCatalog(const HttpRequest& req) {
             snapshot = catalog_;
     }
     if (!gz) {
-        Json list = Json::array();
-        for (const CatalogEntry& e : *snapshot) {
+        // Stream each entry's JSON directly into z_stream so we never hold
+        // a full catalog nlohmann::json DOM + full uncompressed JSON string
+        // + compressed output in Switch RAM simultaneously.
+        GzipStreamWriter writer;
+        bool writeOk = writer.ok() && writer.write("[", 1);
+        for (size_t idx = 0; idx < snapshot->size() && writeOk; ++idx) {
+            if (idx > 0) writeOk = writer.write(",", 1);
+            if (!writeOk) break;
+            const CatalogEntry& e = (*snapshot)[idx];
+            const std::string lowerHash = lowerAscii(e.infoHash);
             Json j;
-            j["infoHash"] = lowerAscii(e.infoHash);
+            j["infoHash"] = lowerHash;
             j["title"] = e.title;
             j["size"] = e.size;
             j["year"] = e.year;
@@ -1300,7 +1417,7 @@ HttpResponse WebServer::handleCatalog(const HttpRequest& req) {
             j["titleId"] = e.titleId;
             std::string metadataId;
             if (metadata) {
-                const auto found = metadata->byInfoHash.find(lowerAscii(e.infoHash));
+                const auto found = metadata->byInfoHash.find(lowerHash);
                 if (found != metadata->byInfoHash.end() && found->second < metadata->items.size())
                     metadataId = metadata->items[found->second].titleId;
             }
@@ -1320,10 +1437,12 @@ HttpResponse WebServer::handleCatalog(const HttpRequest& req) {
             for (size_t i = 0; i < e.screenshots.size() && i < 6; ++i)
                 shots.push_back(e.screenshots[i]);
             j["screenshots"] = std::move(shots);
-            list.push_back(std::move(j));
+            const std::string itemJson = dumpJson(j);
+            writeOk = writer.write(itemJson.data(), itemJson.size());
         }
-        std::string compressed = gzipCompress(dumpJson(list));
-        if (compressed.empty() && !snapshot->empty())
+        std::string compressed;
+        if (writeOk) writeOk = writer.write("]", 1) && writer.finish(compressed);
+        if (!writeOk || (compressed.empty() && !snapshot->empty()))
             return jsonError(500, "catalog compression failed");
         gz = std::make_shared<const std::string>(std::move(compressed));
         std::lock_guard<std::mutex> lock(catalogMutex_);
@@ -1374,7 +1493,16 @@ HttpResponse WebServer::handleTaskCommand(const std::string& id,
                 return jsonError(400, "invalid JSON body");
             deleteData = body.value("deleteData", false);
         }
-        ok = manager_.remove(id, deleteData, error);
+        if (deleteData) {
+            return HttpResponse::defer(
+                [this, id](std::string, std::atomic<bool>&) -> HttpResponse {
+                    std::string err;
+                    if (!manager_.remove(id, true, err))
+                        return jsonError(409, err.empty() ? "rejected" : err);
+                    return HttpResponse::empty(204);
+                });
+        }
+        ok = manager_.remove(id, false, error);
     } else {
         return jsonError(404, "unknown command");
     }
@@ -1471,56 +1599,59 @@ HttpResponse WebServer::handleAddTorrent(const HttpRequest& req) {
     if (!parseMode(req.queryParam("mode"), mode))
         return jsonError(400, "mode must be \"install\" or \"download\"");
 
-    // Refuse before writing the upload when the saved source cannot take a
-    // .torrent. Direct stays off; a configured debrid provider accepts it.
+    // Refuse before offloading when the saved source cannot take a .torrent.
+    // Direct stays off; a configured debrid provider accepts it.
     DebridProviderFactory factory;
-    {
-        std::lock_guard<std::mutex> lock(configMutex_);
-        factory = debridFactory_;
-    }
-    ReleaseAdder adder(manager_, std::move(factory));
-    const AddSourceChoice source = adder.choose(AddInputKind::TorrentFile);
-    if (!source.accepted)
-        return jsonError(409, source.refusal);
-
-    const std::string path =
-        manager_.rootPath() + "/_web_upload_" +
-        std::to_string(gUploadSerial.fetch_add(1)) + ".torrent";
-    FILE* f = fopen(path.c_str(), "wb");
-    if (!f) return jsonError(500, "cannot write temp file");
-    size_t written = fwrite(req.body.data(), 1, req.body.size(), f);
-    fclose(f);
-    if (written != req.body.size()) {
-        ::unlink(path.c_str());
-        return jsonError(500, "cannot write temp file");
-    }
-
-    std::string error;
-    TorrentPreview preview;
-    if (!DownloadManager::previewTorrent(path, preview, error)) {
-        ::unlink(path.c_str());
-        return jsonError(400, error.empty() ? "invalid torrent" : error);
-    }
     StreamSelection selection;
     {
         std::lock_guard<std::mutex> lock(configMutex_);
+        factory = debridFactory_;
         selection = streamSelection_;
     }
-    AddRequest request;
-    request.input = AddInputKind::TorrentFile;
-    request.title = preview.name;
-    request.infoHashHex = preview.infoHash;
-    request.requestedMode = mode;
-    request.selection = selection;
-    std::atomic<bool> cancelled{false};
-    const AddOutcome outcome = adder.addTorrentFile(request, path, cancelled);
-    ::unlink(path.c_str());
-    if (!outcome.ok)
-        return jsonError(409, outcome.error.empty() ? "import failed"
-                                                    : outcome.error);
-    Json j;
-    j["taskId"] = outcome.taskId;
-    return HttpResponse::text(200, dumpJson(j));
+    {
+        ReleaseAdder adder(manager_, factory);
+        const AddSourceChoice source = adder.choose(AddInputKind::TorrentFile);
+        if (!source.accepted)
+            return jsonError(409, source.refusal);
+    }
+
+    return HttpResponse::defer(
+        [this, mode, factory = std::move(factory), selection](
+            std::string body, std::atomic<bool>& cancelled) -> HttpResponse {
+            const std::string path =
+                manager_.rootPath() + "/_web_upload_" +
+                std::to_string(gUploadSerial.fetch_add(1)) + ".torrent";
+            FILE* f = fopen(path.c_str(), "wb");
+            if (!f) return jsonError(500, "cannot write temp file");
+            size_t written = fwrite(body.data(), 1, body.size(), f);
+            fclose(f);
+            if (written != body.size()) {
+                ::unlink(path.c_str());
+                return jsonError(500, "cannot write temp file");
+            }
+
+            std::string error;
+            TorrentPreview preview;
+            if (!DownloadManager::previewTorrent(path, preview, error)) {
+                ::unlink(path.c_str());
+                return jsonError(400, error.empty() ? "invalid torrent" : error);
+            }
+            AddRequest request;
+            request.input = AddInputKind::TorrentFile;
+            request.title = preview.name;
+            request.infoHashHex = preview.infoHash;
+            request.requestedMode = mode;
+            request.selection = selection;
+            ReleaseAdder adder(manager_, factory);
+            const AddOutcome outcome = adder.addTorrentFile(request, path, cancelled);
+            ::unlink(path.c_str());
+            if (!outcome.ok)
+                return jsonError(409, outcome.error.empty() ? "import failed"
+                                                            : outcome.error);
+            Json j;
+            j["taskId"] = outcome.taskId;
+            return HttpResponse::text(200, dumpJson(j));
+        });
 }
 
 }  // namespace pipensx

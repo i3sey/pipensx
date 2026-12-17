@@ -1,8 +1,10 @@
 #include "game_update_service.hpp"
 #include "catalog_service.hpp"
+#include "game_metadata_service.hpp"
 #include "ultranx_client.hpp"
 #include <algorithm>
 #include <cctype>
+#include <unordered_set>
 
 #include <borealis/extern/nlohmann/json.hpp>
 
@@ -129,18 +131,32 @@ void collectCatalogUpdateVersions(const std::vector<CatalogEntry>& entries,
 using CatalogVersionIndex =
     std::unordered_map<std::string, std::vector<std::string>>;
 
+std::string upperTitleKey(const std::string& titleId) {
+    std::string key = titleId;
+    std::transform(key.begin(), key.end(), key.begin(), [](unsigned char c) {
+        return static_cast<char>(std::toupper(c));
+    });
+    return key;
+}
+
 CatalogVersionIndex buildCatalogVersionIndex(
-    const std::vector<CatalogEntry>& entries) {
+    const std::vector<CatalogEntry>& entries,
+    const std::unordered_set<std::string>* filterTitleIds = nullptr) {
     CatalogVersionIndex index;
-    index.reserve(entries.size());
+    index.reserve(filterTitleIds ? filterTitleIds->size() : entries.size());
+    auto add = [&](const std::string& tid, const std::string& ver) {
+        if (tid.empty() || ver.empty())
+            return;
+        if (filterTitleIds && filterTitleIds->count(tid) == 0)
+            return;
+        index[tid].push_back(ver);
+    };
     for (const auto& entry : entries) {
         if (entry.hasTitlesField || !entry.titles.empty()) {
-            for (const auto& title : entry.titles) {
-                if (!title.titleId.empty() && !title.updateVersion.empty())
-                    index[title.titleId].push_back(title.updateVersion);
-            }
-        } else if (!entry.titleId.empty() && !entry.updateVersion.empty()) {
-            index[entry.titleId].push_back(entry.updateVersion);
+            for (const auto& title : entry.titles)
+                add(title.titleId, title.updateVersion);
+        } else {
+            add(entry.titleId, entry.updateVersion);
         }
     }
     return index;
@@ -148,6 +164,7 @@ CatalogVersionIndex buildCatalogVersionIndex(
 
 GameUpdateResult computeWithCatalogIndex(
     const IUpdateMetadataSource* source,
+    const GameMetadataIndexSnapshot* metaIndex,
     const CatalogService* catalog,
     const UltraNxIndexService* ultraNxIndex,
     const CatalogVersionIndex* catalogIndex,
@@ -156,13 +173,15 @@ GameUpdateResult computeWithCatalogIndex(
     result.currentVersion = currentVersion;
 
     std::vector<std::string> candidates;
-    if (source)
+    const std::string key = upperTitleKey(titleId);
+    if (metaIndex) {
+        const auto it = metaIndex->byTitleId.find(key);
+        if (it != metaIndex->byTitleId.end())
+            candidates.insert(candidates.end(), it->second.begin(), it->second.end());
+    } else if (source) {
         source->collectLatestVersions(titleId, candidates);
+    }
     if (catalogIndex) {
-        std::string key = titleId;
-        std::transform(key.begin(), key.end(), key.begin(), [](unsigned char c) {
-            return static_cast<char>(std::toupper(c));
-        });
         const auto it = catalogIndex->find(key);
         if (it != catalogIndex->end())
             candidates.insert(candidates.end(), it->second.begin(), it->second.end());
@@ -237,8 +256,70 @@ GameUpdateResult computeWithCatalogIndex(
 
 GameUpdateResult GameUpdateService::compute(
     const std::string& titleId, const std::string& currentVersion) const {
-    return computeWithCatalogIndex(source_, catalog_, ultraNxIndex_, nullptr,
-                                   titleId, currentVersion);
+    return computeWithCatalogIndex(source_, nullptr, catalog_, ultraNxIndex_,
+                                   nullptr, titleId, currentVersion);
+}
+
+std::vector<GameUpdateResult> GameUpdateService::inspectAll(
+    const std::vector<InstalledTitle>& titles) const {
+    std::vector<GameUpdateResult> out(titles.size());
+    std::unordered_set<std::string> wanted;
+    wanted.reserve(titles.size());
+    for (const InstalledTitle& title : titles) {
+        if (title.isArchived || title.publisher == "pipensx Retro")
+            continue;
+        wanted.insert(upperTitleKey(title.titleId));
+    }
+    if (wanted.empty())
+        return out;
+
+    CatalogVersionIndex catalogIndex;
+    const CatalogVersionIndex* catalogIndexPtr = nullptr;
+    if (catalog_) {
+        catalogIndex = buildCatalogVersionIndex(catalog_->entries(), &wanted);
+        catalogIndexPtr = &catalogIndex;
+    }
+    for (size_t i = 0; i < titles.size(); ++i) {
+        const InstalledTitle& title = titles[i];
+        if (title.isArchived || title.publisher == "pipensx Retro")
+            continue;
+        out[i] = computeWithCatalogIndex(source_, nullptr, catalog_,
+                                         ultraNxIndex_, catalogIndexPtr,
+                                         title.titleId, title.version);
+    }
+    return out;
+}
+
+std::vector<GameUpdateResult> GameUpdateService::inspectAll(
+    const std::vector<InstalledTitle>& titles,
+    const GameMetadataIndexSnapshot* metaIndex,
+    const std::vector<CatalogEntry>* catalogEntries) const {
+    std::vector<GameUpdateResult> out(titles.size());
+    std::unordered_set<std::string> wanted;
+    wanted.reserve(titles.size());
+    for (const InstalledTitle& title : titles) {
+        if (title.isArchived || title.publisher == "pipensx Retro")
+            continue;
+        wanted.insert(upperTitleKey(title.titleId));
+    }
+    if (wanted.empty())
+        return out;
+
+    CatalogVersionIndex catalogIndex;
+    const CatalogVersionIndex* catalogIndexPtr = nullptr;
+    if (catalogEntries) {
+        catalogIndex = buildCatalogVersionIndex(*catalogEntries, &wanted);
+        catalogIndexPtr = &catalogIndex;
+    }
+    for (size_t i = 0; i < titles.size(); ++i) {
+        const InstalledTitle& title = titles[i];
+        if (title.isArchived || title.publisher == "pipensx Retro")
+            continue;
+        out[i] = computeWithCatalogIndex(nullptr, metaIndex, nullptr,
+                                         ultraNxIndex_, catalogIndexPtr,
+                                         title.titleId, title.version);
+    }
+    return out;
 }
 
 GameUpdateResult GameUpdateService::checkOne(
@@ -273,7 +354,14 @@ void GameUpdateService::checkAll(const std::vector<InstalledTitle>& titles,
     CatalogVersionIndex catalogIndex;
     const CatalogVersionIndex* catalogIndexPtr = nullptr;
     if (catalog_) {
-        catalogIndex = buildCatalogVersionIndex(catalog_->entries());
+        std::unordered_set<std::string> wanted;
+        wanted.reserve(titles.size());
+        for (const InstalledTitle& title : titles) {
+            if (title.isArchived || title.publisher == "pipensx Retro")
+                continue;
+            wanted.insert(upperTitleKey(title.titleId));
+        }
+        catalogIndex = buildCatalogVersionIndex(catalog_->entries(), &wanted);
         catalogIndexPtr = &catalogIndex;
     }
     GameUpdateResults next;
@@ -282,7 +370,7 @@ void GameUpdateService::checkAll(const std::vector<InstalledTitle>& titles,
         if (title.isArchived || title.publisher == "pipensx Retro")
             continue;
         GameUpdateResult result = computeWithCatalogIndex(
-            source_, catalog_, ultraNxIndex_, catalogIndexPtr,
+            source_, nullptr, catalog_, ultraNxIndex_, catalogIndexPtr,
             title.titleId, title.version);
         result.checkedAt = checkedAt;
         if (result.state == GameUpdateState::UpdateAvailable)

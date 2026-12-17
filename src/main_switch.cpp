@@ -854,6 +854,8 @@ int main(int argc, char** argv) {
         configureImageCache(false);
         SwitchPerformanceController performance;
         performance.setStartupBoost(true);
+        pipensx::UltraNxIndexService ultraNxIndex("sdmc:/switch/pipensx");
+        const bool loadUltraNxOnStartup = settings.get().ultraNxEnabled;
         struct InitialDataLoad {
             CatalogSnapshot catalog;
             MetadataSnapshot metadata;
@@ -865,15 +867,21 @@ int main(int argc, char** argv) {
         };
         auto initialData = std::make_shared<InitialDataLoad>();
         // Parse cache/bundle off-thread so it overlaps DownloadManager and the
-        // installed-title scan. Keep catalog and metadata parsing sequential so
-        // Switch RAM does not hold both full JSON DOMs simultaneously.
+        // installed-title scan. Keep catalog, metadata, and UltraNX parsing
+        // sequential so Switch RAM does not hold full JSON DOMs simultaneously.
         ThreadJoiner initialDataLoader{std::thread([&catalog, &metadata,
+                                                    &ultraNxIndex,
+                                                    loadUltraNxOnStartup,
                                                     initialData] {
             configureStartupWorkerThread(1, 0x34);
             initialData->catalogOk = catalog.prepareInitialSnapshot(
                 initialData->catalog, initialData->catalogError);
             initialData->metadataOk = metadata.prepareInitialSnapshot(
                 initialData->metadata, initialData->metadataError);
+            if (loadUltraNxOnStartup) {
+                std::string unxErr;
+                ultraNxIndex.load(unxErr);
+            }
             initialData->ready.store(true, std::memory_order_release);
         })};
 
@@ -942,11 +950,6 @@ int main(int argc, char** argv) {
                     settings.update(v, err);
                 });
             });
-        pipensx::UltraNxIndexService ultraNxIndex("sdmc:/switch/pipensx");
-        if (settings.get().ultraNxEnabled) {
-            std::string unxErr;
-            ultraNxIndex.load(unxErr);
-        }
         manager.setActiveDebridProvider(settings.get().debridProvider);
         manager.setKeepUncachedDebrid(settings.get().keepUncachedDebrid);
         manager.setTorrentingEnabled(settings.get().torrentingEnabled);
@@ -1046,6 +1049,7 @@ int main(int argc, char** argv) {
                 const std::string& body, std::string& error,
                 std::string& json) {
                 bool ok = false;
+                bool needUltraNxLoad = false;
                 if (!runOnUiThread([&] {
                         pipensx::AppSettingsData next = settings.get();
                         if (!pipensx::applyCompanionSettingsPatch(next, body,
@@ -1058,11 +1062,7 @@ int main(int argc, char** argv) {
                         if (!settings.get().ultraNxEnabled) {
                             ultraNxIndex.clear();
                         } else if (ultraNxIndex.count() == 0) {
-                            std::string loadErr;
-                            if (!ultraNxIndex.load(loadErr)) {
-                                pipensx::ui::refreshUltraNxIndexAsync(
-                                    &settings, &ultraNxIndex);
-                            }
+                            needUltraNxLoad = true;
                         }
                         webServer.setStreamSelection(
                             settings.get().streamSelection);
@@ -1071,6 +1071,15 @@ int main(int argc, char** argv) {
                     })) {
                     error = "timed out";
                     return false;
+                }
+                if (ok && needUltraNxLoad) {
+                    std::string loadErr;
+                    if (!ultraNxIndex.load(loadErr)) {
+                        runOnUiThread([&] {
+                            pipensx::ui::refreshUltraNxIndexAsync(
+                                &settings, &ultraNxIndex);
+                        });
+                    }
                 }
                 return ok;
             });
@@ -1220,43 +1229,96 @@ int main(int argc, char** argv) {
         webServer.setLibraryHandlers(
             [&installed, &metadata, &catalog, &gameUpdates, &portUninstall, &archive](
                 std::string& json, std::string& error) {
+                (void)error;
                 const auto titles = installed.titles();
                 const uint64_t generation = installed.generation();
                 const auto catalogEntries = catalog.sharedEntries();
                 const auto metaIndex = metadata.sharedIndex();
-                std::vector<GameUpdateResult> updateResults(titles.size());
-                if (!runOnUiThread([&] {
-                    for (size_t i = 0; i < titles.size(); ++i) {
-                        const auto& title = titles[i];
-                        if (title.publisher == "pipensx Retro" || title.isArchived)
-                            continue;
-                        updateResults[i] =
-                            gameUpdates.inspect(title.titleId, title.version);
-                    }
-                })) { error = "installed library timed out"; return false; }
+                const std::vector<GameUpdateResult> updateResults =
+                    gameUpdates.inspectAll(titles, metaIndex.get(),
+                                           catalogEntries.get());
 
                 const auto archiveMap = archive.inspectLibrary(titles);
-                std::unordered_map<std::string, const CatalogEntry*> catalogByHash;
-                if (catalogEntries) {
-                    catalogByHash.reserve(catalogEntries->size());
-                    for (const auto& entry : *catalogEntries) {
-                        std::string key = entry.infoHash;
-                        std::transform(key.begin(), key.end(), key.begin(),
+
+                std::unordered_set<uint64_t> installedAppIds;
+                installedAppIds.reserve(titles.size());
+                std::unordered_set<std::string> neededMetaHashes;
+                std::vector<std::vector<const GameMetadata*>> metaMatches(titles.size());
+                auto toLowerStr = [](std::string s) {
+                    std::transform(s.begin(), s.end(), s.begin(),
+                                   [](unsigned char c) {
+                                       return static_cast<char>(std::tolower(c));
+                                   });
+                    return s;
+                };
+                for (size_t i = 0; i < titles.size(); ++i) {
+                    const auto& title = titles[i];
+                    if (title.publisher == "pipensx Retro" || title.isArchived)
+                        continue;
+                    if (title.applicationId != 0)
+                        installedAppIds.insert(title.applicationId);
+                    if (metaIndex) {
+                        std::string upperId = title.titleId;
+                        std::transform(upperId.begin(), upperId.end(),
+                                       upperId.begin(),
                                        [](unsigned char c) {
-                                           return static_cast<char>(std::tolower(c));
+                                           return static_cast<char>(std::toupper(c));
                                        });
-                        if (!key.empty())
-                            catalogByHash.emplace(std::move(key), &entry);
+                        const auto it = metaIndex->byTitleIdItems.find(upperId);
+                        if (it != metaIndex->byTitleIdItems.end()) {
+                            auto& dst = metaMatches[i];
+                            dst.reserve(it->second.size());
+                            for (size_t idx : it->second) {
+                                const GameMetadata* m = &metaIndex->items[idx];
+                                dst.push_back(m);
+                                if (!m->infoHash.empty())
+                                    neededMetaHashes.insert(toLowerStr(m->infoHash));
+                            }
+                        }
+                    }
+                }
+
+                // Single pass over catalog entries, indexing only entries
+                // relevant to the currently installed titles.
+                std::unordered_map<std::string, const CatalogEntry*> catalogByHash;
+                std::unordered_map<uint64_t, const CatalogEntry*> bestDirectByAppId;
+                std::unordered_map<uint64_t, std::unordered_map<std::string, const CatalogEntry*>>
+                    byAppIdAndVersion;
+                if (catalogEntries && (!installedAppIds.empty() || !neededMetaHashes.empty())) {
+                    catalogByHash.reserve(neededMetaHashes.size());
+                    bestDirectByAppId.reserve(installedAppIds.size());
+                    byAppIdAndVersion.reserve(installedAppIds.size());
+                    for (const auto& entry : *catalogEntries) {
+                        if (!entry.infoHash.empty() && !neededMetaHashes.empty()) {
+                            std::string key = toLowerStr(entry.infoHash);
+                            if (neededMetaHashes.count(key) != 0)
+                                catalogByHash.emplace(std::move(key), &entry);
+                        }
+                        if (installedAppIds.empty())
+                            continue;
+                        uint64_t candidateId = 0;
+                        if (InstalledTitleService::parseTitleId(entry.titleId, candidateId) &&
+                            installedAppIds.count(candidateId) != 0) {
+                            auto& slot = bestDirectByAppId[candidateId];
+                            if (!slot || entry.publishedAt > slot->publishedAt)
+                                slot = &entry;
+                        }
+                        for (const auto& item : entry.titles) {
+                            if (InstalledTitleService::parseTitleId(item.titleId, candidateId) &&
+                                installedAppIds.count(candidateId) != 0) {
+                                auto& slot = bestDirectByAppId[candidateId];
+                                if (!slot || entry.publishedAt > slot->publishedAt)
+                                    slot = &entry;
+                                if (!item.updateVersion.empty())
+                                    byAppIdAndVersion[candidateId].emplace(
+                                        item.updateVersion, &entry);
+                            }
+                        }
                     }
                 }
                 auto findCatalogByHash = [&](const std::string& infoHash)
                     -> const CatalogEntry* {
-                    std::string key = infoHash;
-                    std::transform(key.begin(), key.end(), key.begin(),
-                                   [](unsigned char c) {
-                                       return static_cast<char>(std::tolower(c));
-                                   });
-                    const auto it = catalogByHash.find(key);
+                    const auto it = catalogByHash.find(toLowerStr(infoHash));
                     return it == catalogByHash.end() ? nullptr : it->second;
                 };
 
@@ -1271,33 +1333,13 @@ int main(int argc, char** argv) {
                     const auto& result = updateResults[i];
                     const CatalogEntry* bundle = nullptr;
                     if (!title.isArchived && catalogEntries) {
-                        std::vector<const GameMetadata*> matches;
-                        if (metaIndex) {
-                            std::string upperId = title.titleId;
-                            std::transform(upperId.begin(), upperId.end(),
-                                           upperId.begin(),
-                                           [](unsigned char c) {
-                                               return static_cast<char>(std::toupper(c));
-                                           });
-                            const auto it = metaIndex->byTitleIdItems.find(upperId);
-                            if (it != metaIndex->byTitleIdItems.end()) {
-                                matches.reserve(it->second.size());
-                                for (size_t idx : it->second)
-                                    matches.push_back(&metaIndex->items[idx]);
-                            }
-                        }
+                        const auto& matches = metaMatches[i];
                         if (!result.foundVersion.empty()) {
-                            for (const auto& candidate : *catalogEntries) {
-                                for (const auto& item : candidate.titles) {
-                                    uint64_t candidateId = 0;
-                                    if (item.updateVersion == result.foundVersion &&
-                                        InstalledTitleService::parseTitleId(item.titleId, candidateId) &&
-                                        candidateId == title.applicationId) {
-                                        bundle = &candidate;
-                                        break;
-                                    }
-                                }
-                                if (bundle) break;
+                            const auto appIt = byAppIdAndVersion.find(title.applicationId);
+                            if (appIt != byAppIdAndVersion.end()) {
+                                const auto verIt = appIt->second.find(result.foundVersion);
+                                if (verIt != appIt->second.end())
+                                    bundle = verIt->second;
                             }
                         }
                         if (!bundle) if (const auto* exact = GameMetadataService::preferVersionMatch(
@@ -1310,19 +1352,10 @@ int main(int argc, char** argv) {
                                 bundle = candidate;
                         }
                         // Same direct-id fallback as the native Installed view.
-                        if (!bundle) for (const auto& candidate : *catalogEntries) {
-                            uint64_t candidateId = 0;
-                            bool matchesId = InstalledTitleService::parseTitleId(candidate.titleId, candidateId) &&
-                                             candidateId == title.applicationId;
-                            for (const auto& item : candidate.titles) {
-                                if (InstalledTitleService::parseTitleId(item.titleId, candidateId) &&
-                                    candidateId == title.applicationId) {
-                                    matchesId = true;
-                                    break;
-                                }
-                            }
-                            if (matchesId && (!bundle || candidate.publishedAt > bundle->publishedAt))
-                                bundle = &candidate;
+                        if (!bundle) {
+                            const auto directIt = bestDirectByAppId.find(title.applicationId);
+                            if (directIt != bestDirectByAppId.end())
+                                bundle = directIt->second;
                         }
                     }
                     pipensx::PortUninstallPlan portPlan;
@@ -1350,7 +1383,8 @@ int main(int argc, char** argv) {
                                                       : installed.dlcCountForBase(title.titleId)}});
                 }
                 json = nlohmann::json({{"titles", rows},
-                    {"generation", generation}}).dump();
+                    {"generation", generation}})
+                           .dump(-1, ' ', false, nlohmann::json::error_handler_t::replace);
                 return true;
             },
             [&installed, &manager, &portUninstall, &catalog, &settings, &archive](

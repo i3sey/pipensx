@@ -14,6 +14,7 @@ namespace pipensx {
 class CatalogService;
 class UltraNxIndexService;
 struct CatalogEntry;
+struct GameMetadataIndexSnapshot;
 
 std::string catalogUpdateVersion(const CatalogEntry& entry,
                                  const std::string& titleId);
@@ -107,6 +108,14 @@ public:
                              const std::string& currentVersion) const {
         return compute(titleId, currentVersion);
     }
+    // Batch read-only verdicts indexed once over the catalog (O(N_catalog + N_titles)).
+    std::vector<GameUpdateResult> inspectAll(
+        const std::vector<InstalledTitle>& titles) const;
+    // Thread-safe batch inspect against immutable shared snapshots (runs off UI thread).
+    std::vector<GameUpdateResult> inspectAll(
+        const std::vector<InstalledTitle>& titles,
+        const GameMetadataIndexSnapshot* metaIndex,
+        const std::vector<CatalogEntry>* catalogEntries) const;
     uint64_t lastCheckedAt() const { return lastCheckedAt_; }
     // Bumps whenever the in-memory result set is replaced or extended
     // (checkOne/checkAll). Runtime-only, never persisted; lets views detect

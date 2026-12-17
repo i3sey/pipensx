@@ -343,17 +343,185 @@ bool writeAtomic(const std::string& path, const std::string& data,
     return false;
 }
 
-std::string cacheDigest(const std::string& body) {
-    uint8_t digest[32];
-    sha256(body.data(), body.size(), digest);
+bool parseCatalogJsonArray(const nlohmann::json& root,
+                           std::vector<CatalogEntry>& entries,
+                           std::string& error,
+                           const std::atomic<bool>* cancelled = nullptr);
+
+std::string hexDigest(const uint8_t digest[32]) {
     static const char hex[] = "0123456789abcdef";
     std::string result;
     result.reserve(64);
-    for (uint8_t byte : digest) {
-        result += hex[byte >> 4];
-        result += hex[byte & 15];
+    for (size_t i = 0; i < 32; ++i) {
+        result += hex[digest[i] >> 4];
+        result += hex[digest[i] & 15];
     }
     return result;
+}
+
+std::string cacheDigest(const std::string& body) {
+    uint8_t digest[32];
+    sha256(body.data(), body.size(), digest);
+    return hexDigest(digest);
+}
+
+bool writeJsonArrayAtomic(const std::string& path, const nlohmann::json& array,
+                          std::string& sha256Out, std::string& error,
+                          const std::atomic<bool>* cancelled = nullptr) {
+    sha256Out.clear();
+    if (!array.is_array()) {
+        error = "Catalog cache is not a JSON array.";
+        return false;
+    }
+    const std::string temporary = path + ".tmp";
+    FILE* file = std::fopen(temporary.c_str(), "wb");
+    if (!file) {
+        error = "Unable to create catalog cache.";
+        return false;
+    }
+    sha256_ctx_t shaCtx;
+    sha256_init(&shaCtx);
+    std::string chunk;
+    chunk.reserve(32 * 1024);
+    bool writeOk = true;
+    auto flushChunk = [&]() -> bool {
+        if (chunk.empty())
+            return true;
+        sha256_update(&shaCtx, chunk.data(), chunk.size());
+        if (std::fwrite(chunk.data(), 1, chunk.size(), file) != chunk.size()) {
+            writeOk = false;
+            return false;
+        }
+        chunk.clear();
+        return true;
+    };
+    auto emit = [&](const char* data, size_t len) -> bool {
+        if (!writeOk)
+            return false;
+        if (chunk.size() + len > 32 * 1024) {
+            if (!flushChunk())
+                return false;
+            if (len > 32 * 1024) {
+                sha256_update(&shaCtx, data, len);
+                if (std::fwrite(data, 1, len, file) != len) {
+                    writeOk = false;
+                    return false;
+                }
+                return true;
+            }
+        }
+        chunk.append(data, len);
+        return true;
+    };
+
+    emit("[", 1);
+    for (size_t i = 0; i < array.size() && writeOk; ++i) {
+        if (failIfCancelled(cancelled, error)) {
+            std::fclose(file);
+            unlink(temporary.c_str());
+            return false;
+        }
+        if (i > 0 && !emit(",", 1))
+            break;
+        const std::string serialized = array[i].dump();
+        emit(serialized.data(), serialized.size());
+    }
+    if (writeOk) {
+        emit("]", 1);
+        flushChunk();
+    }
+    const bool closed = std::fclose(file) == 0;
+    if (!writeOk || !closed) {
+        unlink(temporary.c_str());
+        error = "Unable to write catalog cache.";
+        return false;
+    }
+    if (failIfCancelled(cancelled, error)) {
+        unlink(temporary.c_str());
+        return false;
+    }
+    uint8_t digest[32];
+    sha256_final(&shaCtx, digest);
+    sha256Out = hexDigest(digest);
+
+    if (rename(temporary.c_str(), path.c_str()) == 0)
+        return true;
+    if ((unlink(path.c_str()) == 0 || errno == ENOENT) &&
+        rename(temporary.c_str(), path.c_str()) == 0)
+        return true;
+    unlink(temporary.c_str());
+    error = "Unable to replace catalog cache.";
+    return false;
+}
+
+void patchCatalogJsonArrayInPlace(nlohmann::json& root,
+                                  const nlohmann::json& diff,
+                                  const std::string& langKey) {
+    std::unordered_set<std::string> deletedTopicIds;
+    if (diff.contains("deleted_topic_ids") && diff["deleted_topic_ids"].is_array()) {
+        for (const auto& item : diff["deleted_topic_ids"]) {
+            if (item.is_string())
+                deletedTopicIds.insert(item.get<std::string>());
+            else if (item.is_number_unsigned())
+                deletedTopicIds.insert(std::to_string(item.get<uint64_t>()));
+        }
+    }
+
+    auto topicIdOf = [](const nlohmann::json& item) -> std::string {
+        if (!item.is_object() || !item.contains("topic_id"))
+            return {};
+        const auto& field = item["topic_id"];
+        if (field.is_string())
+            return field.get<std::string>();
+        if (field.is_number_unsigned())
+            return std::to_string(field.get<uint64_t>());
+        return {};
+    };
+
+    if (!deletedTopicIds.empty()) {
+        size_t writeIdx = 0;
+        for (size_t readIdx = 0; readIdx < root.size(); ++readIdx) {
+            const std::string topicStr = topicIdOf(root[readIdx]);
+            if (topicStr.empty() || deletedTopicIds.count(topicStr) == 0) {
+                if (writeIdx != readIdx)
+                    root[writeIdx] = std::move(root[readIdx]);
+                ++writeIdx;
+            }
+        }
+        if (writeIdx < root.size())
+            root.erase(root.begin() + static_cast<std::ptrdiff_t>(writeIdx),
+                       root.end());
+    }
+
+    if (diff.contains("added_or_updated") && diff["added_or_updated"].is_object()) {
+        const auto& aou = diff["added_or_updated"];
+        std::string effectiveLang = langKey;
+        if (!aou.contains(effectiveLang) && aou.contains("ru"))
+            effectiveLang = "ru";
+        else if (!aou.contains(effectiveLang) && aou.contains("en"))
+            effectiveLang = "en";
+
+        if (aou.contains(effectiveLang) && aou[effectiveLang].is_array()) {
+            std::unordered_map<std::string, size_t> byTopic;
+            byTopic.reserve(root.size());
+            for (size_t i = 0; i < root.size(); ++i) {
+                const std::string topicStr = topicIdOf(root[i]);
+                if (!topicStr.empty())
+                    byTopic[topicStr] = i;
+            }
+            for (const auto& item : aou[effectiveLang]) {
+                const std::string topicStr = topicIdOf(item);
+                auto it = !topicStr.empty() ? byTopic.find(topicStr) : byTopic.end();
+                if (it != byTopic.end()) {
+                    root[it->second] = item;
+                } else {
+                    if (!topicStr.empty())
+                        byTopic[topicStr] = root.size();
+                    root.push_back(item);
+                }
+            }
+        }
+    }
 }
 
 bool positiveInteger(const nlohmann::json& object, const char* key, int64_t& value) {
@@ -388,7 +556,7 @@ bool compatibleDiff(const std::string& body, const std::string& language,
     if (!updates.empty()) {
         std::vector<CatalogEntry> parsed;
         std::string error;
-        if (!CatalogService::parseJson(updates.dump(), parsed, error) ||
+        if (!parseCatalogJsonArray(updates, parsed, error, nullptr) ||
             parsed.size() != updates.size()) return false;
     }
     return true;
@@ -619,14 +787,13 @@ CatalogService::CatalogService(std::string rootPath, std::string bundledPath,
     makeDirectories(catalogRoot_);
 }
 
-bool CatalogService::parseJson(const std::string& json,
-                               std::vector<CatalogEntry>& entries,
-                               std::string& error,
-                               const std::atomic<bool>* cancelled) {
+namespace {
+
+bool parseCatalogJsonArray(const nlohmann::json& root,
+                           std::vector<CatalogEntry>& entries,
+                           std::string& error,
+                           const std::atomic<bool>* cancelled) {
     entries.clear();
-    if (failIfCancelled(cancelled, error))
-        return false;
-    nlohmann::json root = nlohmann::json::parse(json, nullptr, false);
     if (failIfCancelled(cancelled, error))
         return false;
     if (root.is_discarded() || !root.is_array()) {
@@ -877,6 +1044,19 @@ bool CatalogService::parseJson(const std::string& json,
         return false;
     }
     return true;
+}
+
+} // namespace
+
+bool CatalogService::parseJson(const std::string& json,
+                               std::vector<CatalogEntry>& entries,
+                               std::string& error,
+                               const std::atomic<bool>* cancelled) {
+    entries.clear();
+    if (failIfCancelled(cancelled, error))
+        return false;
+    nlohmann::json root = nlohmann::json::parse(json, nullptr, false);
+    return parseCatalogJsonArray(root, entries, error, cancelled);
 }
 
 namespace {
@@ -1437,8 +1617,7 @@ bool CatalogService::applyDiff(const std::string& diffJson,
         if (aou.contains(effectiveLang) && aou[effectiveLang].is_array()) {
             std::vector<CatalogEntry> newOrUpdated;
             std::string parseError;
-            std::string arrayDump = aou[effectiveLang].dump();
-            if (parseJson(arrayDump, newOrUpdated, parseError, cancelled)) {
+            if (parseCatalogJsonArray(aou[effectiveLang], newOrUpdated, parseError, cancelled)) {
                 std::unordered_map<std::string, size_t> byHash;
                 std::unordered_map<uint32_t, size_t> byTopic;
                 byHash.reserve(entries.size());
@@ -1492,70 +1671,8 @@ bool CatalogService::patchCatalogJsonDiff(const std::string& cachedJson,
     nlohmann::json diff = nlohmann::json::parse(diffJson, nullptr, false);
     if (diff.is_discarded() || !diff.is_object())
         return false;
-
-    std::unordered_set<std::string> deletedTopicIds;
-    if (diff.contains("deleted_topic_ids") && diff["deleted_topic_ids"].is_array()) {
-        for (const auto& item : diff["deleted_topic_ids"]) {
-            if (item.is_string())
-                deletedTopicIds.insert(item.get<std::string>());
-            else if (item.is_number_unsigned())
-                deletedTopicIds.insert(std::to_string(item.get<uint64_t>()));
-        }
-    }
-
-    if (!deletedTopicIds.empty()) {
-        nlohmann::json filtered = nlohmann::json::array();
-        for (auto& item : root) {
-            std::string topicStr;
-            if (item.contains("topic_id")) {
-                if (item["topic_id"].is_string())
-                    topicStr = item["topic_id"].get<std::string>();
-                else if (item["topic_id"].is_number_unsigned())
-                    topicStr = std::to_string(item["topic_id"].get<uint64_t>());
-            }
-            if (topicStr.empty() || deletedTopicIds.count(topicStr) == 0)
-                filtered.push_back(std::move(item));
-        }
-        root = std::move(filtered);
-    }
-
-    if (diff.contains("added_or_updated") && diff["added_or_updated"].is_object()) {
-        const auto& aou = diff["added_or_updated"];
-        std::string effectiveLang = langKey;
-        if (!aou.contains(effectiveLang) && aou.contains("ru"))
-            effectiveLang = "ru";
-        else if (!aou.contains(effectiveLang) && aou.contains("en"))
-            effectiveLang = "en";
-
-        if (aou.contains(effectiveLang) && aou[effectiveLang].is_array()) {
-            std::unordered_map<std::string, size_t> byTopic;
-            for (size_t i = 0; i < root.size(); ++i) {
-                if (root[i].contains("topic_id")) {
-                    if (root[i]["topic_id"].is_string())
-                        byTopic[root[i]["topic_id"].get<std::string>()] = i;
-                    else if (root[i]["topic_id"].is_number_unsigned())
-                        byTopic[std::to_string(root[i]["topic_id"].get<uint64_t>())] = i;
-                }
-            }
-            for (const auto& item : aou[effectiveLang]) {
-                std::string topicStr;
-                if (item.contains("topic_id")) {
-                    if (item["topic_id"].is_string())
-                        topicStr = item["topic_id"].get<std::string>();
-                    else if (item["topic_id"].is_number_unsigned())
-                        topicStr = std::to_string(item["topic_id"].get<uint64_t>());
-                }
-                if (!topicStr.empty() && byTopic.count(topicStr)) {
-                    root[byTopic[topicStr]] = item;
-                } else {
-                    if (!topicStr.empty())
-                        byTopic[topicStr] = root.size();
-                    root.push_back(item);
-                }
-            }
-        }
-    }
-
+    patchCatalogJsonArrayInPlace(root, diff, langKey);
+    diff = nlohmann::json();
     patchedJson = root.dump();
     return true;
 }
@@ -1784,44 +1901,65 @@ bool CatalogService::fetchCatalog(std::vector<CatalogEntry>& parsed,
         else if (sourceUrl.find("PT_BR_catalog") != std::string::npos) langKey = "pt_br";
         else if (sourceUrl.find("ZH_Hans_catalog") != std::string::npos) langKey = "zh_hans";
 
-        std::string cachedBody, metadataBody, cacheError;
-        std::vector<CatalogEntry> cachedEntries;
+        std::string metadataBody, cacheError, expectedSha256;
         int64_t syncedAt = 0;
-        if (readFile(metadataPath, metadataBody, cacheError) &&
-            readFile(cachePath_, cachedBody, cacheError)) {
+        bool metadataValid = false;
+        if (readFile(metadataPath, metadataBody, cacheError)) {
             const auto metadata = nlohmann::json::parse(metadataBody, nullptr, false);
-            if (metadata.is_object() && metadata.contains("source") && metadata["source"] == sourceUrl &&
+            std::string().swap(metadataBody);
+            if (metadata.is_object() &&
+                metadata.contains("source") && metadata["source"] == sourceUrl &&
                 metadata.contains("language") && metadata["language"] == langKey &&
-                metadata.contains("sha256") && metadata["sha256"] == cacheDigest(cachedBody) &&
+                metadata.contains("sha256") && metadata["sha256"].is_string() &&
                 positiveInteger(metadata, "synced_at", syncedAt) &&
-                syncedAt <= fetchStartedAt &&
-                parseJson(cachedBody, cachedEntries, cacheError, cancelled) &&
-                !cachedEntries.empty()) {
-                std::string diffBody, diffError;
-                int64_t generatedAt = 0;
-                if (fetchResource(kCatalogDiffUrl, diffBody, diffError, cancelled, progress,
-                        [&](const std::string& body, std::string& validationError) {
-                            if (compatibleDiff(body, langKey, syncedAt, fetchStartedAt, generatedAt))
-                                return true;
-                            validationError = "Catalog diff is invalid or outside the cache window.";
-                            return false;
-                        }, false)) {
-                    std::string patchedJson;
-                    if (patchCatalogJsonDiff(cachedBody, diffBody, langKey, patchedJson) &&
-                        applyDiff(diffBody, langKey, cachedEntries, diffError, cancelled) &&
-                        writeAtomic(cachePath_, patchedJson, error, cancelled)) {
-                        const nlohmann::json metadataOut = {{"source", sourceUrl},
-                            {"language", langKey}, {"synced_at", generatedAt},
-                            {"sha256", cacheDigest(patchedJson)}};
-                        std::string metadataError;
-                        writeAtomic(metadataPath, metadataOut.dump(), metadataError, cancelled);
-                        parsed = std::move(cachedEntries);
-                        return true;
-                    }
-                    if (failIfCancelled(cancelled, error)) return false;
-                }
+                syncedAt <= fetchStartedAt) {
+                expectedSha256 = metadata["sha256"].get<std::string>();
+                metadataValid = !expectedSha256.empty();
             }
         }
+        std::string cachedBody;
+        if (metadataValid &&
+            readFile(cachePath_, cachedBody, cacheError) &&
+            cacheDigest(cachedBody) == expectedSha256) {
+            std::string diffBody, diffError;
+            int64_t generatedAt = 0;
+            if (fetchResource(kCatalogDiffUrl, diffBody, diffError, cancelled, progress,
+                    [&](const std::string& body, std::string& validationError) {
+                        if (compatibleDiff(body, langKey, syncedAt, fetchStartedAt, generatedAt))
+                            return true;
+                        validationError = "Catalog diff is invalid or outside the cache window.";
+                        return false;
+                    }, false)) {
+                // Parse cached JSON once and release raw buffers immediately so
+                // raw JSON, DOM, and extracted entries never stack together.
+                nlohmann::json root = nlohmann::json::parse(cachedBody, nullptr, false);
+                std::string().swap(cachedBody);
+                nlohmann::json diff = nlohmann::json::parse(diffBody, nullptr, false);
+                std::string().swap(diffBody);
+                if (!failIfCancelled(cancelled, error) &&
+                    !root.is_discarded() && root.is_array() &&
+                    !diff.is_discarded() && diff.is_object()) {
+                    patchCatalogJsonArrayInPlace(root, diff, langKey);
+                    diff = nlohmann::json();
+                    std::vector<CatalogEntry> patchedEntries;
+                    std::string patchedSha256;
+                    if (parseCatalogJsonArray(root, patchedEntries, diffError, cancelled) &&
+                        !patchedEntries.empty() &&
+                        writeJsonArrayAtomic(cachePath_, root, patchedSha256, error, cancelled)) {
+                        root = nlohmann::json();
+                        const nlohmann::json metadataOut = {{"source", sourceUrl},
+                            {"language", langKey}, {"synced_at", generatedAt},
+                            {"sha256", patchedSha256}};
+                        std::string metadataError;
+                        writeAtomic(metadataPath, metadataOut.dump(), metadataError, cancelled);
+                        parsed = std::move(patchedEntries);
+                        return true;
+                    }
+                }
+                if (failIfCancelled(cancelled, error)) return false;
+            }
+        }
+        std::string().swap(cachedBody);
     }
 
     std::string catalogBody, fetchedFrom;

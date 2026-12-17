@@ -10,11 +10,14 @@
 #include <sys/socket.h>
 #include <unistd.h>
 
+#include <atomic>
 #include <cassert>
+#include <chrono>
 #include <csignal>
 #include <cstdio>
 #include <cstring>
 #include <string>
+#include <thread>
 
 using namespace pipensx;
 
@@ -356,6 +359,69 @@ void testIdleKeepAliveReclaimed() {
     server.stop();
 }
 
+void testDeferredNonBlockingAndLargeUpload() {
+    HttpServer::Options opts;
+    opts.maxConnections = 4;
+    opts.bodyCap = 512 * 1024;
+    opts.tickMs = 50;
+    HttpServer server(opts);
+
+    std::atomic<bool> slowStarted{false};
+    std::atomic<bool> slowRelease{false};
+    std::string error;
+    assert(server.start(0, [&](const HttpRequest& req) -> HttpResponse {
+        if (req.path == "/slow") {
+            return HttpResponse::defer(
+                [&](std::string body, std::atomic<bool>& cancelled) -> HttpResponse {
+                    slowStarted.store(true);
+                    while (!slowRelease.load() && !cancelled.load())
+                        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+                    return HttpResponse::text(
+                        200, "done:" + std::to_string(body.size()), "text/plain");
+                });
+        }
+        if (req.path == "/fast")
+            return HttpResponse::text(200, "fast-ok", "text/plain");
+        return HttpResponse::text(404, "nope", "text/plain");
+    }, error));
+
+    const uint16_t port = server.boundPort();
+    // 128 KiB upload exercises multi-chunk 32 KiB reads + bodyExpected reserve
+    // and zero-copy handoff into the deferred worker.
+    const std::string payload(128 * 1024, 'Z');
+    int slowFd = clientConnect(port);
+    sendAll(slowFd,
+            "POST /slow HTTP/1.1\r\nContent-Length: " +
+                std::to_string(payload.size()) + "\r\n\r\n" + payload);
+
+    const auto deadline =
+        std::chrono::steady_clock::now() + std::chrono::seconds(3);
+    while (!slowStarted.load() && std::chrono::steady_clock::now() < deadline)
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    assert(slowStarted.load());
+
+    // While /slow is blocked on the background worker, /fast must respond
+    // immediately on the poll thread.
+    int fastFd = clientConnect(port);
+    std::string fastCarry;
+    sendAll(fastFd, "GET /fast HTTP/1.1\r\nConnection: close\r\n\r\n");
+    const std::string fastResp = readResponse(fastFd, fastCarry);
+    assert(fastResp.find("200 OK") != std::string::npos);
+    assert(fastResp.find("fast-ok") != std::string::npos);
+    close(fastFd);
+
+    // Release /slow and verify exact response and body length.
+    slowRelease.store(true);
+    std::string slowCarry;
+    const std::string slowResp = readResponse(slowFd, slowCarry);
+    assert(slowResp.find("200 OK") != std::string::npos);
+    assert(slowResp.find("done:131072") != std::string::npos);
+    close(slowFd);
+
+    server.stop();
+    printf("deferred + large upload ok\n");
+}
+
 }  // namespace
 
 int main() {
@@ -363,6 +429,7 @@ int main() {
     testParser();
     testServer();
     testIdleKeepAliveReclaimed();
+    testDeferredNonBlockingAndLargeUpload();
     printf("test_http_server: all ok\n");
     return 0;
 }

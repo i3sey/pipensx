@@ -1,10 +1,13 @@
 #pragma once
 
 #include <atomic>
+#include <condition_variable>
 #include <cstdint>
+#include <deque>
 #include <functional>
 #include <map>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <thread>
 #include <utility>
@@ -38,6 +41,9 @@ struct HttpRequest {
 };
 
 struct HttpResponse {
+    using AsyncTask = std::function<HttpResponse(std::string body,
+                                                 std::atomic<bool>& cancelled)>;
+
     int status = 200;
     std::string contentType = "application/json";
     std::vector<std::pair<std::string, std::string>> extraHeaders;
@@ -45,10 +51,15 @@ struct HttpResponse {
     std::shared_ptr<const std::string> body;
     bool sse = false;    // body = initial SSE payload; connection stays open
     bool close = false;  // force Connection: close after this response
+    // When set, HttpServer runs asyncTask on a background worker off the poll
+    // thread (moving the request body in without copying) and sends the
+    // resulting HttpResponse once finished.
+    AsyncTask asyncTask;
 
     static HttpResponse text(int status, std::string body,
                              std::string contentType = "application/json");
     static HttpResponse empty(int status);
+    static HttpResponse defer(AsyncTask task);
 };
 
 // Parses one request's line + headers from data (which may hold more).
@@ -101,8 +112,20 @@ public:
 
 private:
     struct Conn;
+    struct PendingAsync {
+        uint64_t connId = 0;
+        std::string body;
+        HttpResponse::AsyncTask task;
+    };
+    struct CompletedAsync {
+        uint64_t connId = 0;
+        HttpResponse response;
+    };
     void loopMain();
-    void handleReadable(Conn& c);
+    void asyncWorkerMain();
+    void enqueueAsync(Conn& c, HttpResponse::AsyncTask task);
+    void drainCompletedAsync();
+    void handleReadable(Conn& c, uint8_t* readBuf, size_t readBufSize);
     void dispatch(Conn& c);
     void respond(Conn& c, const HttpResponse& resp);
     void pumpWrite(Conn& c);
@@ -115,8 +138,14 @@ private:
     int listenFd_ = -1;
     uint16_t requestedPort_ = 0;
     uint16_t boundPort_ = 0;
+    uint64_t nextConnId_ = 1;
     std::vector<std::unique_ptr<Conn>> conns_;
     std::thread thread_;
+    std::mutex asyncMutex_;
+    std::condition_variable asyncCv_;
+    std::deque<PendingAsync> asyncPending_;
+    std::vector<CompletedAsync> asyncCompleted_;
+    std::thread asyncWorker_;
     std::atomic<bool> running_{false};
     std::atomic<bool> stopping_{false};
     std::atomic<size_t> sseClients_{0};

@@ -1108,6 +1108,62 @@ int main() {
         preparedServer.shutdown();
         preparedManager.shutdown();
     }
+    // BUG-079: slow catalog/upload runs off the poll thread so concurrent
+    // /api/tasks requests remain unblocked, and streaming /api/catalog gzip
+    // encodes multiple entries cleanly.
+    {
+        DownloadManager offManager(rootStr + "/offload", false);
+        WebServer offServer(offManager, webRoot, "offload-test", fakeResolver);
+        offServer.setPin("1234");
+        std::atomic<bool> uploadEntered{false};
+        std::atomic<bool> uploadRelease{false};
+        offServer.setCatalogUploader([&](const std::string& body, std::string&) {
+            uploadEntered.store(true);
+            while (!uploadRelease.load())
+                std::this_thread::sleep_for(std::chrono::milliseconds(5));
+            return body == "[{\"title\":\"ok\"}]";
+        });
+        std::vector<CatalogEntry> multi;
+        for (int i = 0; i < 5; ++i) {
+            CatalogEntry e;
+            e.infoHash = std::string(39, 'a') + char('0' + i);
+            e.title = "Streamed Game " + std::to_string(i);
+            e.size = 1024u * (i + 1);
+            e.description = "Desc " + std::to_string(i);
+            multi.push_back(std::move(e));
+        }
+        offServer.updateCatalog(
+            std::make_shared<const std::vector<CatalogEntry>>(std::move(multi)));
+        assert(offServer.start(0));
+        const uint16_t offPort = offServer.boundPort();
+
+        std::string uploadResp;
+        std::thread uploaderThread([&] {
+            uploadResp = request(offPort, "POST", "/api/catalog/upload",
+                                 "[{\"title\":\"ok\"}]", pinHeader);
+        });
+        assert(waitFor([&] { return uploadEntered.load(); }));
+        // While catalog upload is blocked, /api/tasks and streaming /api/catalog
+        // must both respond immediately.
+        const std::string tasksWhileUploading =
+            request(offPort, "GET", "/api/tasks");
+        assert(tasksWhileUploading.find("200 OK") != std::string::npos);
+        const std::string catResp = request(offPort, "GET", "/api/catalog");
+        assert(catResp.find("200 OK") != std::string::npos);
+        assert(catResp.find("Content-Encoding: gzip") != std::string::npos);
+        const std::string catJsonText = gunzip(responseBody(catResp));
+        const auto catJson = nlohmann::json::parse(catJsonText);
+        assert(catJson.is_array() && catJson.size() == 5);
+        assert(catJson[0]["title"] == "Streamed Game 0");
+        assert(catJson[4]["title"] == "Streamed Game 4");
+
+        uploadRelease.store(true);
+        uploaderThread.join();
+        assert(uploadResp.find("200 OK") != std::string::npos);
+
+        offServer.shutdown();
+        offManager.shutdown();
+    }
     manager.shutdown();
     log_close();
     dht_engine_shutdown();
