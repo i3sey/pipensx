@@ -757,6 +757,147 @@ int main(int argc, char **argv) {
         assert(prepared.ready && prepared.games.size() == 1);
     }
 
+    // BUG-084: Archive extraction progress tracks actual uncompressed bytes instead of
+    // clamping at 100% once extracted output exceeds the compressed archive size.
+    {
+        auto makeCompressibleRom = [](const std::string& title, size_t size) {
+            std::string body = rom(title);
+            body.resize(size, '\0');
+            uint8_t sum = 0x19;
+            for (size_t i = 0xa0; i <= 0xbc; ++i)
+                sum += uint8_t(body[i]);
+            body[0xbd] = char(-sum);
+            return body;
+        };
+
+        // 1. Single highly compressible ZIP entry (256 KiB uncompressed << compressed size)
+        RetroRelease zipRel;
+        zipRel.platform = "gba";
+        zipRel.topicId = "88084";
+        zipRel.title = "Compressed Progress Zip";
+        zipRel.infoHash = std::string(40, '8');
+        RetroRomOperation zipOp;
+        assert(store.plan(zipRel, "roms/gba", "mgba", zipOp, error, false));
+
+        const std::string bigZipRom = makeCompressibleRom("ZIPPROG", 256 * 1024);
+        const auto progZip = root / "prog.zip";
+        archiveFile(progZip, {{"big.gba", bigZipRom}}, false);
+        const uint64_t zipDiskBytes = fs::file_size(progZip);
+        assert(zipDiskBytes < bigZipRom.size() / 4);
+
+        struct ProgressSample {
+            uint64_t doneBytes;
+            uint64_t totalBytes;
+            size_t doneFiles;
+            size_t totalFiles;
+        };
+        std::vector<ProgressSample> zipSamples;
+        std::atomic<bool> cancelFlag{false};
+        RetroRomOperation prepared;
+        assert(store.prepare(
+            zipOp.id, {input(progZip)}, cancelFlag, prepared, error,
+            [&](uint64_t doneBytes, uint64_t totalBytes, size_t doneFiles, size_t totalFiles) {
+                zipSamples.push_back({doneBytes, totalBytes, doneFiles, totalFiles});
+            }));
+        assert(!zipSamples.empty());
+        bool sawMidProgressAfterArchiveSize = false;
+        for (const auto& s : zipSamples) {
+            assert(s.totalBytes == bigZipRom.size());
+            assert(s.doneBytes <= s.totalBytes);
+            assert(s.totalFiles == 1);
+            if (s.doneBytes > zipDiskBytes && s.doneBytes < s.totalBytes)
+                sawMidProgressAfterArchiveSize = true;
+        }
+        assert(sawMidProgressAfterArchiveSize);
+        assert(zipSamples.back().doneBytes == bigZipRom.size());
+        assert(zipSamples.back().doneFiles == 1);
+
+        // 2. Multi-member highly compressible 7z archive (2 x 128 KiB entries)
+        RetroRelease sevenRel = zipRel;
+        sevenRel.topicId = "88085";
+        sevenRel.title = "Compressed Progress 7z";
+        sevenRel.infoHash = std::string(40, '5');
+        RetroRomOperation sevenOp;
+        assert(store.plan(sevenRel, "roms/gba", "mgba", sevenOp, error, false));
+
+        const std::string romA = makeCompressibleRom("SEVENA", 128 * 1024);
+        const std::string romB = makeCompressibleRom("SEVENB", 128 * 1024);
+        const auto prog7z = root / "prog.7z";
+        archiveFile(prog7z, {{"a.gba", romA}, {"b.gba", romB}}, true);
+        const uint64_t sevenDiskBytes = fs::file_size(prog7z);
+        const uint64_t expectedSevenTotal = romA.size() + romB.size();
+        assert(sevenDiskBytes < expectedSevenTotal / 4);
+
+        std::vector<ProgressSample> sevenSamples;
+        assert(store.prepare(
+            sevenOp.id, {input(prog7z)}, cancelFlag, prepared, error,
+            [&](uint64_t doneBytes, uint64_t totalBytes, size_t doneFiles, size_t totalFiles) {
+                sevenSamples.push_back({doneBytes, totalBytes, doneFiles, totalFiles});
+            }));
+        assert(!sevenSamples.empty());
+        bool sawSevenMid = false;
+        for (const auto& s : sevenSamples) {
+            assert(s.totalBytes == expectedSevenTotal);
+            assert(s.doneBytes <= s.totalBytes);
+            assert(s.totalFiles == 2);
+            if (s.doneBytes > sevenDiskBytes && s.doneBytes < s.totalBytes)
+                sawSevenMid = true;
+        }
+        assert(sawSevenMid);
+        assert(sevenSamples.back().doneBytes == expectedSevenTotal);
+        assert(sevenSamples.back().doneFiles == 2);
+
+        // 3. Nested archive (7z wrapping zip) never clamps past total mid-extraction
+        RetroRelease nestedRel = zipRel;
+        nestedRel.topicId = "88086";
+        nestedRel.title = "Nested Progress";
+        nestedRel.infoHash = std::string(40, '4');
+        RetroRomOperation nestedOp;
+        assert(store.plan(nestedRel, "roms/gba", "mgba", nestedOp, error, false));
+
+        const auto nested7z = root / "nested-prog.7z";
+        const std::string innerZipBytes = read(progZip);
+        archiveFile(nested7z, {{"inner.zip", innerZipBytes}}, true);
+        std::vector<ProgressSample> nestedSamples;
+        assert(store.prepare(
+            nestedOp.id, {input(nested7z)}, cancelFlag, prepared, error,
+            [&](uint64_t doneBytes, uint64_t totalBytes, size_t doneFiles, size_t totalFiles) {
+                nestedSamples.push_back({doneBytes, totalBytes, doneFiles, totalFiles});
+            }));
+        assert(!nestedSamples.empty());
+        for (const auto& s : nestedSamples) {
+            assert(s.doneBytes <= s.totalBytes);
+            assert(s.doneFiles <= s.totalFiles);
+        }
+        assert(nestedSamples.back().doneBytes == innerZipBytes.size() + bigZipRom.size());
+        assert(nestedSamples.back().totalBytes == innerZipBytes.size() + bigZipRom.size());
+        assert(nestedSamples.back().doneFiles == 2);
+        assert(nestedSamples.back().totalFiles == 2);
+
+        // 4. Compressed RAR fixture reports monotonic progress <= totalBytes
+        RetroRelease rarRel = zipRel;
+        rarRel.topicId = "88087";
+        rarRel.title = "Compressed Progress RAR";
+        rarRel.infoHash = std::string(40, '3');
+        RetroRomOperation rarOp;
+        assert(store.plan(rarRel, "roms/gba", "mgba", rarOp, error, false));
+
+        const auto rarFixture = fs::path("tests/fixtures/retro/rar5-compressed.rar");
+        std::vector<ProgressSample> rarSamples;
+        assert(store.prepare(
+            rarOp.id, {input(rarFixture), input(raw)}, cancelFlag, prepared, error,
+            [&](uint64_t doneBytes, uint64_t totalBytes, size_t doneFiles, size_t totalFiles) {
+                rarSamples.push_back({doneBytes, totalBytes, doneFiles, totalFiles});
+            }));
+        assert(!rarSamples.empty());
+        for (const auto& s : rarSamples) {
+            assert(s.doneBytes <= s.totalBytes);
+            assert(s.doneFiles <= s.totalFiles);
+        }
+        assert(rarSamples.back().doneBytes == rarSamples.back().totalBytes);
+        assert(rarSamples.back().doneFiles == rarSamples.back().totalFiles);
+    }
+
     fs::remove_all(root);
     std::cout << "retro ROM preparation: OK\n";
 }
