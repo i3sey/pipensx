@@ -1386,7 +1386,10 @@
     "auto_home_failed": "HOME 바로가기를 자동으로 만들지 못했습니다: {}. 나중에 레트로 라이브러리에서 만들 수 있습니다.",
     "vita_install_now": "Vita3K에 설치",
     "vita_install_fw_now": "Vita3K 펌웨어 설치",
-    "vita_install_prompt": "이 PS Vita 게임을 Vita3K에 한 번 설치하면 복호화되어 HOME 바로가기에서 바로 실행할 수 있습니다."
+    "vita_install_prompt": "이 PS Vita 게임을 Vita3K에 한 번 설치하면 복호화되어 HOME 바로가기에서 바로 실행할 수 있습니다.",
+    "prepare_cancel": "준비 취소",
+    "prepare_cancelling": "준비 취소 중…",
+    "prepare_cancelled": "ROM 준비가 취소되었습니다."
   },
   "archive": {
     "main_menu": "메인 메뉴",

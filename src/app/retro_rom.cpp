@@ -475,6 +475,10 @@ Json encode(const RetroRomOperation& op) {
     };
     if (!op.coverUrl.empty())
         out["cover"] = op.coverUrl;
+    if (!op.prepareState.empty())
+        out["prepare_state"] = op.prepareState;
+    if (!op.lastError.empty())
+        out["last_error"] = op.lastError;
     return out;
 }
 
@@ -529,6 +533,21 @@ bool decode(const Json& json, RetroRomOperation& out) {
         if (!json["create_forwarder"].is_boolean())
             return false;
         op.createForwarder = json["create_forwarder"].get<bool>();
+    }
+    if (json.contains("prepare_state")) {
+        if (!json["prepare_state"].is_string())
+            return false;
+        const std::string state = json["prepare_state"].get<std::string>();
+        if (!state.empty() && state != "failed" && state != "cancelled")
+            return false;
+        op.prepareState = state;
+    }
+    if (json.contains("last_error")) {
+        if (!json["last_error"].is_string())
+            return false;
+        op.lastError = json["last_error"].get<std::string>();
+        if (op.lastError.size() > 1024)
+            op.lastError.resize(1024);
     }
     std::set<std::string> paths, ids;
     for (const auto& game : json["games"]) {
@@ -2351,6 +2370,8 @@ bool RetroRomStore::prepare(const std::string& id, const std::vector<RetroRomInp
     if (op.games.size() == 1)
         op.games[0].selected = true;
     op.ready = true;
+    op.prepareState.clear();
+    op.lastError.clear();
     if (!write(stage + "/receipt.json", encode(op)))
         return fail(error, "Unable to save prepared ROM receipt.");
     if (cancelled)
@@ -2363,6 +2384,24 @@ bool RetroRomStore::prepare(const std::string& id, const std::vector<RetroRomInp
     if (!write(operationsRoot() + "/" + id + ".json", encode(op)))
         return fail(error, "ROMs published; operation record needs recovery.");
     result = std::move(op);
+    return true;
+}
+
+bool RetroRomStore::setPrepareOutcome(const std::string& id, const std::string& state,
+                                      const std::string& lastError, std::string& error) const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    error.clear();
+    if (!state.empty() && state != "failed" && state != "cancelled")
+        return fail(error, "Invalid retro preparation state.");
+    RetroRomOperation op;
+    if (!loadUnlocked(id, op, error))
+        return false;
+    op.prepareState = state;
+    op.lastError = lastError;
+    if (op.lastError.size() > 1024)
+        op.lastError.resize(1024);
+    if (!write(operationsRoot() + "/" + id + ".json", encode(op)))
+        return fail(error, "Unable to save retro operation state.");
     return true;
 }
 

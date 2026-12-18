@@ -2013,10 +2013,6 @@ int main(int argc, char** argv) {
                     seen.insert(task.id);
                     if (!taskStatusSeeded) {
                         lastTaskStatus[task.id] = task.status;
-                        if (task.status == pipensx::DownloadStatus::Completed &&
-                            pipensx::isRetroDownloadTask(manager.rootPath(), task.id)) {
-                            pipensx::ui::autoPrepareCompletedRetroTask(&manager, &metadata, task.id);
-                        }
                         continue;
                     }
                     auto previous = lastTaskStatus.find(task.id);

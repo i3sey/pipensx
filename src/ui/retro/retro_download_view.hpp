@@ -46,7 +46,8 @@ void showRetroOperations(
 void autoPrepareCompletedRetroTask(
     DownloadManager* manager,
     GameMetadataService* metadata,
-    const std::string& taskId);
+    const std::string& taskId,
+    bool userInitiated = false);
 
 void syncExistingRetroLibrary(
     DownloadManager* manager,

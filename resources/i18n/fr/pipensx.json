@@ -1386,7 +1386,10 @@
     "auto_home_failed": "Impossible de créer automatiquement le raccourci HOME : {}. Vous pouvez le créer plus tard dans la bibliothèque rétro.",
     "vita_install_now": "Installer dans Vita3K",
     "vita_install_fw_now": "Installer le firmware Vita3K",
-    "vita_install_prompt": "Installez ce jeu PS Vita une fois dans Vita3K pour qu'il soit déchiffré et lancé directement depuis le raccourci HOME."
+    "vita_install_prompt": "Installez ce jeu PS Vita une fois dans Vita3K pour qu'il soit déchiffré et lancé directement depuis le raccourci HOME.",
+    "prepare_cancel": "Annuler la préparation",
+    "prepare_cancelling": "Annulation de la préparation…",
+    "prepare_cancelled": "Préparation de la ROM annulée."
   },
   "archive": {
     "main_menu": "Menu principal",

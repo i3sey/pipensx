@@ -2,7 +2,9 @@
 
 #include "nx_file_types.hpp"
 
+#include <atomic>
 #include <cstdint>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -97,6 +99,10 @@ bool taskHasPortOrArchiveFiles(const std::string& appRoot,
 
 struct RetroAutoPrepareSnapshot {
     bool active = false;
+    bool cancelling = false;
+    bool cancelled = false;
+    bool failed = false;
+    std::string error;
     std::string taskId;
     uint64_t doneBytes = 0;
     uint64_t totalBytes = 0;
@@ -116,6 +122,14 @@ void setRetroAutoPrepareProgress(const std::string& taskId,
                                  size_t totalFiles = 0,
                                  bool installingEmulator = false,
                                  bool creatingForwarder = false);
+void setRetroAutoPrepareResult(const std::string& taskId,
+                               bool failed,
+                               bool cancelled,
+                               const std::string& error = {});
+std::shared_ptr<std::atomic<bool>> beginRetroAutoPrepareCancel(const std::string& taskId);
+bool requestRetroAutoPrepareCancel(const std::string& taskId);
+void cancelAllRetroAutoPrepares();
+void finishRetroAutoPrepareCancel(const std::string& taskId);
 
 bool taskFilePathIsSafe(const std::string& path);
 bool taskFilePathIsValidUtf8(const std::string& path);

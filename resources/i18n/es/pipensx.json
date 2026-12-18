@@ -1386,7 +1386,10 @@
     "auto_home_failed": "No se pudo crear el acceso directo en HOME automáticamente: {}. Puedes crearlo después desde la biblioteca retro.",
     "vita_install_now": "Instalar en Vita3K",
     "vita_install_fw_now": "Instalar firmware de Vita3K",
-    "vita_install_prompt": "Instala este juego de PS Vita una vez en Vita3K para descifrarlo y lanzarlo directamente desde el acceso directo de HOME."
+    "vita_install_prompt": "Instala este juego de PS Vita una vez en Vita3K para descifrarlo y lanzarlo directamente desde el acceso directo de HOME.",
+    "prepare_cancel": "Cancelar preparación",
+    "prepare_cancelling": "Cancelando preparación…",
+    "prepare_cancelled": "Preparación de ROM cancelada."
   },
   "archive": {
     "main_menu": "Menú principal",
