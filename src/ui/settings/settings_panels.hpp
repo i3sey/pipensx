@@ -809,6 +809,13 @@ public:
         content_->addView(downloadSource_);
         addNote(content_, tr("pipensx/settings/source_hint"));
 
+        torrserverUrl_ = actionCell(tr("pipensx/settings/torrserver_url"), "",
+            [this] { editTorrserverUrl(); });
+        torrserverUrl_->setId("settings-torrserver-url");
+        content_->addView(torrserverUrl_);
+        torrserverUrlHint_ =
+            addNote(content_, tr("pipensx/settings/torrserver_url_hint"));
+
         keepUncached_ = new brls::BooleanCell();
         keepUncached_->setId("settings-keep-uncached-debrid");
         keepUncached_->init(tr("pipensx/settings/keep_uncached_debrid"),
@@ -948,6 +955,8 @@ public:
     ~SourcePanel() override {
         if (alive_)
             alive_->store(false);
+        if (torrserverValidationGen_)
+            torrserverValidationGen_->fetch_add(1);
     }
 
     void onShown() override {
@@ -978,6 +987,24 @@ public:
                     ? tr("pipensx/settings/debrid_not_linked", provider)
                     : tr("pipensx/settings/debrid_linked", provider));
         }
+        const bool showTorrServer = torrserverModeActive(settings_);
+        const brls::Visibility torrserverVis =
+            showTorrServer ? brls::Visibility::VISIBLE : brls::Visibility::GONE;
+        if (torrserverUrl_) {
+            if (!showTorrServer &&
+                viewContains(torrserverUrl_,
+                             brls::Application::getCurrentFocus()))
+                brls::Application::giveFocus(downloadSource_);
+            torrserverUrl_->setVisibility(torrserverVis);
+            if (showTorrServer && !torrserverValidating_) {
+                torrserverUrl_->setDetailText(
+                    values.torrserverUrl.empty()
+                        ? tr("pipensx/settings/torrserver_url_empty")
+                        : formatUrlDetail(values.torrserverUrl));
+            }
+        }
+        if (torrserverUrlHint_)
+            torrserverUrlHint_->setVisibility(torrserverVis);
         const bool showCloudDebrid = cloudDebridModeActive(settings_);
         const brls::Visibility debridVis =
             showCloudDebrid ? brls::Visibility::VISIBLE : brls::Visibility::GONE;
@@ -1053,13 +1080,76 @@ private:
         return value;
     }
 
+    void editTorrserverUrl() {
+        openDebridKeyboard(
+            tr("pipensx/debrid/keyboard_prompt_url"),
+            settings_->get().torrserverUrl, alive_,
+            [this](std::string text) {
+                const std::string key = trimDebridInput(text);
+                if (key.empty()) {
+                    brls::Application::notify(tr("pipensx/debrid/no_key"));
+                    return;
+                }
+                torrserverValidating_ = true;
+                if (torrserverUrl_)
+                    torrserverUrl_->setDetailText(
+                        tr("pipensx/debrid/validating"));
+                auto alive = alive_;
+                auto generation = torrserverValidationGen_;
+                const uint64_t attempt = generation->fetch_add(1) + 1;
+                brls::async([this, alive, generation, attempt, key] {
+                    std::string error;
+                    bool ok = false;
+                    try {
+                        ok = makeDebridProvider(DebridProviderKind::TorrServer,
+                                                key)
+                                 ->validate(error);
+                    } catch (const std::exception& e) {
+                        error = e.what();
+                    } catch (...) {
+                        error = "Validation failed.";
+                    }
+                    if (!ok)
+                        error = formatDebridValidateError(error);
+                    brls::sync([this, alive, generation, attempt, ok, key,
+                                error = std::move(error)] {
+                        if (!alive->load() || generation->load() != attempt)
+                            return;
+                        torrserverValidating_ = false;
+                        if (!ok) {
+                            brls::Application::notify(error);
+                            refreshDetail();
+                            return;
+                        }
+                        const std::string normalized =
+                            TorrserverProvider::normalizeBaseUrl(key);
+                        AppSettingsData values = settings_->get();
+                        values.torrserverUrl = normalized;
+                        if (persistSettings(settings_, values,
+                                            "torrserver_url")) {
+                            if (manager_)
+                                manager_->setTorrserverUrl(normalized);
+                            brls::Application::notify(
+                                tr("pipensx/debrid/linked_notify"));
+                        }
+                        refreshDetail();
+                    });
+                });
+            });
+    }
+
     AppSettings* settings_;
     DownloadManager* manager_ = nullptr;
     std::function<void()> onChangeSource_;
     UltraNxIndexService* ultraNxIndex_ = nullptr;
     std::shared_ptr<std::atomic<bool>> alive_;
+    std::shared_ptr<std::atomic<uint64_t>> torrserverValidationGen_ =
+        std::make_shared<std::atomic<uint64_t>>(0);
+    bool torrserverValidating_ = false;
     bool ultraNxRefreshing_ = false;
     brls::DetailCell* downloadSource_ = nullptr;
+    brls::DetailCell* torrserverUrl_ = nullptr;
+    brls::Label* torrserverUrlHint_ = nullptr;
     brls::BooleanCell* keepUncached_ = nullptr;
     brls::Label* keepUncachedHint_ = nullptr;
     brls::BooleanCell* ultraNxToggle_ = nullptr;
@@ -1407,10 +1497,13 @@ public:
     CatalogPanel(AppSettings* settings, CatalogService* catalog,
                  GameMetadataService* metadata,
                  std::shared_ptr<std::atomic<bool>> alive,
-                 std::function<void()> onMetadataRefreshed)
+                 std::function<void()> onMetadataRefreshed,
+                 std::function<void(bool)> onCatalogUltraNxOnlyChanged = {})
         : settings_(settings), catalog_(catalog), metadata_(metadata),
           alive_(std::move(alive)),
-          onMetadataRefreshed_(std::move(onMetadataRefreshed)) {
+          onMetadataRefreshed_(std::move(onMetadataRefreshed)),
+          onCatalogUltraNxOnlyChanged_(
+              std::move(onCatalogUltraNxOnlyChanged)) {
         addSection(content_, tr("pipensx/settings/section_catalog"));
         refreshCatalog_ = new brls::BooleanCell();
         refreshCatalog_->init(tr("pipensx/settings/auto_refresh"),
@@ -1434,8 +1527,12 @@ public:
                 values.catalogUltraNxOnly = enabled;
                 if (enabled)
                     values.ultraNxEnabled = true;
-                if (!persistSettings(settings_, values, "catalog_ultranx_only"))
+                if (!persistSettings(settings_, values, "catalog_ultranx_only")) {
                     catalogUltraNxOnly_->setOn(previous, false);
+                    return;
+                }
+                if (onCatalogUltraNxOnlyChanged_)
+                    onCatalogUltraNxOnlyChanged_(enabled);
             });
         content_->addView(catalogUltraNxOnly_);
         addNote(content_, tr("pipensx/settings/catalog_ultranx_only_hint"));
@@ -1606,6 +1703,7 @@ private:
     GameMetadataService* metadata_;
     std::shared_ptr<std::atomic<bool>> alive_;
     std::function<void()> onMetadataRefreshed_;
+    std::function<void(bool)> onCatalogUltraNxOnlyChanged_;
     brls::BooleanCell* refreshCatalog_ = nullptr;
     brls::BooleanCell* catalogUltraNxOnly_ = nullptr;
     CatalogMirrorCell* catalogPreset_ = nullptr;

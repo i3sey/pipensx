@@ -585,11 +585,23 @@ public:
         for (size_t i = 0; i < tabs_.size(); ++i) {
             if (tabs_[i].icon != icon)
                 continue;
+            const bool wasVisible =
+                tabs_[i].item->getVisibility() != brls::Visibility::GONE;
+            if (wasVisible == visible)
+                return;
+            const bool hadFocus =
+                !visible &&
+                viewContains(tabs_[i].item,
+                             brls::Application::getCurrentFocus());
             tabs_[i].item->setVisibility(
                 visible ? brls::Visibility::VISIBLE : brls::Visibility::GONE);
             tabs_[i].item->setFocusable(visible);
-            if (!visible && active_ == static_cast<int>(i))
-                selectTab(firstVisibleDisplay(), false);
+            if (!visible && (active_ == static_cast<int>(i) || hadFocus)) {
+                const int fallback = firstVisibleDisplay(NavIconType::Catalog);
+                selectTab(fallback, false);
+                if (hadFocus)
+                    focusTab(fallback);
+            }
             return;
         }
     }
@@ -656,7 +668,12 @@ private:
         bool countBadge = false;
     };
 
-    int firstVisibleDisplay() const {
+    int firstVisibleDisplay(NavIconType preferred = NavIconType::Home) const {
+        for (size_t i = 0; i < tabs_.size(); ++i) {
+            if (tabs_[i].icon == preferred &&
+                tabs_[i].item->getVisibility() != brls::Visibility::GONE)
+                return static_cast<int>(i);
+        }
         for (size_t i = 0; i < tabs_.size(); ++i) {
             if (tabs_[i].item->getVisibility() != brls::Visibility::GONE)
                 return static_cast<int>(i);

@@ -40,13 +40,16 @@ public:
                  std::function<void()> onMetadataRefreshed = {},
                  std::function<void(bool)> onShowHomeTab = {},
                  std::string ipAddress = {},
-                 UltraNxIndexService* ultraNxIndex = nullptr)
+                 UltraNxIndexService* ultraNxIndex = nullptr,
+                 std::function<void(bool)> onCatalogUltraNxOnlyChanged = {})
         : brls::Box(brls::Axis::ROW), settings_(settings), manager_(manager),
           catalog_(catalog), metadata_(metadata), installed_(installed),
           updater_(updater), webServer_(webServer),
           ultraNxIndex_(ultraNxIndex),
           onMetadataRefreshed_(std::move(onMetadataRefreshed)),
           onShowHomeTab_(std::move(onShowHomeTab)),
+          onCatalogUltraNxOnlyChanged_(
+              std::move(onCatalogUltraNxOnlyChanged)),
           ipAddress_(std::move(ipAddress)),
           alive_(std::make_shared<std::atomic<bool>>(true)) {
         setGrow(1);
@@ -122,7 +125,8 @@ private:
                 break;
             case SettingsSection::Catalog:
                 created = new CatalogPanel(settings_, catalog_, metadata_,
-                                           alive_, onMetadataRefreshed_);
+                                           alive_, onMetadataRefreshed_,
+                                           onCatalogUltraNxOnlyChanged_);
                 break;
             case SettingsSection::Storage:
                 created = new StoragePanel(manager_, metadata_, alive_);
@@ -179,6 +183,8 @@ private:
         manager_->setKeepUncachedDebrid(values.keepUncachedDebrid);
         if (source_)
             source_->refreshDetail();
+        if (onCatalogUltraNxOnlyChanged_)
+            onCatalogUltraNxOnlyChanged_(values.catalogUltraNxOnly);
     }
 
     // Opens the same chooser the app shows on first launch, then follows the
@@ -234,6 +240,7 @@ private:
     UltraNxIndexService* ultraNxIndex_ = nullptr;
     std::function<void()> onMetadataRefreshed_;
     std::function<void(bool)> onShowHomeTab_;
+    std::function<void(bool)> onCatalogUltraNxOnlyChanged_;
     std::string ipAddress_;
     std::shared_ptr<std::atomic<bool>> alive_;
     SettingsSidebar* sidebar_ = nullptr;

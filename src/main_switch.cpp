@@ -318,7 +318,11 @@ public:
                                     [this] { refreshUpdateBadge(); },
                                     [tabs](bool show) {
                 tabs->setNavTabVisible(NavIconType::Home, show);
-            }, {}, ultraNxIndex);
+            }, {}, ultraNxIndex,
+                                    [tabs](bool ultraNxOnly) {
+                tabs->setNavTabVisible(NavIconType::Ports, !ultraNxOnly);
+                tabs->setNavTabVisible(NavIconType::Retro, !ultraNxOnly);
+            });
         });
         tabs->addNavTab(tr("pipensx/nav/help"), NavIconType::Help,
                         [manager, catalog, metadata, installed] {
@@ -327,8 +331,11 @@ public:
         tabs->addNavTab(tr("pipensx/nav/about"), NavIconType::About, [] {
             return new AboutView();
         });
+        const bool showPortsAndRetro = !settings->get().catalogUltraNxOnly;
         tabs->setNavTabVisible(NavIconType::Home,
                                settings->get().showHomeTab);
+        tabs->setNavTabVisible(NavIconType::Ports, showPortsAndRetro);
+        tabs->setNavTabVisible(NavIconType::Retro, showPortsAndRetro);
         tabs->setNavTabVisible(NavIconType::AutoRun, false);
         tabs_ = tabs;
         refreshUpdateBadge();

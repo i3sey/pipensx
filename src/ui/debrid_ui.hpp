@@ -2,6 +2,7 @@
 
 #include <atomic>
 #include <cstdint>
+#include <functional>
 #include <future>
 #include <memory>
 #include <optional>
@@ -79,6 +80,33 @@ inline const char* debridProviderName(DebridProviderKind kind) {
     if (kind == DebridProviderKind::UltraNx)
         return "notUltraNX";
     return "TorBox";
+}
+
+inline std::string trimDebridInput(const std::string& text) {
+    const size_t first = text.find_first_not_of(" \t\r\n");
+    const size_t last = text.find_last_not_of(" \t\r\n");
+    return first == std::string::npos
+        ? std::string() : text.substr(first, last - first + 1);
+}
+
+inline void openDebridKeyboard(const std::string& prompt,
+                               const std::string& initialValue,
+                               std::shared_ptr<std::atomic<bool>> alive,
+                               std::function<void(std::string)> onSubmitted) {
+    brls::Application::getImeManager()->openForText(
+        [alive = std::move(alive),
+         onSubmitted = std::move(onSubmitted)](std::string text) {
+            // SwitchImeManager calls this before swkbdClose(). Starting
+            // curl while the keyboard applet is still up takes the
+            // process down with std::terminate and no exception.
+            brls::sync([alive, onSubmitted,
+                        text = std::move(text)]() mutable {
+                if (!alive || !alive->load())
+                    return;
+                onSubmitted(std::move(text));
+            });
+        },
+        prompt, "", 128, initialValue, brls::KEYBOARD_DISABLE_NONE);
 }
 
 // User-facing validate failure: SSL cert problems get an explicit clock hint
@@ -357,26 +385,14 @@ private:
                 ? tr("pipensx/debrid/keyboard_prompt_url")
                 : tr("pipensx/debrid/keyboard_prompt",
                      debridProviderName(provider_));
-        auto alive = alive_;
-        brls::Application::getImeManager()->openForText(
-            [this, alive](std::string text) {
-                // SwitchImeManager calls this before swkbdClose(). Starting
-                // curl while the keyboard applet is still up takes the
-                // process down with std::terminate and no exception.
-                brls::sync([this, alive, text = std::move(text)]() mutable {
-                    if (!alive->load())
-                        return;
-                    validate(std::move(text));
-                });
-            }, prompt, "",
-            128, activeKey(), brls::KEYBOARD_DISABLE_NONE);
+        openDebridKeyboard(prompt, activeKey(), alive_,
+                           [this](std::string text) {
+                               validate(std::move(text));
+                           });
     }
 
     void validate(std::string text) {
-        const size_t first = text.find_first_not_of(" \t\r\n");
-        const size_t last = text.find_last_not_of(" \t\r\n");
-        std::string key = first == std::string::npos
-            ? std::string() : text.substr(first, last - first + 1);
+        std::string key = trimDebridInput(text);
         if (key.empty()) {
             validationGeneration_->fetch_add(1);
             summary_->setCheck(tr("pipensx/debrid/no_key"),
@@ -515,6 +531,11 @@ inline bool ensureDebridLinked(AppSettings* settings,
 
 inline bool debridModeActive(const AppSettings* settings) {
     return settings && !settings->get().torrentingEnabled;
+}
+
+inline bool torrserverModeActive(const AppSettings* settings) {
+    return debridModeActive(settings) &&
+           settings->get().debridProvider == DebridProviderKind::TorrServer;
 }
 
 inline bool cloudDebridModeActive(const AppSettings* settings) {
