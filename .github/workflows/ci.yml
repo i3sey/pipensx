@@ -61,7 +61,9 @@ jobs:
         with:
           persist-credentials: false
       - name: Fetch only the headers needed by PC tests
-        run: git submodule update --init --depth 1 vendor/borealis
+        run: |
+          git submodule update --init --depth 1 vendor/borealis
+          git -C vendor/borealis submodule update --init --depth 1 library/lib/extern/glfw
       - name: Install dependencies
         run: |
           sudo apt-get update
