@@ -590,6 +590,14 @@ std::string sanitizeRelative(const std::string& name,
             break;
         start = slash + 1;
     }
+    return rel;
+}
+
+std::string sanitizeDiskRelative(const std::string& name,
+                                 const std::string& torrentName, bool& ok) {
+    std::string rel = sanitizeRelative(name, torrentName, ok);
+    if (!ok)
+        return {};
     return diskSafeNamesEnabled() ? diskSafeRelative(rel) : rel;
 }
 
@@ -1365,7 +1373,9 @@ Step pollUntilReady(RunContext& ctx) {
                         file.path = baseName(info.files[i].path);
                     while (!file.path.empty() && file.path.front() == '/')
                         file.path.erase(file.path.begin());
-                    file.localPath = file.path;
+                    file.localPath = diskSafeNamesEnabled()
+                                         ? diskSafeRelative(file.path)
+                                         : file.path;
                     file.bytes = info.files[i].bytes;
                     file.action = !selected(ctx.spec, i, info.files[i], info.name, infoHasPackages)
                         ? static_cast<uint8_t>(FileAction::Skip)
@@ -1956,7 +1966,7 @@ Step fetchAppend(RunContext& ctx, const std::string& url,
 Step downloadPlainFile(RunContext& ctx, size_t kthSelected,
                        const DebridFile& file, bool reconnect = false) {
     bool ok = true;
-    std::string rel = sanitizeRelative(file.path, ctx.torrentName, ok);
+    std::string rel = sanitizeDiskRelative(file.path, ctx.torrentName, ok);
     if (!ok) {
         ctx.error = "Refusing to write outside the download folder.";
         return Step::Failed;
@@ -2568,7 +2578,7 @@ Step streamInstallPackage(RunContext& ctx, size_t kthSelected,
         // Do not discard partial/complete NSZ downloads made by the earlier
         // cached build. Only fresh packages return to direct HTTP installation.
         bool safe = false;
-        const std::string relative = sanitizeRelative(file.path, ctx.torrentName, safe);
+        const std::string relative = sanitizeDiskRelative(file.path, ctx.torrentName, safe);
         const std::string path = ctx.spec.dataPath + "/" + relative;
         struct stat st{};
         useCache = safe && stat(path.c_str(), &st) == 0 &&
@@ -2580,7 +2590,7 @@ Step streamInstallPackage(RunContext& ctx, size_t kthSelected,
         const Step downloaded = downloadPlainFile(ctx, kthSelected, file, true);
         if (downloaded != Step::Ok) return downloaded;
         bool safe = false;
-        const std::string relative = sanitizeRelative(file.path, ctx.torrentName, safe);
+        const std::string relative = sanitizeDiskRelative(file.path, ctx.torrentName, safe);
         if (!safe) { ctx.error = "Unsafe cached package path."; return Step::Failed; }
         const std::string path = ctx.spec.dataPath + "/" + relative;
         const std::string leaf = baseName(path);
@@ -2712,7 +2722,7 @@ Step streamInstallPackage(RunContext& ctx, size_t kthSelected,
 
 bool completeCachedFile(const RunContext& ctx, const DebridFile& file) {
     bool safe = false;
-    const std::string relative = sanitizeRelative(file.path, ctx.torrentName, safe);
+    const std::string relative = sanitizeDiskRelative(file.path, ctx.torrentName, safe);
     if (!safe) return false;
     const std::string path = ctx.spec.dataPath + "/" + relative;
     uint64_t bytes = 0;

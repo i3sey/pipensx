@@ -485,6 +485,7 @@ std::string runUnicodeDownload(const std::string& remoteName, bool split,
     spec.workingRoot = root;
     spec.mode = TransferMode::DownloadOnly;
     spec.forceSplitDownloads = split;
+    spec.selectionRelativePaths = {{remoteName, content.size()}};
     std::vector<DebridTaskSpec::ResolvedFile> resolved;
     spec.filesResolved = [&resolved](const std::vector<DebridTaskSpec::ResolvedFile>& f) { resolved = f; };
     std::string debridId, error;
@@ -497,6 +498,7 @@ std::string runUnicodeDownload(const std::string& remoteName, bool split,
     assert(result == DebridRunResult::Finished);
     assert(last.completedBytes == content.size());
     assert(resolved.size() == 1);
+    assert(resolved[0].path == remoteName);
     const std::string local = resolved[0].localPath;
     for (unsigned char c : local) assert(c < 0x80);
     assert(!treeHasNonAscii(data));
