@@ -6,6 +6,7 @@
 #include "debrid_provider.hpp"
 #include "remote_archive.hpp"
 #include "install_pacer.hpp"
+#include "msp_package.hpp"
 #include "nx_file_types.hpp"
 #include "stream_ram_budget.hpp"
 #include "../install/install_backend.hpp"
@@ -767,7 +768,14 @@ std::vector<size_t> selectedFileOrder(const DebridTaskSpec& spec,
 
 bool installs(const DebridTaskSpec& spec, size_t index,
               const DebridFile& file) {
-    if (spec.mode != TransferMode::StreamInstall || !isPackageName(file.path))
+    if (spec.mode != TransferMode::StreamInstall)
+        return false;
+    if (isMspModName(file.path)) {
+        return index < spec.fileSelection.size() &&
+               spec.fileSelection[index] ==
+                   static_cast<uint8_t>(FileAction::Install);
+    }
+    if (!isPackageName(file.path))
         return false;
     if (spec.fileSelection.empty() || !spec.selectionPaths.empty() || !spec.selectionRelativePaths.empty())
         return true;
@@ -3046,6 +3054,65 @@ Step transferGroupedFile(RunContext& ctx, const GroupedSource& source,
     return result;
 }
 
+Step installMspPackage(RunContext& ctx, size_t kthSelected,
+                       const DebridFile& file) {
+    bool safe = false;
+    const std::string relative = sanitizeRelative(file.path, ctx.torrentName, safe);
+    if (!safe) {
+        ctx.error = "Refusing to write .msp mod outside the download folder.";
+        return Step::Failed;
+    }
+    const Step downloaded = downloadPlainFile(ctx, kthSelected, file, true);
+    if (downloaded != Step::Ok)
+        return downloaded;
+    if (ctx.stop())
+        return Step::Stopped;
+
+    const std::string localPath = ctx.spec.dataPath + "/" + relative;
+    const std::string sdRoot = !ctx.spec.sdRoot.empty()
+                                   ? ctx.spec.sdRoot
+                                   : deriveSdRootFromWorkingRoot(ctx.spec.workingRoot);
+    if (sdRoot.empty()) {
+        ctx.error = "Unable to determine SD card root for .msp mod install.";
+        return Step::Failed;
+    }
+
+    DebridProgress p;
+    p.status = DownloadStatus::Installing;
+    p.currentPackage = file.path;
+    p.completedBytes = ctx.completedSoFar + file.bytes;
+    p.totalBytes = ctx.totalBytes;
+    p.installedBytes = 0;
+    p.installTotalBytes = file.bytes;
+    p.packagesInstalled = ctx.packagesInstalled;
+    ctx.emit(p);
+
+    MspInstallResult res;
+    uint64_t extracted = 0;
+    const bool ok = installMspFile(
+        localPath, sdRoot, *ctx.shouldStop, res,
+        [&](uint64_t delta) {
+            extracted += delta;
+            p.installedBytes = std::min<uint64_t>(extracted, file.bytes);
+            ctx.emit(p);
+        });
+    if (!ok) {
+        if (ctx.stop())
+            return Step::Stopped;
+        ctx.error = res.error.empty() ? "Failed to install .msp mod." : res.error;
+        return Step::Failed;
+    }
+
+    unlink(localPath.c_str());
+    ++ctx.packagesInstalled;
+    p.installedBytes = file.bytes;
+    p.packagesInstalled = ctx.packagesInstalled;
+    ctx.emit(p);
+    log_msg("[debrid] installed .msp mod '%s' (%zu file(s) -> %s)\n",
+            file.path.c_str(), res.installedPaths.size(), sdRoot.c_str());
+    return Step::Ok;
+}
+
 } // namespace
 
 DebridTransfer::DebridTransfer(DebridProvider& provider, RangeFetcher fetcher)
@@ -3146,7 +3213,9 @@ DebridRunResult DebridTransfer::run(
         const bool doInstall = installs(ctx.spec, i, file);
         if (doInstall) {
             if (packageOrdinal >= spec.packagesInstalled) {
-                if (groupedSources.count(i)) {
+                if (isMspModName(file.path)) {
+                    fs = installMspPackage(ctx, kthSelected, file);
+                } else if (groupedSources.count(i)) {
                     fs = transferGroupedFile(ctx, groupedSources.at(i), file, true);
                 } else {
                     fs = streamInstallPackage(ctx, kthSelected, file);

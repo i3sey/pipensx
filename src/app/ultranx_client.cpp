@@ -203,6 +203,27 @@ bool parseFilesObject(const Json& obj, const std::string& fallbackTitleId,
                 out.dlcs.push_back(std::move(dlc));
         }
     }
+    if (f.contains("has_mods") && f["has_mods"].is_boolean())
+        out.hasMods = f["has_mods"].get<bool>();
+    if (f.contains("mods_size") && f["mods_size"].is_number_unsigned())
+        out.modsSize = f["mods_size"].get<uint64_t>();
+    if (f.contains("mods") && f["mods"].is_array()) {
+        for (const Json& m : f["mods"]) {
+            if (!m.is_object())
+                continue;
+            UltraNxModFile mod;
+            if (m.contains("name") && m["name"].is_string())
+                mod.name = m["name"].get<std::string>();
+            if (m.contains("size") && m["size"].is_number_unsigned())
+                mod.size = m["size"].get<uint64_t>();
+            if (m.contains("resource_id") && m["resource_id"].is_string())
+                mod.resourceId = m["resource_id"].get<std::string>();
+            if (m.contains("extension") && m["extension"].is_string())
+                mod.extension = m["extension"].get<std::string>();
+            if (!mod.resourceId.empty())
+                out.mods.push_back(std::move(mod));
+        }
+    }
     return true;
 }
 
@@ -725,6 +746,21 @@ std::string UltraNxIndexService::serializeCache(
                 dlcs.push_back(std::move(dj));
             }
             f["dlcs"] = std::move(dlcs);
+        }
+        if (!g.mods.empty()) {
+            f["has_mods"] = true;
+            f["mods_size"] = g.modsSize;
+            Json mods = Json::array();
+            for (const auto& m : g.mods) {
+                Json mj = Json::object();
+                mj["name"] = m.name;
+                mj["size"] = m.size;
+                mj["resource_id"] = m.resourceId;
+                if (!m.extension.empty())
+                    mj["extension"] = m.extension;
+                mods.push_back(std::move(mj));
+            }
+            f["mods"] = std::move(mods);
         }
         if (!g.updatedAt.empty())
             f["updated_at"] = g.updatedAt;

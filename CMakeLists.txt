@@ -234,6 +234,7 @@ set(APP_SERVICE_SOURCES
     src/app/premiumize_provider.cpp
     src/app/ultranx_client.cpp
     src/app/ultranx_provider.cpp
+    src/app/msp_package.cpp
     src/app/debrid_transfer.cpp
     src/app/remote_archive.cpp
     src/install/install_journal.cpp

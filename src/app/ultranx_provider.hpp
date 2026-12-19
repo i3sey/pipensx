@@ -10,14 +10,14 @@ namespace pipensx {
 
 // Build the deterministic DebridFile list for a notUltraNX game.
 // Exposed so UI file pickers and UltraNxProvider share identical file ordering
-// and names (base, update, then dlcs in API order).
+// and names (base, update, dlcs, then mods in API order).
 std::vector<DebridFile> buildUltraNxFiles(const UltraNxGameFiles& game,
                                           const std::string& fallbackName = {});
 
 // Build default per-file action flags for one-tap notUltraNX installs:
 // selects base + update with `selectedAction` (typically FileAction::Install)
-// and skips DLCs (`skipAction`). If neither base nor update exists (DLC-only),
-// falls back to selecting all files.
+// and skips DLCs/mods (`skipAction`). If neither base nor update exists,
+// falls back to selecting all non-mod files, or all files if mod-only.
 std::vector<uint8_t> buildUltraNxDefaultActions(
     const std::vector<DebridFile>& files, uint8_t selectedAction,
     uint8_t skipAction = 0);

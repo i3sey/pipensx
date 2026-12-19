@@ -48,6 +48,9 @@ struct DebridTaskSpec {
     bool keepUncached = false;
     std::string dataPath;
     std::string workingRoot;
+    // Optional explicit SD root for .msp mod extraction. When empty, derived
+    // from workingRoot (e.g. "sdmc:/switch/pipensx" -> "sdmc:").
+    std::string sdRoot;
     install::InstallStorageTarget installTarget;
     install::NcaVerifyMode ncaVerifyMode = install::NcaVerifyMode::Off;
     install::NcaVerifyWarnCallback ncaVerifyWarnCallback;

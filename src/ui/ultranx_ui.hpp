@@ -12,6 +12,7 @@
 
 #include "app/app_settings.hpp"
 #include "app/download_manager.hpp"
+#include "app/nx_file_types.hpp"
 #include "app/ultranx_client.hpp"
 #include "app/ultranx_provider.hpp"
 #include "ui/common/qr_view.hpp"
@@ -229,9 +230,13 @@ public:
         summaryLabel_->setMarginBottom(16);
         root->addView(summaryLabel_);
 
-        selected_.assign(files_.size(), true);
+        selected_.resize(files_.size());
         labels_.reserve(files_.size());
-        for (const auto& f : files_) {
+        for (size_t i = 0; i < files_.size(); ++i) {
+            const auto& f = files_[i];
+            const bool isMod = isMspModName(f.path) ||
+                               f.id.compare(0, 4, "mod-") == 0;
+            selected_[i] = !isMod;
             if (f.id == "base") {
                 labels_.push_back(
                     tr("pipensx/ultranx/file_base", formatBytes(f.bytes)));
@@ -240,6 +245,9 @@ public:
                                       ? ""
                                       : (" " + game_.updateVersion);
                 labels_.push_back(tr("pipensx/ultranx/file_update", ver,
+                                     formatBytes(f.bytes)));
+            } else if (isMod) {
+                labels_.push_back(tr("pipensx/ultranx/file_mod", f.path,
                                      formatBytes(f.bytes)));
             } else {
                 labels_.push_back(f.path + " (" + formatBytes(f.bytes) + ")");
@@ -485,12 +493,14 @@ inline void openUltraNxInstallSheet(
             mode == TransferMode::StreamInstall ? FileAction::Install
                                                 : FileAction::Download);
         for (size_t i = 0; i < files.size(); ++i) {
+            const bool isMod = isMspModName(files[i].path) ||
+                               files[i].id.compare(0, 4, "mod-") == 0;
             if (files[i].id == "base" && includeBase)
                 actions[i] = act;
             else if (files[i].id == "update" && includeUpdate)
                 actions[i] = act;
             else if (files[i].id != "base" && files[i].id != "update" &&
-                     includeDlc)
+                     !isMod && includeDlc)
                 actions[i] = act;
         }
         std::string err;
@@ -535,7 +545,12 @@ inline void openUltraNxInstallSheet(
         });
     }
 
-    options.push_back(tr("pipensx/ultranx/preset_select_files"));
+    if (!game.mods.empty()) {
+        options.push_back(tr("pipensx/ultranx/preset_select_files_mods",
+                             game.mods.size()));
+    } else {
+        options.push_back(tr("pipensx/ultranx/preset_select_files"));
+    }
     handlers.push_back([titleId, displayName, game, manager, onQueued] {
         brls::Application::pushActivity(new UltraNxFilePickerActivity(
             titleId, displayName, game, manager, onQueued));

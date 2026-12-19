@@ -56,6 +56,12 @@ inline bool isCartridgeName(const std::string& name) {
     return hasFileExtension(name, ".xci") || hasFileExtension(name, ".xcz");
 }
 
+// DBI/notUltraNX .msp mod container (PFS0 holding manifest + romfs.bin /
+// exefs.nsp / exefs files / .ips patches / config.ini / icon.jpg).
+inline bool isMspModName(const std::string& name) {
+    return hasFileExtension(name, ".msp");
+}
+
 // Zstd-compressed installable package (.nsz). Used for space estimation,
 // where a compressed package has an unknown expanded size.
 inline bool isCompressedName(const std::string& name) {

@@ -90,6 +90,16 @@ void testHelpersAndParsers() {
                         "resource_id": "dlc-123:abc",
                         "extension": "nsz"
                     }
+                ],
+                "has_mods": true,
+                "mods_size": 192113,
+                "mods": [
+                    {
+                        "name": "Rus Lang Mod.msp",
+                        "size": 192113,
+                        "resource_id": "mod-1:def",
+                        "extension": "msp"
+                    }
                 ]
             }
         }
@@ -103,27 +113,42 @@ void testHelpersAndParsers() {
     assert(g.hasBase && g.baseSize == 560321310);
     assert(g.hasUpdate && g.updateVersionDecimal() == "65536");
     assert(g.dlcs.size() == 1 && g.dlcs[0].resourceId == "dlc-123:abc");
+    assert(g.hasMods && g.modsSize == 192113);
+    assert(g.mods.size() == 1 && g.mods[0].resourceId == "mod-1:def");
+    assert(g.mods[0].extension == "msp");
 
     const auto files = buildUltraNxFiles(g);
-    assert(files.size() == 3);
+    assert(files.size() == 4);
     assert(files[0].id == "base");
     assert(files[1].id == "update");
     assert(files[2].id == "dlc-123:abc");
+    assert(files[3].id == "mod-1:def");
+    assert(files[3].path == "Rus Lang Mod.msp");
 
-    // BUG-030: default one-tap actions select base + update and skip DLCs.
+    // BUG-030 + #121: default one-tap actions select base + update and skip DLCs/mods.
     const auto actions = buildUltraNxDefaultActions(files, 2, 0);
-    assert(actions.size() == 3);
+    assert(actions.size() == 4);
     assert(actions[0] == 2);
     assert(actions[1] == 2);
     assert(actions[2] == 0);
+    assert(actions[3] == 0);
 
-    // DLC-only fallback selects all files so the task is never empty.
-    UltraNxGameFiles dlcOnly;
-    dlcOnly.titleId = "0100BA4026E94000";
-    dlcOnly.dlcs.push_back({"DLC 1.nsz", 1234, "dlc-1", "nsz"});
-    const auto dlcFiles = buildUltraNxFiles(dlcOnly);
-    const auto dlcActions = buildUltraNxDefaultActions(dlcFiles, 2, 0);
-    assert(dlcActions.size() == 1 && dlcActions[0] == 2);
+    // DLC + mod fallback selects DLCs and still skips mods by default.
+    UltraNxGameFiles dlcAndMod;
+    dlcAndMod.titleId = "0100BA4026E94000";
+    dlcAndMod.dlcs.push_back({"DLC 1.nsz", 1234, "dlc-1", "nsz"});
+    dlcAndMod.mods.push_back({"Rus.msp", 5678, "mod-1", "msp"});
+    const auto dmFiles = buildUltraNxFiles(dlcAndMod);
+    const auto dmActions = buildUltraNxDefaultActions(dmFiles, 2, 0);
+    assert(dmActions.size() == 2 && dmActions[0] == 2 && dmActions[1] == 0);
+
+    // Mod-only fallback selects all files so the task is never empty.
+    UltraNxGameFiles modOnly;
+    modOnly.titleId = "0100BA4026E94000";
+    modOnly.mods.push_back({"Rus.msp", 5678, "mod-1", "msp"});
+    const auto modFiles = buildUltraNxFiles(modOnly);
+    const auto modActions = buildUltraNxDefaultActions(modFiles, 2, 0);
+    assert(modActions.size() == 1 && modActions[0] == 2);
 }
 
 void testPairAndAuthInvalidClear() {

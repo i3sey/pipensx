@@ -1,4 +1,5 @@
 #include "ultranx_provider.hpp"
+#include "nx_file_types.hpp"
 
 #include <algorithm>
 #include <cctype>
@@ -86,6 +87,22 @@ std::vector<DebridFile> buildUltraNxFiles(const UltraNxGameFiles& game,
         df.bytes = dlc.size;
         files.push_back(std::move(df));
     }
+
+    for (size_t i = 0; i < game.mods.size(); ++i) {
+        const auto& mod = game.mods[i];
+        if (mod.resourceId.empty())
+            continue;
+        DebridFile df;
+        df.id = mod.resourceId;
+        if (!mod.name.empty()) {
+            df.path = mod.name;
+        } else {
+            df.path = baseName + " [Mod " + std::to_string(i + 1) + "]." +
+                      normalizeExt(mod.extension);
+        }
+        df.bytes = mod.size;
+        files.push_back(std::move(df));
+    }
     return files;
 }
 
@@ -98,6 +115,15 @@ std::vector<uint8_t> buildUltraNxDefaultActions(
         if (files[i].id == "base" || files[i].id == "update") {
             actions[i] = selectedAction;
             anySelected = true;
+        }
+    }
+    if (!anySelected) {
+        for (size_t i = 0; i < files.size(); ++i) {
+            if (!isMspModName(files[i].path) &&
+                files[i].id.compare(0, 4, "mod-") != 0) {
+                actions[i] = selectedAction;
+                anySelected = true;
+            }
         }
     }
     if (!anySelected) {

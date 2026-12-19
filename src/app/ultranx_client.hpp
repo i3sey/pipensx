@@ -19,6 +19,13 @@ struct UltraNxDlcFile {
     std::string extension;
 };
 
+struct UltraNxModFile {
+    std::string name;
+    uint64_t size = 0;
+    std::string resourceId;
+    std::string extension;
+};
+
 struct UltraNxGameFiles {
     std::string titleId;      // uppercase 16-hex
     std::string name;         // best localized title when available
@@ -32,10 +39,13 @@ struct UltraNxGameFiles {
     bool hasDlcs = false;
     uint64_t dlcsSize = 0;
     std::vector<UltraNxDlcFile> dlcs;
+    bool hasMods = false;
+    uint64_t modsSize = 0;
+    std::vector<UltraNxModFile> mods;
     std::string updatedAt;
 
     bool hasAnyDownloadable() const {
-        return hasBase || hasUpdate || !dlcs.empty();
+        return hasBase || hasUpdate || !dlcs.empty() || !mods.empty();
     }
 
     // Decimal string for GameUpdateService ("v262144" -> "262144"), or empty.
