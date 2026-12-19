@@ -2347,9 +2347,44 @@ bool DownloadManager::resetForTest(size_t& clearedTasks,
             ok = false;
         }
     }
+    lock.unlock();
+    setTestFaults(TestFaults{});
     if (pendingRemoval > 0)
         condition_.notify_all();
     return ok;
+}
+
+namespace {
+std::atomic<bool> gTestFaultNetworkDrop{false};
+std::atomic<bool> gTestFaultDiskFull{false};
+std::atomic<bool> gTestFaultDebridRateLimit{false};
+} // namespace
+
+void DownloadManager::setTestFaults(const TestFaults& faults) {
+    gTestFaultNetworkDrop.store(faults.networkDrop, std::memory_order_release);
+    gTestFaultDiskFull.store(faults.diskFull, std::memory_order_release);
+    gTestFaultDebridRateLimit.store(faults.debridRateLimit,
+                                    std::memory_order_release);
+}
+
+DownloadManager::TestFaults DownloadManager::testFaults() const {
+    return TestFaults{
+        gTestFaultNetworkDrop.load(std::memory_order_acquire),
+        gTestFaultDiskFull.load(std::memory_order_acquire),
+        gTestFaultDebridRateLimit.load(std::memory_order_acquire),
+    };
+}
+
+bool testFaultNetworkDrop() {
+    return gTestFaultNetworkDrop.load(std::memory_order_acquire);
+}
+
+bool testFaultDiskFull() {
+    return gTestFaultDiskFull.load(std::memory_order_acquire);
+}
+
+bool testFaultDebridRateLimit() {
+    return gTestFaultDebridRateLimit.load(std::memory_order_acquire);
 }
 
 bool DownloadManager::isSyntheticTestTask(const std::string& id) const {

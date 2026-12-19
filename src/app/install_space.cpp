@@ -2,6 +2,9 @@
 
 #include "nx_file_types.hpp"
 #include "port_selection.hpp"
+#ifdef PIPENSX_ENABLE_TEST_API
+#include "download_manager.hpp"
+#endif
 
 #include <algorithm>
 #include <cctype>
@@ -372,6 +375,16 @@ StorageSpaceSnapshot queryInstallStorageSpace(
             result.pool = pool;
         return result;
     }
+#ifdef PIPENSX_ENABLE_TEST_API
+    if (testFaultDiskFull()) {
+        StorageSpaceSnapshot result;
+        result.available = true;
+        result.pool = pool;
+        result.totalBytes = 1024ULL * 1024ULL * 1024ULL;
+        result.freeBytes = 0;
+        return result;
+    }
+#endif
     StorageSpaceSnapshot result;
     result.pool = pool;
 #ifdef __SWITCH__

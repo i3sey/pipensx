@@ -436,6 +436,10 @@ $(BUILD_DIR)/tests/test_web_server: tests/test_web_server.cpp \
 $(BUILD_DIR)/tests/test_test_control_api: tests/test_test_control_api.cpp \
 		$(BUILD_DIR)/src/app/install_benchmark.o \
 		$(BUILD_DIR)/src/app/catalog_descriptions.o $(BUILD_DIR)/src/app/snapshot_zstd.o \
+		$(BUILD_DIR)/src/app/catalog_service.o $(BUILD_DIR)/src/app/catalog_presentation.o \
+		$(BUILD_DIR)/src/app/game_metadata_service.o \
+		$(BUILD_DIR)/src/app/identity_service.o $(BUILD_DIR)/src/app/user_collections_service.o \
+		$(BUILD_DIR)/src/app/favorites_service.o \
 		$(BUILD_DIR)/src/app/web_server.o $(BUILD_DIR)/src/app/companion_settings.o \
 		$(BUILD_DIR)/src/app/add_release.o $(BUILD_DIR)/src/app/web_add_queue.o \
 		$(BUILD_DIR)/src/app/http_server.o $(BUILD_DIR)/src/app/autorun_service.o \
@@ -456,7 +460,7 @@ $(BUILD_DIR)/tests/test_test_control_api: tests/test_test_control_api.cpp \
 		$(BUILD_DIR)/src/app/ultranx_client.o $(BUILD_DIR)/src/app/ultranx_provider.o \
 		$(BUILD_DIR)/src/install/package_stream.o $(BUILD_DIR)/src/install/install_journal.o \
 		$(BUILD_DIR)/src/install/system_cleanup.o \
-		$(BUILD_DIR)/src/install/install_backend_pc.o \
+		$(BUILD_DIR)/src/install/install_backend_pc.o $(BUILD_DIR)/src/install/nca_verifier.o \
 		$(filter-out $(BUILD_DIR)/src/main_pc.o,$(OBJS)) $(UTP_OBJS)
 	@mkdir -p $(dir $@)
 	$(CXX) $(CXXFLAGS) -Isrc -Isrc/platform/pc -o $@ $^ $(LDFLAGS) \

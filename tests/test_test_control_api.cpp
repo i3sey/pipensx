@@ -359,8 +359,75 @@ int main() {
         request(port, "GET", "/api/test/state", "", pinHeader)));
     assert(after["tasks"].empty());
     assert(after["system"]["activeTransfer"] == false);
+    assert(after["faults"]["network_drop"] == false);
+    assert(after["faults"]["disk_full"] == false);
+    assert(after["faults"]["debrid_rate_limit"] == false);
     assert(after["ui"].is_null());
     assert(fileExists(unrelatedFile));
+
+    // UI navigate returns 501 when no UI handler is registered (headless PC).
+    assert(statusCode(request(port, "POST", "/api/test/ui/navigate",
+                              "{\"tab\":\"downloads\"}", pinHeader)) == 501);
+
+    // Fault injection validation + state reflection + disk_full hook.
+    assert(statusCode(request(port, "POST", "/api/test/fault-inject",
+                              "{bad", pinHeader)) == 400);
+    assert(statusCode(request(port, "POST", "/api/test/fault-inject",
+                              "{\"unknown\":true}", pinHeader)) == 400);
+    assert(statusCode(request(port, "POST", "/api/test/fault-inject",
+                              "{\"disk_full\":\"yes\"}", pinHeader)) == 400);
+    const std::string faultResp = request(
+        port, "POST", "/api/test/fault-inject",
+        "{\"network_drop\":true,\"disk_full\":true,\"debrid_rate_limit\":true}",
+        pinHeader);
+    assert(statusCode(faultResp) == 200);
+    assert(testFaultNetworkDrop());
+    assert(testFaultDiskFull());
+    assert(testFaultDebridRateLimit());
+    const Json faulted = Json::parse(responseBody(
+        request(port, "GET", "/api/test/state", "", pinHeader)));
+    assert(faulted["faults"]["network_drop"] == true);
+    assert(faulted["faults"]["disk_full"] == true);
+    assert(faulted["faults"]["debrid_rate_limit"] == true);
+    assert(faulted["system"]["storage"]["available"] == true);
+    assert(faulted["system"]["storage"]["freeBytes"] == 0);
+
+    // Reset clears injected faults as well.
+    assert(statusCode(request(port, "POST", "/api/test/reset",
+                              "{\"clearLogs\":false}", pinHeader)) == 200);
+    assert(!testFaultNetworkDrop());
+    assert(!testFaultDiskFull());
+    assert(!testFaultDebridRateLimit());
+
+    // UI introspection + navigation callbacks.
+    std::string activeTab = "games";
+    server.setTestUiHandlers(
+        [&activeTab](std::string& json, std::string&) {
+            json = Json{{"activeTab", activeTab},
+                        {"visibleTabs", Json::array({"games", "downloads", "settings"})},
+                        {"activityStackDepth", 1},
+                        {"modalOpen", false},
+                        {"focusedView", "TopTab"}}
+                       .dump();
+            return true;
+        },
+        [&activeTab](const std::string& tab, bool, bool, std::string& err) {
+            if (tab != "games" && tab != "downloads" && tab != "settings") {
+                err = "unknown tab: " + tab;
+                return false;
+            }
+            activeTab = tab;
+            return true;
+        });
+    assert(statusCode(request(port, "POST", "/api/test/ui/navigate",
+                              "{\"tab\":\"bogus\"}", pinHeader)) == 400);
+    assert(statusCode(request(port, "POST", "/api/test/ui/navigate",
+                              "{\"tab\":\"downloads\"}", pinHeader)) == 200);
+    const Json withUi = Json::parse(responseBody(
+        request(port, "GET", "/api/test/state", "", pinHeader)));
+    assert(withUi["ui"]["activeTab"] == "downloads");
+    assert(withUi["ui"]["modalOpen"] == false);
+    assert(withUi["ui"]["focusedView"] == "TopTab");
 
     printf("test_test_control_api (enabled): all ok\n");
 #endif

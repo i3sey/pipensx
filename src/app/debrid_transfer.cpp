@@ -3021,6 +3021,16 @@ DebridRunResult DebridTransfer::run(
     const std::function<void(const DebridProgress&)>& progress,
     std::string& debridIdOut, std::string& error,
     uint32_t resolveWindowMsOverride) {
+#ifdef PIPENSX_ENABLE_TEST_API
+    if (testFaultDebridRateLimit()) {
+        error = "HTTP 429 Too Many Requests (injected rate limit).";
+        return DebridRunResult::Failed;
+    }
+    if (testFaultNetworkDrop()) {
+        error = "Network connection dropped (injected fault).";
+        return DebridRunResult::Failed;
+    }
+#endif
     RunContext ctx{provider_, fetcher_, spec, &shouldStop, &progress};
     ctx.packagesInstalled = spec.packagesInstalled;
     ctx.resolveWindowMs =

@@ -435,6 +435,8 @@ public:
             installedRefreshThread_.join();
     }
 
+    pipensx::ui::MainFrame* mainFrame() const { return tabs_; }
+
     // so refresh the scan off-thread and re-check the update results — this
     // is what drops an installed update from the Updates list and the
     // sidebar badge without the user touching anything.
@@ -1728,6 +1730,66 @@ int main(int argc, char** argv) {
 
         startupStage("push MainActivity");
         brls::Application::pushActivity(activity);
+#ifdef PIPENSX_ENABLE_TEST_API
+        webServer.setTestUiHandlers(
+            [&activity, &uiAlive](std::string& json, std::string& error) {
+                if (!uiAlive.load() || gUiShuttingDown.load()) {
+                    error = "UI shutting down";
+                    return false;
+                }
+                bool ok = false;
+                if (!runOnUiThread([&] {
+                        if (!activity || !activity->mainFrame())
+                            return;
+                        const auto stack = brls::Application::getActivitiesStack();
+                        brls::View* focused = brls::Application::getCurrentFocus();
+                        nlohmann::json j;
+                        j["activeTab"] = activity->mainFrame()->activeTabName();
+                        j["visibleTabs"] = activity->mainFrame()->visibleTabNames();
+                        j["activityStackDepth"] = stack.size();
+                        j["modalOpen"] = stack.size() > 1;
+                        j["focusedView"] = focused ? focused->describe() : "";
+                        json = j.dump();
+                        ok = true;
+                    })) {
+                    error = "UI state timed out";
+                    return false;
+                }
+                return ok;
+            },
+            [&activity, &uiAlive](const std::string& tab, bool focusContent,
+                                  bool popModals, std::string& error) {
+                if (!uiAlive.load() || gUiShuttingDown.load()) {
+                    error = "UI shutting down";
+                    return false;
+                }
+                bool ok = false;
+                std::string innerErr;
+                if (!runOnUiThread([&] {
+                        if (!activity || !activity->mainFrame()) {
+                            innerErr = "main frame unavailable";
+                            return;
+                        }
+                        if (popModals) {
+                            while (brls::Application::getActivitiesStack().size() > 1)
+                                brls::Application::popActivity(
+                                    brls::TransitionAnimation::NONE);
+                        }
+                        if (!activity->mainFrame()->selectTabByName(
+                                tab, focusContent)) {
+                            innerErr = "unknown or hidden tab: " + tab;
+                            return;
+                        }
+                        ok = true;
+                    })) {
+                    error = "UI navigation timed out";
+                    return false;
+                }
+                if (!ok)
+                    error = innerErr;
+                return ok;
+            });
+#endif
         if (updatePendingFinish) {
             // Finish an update staged before a previous quit. User-triggered so
             // a helper that fails to load can never become an automatic loop.
@@ -2545,6 +2607,9 @@ int main(int argc, char** argv) {
         startupStage("manager shutdown");
         uiAlive.store(false);
         gUiShuttingDown.store(true, std::memory_order_relaxed);
+#ifdef PIPENSX_ENABLE_TEST_API
+        webServer.setTestUiHandlers({}, {});
+#endif
         ncaVerifyGate->cancelAll();
         pendingArchiveRefreshWorker.join();
         archiveRestoreWorkersJoiner.joinAll();

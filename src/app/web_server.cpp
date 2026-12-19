@@ -1284,8 +1284,12 @@ HttpResponse WebServer::routeApi(const HttpRequest& req) {
     if (req.method == "POST" && parts[0] == "test") {
         if (parts.size() == 2 && parts[1] == "reset")
             return handleTestReset(req);
+        if (parts.size() == 2 && parts[1] == "fault-inject")
+            return handleTestFaultInject(req);
         if (parts.size() == 3 && parts[1] == "tasks" && parts[2] == "inject")
             return handleTestInjectTask(req);
+        if (parts.size() == 3 && parts[1] == "ui" && parts[2] == "navigate")
+            return handleTestUiNavigate(req);
     }
 #endif
     return jsonError(404, "not found");
@@ -2411,14 +2415,35 @@ HttpResponse WebServer::handleTestState(const HttpRequest& req) {
     system["activeInstallation"] = manager_.hasActiveInstallation();
     system["externalDeployActive"] = manager_.externalDeployActive();
 
+    const DownloadManager::TestFaults faults = manager_.testFaults();
+    Json faultsJson;
+    faultsJson["network_drop"] = faults.networkDrop;
+    faultsJson["disk_full"] = faults.diskFull;
+    faultsJson["debrid_rate_limit"] = faults.debridRateLimit;
+
+    TestUiStateHandler uiStateHandler;
+    {
+        std::lock_guard<std::mutex> lock(configMutex_);
+        uiStateHandler = testUiStateHandler_;
+    }
+    Json uiJson = nullptr;
+    if (uiStateHandler) {
+        std::string rawUi, uiErr;
+        if (uiStateHandler(rawUi, uiErr) && !rawUi.empty()) {
+            const Json parsed = Json::parse(rawUi, nullptr, false);
+            if (!parsed.is_discarded())
+                uiJson = parsed;
+        }
+    }
+
     Json out;
     out["version"] = version_;
     out["instanceId"] = instanceId_;
     out["queueGeneration"] = manager_.queueGeneration();
     out["tasks"] = std::move(tasks);
     out["system"] = std::move(system);
-    // Reserved for Phase 2 UI introspection.
-    out["ui"] = nullptr;
+    out["faults"] = std::move(faultsJson);
+    out["ui"] = std::move(uiJson);
 
     HttpResponse resp = HttpResponse::text(200, dumpJson(out));
     resp.extraHeaders.push_back({"Cache-Control", "no-store"});
@@ -2562,6 +2587,75 @@ HttpResponse WebServer::handleTestInjectTask(const HttpRequest& req) {
     out["state"] = statusName(task.status);
     out["phase"] = recoveryPhaseName(recoveryPhaseOf(task));
     return HttpResponse::text(200, dumpJson(out));
+}
+
+void WebServer::setTestUiHandlers(TestUiStateHandler stateHandler,
+                                  TestUiNavigateHandler navigateHandler) {
+    std::lock_guard<std::mutex> lock(configMutex_);
+    testUiStateHandler_ = std::move(stateHandler);
+    testUiNavigateHandler_ = std::move(navigateHandler);
+}
+
+HttpResponse WebServer::handleTestFaultInject(const HttpRequest& req) {
+    const Json body = Json::parse(req.body.empty() ? "{}" : req.body, nullptr, false);
+    if (body.is_discarded() || !body.is_object())
+        return jsonError(400, "invalid JSON body");
+
+    DownloadManager::TestFaults faults = manager_.testFaults();
+    for (auto it = body.begin(); it != body.end(); ++it) {
+        if (!it.value().is_boolean())
+            return jsonError(400, it.key() + " must be a boolean");
+        if (it.key() == "network_drop")
+            faults.networkDrop = it.value().get<bool>();
+        else if (it.key() == "disk_full")
+            faults.diskFull = it.value().get<bool>();
+        else if (it.key() == "debrid_rate_limit")
+            faults.debridRateLimit = it.value().get<bool>();
+        else
+            return jsonError(400, "unknown fault key: " + it.key());
+    }
+    manager_.setTestFaults(faults);
+    storageCacheAtMs_ = 0;
+
+    Json out;
+    out["network_drop"] = faults.networkDrop;
+    out["disk_full"] = faults.diskFull;
+    out["debrid_rate_limit"] = faults.debridRateLimit;
+    return HttpResponse::text(200, dumpJson(out));
+}
+
+HttpResponse WebServer::handleTestUiNavigate(const HttpRequest& req) {
+    TestUiNavigateHandler navHandler;
+    {
+        std::lock_guard<std::mutex> lock(configMutex_);
+        navHandler = testUiNavigateHandler_;
+    }
+    if (!navHandler)
+        return jsonError(501, "UI introspection unavailable");
+
+    const Json body = Json::parse(req.body, nullptr, false);
+    if (body.is_discarded() || !body.is_object())
+        return jsonError(400, "invalid JSON body");
+    if (!body.contains("tab") || !body["tab"].is_string())
+        return jsonError(400, "tab must be a string");
+    const std::string tab = lowerAscii(body["tab"].get<std::string>());
+    bool focusContent = false;
+    bool popModals = true;
+    if (body.contains("focusContent")) {
+        if (!body["focusContent"].is_boolean())
+            return jsonError(400, "focusContent must be a boolean");
+        focusContent = body["focusContent"].get<bool>();
+    }
+    if (body.contains("popModals")) {
+        if (!body["popModals"].is_boolean())
+            return jsonError(400, "popModals must be a boolean");
+        popModals = body["popModals"].get<bool>();
+    }
+    std::string error;
+    if (!navHandler(tab, focusContent, popModals, error))
+        return jsonError(error.find("timed out") != std::string::npos ? 503 : 400,
+                         error.empty() ? "navigation failed" : error);
+    return HttpResponse::text(200, dumpJson({{"ok", true}, {"tab", tab}}));
 }
 #endif
 

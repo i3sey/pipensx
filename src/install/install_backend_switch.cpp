@@ -1466,8 +1466,9 @@ public:
             }
         }
         if (valid && verifyMode_ != NcaVerifyMode::Off &&
-            currentIndexPlusOne != 0) {
-            const Content& activeContent = contents[currentIndexPlusOne - 1];
+            parsed.currentIndexPlusOne != 0) {
+            const Content& activeContent =
+                parsed.contents[parsed.currentIndexPlusOne - 1];
             if (activeContent.written > 0 &&
                 activeContent.written < kNcaHeaderVerifyBytes) {
                 log_msg("[install] resume rejected: '%s' checkpointed mid-NCA "

@@ -109,6 +109,15 @@ public:
         UserCollectionsService* collections,
         std::function<std::vector<std::string>()> favoritesTitleIdsGetter = {},
         std::function<std::string()> proxyUrlGetter = {});
+#ifdef PIPENSX_ENABLE_TEST_API
+    using TestUiStateHandler =
+        std::function<bool(std::string& json, std::string& error)>;
+    using TestUiNavigateHandler =
+        std::function<bool(const std::string& tab, bool focusContent,
+                           bool popModals, std::string& error)>;
+    void setTestUiHandlers(TestUiStateHandler stateHandler,
+                           TestUiNavigateHandler navigateHandler);
+#endif
 
     // UI-thread callers (startup + after every CatalogService::adopt()):
     // copies the entries so the server thread never touches CatalogService.
@@ -166,6 +175,8 @@ private:
     HttpResponse handleTestState(const HttpRequest& req);
     HttpResponse handleTestReset(const HttpRequest& req);
     HttpResponse handleTestInjectTask(const HttpRequest& req);
+    HttpResponse handleTestFaultInject(const HttpRequest& req);
+    HttpResponse handleTestUiNavigate(const HttpRequest& req);
 #endif
     std::string buildStateJson();
     void onTick();
@@ -194,6 +205,10 @@ private:
     PortHandler portHandler_;
     FavoritesHandler favoritesHandler_;
     MaintenanceHandler maintenanceHandler_;
+#ifdef PIPENSX_ENABLE_TEST_API
+    TestUiStateHandler testUiStateHandler_;
+    TestUiNavigateHandler testUiNavigateHandler_;
+#endif
     IdentityService* identity_ = nullptr;
     UserCollectionsService* collections_ = nullptr;
     std::function<std::vector<std::string>()> favoritesTitleIdsGetter_;

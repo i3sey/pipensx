@@ -591,6 +591,36 @@ public:
         }
     }
 
+    const char* activeTabName() const {
+        if (active_ < 0 || active_ >= static_cast<int>(tabs_.size()))
+            return "";
+        return navTabTag(tabs_[static_cast<size_t>(active_)].icon);
+    }
+
+    bool selectTabByName(const std::string& name, bool focusContent = false) {
+        for (size_t i = 0; i < tabs_.size(); ++i) {
+            if (tabs_[i].item->getVisibility() == brls::Visibility::GONE)
+                continue;
+            if (name == navTabTag(tabs_[i].icon)) {
+                selectTab(static_cast<int>(i), focusContent);
+                if (!focusContent)
+                    focusTab(static_cast<int>(i));
+                return true;
+            }
+        }
+        return false;
+    }
+
+    std::vector<std::string> visibleTabNames() const {
+        std::vector<std::string> names;
+        names.reserve(tabs_.size());
+        for (const auto& tab : tabs_) {
+            if (tab.item->getVisibility() != brls::Visibility::GONE)
+                names.emplace_back(navTabTag(tab.icon));
+        }
+        return names;
+    }
+
     TopTab* navItem(int position) {
         if (position < 0 || position >= static_cast<int>(tabs_.size()))
             return nullptr;

@@ -604,11 +604,18 @@ public:
     // E2E Test & Control API hooks (compiled out when PIPENSX_ENABLE_TEST_API
     // is disabled). Synthetic tasks live strictly in memory, never enter
     // claimableLocked(), and never touch external trackers or debrid APIs.
+    struct TestFaults {
+        bool networkDrop = false;
+        bool diskFull = false;
+        bool debridRateLimit = false;
+    };
     bool injectSyntheticTaskForTest(const DownloadTask& task,
                                     std::string& error);
     bool resetForTest(size_t& clearedTasks, size_t& pendingRemoval,
                       std::string& error);
     bool isSyntheticTestTask(const std::string& id) const;
+    void setTestFaults(const TestFaults& faults);
+    TestFaults testFaults() const;
 #endif
 
 private:
@@ -857,5 +864,13 @@ inline TorrentHealth torrentHealth(const DownloadTask& task, uint64_t nowMs) {
         return TorrentHealth::Slow;
     return TorrentHealth::Excellent;
 }
+
+#ifdef PIPENSX_ENABLE_TEST_API
+// Lightweight process-wide fault-injection flags consulted only when compiled
+// with PIPENSX_ENABLE_TEST_API. Cleared automatically by resetForTest().
+bool testFaultNetworkDrop();
+bool testFaultDiskFull();
+bool testFaultDebridRateLimit();
+#endif
 
 } // namespace pipensx
