@@ -937,7 +937,12 @@
     "screen_on_60": "60 minutos",
     "screen_on_duration_note": "El tiempo cuenta la inactividad. Un botón o toque reinicia el contador. Al terminar, el protector puede apagar la pantalla.",
     "catalog_ultranx_only": "Solo notUltraNX",
-    "catalog_ultranx_only_hint": "Mostrar solo juegos disponibles en notUltraNX. Útil en redes móviles sin debrid de pago."
+    "catalog_ultranx_only_hint": "Mostrar solo juegos disponibles en notUltraNX. Útil en redes móviles sin debrid de pago.",
+    "nca_verification": "Verificación de firmas NCA",
+    "nca_verification_off": "Desactivada",
+    "nca_verification_warn": "Avisar",
+    "nca_verification_block": "Bloquear",
+    "nca_verification_note": "Verifica la firma del encabezado de cada NCA (requiere header_key en sdmc:/switch/prod.keys) y el hash content-ID antes de confirmar. Los forwarders locales están exentos."
   },
   "about": {
     "version": "Versión {}",
@@ -1548,5 +1553,12 @@
     "game_removed": "Juego quitado de la colección.",
     "game_not_in_catalog": "No encontrado en el catálogo actual.",
     "action_open_detail": "Abrir detalles de la colección"
+  },
+  "install": {
+    "nca_warn_reason_sig": "firma de encabezado de clave fija no válida",
+    "nca_warn_reason_hash": "el hash SHA-256 no coincide con el content-ID",
+    "nca_warn_body": "Se detectó un NCA modificado o sin firmar en {}:\n{}\nMotivo: {}.\n\nLos mods y traducciones suelen fallar esta comprobación. ¿Instalar de todos modos?",
+    "nca_warn_cancel": "Cancelar instalación",
+    "nca_warn_continue": "Instalar de todos modos"
   }
 }

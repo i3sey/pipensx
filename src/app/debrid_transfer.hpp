@@ -47,6 +47,8 @@ struct DebridTaskSpec {
     std::string dataPath;
     std::string workingRoot;
     install::InstallStorageTarget installTarget;
+    install::NcaVerifyMode ncaVerifyMode = install::NcaVerifyMode::Off;
+    install::NcaVerifyWarnCallback ncaVerifyWarnCallback;
     TransferMode mode;
     std::vector<uint8_t> fileSelection;
     std::vector<std::pair<std::string, uint64_t>> selectionPaths;

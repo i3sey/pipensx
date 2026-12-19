@@ -3207,6 +3207,8 @@ void DownloadManager::runDebridTask(const ClaimedTask& claim) {
     spec.dataPath = claim.dataPath;
     spec.workingRoot = rootPath_;
     spec.installTarget = installTarget_.load(std::memory_order_relaxed);
+    spec.ncaVerifyMode = ncaVerifyMode_.load(std::memory_order_relaxed);
+    spec.ncaVerifyWarnCallback = ncaVerifyWarnCallback();
     spec.installBatchBytes = installBatchBytes_.load();
     spec.mode = claim.mode;
     spec.fileSelection = claim.fileSelection;
@@ -3534,7 +3536,9 @@ void DownloadManager::runTask(RunnerSlot* slot, ClaimedTask claim) {
                 if (packageCommitted) {
                     persistPackageCheckpoint(lock, activeId, completed);
                 }
-            });
+            },
+            ncaVerifyMode_.load(std::memory_order_relaxed),
+            ncaVerifyWarnCallback());
         if (!coordinator->error().empty()) {
             std::unique_lock<std::mutex> lock(mutex_);
             if (DownloadTask* task = findLocked(activeId)) {

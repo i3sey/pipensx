@@ -46,6 +46,15 @@ const char* installLocationName(InstallLocation value) {
     return value == InstallLocation::SystemMemory ? "system_memory" : "sd_card";
 }
 
+const char* ncaVerificationName(NcaVerificationMode value) {
+    switch (value) {
+        case NcaVerificationMode::Off: return "off";
+        case NcaVerificationMode::Warn: return "warn";
+        case NcaVerificationMode::Block: return "block";
+    }
+    return "warn";
+}
+
 bool readString(const Json& root, const char* key, std::string& value,
                 std::string& error) {
     if (!root.contains(key))
@@ -113,6 +122,7 @@ bool parseSettings(const std::string& text, AppSettingsData& values,
     std::string catalog = catalogFilterName(values.catalogFilter);
     std::string selection = streamSelectionName(values.streamSelection);
     std::string install = installLocationName(values.installLocation);
+    std::string ncaVerify = ncaVerificationName(values.ncaVerification);
     // v3 -> v4: older builds always blanked an idle panel during transfers.
     // Start with the new protection enabled indefinitely and the dark theme,
     // while retaining every existing provider/account and transfer setting.
@@ -131,6 +141,7 @@ bool parseSettings(const std::string& text, AppSettingsData& values,
                       values.lastMetadataRefreshMs, error) ||
         !readString(root, "stream_selection", selection, error) ||
         !readString(root, "install_location", install, error) ||
+        !readString(root, "nca_verification", ncaVerify, error) ||
         !readBool(root, "show_completed_downloads",
                   values.showCompletedDownloads, error) ||
         !readBool(root, "blank_screen_during_transfers",
@@ -307,6 +318,16 @@ bool parseSettings(const std::string& text, AppSettingsData& values,
         error = "Setting 'install_location' has an unknown value.";
         return false;
     }
+    if (ncaVerify == "off")
+        values.ncaVerification = NcaVerificationMode::Off;
+    else if (ncaVerify == "warn")
+        values.ncaVerification = NcaVerificationMode::Warn;
+    else if (ncaVerify == "block")
+        values.ncaVerification = NcaVerificationMode::Block;
+    else {
+        error = "Setting 'nca_verification' has an unknown value.";
+        return false;
+    }
     return true;
 }
 
@@ -321,6 +342,7 @@ std::string serializeSettings(const AppSettingsData& values) {
     root["last_metadata_refresh_ms"] = values.lastMetadataRefreshMs;
     root["stream_selection"] = streamSelectionName(values.streamSelection);
     root["install_location"] = installLocationName(values.installLocation);
+    root["nca_verification"] = ncaVerificationName(values.ncaVerification);
     root["show_completed_downloads"] = values.showCompletedDownloads;
     root["blank_screen_during_transfers"] = values.blankScreenDuringTransfers;
     root["sleep_after_downloads"] = values.sleepAfterDownloads;
@@ -496,6 +518,7 @@ bool AppSettingsData::operator==(const AppSettingsData& other) const {
            lastMetadataRefreshMs == other.lastMetadataRefreshMs &&
            streamSelection == other.streamSelection &&
            installLocation == other.installLocation &&
+           ncaVerification == other.ncaVerification &&
            showCompletedDownloads == other.showCompletedDownloads &&
            blankScreenDuringTransfers == other.blankScreenDuringTransfers &&
            sleepAfterDownloads == other.sleepAfterDownloads &&

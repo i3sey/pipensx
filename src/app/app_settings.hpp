@@ -25,6 +25,13 @@ enum class InstallLocation {
     SystemMemory,
 };
 
+// Optional NCA header signature & content-ID verification (#129).
+enum class NcaVerificationMode : uint8_t {
+    Off = 0,
+    Warn = 1,
+    Block = 2,
+};
+
 enum class AppTheme { System, Dark, Light, LiquidGlass, Terminal, MaterialYou,
                       TerminalLight, MaterialYouDark, LiquidGlassLight };
 
@@ -97,6 +104,7 @@ struct AppSettingsData {
     uint64_t lastMetadataRefreshMs = 0;
     StreamSelection streamSelection = StreamSelection::AllFiles;
     InstallLocation installLocation = InstallLocation::SdCard;
+    NcaVerificationMode ncaVerification = NcaVerificationMode::Warn;
     bool showCompletedDownloads = true;
     // Normal idle saver after five minutes; active transfers use the separate
     // blankScreenDuringTransfers selection even when this saver is disabled.

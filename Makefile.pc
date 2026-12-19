@@ -110,7 +110,7 @@ MANAGER_TEST_OBJS = \
 		$(BUILD_DIR)/src/app/ultranx_client.o $(BUILD_DIR)/src/app/ultranx_provider.o \
 		$(BUILD_DIR)/src/install/package_stream.o $(BUILD_DIR)/src/install/install_journal.o \
 		$(BUILD_DIR)/src/install/system_cleanup.o \
-		$(BUILD_DIR)/src/install/install_backend_pc.o \
+		$(BUILD_DIR)/src/install/install_backend_pc.o $(BUILD_DIR)/src/install/nca_verifier.o \
 		$(filter-out $(BUILD_DIR)/src/main_pc.o,$(OBJS)) $(UTP_OBJS)
 
 TEST_SRCS = \
@@ -327,7 +327,7 @@ $(BUILD_DIR)/tests/test_recovery_persist: $(BUILD_DIR)/tests/test_recovery_persi
 	$(CXX) $(CXXFLAGS) -o $@ $^ $(LDFLAGS) $(INSTALL_LDFLAGS) -pthread
 
 $(BUILD_DIR)/tests/test_package_stream: tests/test_package_stream.cpp \
-		$(BUILD_DIR)/src/install/package_stream.o $(BUILD_DIR)/src/install/install_backend_pc.o \
+		$(BUILD_DIR)/src/install/package_stream.o $(BUILD_DIR)/src/install/install_backend_pc.o $(BUILD_DIR)/src/install/nca_verifier.o \
 		$(BUILD_DIR)/src/core/util.o
 	@mkdir -p $(dir $@)
 	$(CXX) $(CXXFLAGS) -Isrc -o $@ $(filter-out src/app/package_coordinator.hpp,$^) $(INSTALL_LDFLAGS) -pthread
@@ -421,7 +421,7 @@ $(BUILD_DIR)/tests/test_web_server: tests/test_web_server.cpp \
 		$(BUILD_DIR)/src/app/ultranx_client.o $(BUILD_DIR)/src/app/ultranx_provider.o \
 		$(BUILD_DIR)/src/install/package_stream.o $(BUILD_DIR)/src/install/install_journal.o \
 		$(BUILD_DIR)/src/install/system_cleanup.o \
-		$(BUILD_DIR)/src/install/install_backend_pc.o \
+		$(BUILD_DIR)/src/install/install_backend_pc.o $(BUILD_DIR)/src/install/nca_verifier.o \
 		$(filter-out $(BUILD_DIR)/src/main_pc.o,$(OBJS)) $(UTP_OBJS)
 	@mkdir -p $(dir $@)
 	$(CXX) $(CXXFLAGS) -Isrc -Isrc/platform/pc -o $@ $^ $(LDFLAGS) \
@@ -660,7 +660,7 @@ $(BUILD_DIR)/tests/test_batch_install: tests/test_batch_install.cpp \
 		$(BUILD_DIR)/src/app/ultranx_client.o $(BUILD_DIR)/src/app/ultranx_provider.o \
 		$(BUILD_DIR)/src/install/package_stream.o $(BUILD_DIR)/src/install/install_journal.o \
 		$(BUILD_DIR)/src/install/system_cleanup.o \
-		$(BUILD_DIR)/src/install/install_backend_pc.o \
+		$(BUILD_DIR)/src/install/install_backend_pc.o $(BUILD_DIR)/src/install/nca_verifier.o \
 		$(filter-out $(BUILD_DIR)/src/main_pc.o,$(OBJS)) $(UTP_OBJS)
 	@mkdir -p $(dir $@)
 	$(CXX) $(CXXFLAGS) -Isrc -o $@ $^ $(LDFLAGS) \
@@ -694,10 +694,10 @@ $(BUILD_DIR)/tests/test_install_journal: tests/test_install_journal.cpp \
 $(BUILD_DIR)/tests/test_system_cleanup: tests/test_system_cleanup.cpp \
 		$(BUILD_DIR)/src/install/system_cleanup.o \
 		$(BUILD_DIR)/src/install/install_journal.o \
-		$(BUILD_DIR)/src/install/install_backend_pc.o \
+		$(BUILD_DIR)/src/install/install_backend_pc.o $(BUILD_DIR)/src/install/nca_verifier.o \
 		$(BUILD_DIR)/src/core/bencode.o
 	@mkdir -p $(dir $@)
-	$(CXX) $(CXXFLAGS) -Isrc -o $@ $^
+	$(CXX) $(CXXFLAGS) -Isrc -o $@ $^ $(LDFLAGS)
 
 $(BUILD_DIR)/tests/test_content_meta: tests/test_content_meta.cpp
 	@mkdir -p $(dir $@)
@@ -711,7 +711,7 @@ $(BUILD_DIR)/tests/test_package_coordinator: tests/test_package_coordinator.cpp 
 		$(BUILD_DIR)/src/app/stream_ram_budget.o $(BUILD_DIR)/src/app/stream_budget_arbiter.o \
 		$(BUILD_DIR)/src/app/request_gate.o $(BUILD_DIR)/src/app/install_pacer.o \
 		$(BUILD_DIR)/src/install/package_stream.o $(BUILD_DIR)/src/install/install_journal.o \
-		$(BUILD_DIR)/src/install/install_backend_pc.o $(BUILD_DIR)/src/core/bencode.o \
+		$(BUILD_DIR)/src/install/install_backend_pc.o $(BUILD_DIR)/src/install/nca_verifier.o $(BUILD_DIR)/src/core/bencode.o \
 		$(BUILD_DIR)/src/core/metainfo.o $(BUILD_DIR)/src/core/sha1.o \
 		$(BUILD_DIR)/src/core/util.o
 	@mkdir -p $(dir $@)
@@ -851,7 +851,7 @@ $(BUILD_DIR)/tests/test_debrid_transfer: tests/test_debrid_transfer.cpp \
 		$(BUILD_DIR)/src/app/premiumize_client.o $(BUILD_DIR)/src/app/premiumize_provider.o \
 		$(BUILD_DIR)/src/app/ultranx_client.o $(BUILD_DIR)/src/app/ultranx_provider.o \
 		$(BUILD_DIR)/src/install/package_stream.o $(BUILD_DIR)/src/install/install_journal.o \
-		$(BUILD_DIR)/src/install/install_backend_pc.o \
+		$(BUILD_DIR)/src/install/install_backend_pc.o $(BUILD_DIR)/src/install/nca_verifier.o \
 		$(BUILD_DIR)/src/core/bencode.o $(BUILD_DIR)/src/core/util.o \
 		$(BUILD_DIR)/src/platform/storage.o
 	@mkdir -p $(dir $@)
@@ -883,7 +883,7 @@ $(BUILD_DIR)/tests/test_switch_deploy: tests/test_switch_deploy.cpp \
 		$(BUILD_DIR)/src/app/ultranx_client.o $(BUILD_DIR)/src/app/ultranx_provider.o \
 		$(BUILD_DIR)/src/install/package_stream.o $(BUILD_DIR)/src/install/install_journal.o \
 		$(BUILD_DIR)/src/install/system_cleanup.o \
-		$(BUILD_DIR)/src/install/install_backend_pc.o \
+		$(BUILD_DIR)/src/install/install_backend_pc.o $(BUILD_DIR)/src/install/nca_verifier.o \
 		$(filter-out $(BUILD_DIR)/src/main_pc.o,$(OBJS)) $(UTP_OBJS)
 	@mkdir -p $(dir $@)
 	$(CXX) $(CXXFLAGS) -Isrc -o $@ $^ $(LDFLAGS) $(INSTALL_LDFLAGS) -lz -pthread
@@ -1030,7 +1030,7 @@ $(BUILD_DIR)/tools/webserver: tools/web_server_main.cpp \
 		$(BUILD_DIR)/src/app/ultranx_client.o $(BUILD_DIR)/src/app/ultranx_provider.o \
 		$(BUILD_DIR)/src/install/package_stream.o $(BUILD_DIR)/src/install/install_journal.o \
 		$(BUILD_DIR)/src/install/system_cleanup.o \
-		$(BUILD_DIR)/src/install/install_backend_pc.o \
+		$(BUILD_DIR)/src/install/install_backend_pc.o $(BUILD_DIR)/src/install/nca_verifier.o \
 		$(filter-out $(BUILD_DIR)/src/main_pc.o,$(OBJS)) $(UTP_OBJS)
 	@mkdir -p $(dir $@)
 	$(CXX) $(CXXFLAGS) -Isrc -Isrc/platform/pc -o $@ $^ $(LDFLAGS) \
@@ -1081,3 +1081,9 @@ $(BUILD_DIR)/tests/test_autorun_package: tests/test_autorun_package.c \
         tests/autorun_switch/switch.h
 	@mkdir -p $(dir $@)
 	$(CC) $(CFLAGS) -Itests/autorun_switch -o $@ $< $(LDFLAGS)
+
+$(BUILD_DIR)/tests/test_nca_verifier: tests/test_nca_verifier.cpp \
+		$(BUILD_DIR)/src/install/nca_verifier.o \
+		$(BUILD_DIR)/src/install/install_backend_pc.o
+	@mkdir -p $(dir $@)
+	$(CXX) $(CXXFLAGS) -Isrc -o $@ $^ $(LDFLAGS)

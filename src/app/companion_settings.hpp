@@ -38,6 +38,12 @@ inline void applyCompanionSettingsRuntime(const AppSettingsData& values,
                                      InstallLocation::SystemMemory
                                  ? install::InstallStorageTarget::Nand
                                  : install::InstallStorageTarget::SdCard);
+    manager.setNcaVerifyMode(
+        values.ncaVerification == NcaVerificationMode::Off
+            ? install::NcaVerifyMode::Off
+            : (values.ncaVerification == NcaVerificationMode::Block
+                   ? install::NcaVerifyMode::Block
+                   : install::NcaVerifyMode::Warn));
     manager.setTorboxApiKey(values.torboxApiKey);
     manager.setTorrserverUrl(values.torrserverUrl);
     manager.setRealdebridApiKey(values.realdebridApiKey);

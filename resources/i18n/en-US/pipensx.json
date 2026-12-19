@@ -937,7 +937,12 @@
     "screen_on_60": "60 minutes",
     "screen_on_duration_note": "Timed options count inactivity. A button or touch restarts the timer. When time expires, the screen saver can turn the screen off.",
     "catalog_ultranx_only": "notUltraNX only",
-    "catalog_ultranx_only_hint": "Show only games available on notUltraNX. Useful on mobile networks without a paid debrid service."
+    "catalog_ultranx_only_hint": "Show only games available on notUltraNX. Useful on mobile networks without a paid debrid service.",
+    "nca_verification": "NCA signature verification",
+    "nca_verification_off": "Off",
+    "nca_verification_warn": "Warn",
+    "nca_verification_block": "Block",
+    "nca_verification_note": "Checks each NCA header signature (requires header_key in sdmc:/switch/prod.keys) and content-ID hash before committing. Locally built forwarders are exempt."
   },
   "about": {
     "version": "Version {}",
@@ -1548,5 +1553,12 @@
     "game_removed": "Game removed from collection.",
     "game_not_in_catalog": "Not found in the current catalog.",
     "action_open_detail": "Open collection details"
+  },
+  "install": {
+    "nca_warn_reason_sig": "invalid fixed-key header signature",
+    "nca_warn_reason_hash": "SHA-256 content-ID hash mismatch",
+    "nca_warn_body": "Modified or unsigned NCA detected in {}:\n{}\nReason: {}.\n\nMods and fan translations often fail this check. Continue installing anyway?",
+    "nca_warn_cancel": "Cancel install",
+    "nca_warn_continue": "Install anyway"
   }
 }

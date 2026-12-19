@@ -2318,9 +2318,15 @@ Step attemptStreamInstall(
     ctx.packageDownloadedBytes = 0;
     ctx.packageDownloadSpeed = 0;
     ctx.packageDownloadSpeedAtMs = 0;
-    if (!ctx.backend)
+    if (!ctx.backend) {
         ctx.backend = install::createInstallBackend(ctx.spec.workingRoot,
                                                     ctx.spec.installTarget);
+        if (ctx.backend &&
+            ctx.spec.ncaVerifyMode != install::NcaVerifyMode::Off) {
+            ctx.backend->setNcaVerification(ctx.spec.ncaVerifyMode,
+                                            ctx.spec.ncaVerifyWarnCallback);
+        }
+    }
     install::InstallBackend* backend = ctx.backend.get();
     const std::string journalPath =
         install::installJournalPath(ctx.spec.workingRoot, ctx.spec.taskId);

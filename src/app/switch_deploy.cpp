@@ -2881,6 +2881,11 @@ void SwitchDeployService::run(DownloadManager::ExternalDeployLease lease,
     if (portTransaction) {
         std::unique_ptr<install::InstallBackend> backend =
             install::createInstallBackend(appRoot_, manager_.installTarget());
+        if (backend &&
+            manager_.ncaVerifyMode() != install::NcaVerifyMode::Off) {
+            backend->setNcaVerification(manager_.ncaVerifyMode(),
+                                        manager_.ncaVerifyWarnCallback());
+        }
         uint32_t completed = lease.task().packagesInstalled;
         for (size_t i = 0; i < plan.packages.size(); ++i) {
             if (i < completed)

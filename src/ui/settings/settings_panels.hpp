@@ -726,6 +726,42 @@ public:
             });
         content_->addView(installLocation_);
 
+        ncaVerification_ = new brls::SelectorCell();
+        auto ncaModeIndex = [](NcaVerificationMode mode) -> int {
+            switch (mode) {
+                case NcaVerificationMode::Off: return 0;
+                case NcaVerificationMode::Warn: return 1;
+                case NcaVerificationMode::Block: return 2;
+            }
+            return 1;
+        };
+        ncaVerification_->init(
+            tr("pipensx/settings/nca_verification"),
+            {tr("pipensx/settings/nca_verification_off"),
+             tr("pipensx/settings/nca_verification_warn"),
+             tr("pipensx/settings/nca_verification_block")},
+            ncaModeIndex(settings_->get().ncaVerification),
+            [this, ncaModeIndex](int selected) {
+                AppSettingsData values = settings_->get();
+                NcaVerificationMode previous = values.ncaVerification;
+                if (selected == 0)
+                    values.ncaVerification = NcaVerificationMode::Off;
+                else if (selected == 2)
+                    values.ncaVerification = NcaVerificationMode::Block;
+                else
+                    values.ncaVerification = NcaVerificationMode::Warn;
+                if (!persistSettings(settings_, values, "nca_verification")) {
+                    ncaVerification_->setSelection(ncaModeIndex(previous), true);
+                    return;
+                }
+                if (manager_) {
+                    manager_->setNcaVerifyMode(
+                        ncaVerifyModeFor(values.ncaVerification));
+                }
+            });
+        content_->addView(ncaVerification_);
+        addNote(content_, tr("pipensx/settings/nca_verification_note"));
+
         addSection(content_, tr("pipensx/settings/section_display"));
         sleepAfterDownloads_ = new brls::BooleanCell();
         sleepAfterDownloads_->init(tr("pipensx/settings/sleep_after_downloads"),
@@ -768,9 +804,18 @@ public:
         installLocation_->setSelection(
             values.installLocation == InstallLocation::SystemMemory ? 1 : 0,
             true);
-        if (manager_)
+        if (ncaVerification_) {
+            const int idx = values.ncaVerification == NcaVerificationMode::Off
+                                ? 0
+                                : (values.ncaVerification == NcaVerificationMode::Block ? 2 : 1);
+            ncaVerification_->setSelection(idx, true);
+        }
+        if (manager_) {
             manager_->setInstallTarget(
                 installTargetFor(values.installLocation));
+            manager_->setNcaVerifyMode(
+                ncaVerifyModeFor(values.ncaVerification));
+        }
     }
 
 private:
@@ -783,6 +828,7 @@ private:
     brls::BooleanCell* screenSaver_ = nullptr;
     brls::BooleanCell* sleepAfterDownloads_ = nullptr;
     brls::SelectorCell* installLocation_ = nullptr;
+    brls::SelectorCell* ncaVerification_ = nullptr;
 };
 
 // --- Source: the fetch method + current-source status --------------------

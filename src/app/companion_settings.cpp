@@ -12,6 +12,7 @@ using Json = nlohmann::json;
 
 const std::unordered_set<std::string> kAllowedKeys = {
     "maxActiveDownloads", "streamSelection",   "installLocation",
+    "ncaVerification",
     "debridProvider",     "torboxApiKey",      "realdebridApiKey",
     "alldebridApiKey",    "debridlinkApiKey",  "premiumizeApiKey",
     "torrserverUrl",      "proxyUrl",
@@ -31,6 +32,15 @@ const char* streamSelectionJson(StreamSelection value) {
 
 const char* installLocationJson(InstallLocation value) {
     return value == InstallLocation::SystemMemory ? "systemMemory" : "sdCard";
+}
+
+const char* ncaVerificationJson(NcaVerificationMode value) {
+    switch (value) {
+        case NcaVerificationMode::Off: return "off";
+        case NcaVerificationMode::Warn: return "warn";
+        case NcaVerificationMode::Block: return "block";
+    }
+    return "warn";
 }
 
 const char* catalogFilterJson(CatalogFilter value) {
@@ -76,6 +86,7 @@ std::string companionSettingsJson(const AppSettingsData& values) {
     j["maxActiveDownloads"] = values.maxActiveDownloads;
     j["streamSelection"] = streamSelectionJson(values.streamSelection);
     j["installLocation"] = installLocationJson(values.installLocation);
+    j["ncaVerification"] = ncaVerificationJson(values.ncaVerification);
     j["debridProvider"] = debridProviderJson(values.debridProvider);
     j["torboxConfigured"] = !values.torboxApiKey.empty();
     j["realdebridConfigured"] = !values.realdebridApiKey.empty();
@@ -199,6 +210,23 @@ bool applyCompanionSettingsPatch(AppSettingsData& values,
             values.installLocation = InstallLocation::SystemMemory;
         else {
             error = "installLocation has an unknown value";
+            return false;
+        }
+    }
+    if (root.contains("ncaVerification")) {
+        if (!root["ncaVerification"].is_string()) {
+            error = "ncaVerification must be a string";
+            return false;
+        }
+        const std::string v = root["ncaVerification"].get<std::string>();
+        if (v == "off")
+            values.ncaVerification = NcaVerificationMode::Off;
+        else if (v == "warn")
+            values.ncaVerification = NcaVerificationMode::Warn;
+        else if (v == "block")
+            values.ncaVerification = NcaVerificationMode::Block;
+        else {
+            error = "ncaVerification has an unknown value";
             return false;
         }
     }
