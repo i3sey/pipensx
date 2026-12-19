@@ -127,6 +127,12 @@ struct CatalogBrowseRequest {
     bool sortReversed = false;
     std::string query;
     std::string collection;
+    // When active, filters entries to those matching any Title ID in
+    // titleIdsFilter (case-insensitive across entry.titleId and entry.titles,
+    // deduplicated by infoHash). Allows viewing user/community collections
+    // without mutating or re-parsing the catalog snapshot.
+    bool titleIdsFilterActive = false;
+    std::unordered_set<std::string> titleIdsFilter;
     bool favoritesOnly = false;
     bool fitsOnly = false;
     bool ultraNxOnly = false;
@@ -310,6 +316,12 @@ bool catalogEntryMatchesGenreFilter(
     const CatalogEntry& entry,
     const GameMetadata* metadata,
     const std::unordered_set<std::string>& filters);
+
+// True when entry.titleId or any entry.titles[].titleId matches a normalized
+// lowercase 16-hex ID in titleIdsLower (matching joinCatalogCollection).
+bool catalogEntryMatchesTitleIds(
+    const CatalogEntry& entry,
+    const std::unordered_set<std::string>& titleIdsLower);
 
 // UTF-8 aware folding for search: ASCII A-Z → a-z plus Cyrillic capitals
 // (А-Я → а-я, Ѐ-Џ → ѐ-џ so Ё → ё). The old search folded

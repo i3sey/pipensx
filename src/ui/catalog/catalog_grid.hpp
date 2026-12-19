@@ -34,6 +34,7 @@ inline constexpr float kCoverWidth = kCardWidth;
 // Cover box fits vertical Switch/retro box art cleanly while leaving room for
 // a two-line title and metadata row inside kCardHeight.
 inline constexpr float kCoverHeight = 274.0f;
+inline constexpr int kCoverDecodeDim = static_cast<int>(kCoverHeight);
 inline constexpr float kCoverSize = kCoverWidth;
 inline float iconRadius() { return theme::kRadiusMedium; }
 // Cover (274) + gap (8) + 2-line title (38) + gap (2) + metadata (18) + pad (8).
@@ -124,7 +125,6 @@ public:
             return;
         text_ = text;
         layoutDirty_ = true;
-        invalidate();
     }
 
     const std::string& getFullText() const { return text_; }
@@ -407,8 +407,11 @@ public:
         if (sub_->getFullText() != info.sub)
             sub_->setText(info.sub);
         setTextIfChanged(peers_, info.peers);
-        peers_->setVisibility(info.peers.empty()
-            ? brls::Visibility::GONE : brls::Visibility::VISIBLE);
+        const brls::Visibility peersVisibility =
+            info.peers.empty() ? brls::Visibility::GONE
+                               : brls::Visibility::VISIBLE;
+        if (peers_->getVisibility() != peersVisibility)
+            peers_->setVisibility(peersVisibility);
         if (!hasCard_ || painted_.diffChips != info.diffChips) {
             diffChips_->clearViews();
             for (const auto& text : info.diffChips) {
@@ -435,13 +438,22 @@ public:
             info.installed ? brls::Visibility::VISIBLE : brls::Visibility::GONE;
         if (installedChip_->getVisibility() != installedVisibility)
             installedChip_->setVisibility(installedVisibility);
-        favoriteBox_->setPositionRight(info.installed ? 42.0f : theme::kSpacingUnit);
+        const bool shiftFavorite = info.installed;
+        if (favoriteShifted_ != shiftFavorite) {
+            favoriteShifted_ = shiftFavorite;
+            favoriteBox_->setPositionRight(
+                shiftFavorite ? 42.0f : theme::kSpacingUnit);
+        }
         const brls::Visibility ultraNxVisibility =
             info.ultraNx ? brls::Visibility::VISIBLE : brls::Visibility::GONE;
         if (ultraNxChip_->getVisibility() != ultraNxVisibility)
             ultraNxChip_->setVisibility(ultraNxVisibility);
-        ultraNxChip_->setPositionBottom(
-            info.diffChips.empty() ? theme::kSpacingUnit : 32.0f);
+        const bool shiftUltraNx = !info.diffChips.empty();
+        if (ultraNxShifted_ != shiftUltraNx) {
+            ultraNxShifted_ = shiftUltraNx;
+            ultraNxChip_->setPositionBottom(
+                shiftUltraNx ? 32.0f : theme::kSpacingUnit);
+        }
         const std::string mark =
             !info.selectable ? "-" : info.selected ? "x" : " ";
         if (mark_->getFullText() != mark)
@@ -460,13 +472,14 @@ public:
             painted_.iconPreserveAspect != info.iconPreserveAspect) {
             iconPreserveAspect_ = info.iconPreserveAspect;
             applyZoom(false);
-            image_->setScalingType(brls::ImageScalingType::FIT);
+            if (image_->getScalingType() != brls::ImageScalingType::FIT)
+                image_->setScalingType(brls::ImageScalingType::FIT);
         }
         if (currentIconUrl_ != info.iconUrl ||
             (!info.iconUrl.empty() &&
              (artworkService_ != service || !artworkCurrent))) {
             setArtworkUrl(image_, service, info.iconUrl, currentIconUrl_,
-                          imageState_, GameMetadataService::kImageDimCard);
+                          imageState_, grid::kCoverDecodeDim);
         }
         painted_ = info;
         artworkService_ = service;
@@ -533,15 +546,14 @@ public:
     int shelfRow() const { return shelfRow_; }
 
 private:
-    // UI_PLAN F5: subtle cover zoom while the card is focused. The cover box
-    // clips, so the art scales in place without shifting the layout.
+    // UI_PLAN F5: subtle cover zoom while the card is focused. Rendered inside
+    // AsyncRgbaImage::draw() with NanoVG transform so focus changes trigger
+    // zero Yoga invalidations; cover_ clips the scaled art to card bounds.
     void applyZoom(bool focused) {
-        const float zoom = focused && !isTerminalTheme(theme::activeTheme) ? grid::kFocusZoom : 1.0f;
-        const float width = grid::kCoverWidth * zoom;
-        const float height = grid::kCoverHeight * zoom;
-        image_->setDimensions(width, height);
-        image_->setPositionTop(-(zoom - 1.0f) * grid::kCoverHeight / 2.0f);
-        image_->setPositionLeft(-(zoom - 1.0f) * grid::kCoverWidth / 2.0f);
+        const float zoom = focused && !isTerminalTheme(theme::activeTheme)
+            ? grid::kFocusZoom
+            : 1.0f;
+        image_->setDrawScale(zoom);
     }
 
     brls::Box* cover_;
@@ -564,6 +576,8 @@ private:
     std::string infoHash_;
     int shelfRow_ = -1;
     bool iconPreserveAspect_ = false;
+    bool favoriteShifted_ = false;
+    bool ultraNxShifted_ = false;
     bool hasCard_ = false;
     GridCardInfo painted_;
     GameMetadataService* artworkService_ = nullptr;

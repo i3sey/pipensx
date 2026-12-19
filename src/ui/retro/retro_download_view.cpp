@@ -1173,34 +1173,46 @@ public:
         addView(scroll_);
 
         refreshList();
+        timer_.setCallback([this] { pollProgress(); });
+    }
+
+    void willAppear(bool resetState) override {
+        brls::Box::willAppear(resetState);
+        pollProgress();
+        timer_.start(150);
+    }
+
+    void willDisappear(bool resetState) override {
+        timer_.stop();
+        brls::Box::willDisappear(resetState);
     }
 
     ~RetroEmulatorsView() override {
+        timer_.stop();
         job_->alive = false;
         job_->cancelled = true;
     }
 
-    void draw(NVGcontext* vg, float x, float y, float w, float h, brls::Style style,
-              brls::FrameContext* ctx) override {
-        if (busy_ && !job_->cancelled) {
-            const uint64_t rec = job_->received;
-            const uint64_t tot = job_->total;
-            if (rec != lastRec_) {
-                lastRec_ = rec;
-                if (tot > 0) {
-                    const int pct = static_cast<int>(std::min<uint64_t>(100, rec * 100 / tot));
-                    status_->setText(pct < 100
-                                         ? tr("pipensx/retro/downloading", pct)
-                                         : tr("pipensx/retro/installing"));
-                } else if (rec > 0) {
-                    status_->setText(tr("pipensx/retro/downloading_bytes", formatBytes(rec)));
-                }
-            }
-        }
-        brls::Box::draw(vg, x, y, w, h, style, ctx);
-    }
-
 private:
+    void pollProgress() {
+        if (!busy_ || job_->cancelled)
+            return;
+        const uint64_t rec = job_->received;
+        const uint64_t tot = job_->total;
+        if (rec == lastRec_)
+            return;
+        lastRec_ = rec;
+        if (tot > 0) {
+            const int pct =
+                static_cast<int>(std::min<uint64_t>(100, rec * 100 / tot));
+            setTextIfChanged(status_, pct < 100
+                                          ? tr("pipensx/retro/downloading", pct)
+                                          : tr("pipensx/retro/installing"));
+        } else if (rec > 0) {
+            setTextIfChanged(
+                status_, tr("pipensx/retro/downloading_bytes", formatBytes(rec)));
+        }
+    }
     static void addStatusBadge(brls::Box* parent, const std::string& text,
                                NVGcolor fg, NVGcolor bg) {
         auto* pill = new brls::Box(brls::Axis::ROW);
@@ -1553,6 +1565,7 @@ private:
     brls::Label* status_ = nullptr;
     StickScrollingFrame* scroll_ = nullptr;
     brls::Box* list_ = nullptr;
+    brls::RepeatingTimer timer_;
     bool busy_ = false;
     bool initialFocused_ = false;
     uint64_t lastRec_ = UINT64_MAX;
@@ -1604,21 +1617,28 @@ public:
         scroll->setContentView(content);
         addView(scroll);
         refresh();
+        timer_.setCallback([this] {
+            if (!busy_ && !failed_)
+                refresh();
+        });
+    }
+
+    void willAppear(bool resetState) override {
+        brls::Box::willAppear(resetState);
+        if (!busy_ && !failed_)
+            refresh();
+        timer_.start(1000);
+    }
+
+    void willDisappear(bool resetState) override {
+        timer_.stop();
+        brls::Box::willDisappear(resetState);
     }
 
     ~OperationView() override {
+        timer_.stop();
         job_->alive = false;
         job_->cancelled = true;
-    }
-
-    void draw(NVGcontext* vg, float x, float y, float w, float h, brls::Style style,
-              brls::FrameContext* context) override {
-        const auto now = std::chrono::steady_clock::now();
-        if (!busy_ && !failed_ && now - lastPoll_ > std::chrono::seconds(1)) {
-            lastPoll_ = now;
-            refresh();
-        }
-        brls::Box::draw(vg, x, y, w, h, style, context);
     }
 
 private:
@@ -1673,7 +1693,7 @@ private:
             prepare_->setState(busy_ ? brls::ButtonState::DISABLED : brls::ButtonState::ENABLED);
             const auto count = std::count_if(operation_.games.begin(), operation_.games.end(),
                                              [](const auto& g) { return g.selected; });
-            status_->setText(tr("pipensx/retro/prepared", operation_.games.size(), count));
+            setTextIfChanged(status_, tr("pipensx/retro/prepared", operation_.games.size(), count));
             return;
         }
         const auto task = manager_ ? manager_->snapshotUi(operation_.taskId) : std::nullopt;
@@ -1681,9 +1701,9 @@ private:
                               task->status == DownloadStatus::Completed;
         prepare_->setState(!busy_ && (complete || !task) ? brls::ButtonState::ENABLED
                                                          : brls::ButtonState::DISABLED);
-        status_->setText(tr(!task      ? "pipensx/retro/task_missing"
-                            : complete ? "pipensx/retro/download_ready"
-                                       : "pipensx/retro/wait_download"));
+        setTextIfChanged(status_, tr(!task      ? "pipensx/retro/task_missing"
+                                     : complete ? "pipensx/retro/download_ready"
+                                                : "pipensx/retro/wait_download"));
     }
 
     void prepare() {
@@ -1823,8 +1843,8 @@ private:
     brls::Label* status_ = nullptr;
     RetroActionButton *prepare_ = nullptr, *cancelBtn_ = nullptr, *games_ = nullptr,
                       *library_ = nullptr, *deleteBtn_ = nullptr;
+    brls::RepeatingTimer timer_;
     bool busy_ = false, failed_ = false;
-    std::chrono::steady_clock::time_point lastPoll_{};
 };
 
 // ============================================================================
@@ -1833,6 +1853,7 @@ private:
 
 std::mutex gAutoPrepMutex;
 std::set<std::string> gAutoPrepActive;
+std::atomic<bool> gRetroBackgroundCancelled{false};
 
 bool isRetroTaskAutoPreparing(const std::string& taskId) {
     if (taskId.empty())
@@ -2166,8 +2187,6 @@ public:
         setPadding(20, 36, 20, 36);
 
         RetroSettings rSettings;
-        std::string ignored;
-        store_->loadSettings(rSettings, ignored);
         folder_ = rSettings.romDirFor(release_.platform);
         emulatorId_ = rSettings.emulatorFor(release_.platform);
         createForwarder_ = rSettings.autoCreateForwarder;
@@ -2192,7 +2211,9 @@ public:
         cover->setHeight(152);
         cover->setScalingType(brls::ImageScalingType::FIT);
         cover->setCornerRadius(theme::kRadiusSmall);
-        loadImageInto(cover, metadata_, release_.coverUrl);
+        loadImageInto(cover, metadata_, release_.coverUrl,
+                      GameMetadataService::kImageDimCard,
+                      GameMetadataService::ImagePriority::Current);
         coverBox->addView(cover);
         left->addView(coverBox);
 
@@ -2304,6 +2325,10 @@ public:
                 shot->setScalingType(brls::ImageScalingType::FIT);
                 shot->setCornerRadius(theme::kRadiusSmall);
 
+                constexpr size_t kVisibleRetroThumbs = 3;
+                const auto shotPriority = i < kVisibleRetroThumbs
+                    ? GameMetadataService::ImagePriority::Visible
+                    : GameMetadataService::ImagePriority::Prefetch;
                 const std::string& shotUrl = release_.screenshots[i];
                 if (auto cached = metadata_->cachedImage(shotUrl, GameMetadataService::kImageDimCard);
                     cached && !cached->pixels.empty()) {
@@ -2313,7 +2338,7 @@ public:
                     shot->setRgbaNow(std::move(pixels), cached->width, cached->height);
                 } else {
                     shot->setRgbaAsync(
-                        [job = job_, metadata = metadata_, shotUrl, shotSection, btn](
+                        [job = job_, metadata = metadata_, shotUrl, shotSection, btn, shotPriority](
                             std::function<void(std::shared_ptr<const std::vector<uint8_t>>, int, int)> done) {
                             metadata->requestImage(
                                 shotUrl,
@@ -2333,7 +2358,7 @@ public:
                                     done(std::move(pixels), bytes->width, bytes->height);
                                 },
                                 GameMetadataService::kImageDimCard,
-                                GameMetadataService::ImagePriority::Visible,
+                                shotPriority,
                                 [job] { return job->alive.load(); });
                         },
                         [job = job_] { return job->alive.load(); });
@@ -2390,7 +2415,7 @@ public:
         addView(scroll);
 
         refreshLocalUi();
-        refreshAsyncState();
+        refreshAsyncState(/*forceRequeue=*/true, /*refreshEnvironment=*/true);
     }
 
     ~RetroDetailView() override {
@@ -2404,7 +2429,7 @@ public:
             if (!busy_)
                 status_->setText("");
             refreshLocalUi();
-            refreshAsyncState();
+            refreshAsyncState(/*forceRequeue=*/true, /*refreshEnvironment=*/true);
         }
         appearedOnce_ = true;
     }
@@ -2465,44 +2490,68 @@ private:
         summaryLabel_->setText(line1 + "\nsdmc:/" + folder_);
     }
 
-    void refreshLocalUi() {
-        RetroSettings rSettings;
-        std::string ignored;
-        store_->loadSettings(rSettings, ignored);
-        folder_ = rSettings.romDirFor(release_.platform);
-        createForwarder_ = rSettings.autoCreateForwarder;
-        updateSummaryText();
+    static bool biosStatusEqual(const RetroBiosStatus& a, const RetroBiosStatus& b) {
+        return a.required == b.required && a.optional == b.optional &&
+               a.present == b.present && a.expectedPath == b.expectedPath &&
+               a.hintKey == b.hintKey;
+    }
+
+    void updateMeterFromStorage() {
+        if (!meter_)
+            return;
+        if (!storageReady_) {
+            meter_->setUnavailable();
+            return;
+        }
         const uint64_t needBytes = parseRetroSizeBytes(release_.size);
-        const auto storage = queryInstallStorageSpace(
-            install::InstallStorageTarget::SdCard, manager_ ? manager_->rootPath() : "sdmc:");
-        if (storage.available && storage.totalBytes > 0) {
+        if (storage_.available && storage_.totalBytes > 0) {
             if (needBytes > 0)
-                meter_->setEstimate(storage.totalBytes, storage.freeBytes, needBytes,
-                                    needBytes > storage.freeBytes);
+                meter_->setEstimate(storage_.totalBytes, storage_.freeBytes, needBytes,
+                                    needBytes > storage_.freeBytes);
             else
-                meter_->setStorage(storage.totalBytes, storage.freeBytes);
+                meter_->setStorage(storage_.totalBytes, storage_.freeBytes);
         } else {
             meter_->setUnavailable();
         }
     }
 
-    void refreshAsyncState(bool forceRequeue = true) {
+    void refreshLocalUi() {
+        updateSummaryText();
+        updateMeterFromStorage();
+    }
+
+    void refreshAsyncState(bool forceRequeue = true, bool refreshEnvironment = false) {
+        if (refreshEnvironment)
+            envRefreshDirty_ = true;
         if (refreshInFlight_.exchange(true)) {
             if (forceRequeue)
                 refreshQueued_ = true;
             return;
         }
+        const bool doEnvRefresh = envRefreshDirty_ || !biosCached_ || !storageReady_;
+        envRefreshDirty_ = false;
         const auto job = job_;
         const std::string emuId = emulatorId_;
+        const bool emuOverride = emulatorOverrideSet_;
         const std::string opId = release_.platform + "-" + release_.topicId;
         const std::string infoHash = catalogLower(release_.infoHash);
-        brls::async([this, job, emuId, opId, infoHash, installer = installer_,
+        const std::string storageRoot = manager_ ? manager_->rootPath() : "sdmc:";
+        brls::async([this, job, emuId, emuOverride, opId, infoHash, storageRoot,
+                     doEnvRefresh, installer = installer_,
                      store = store_, manager = manager_, plat = release_.platform] {
             std::string path, err;
             RetroSettings setup;
             store->loadSettings(setup, err);
-            const bool emuInstalled = !emuId.empty() && installer->detect(setup.detectionFor(plat, emuId), path, err);
-            const RetroBiosStatus bios = configuredBiosStatus(setup, plat, emuId);
+            const std::string effectiveEmu = emuOverride ? emuId : setup.emulatorFor(plat);
+            const bool emuInstalled = !effectiveEmu.empty() &&
+                installer->detect(setup.detectionFor(plat, effectiveEmu), path, err);
+            std::optional<RetroBiosStatus> bios;
+            std::optional<StorageSpaceSnapshot> storage;
+            if (doEnvRefresh) {
+                bios = configuredBiosStatus(setup, plat, effectiveEmu);
+                storage = queryInstallStorageSpace(
+                    install::InstallStorageTarget::SdCard, storageRoot);
+            }
             RetroRomOperation op;
             const bool hasOp = store->load(opId, op, err);
             std::vector<RetroRomOperation> lib;
@@ -2518,12 +2567,15 @@ private:
             const auto task = manager ? manager->snapshotUi(infoHash) : std::nullopt;
             const auto prepSnap = retroAutoPrepareSnapshot(infoHash);
             const bool autoPreparing = prepSnap.active || isRetroTaskAutoPreparing(infoHash);
-            brls::sync([this, job, emuId, emuInstalled, bios, hasOp, op, inLibrary, task,
-                        autoPreparing, prepSnap, folder = setup.romDirFor(plat),
+            brls::sync([this, job, effectiveEmu, emuOverride, emuInstalled, bios, storage,
+                        hasOp, op, inLibrary, task, autoPreparing, prepSnap,
+                        folder = setup.romDirFor(plat),
                         autoFwd = setup.autoCreateForwarder] {
                 if (!job->alive)
                     return;
                 refreshInFlight_ = false;
+                if (!emuOverride && !emulatorOverrideSet_)
+                    emulatorId_ = effectiveEmu;
                 emuInstalled_ = emuInstalled;
                 hasOp_ = hasOp;
                 op_ = op;
@@ -2534,16 +2586,28 @@ private:
                 taskCompleted_ = task && task->status == DownloadStatus::Completed;
                 taskActive_ = task.has_value() && !taskCompleted_;
 
+                if (storage) {
+                    storage_ = *storage;
+                    storageReady_ = true;
+                    updateMeterFromStorage();
+                }
                 updateSummaryText();
 
-                if (viewContains(biosSlot_, brls::Application::getCurrentFocus()))
-                    brls::Application::giveFocus(primaryBtn_);
-                biosSlot_->clearViews();
-                if ((bios.required || bios.optional) && !bios.present) {
-                    biosSlot_->addView(makeBiosBanner(bios));
-                    biosSlot_->setVisibility(brls::Visibility::VISIBLE);
-                } else {
-                    biosSlot_->setVisibility(brls::Visibility::GONE);
+                if (bios) {
+                    const bool changed = !biosCached_ || !biosStatusEqual(cachedBios_, *bios);
+                    cachedBios_ = *bios;
+                    biosCached_ = true;
+                    if (changed) {
+                        if (viewContains(biosSlot_, brls::Application::getCurrentFocus()))
+                            brls::Application::giveFocus(primaryBtn_);
+                        biosSlot_->clearViews();
+                        if ((bios->required || bios->optional) && !bios->present) {
+                            biosSlot_->addView(makeBiosBanner(*bios));
+                            biosSlot_->setVisibility(brls::Visibility::VISIBLE);
+                        } else {
+                            biosSlot_->setVisibility(brls::Visibility::GONE);
+                        }
+                    }
                 }
 
                 if (!busy_) {
@@ -2630,8 +2694,9 @@ private:
                 if (!job->alive)
                     return;
                 emulatorId_ = chosenEmulator;
+                emulatorOverrideSet_ = true;
                 refreshLocalUi();
-                refreshAsyncState();
+                refreshAsyncState(/*forceRequeue=*/true, /*refreshEnvironment=*/true);
             },
             [this, job] {
                 if (!job->alive)
@@ -2746,7 +2811,7 @@ private:
             return;
         }
         if (hasOp_ && taskCompleted_ && !op_.ready) {
-            autoPrepareCompletedRetroTask(manager_, metadata_, infoHash);
+            autoPrepareCompletedRetroTask(manager_, metadata_, infoHash, true);
             if (manager_ && manager_->hasTask(infoHash)) {
                 brls::Application::pushActivity(
                     new DetailsActivity(infoHash, manager_, nullptr, settings_));
@@ -3085,6 +3150,12 @@ private:
     bool emuInstalled_ = false, hasOp_ = false, inLibrary_ = false;
     bool taskCompleted_ = false, taskActive_ = false, autoPreparing_ = false, busy_ = false;
     bool appearedOnce_ = false, refreshQueued_ = false;
+    bool emulatorOverrideSet_ = false;
+    bool envRefreshDirty_ = true;
+    bool biosCached_ = false;
+    RetroBiosStatus cachedBios_;
+    bool storageReady_ = false;
+    StorageSpaceSnapshot storage_;
     std::atomic<bool> refreshInFlight_{false};
     std::chrono::steady_clock::time_point lastPoll_{};
     RetroRomOperation op_;
@@ -3893,7 +3964,11 @@ public:
         tools->addView(importBtn_);
 
         emuBtn_ = catalogChip(tr("pipensx/retro/emulators"), [this] {
-            openRetroEmulatorsView(filterConsole_, {}, installer_, store_, [this] { reload(); });
+            const auto alive = alive_;
+            openRetroEmulatorsView(filterConsole_, {}, installer_, store_, [this, alive] {
+                if (alive->load())
+                    reload();
+            });
         });
         tools->addView(emuBtn_);
         bar->addView(tools);
@@ -3928,9 +4003,13 @@ public:
         data_->metadata = metadata_;
         data_->emptyMessage = tr("pipensx/retro/library_loading");
         data_->onSelect = [this](const LibraryRowItem& item) {
+            const auto alive = alive_;
             pushDetailActivity(
                 new LibraryGameView(item.entry, item.game, store_, installer_, manager_,
-                                    metadata_, settings_, [this] { reload(); }),
+                                    metadata_, settings_, [this, alive] {
+                    if (alive->load())
+                        reload();
+                }),
                 gameDisplayTitle(item.entry, item.game));
         };
         recycler_->setDataSource(data_);
@@ -3941,16 +4020,42 @@ public:
             search();
             return true;
         });
+        pendingTimer_.setCallback([this] { flushPendingReload(); });
     }
 
-    ~RetroLibraryView() override { *alive_ = false; }
+    ~RetroLibraryView() override {
+        pendingTimer_.stop();
+        *alive_ = false;
+    }
 
     void willAppear(bool resetState) override {
         brls::Box::willAppear(resetState);
+        flushPendingReload();
+        if (pendingReload_) {
+            pendingTimer_.stop();
+            pendingTimer_.start(100);
+        }
         reload();
     }
 
+    void willDisappear(bool resetState) override {
+        pendingTimer_.stop();
+        brls::Box::willDisappear(resetState);
+    }
+
 private:
+    void flushPendingReload() {
+        if (!pendingReload_) {
+            pendingTimer_.stop();
+            return;
+        }
+        if (activityStackHasOverlay(this))
+            return;
+        pendingTimer_.stop();
+        pendingReload_ = false;
+        applyFilter();
+    }
+
     void reload() {
         if (busy_)
             return;
@@ -3958,7 +4063,14 @@ private:
         status_->setText(tr("pipensx/retro/library_loading"));
         if (allItems_.empty()) {
             data_->loading = true;
-            recycler_->reloadData();
+            if (activityStackHasOverlay(this) &&
+                !viewContains(this, brls::Application::getCurrentFocus())) {
+                pendingReload_ = true;
+                pendingTimer_.stop();
+                pendingTimer_.start(100);
+            } else {
+                recycler_->reloadData();
+            }
         }
         const auto alive = alive_;
         brls::async([this, alive, store = store_, forwarders = forwarders_] {
@@ -4010,6 +4122,14 @@ private:
     void applyFilter() {
         brls::View* focused = brls::Application::getCurrentFocus();
         const bool ownsFocus = viewContains(this, focused);
+        if (activityStackHasOverlay(this) && !ownsFocus) {
+            pendingReload_ = true;
+            pendingTimer_.stop();
+            pendingTimer_.start(100);
+            return;
+        }
+        pendingReload_ = false;
+        pendingTimer_.stop();
         const bool focusInContent =
             viewContains(host_, focused) ||
             (emptyState_ && viewContains(emptyState_, focused));
@@ -4111,15 +4231,14 @@ private:
         }
         const auto alive = alive_;
         auto* menu = new brls::Dropdown(
-            tr("pipensx/retro/select_console"), labels,
+            tr("pipensx/retro/select_console"), labels, [](int) {}, cur,
             [this, alive, consoles](int index) {
                 if (!*alive || index < 0)
                     return;
                 filterConsole_ =
                     index == 0 ? std::string() : consoles[static_cast<size_t>(index - 1)].id;
                 applyFilter();
-            },
-            cur);
+            });
         brls::Application::pushActivity(new brls::Activity(menu));
     }
 
@@ -4195,7 +4314,8 @@ private:
 
     std::vector<LibraryRowItem> allItems_;
     std::string filterConsole_, query_, loadError_;
-    bool busy_ = false, loadFailed_ = false;
+    bool busy_ = false, loadFailed_ = false, pendingReload_ = false;
+    brls::RepeatingTimer pendingTimer_;
 
     theme::Button *filterBtn_ = nullptr, *importBtn_ = nullptr, *emuBtn_ = nullptr,
                   *resetBtn_ = nullptr, *refreshBtn_ = nullptr;
@@ -4304,41 +4424,84 @@ void showRetroOperations(
 }
 
 void autoPrepareCompletedRetroTask(DownloadManager* manager, GameMetadataService* metadata,
-                                   const std::string& taskId) {
-    if (!manager || taskId.empty())
+                                   const std::string& taskId, bool userInitiated) {
+    if (!manager || taskId.empty() ||
+        gRetroBackgroundCancelled.load(std::memory_order_relaxed))
         return;
     {
         std::lock_guard<std::mutex> lock(gAutoPrepMutex);
         if (!gAutoPrepActive.insert(taskId).second)
             return;
     }
+    auto taskCancelled = beginRetroAutoPrepareCancel(taskId);
     setRetroAutoPrepareProgress(taskId, true);
 
     const std::string appRoot = manager->rootPath();
-    brls::async([manager, metadata, appRoot, taskId] {
+    brls::async([manager, metadata, appRoot, taskId, userInitiated, taskCancelled] {
         struct Guard {
             std::string id;
             ~Guard() {
+                finishRetroAutoPrepareCancel(id);
                 setRetroAutoPrepareProgress(id, false);
                 std::lock_guard<std::mutex> lock(gAutoPrepMutex);
                 gAutoPrepActive.erase(id);
             }
         } guard{taskId};
 
+        auto isCancelled = [&taskCancelled]() {
+            return gRetroBackgroundCancelled.load(std::memory_order_relaxed) ||
+                   taskCancelled->load(std::memory_order_relaxed);
+        };
+        if (isCancelled())
+            return;
+
         auto store = std::make_shared<RetroRomStore>(appRoot, "sdmc:");
         RetroRomOperation op;
         std::string error;
         if (!store->findOperationByTask(taskId, op, error) || op.ready)
             return;
+        if (!userInitiated &&
+            (op.prepareState == "failed" || op.prepareState == "cancelled")) {
+            setRetroAutoPrepareResult(taskId,
+                                      op.prepareState == "failed",
+                                      op.prepareState == "cancelled",
+                                      op.lastError.empty() ? std::string()
+                                                           : localizeRetroError(op.lastError));
+            return;
+        }
+        if (isCancelled())
+            return;
+
+        auto recordCancelled = [&]() {
+            std::string saveErr;
+            store->setPrepareOutcome(op.id, "cancelled", "", saveErr);
+            setRetroAutoPrepareResult(taskId, false, true);
+        };
+        auto recordFailed = [&](const std::string& err) {
+            std::string saveErr;
+            store->setPrepareOutcome(op.id, "failed", err, saveErr);
+            const std::string localized = err.empty() ? std::string() : localizeRetroError(err);
+            setRetroAutoPrepareResult(taskId, true, false, localized);
+            if (!gRetroBackgroundCancelled.load(std::memory_order_relaxed)) {
+                brls::sync([err] {
+                    brls::Application::notify(
+                        tr("pipensx/retro/preparation_failed", localizeRetroError(err)));
+                });
+            }
+        };
 
         auto lease = manager->beginExternalDeploy(taskId, error);
         if (!lease || lease->task().mode != TransferMode::DownloadOnly) {
-            if (!error.empty()) {
-                brls::sync([error] {
-                    brls::Application::notify(
-                        tr("pipensx/retro/preparation_failed", localizeRetroError(error)));
-                });
+            if (isCancelled()) {
+                recordCancelled();
+            } else if (!error.empty()) {
+                recordFailed(error);
             }
+            return;
+        }
+        if (isCancelled()) {
+            lease.reset();
+            recordCancelled();
             return;
         }
 
@@ -4347,10 +4510,12 @@ void autoPrepareCompletedRetroTask(DownloadManager* manager, GameMetadataService
             !inventory.completeManifest) {
             if (error.empty())
                 error = "The downloaded file list is unavailable.";
-            brls::sync([error] {
-                brls::Application::notify(
-                    tr("pipensx/retro/preparation_failed", localizeRetroError(error)));
-            });
+            lease.reset();
+            if (isCancelled()) {
+                recordCancelled();
+            } else {
+                recordFailed(error);
+            }
             return;
         }
 
@@ -4360,22 +4525,27 @@ void autoPrepareCompletedRetroTask(DownloadManager* manager, GameMetadataService
             if (file.action != TaskFileAction::Skip) {
                 if (file.state != TaskFileState::Present) {
                     error = "Selected download file is missing or unsafe.";
-                    brls::sync([error] {
-                        brls::Application::notify(
-                            tr("pipensx/retro/preparation_failed", localizeRetroError(error)));
-                    });
+                    lease.reset();
+                    if (isCancelled()) {
+                        recordCancelled();
+                    } else {
+                        recordFailed(error);
+                    }
                     return;
                 }
                 files.push_back({file.logicalPath, file.absolutePath, file.size});
                 totalInputBytes += file.size;
             }
         }
-        if (files.empty())
+        if (files.empty() || isCancelled()) {
+            lease.reset();
+            if (isCancelled())
+                recordCancelled();
             return;
+        }
 
         setRetroAutoPrepareProgress(taskId, true, 0, totalInputBytes, 0, files.size());
 
-        std::atomic<bool> cancelled{false};
         RetroRomOperation prepared;
         auto lastTick = std::make_shared<std::chrono::steady_clock::time_point>();
         auto prepProgress = [taskId, lastTick](uint64_t doneBytes, uint64_t totalBytes,
@@ -4388,17 +4558,32 @@ void autoPrepareCompletedRetroTask(DownloadManager* manager, GameMetadataService
             *lastTick = now;
             setRetroAutoPrepareProgress(taskId, true, doneBytes, totalBytes, doneFiles, totalFiles);
         };
-        if (!store->prepare(op.id, files, cancelled, prepared, error, prepProgress)) {
-            brls::sync([error] {
-                brls::Application::notify(
-                    tr("pipensx/retro/preparation_failed", localizeRetroError(error)));
-            });
+        if (!store->prepare(op.id, files, *taskCancelled, prepared, error, prepProgress)) {
+            lease.reset();
+            if (isCancelled()) {
+                recordCancelled();
+                if (!gRetroBackgroundCancelled.load(std::memory_order_relaxed)) {
+                    brls::sync([] {
+                        brls::Application::notify(tr("pipensx/retro/prepare_cancelled"));
+                    });
+                }
+            } else {
+                recordFailed(error);
+            }
             return;
         }
+        if (isCancelled()) {
+            lease.reset();
+            recordCancelled();
+            return;
+        }
+        setRetroAutoPrepareResult(taskId, false, false);
 
         if (prepared.games.size() == 1) {
             std::string addErr;
             const bool added = store->addSelectedToLibrary(prepared.id, addErr);
+            if (isCancelled())
+                return;
 
             RetroSettings setup;
             std::string settingsErr;
@@ -4417,11 +4602,13 @@ void autoPrepareCompletedRetroTask(DownloadManager* manager, GameMetadataService
                     if (RetroEmulatorInstaller::supports(pkg)) {
                         setRetroAutoPrepareProgress(taskId, true, totalInputBytes, totalInputBytes,
                                                     files.size(), files.size(), true, false);
-                        if (!installer->install(pkg, cancelled, {}, emuInstallError))
+                        if (!installer->install(pkg, *taskCancelled, {}, emuInstallError))
                             emuInstallError = localizeRetroError(emuInstallError);
                     }
                 }
             }
+            if (isCancelled())
+                return;
 
             // Automatically create HOME forwarder while holding deploy lease (blocks concurrent NCM).
             bool forwarderRequested = added && prepared.createForwarder && !emuId.empty();
@@ -4434,6 +4621,8 @@ void autoPrepareCompletedRetroTask(DownloadManager* manager, GameMetadataService
                 uint64_t titleId = 0;
                 forwarderCreated = forwarders->create(prepared.games[0].id, titleId, forwarderError);
             }
+            if (isCancelled())
+                return;
 
             const RetroBiosStatus bios = configuredBiosStatus(setup, prepared.platform, emuId);
             const auto* console = findRetroConsole(prepared.platform);
@@ -4572,10 +4761,12 @@ void autoPrepareCompletedRetroTask(DownloadManager* manager, GameMetadataService
 }
 
 void syncExistingRetroLibrary(DownloadManager* manager, GameMetadataService* metadata) {
-    if (!manager)
+    if (!manager || gRetroBackgroundCancelled.load(std::memory_order_relaxed))
         return;
     const std::string appRoot = manager->rootPath();
     brls::async([manager, metadata, appRoot] {
+        if (gRetroBackgroundCancelled.load(std::memory_order_relaxed))
+            return;
         auto store = std::make_shared<RetroRomStore>(appRoot, "sdmc:");
         auto installer = std::make_shared<RetroEmulatorInstaller>("sdmc:");
         auto forwarders = makeForwarderService(appRoot, store, installer, metadata);
@@ -4584,9 +4775,13 @@ void syncExistingRetroLibrary(DownloadManager* manager, GameMetadataService* met
         if (!store->library(entries, err))
             return;
         for (const auto& entry : entries) {
+            if (gRetroBackgroundCancelled.load(std::memory_order_relaxed))
+                return;
             if (entry.platform != "psvita")
                 continue;
             for (const auto& g : entry.games) {
+                if (gRetroBackgroundCancelled.load(std::memory_order_relaxed))
+                    return;
                 std::string romPath, resolveErr;
                 if (!store->resolveLibraryGame(g.id, romPath, resolveErr))
                     continue;
@@ -4605,6 +4800,11 @@ void syncExistingRetroLibrary(DownloadManager* manager, GameMetadataService* met
             }
         }
     });
+}
+
+void cancelRetroBackgroundTasks() {
+    gRetroBackgroundCancelled.store(true, std::memory_order_relaxed);
+    cancelAllRetroAutoPrepares();
 }
 
 } // namespace pipensx::ui

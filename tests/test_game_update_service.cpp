@@ -1,5 +1,6 @@
 #include "app/game_update_service.hpp"
 #include "app/catalog_service.hpp"
+#include "app/game_metadata_service.hpp"
 #include "app/installed_title_service.hpp"
 
 #include <cassert>
@@ -422,6 +423,51 @@ void testArchivedTitlesAreSkipped() {
     reset();
 }
 
+void testInspectAllBatchAndSnapshot() {
+    FakeSource source;
+    source.set("0100000000000001", {"131072"});
+    source.set("0100000000000002", {"65536"});
+
+    pipensx::GameMetadataIndexSnapshot metaSnap;
+    metaSnap.byTitleId["0100000000000001"] = {"131072"};
+    metaSnap.byTitleId["0100000000000002"] = {"65536"};
+
+    pipensx::CatalogEntry catEntry;
+    catEntry.titleId = "0100000000000003";
+    catEntry.updateVersion = "196608";
+    std::vector<pipensx::CatalogEntry> catEntries = {catEntry};
+
+    GameUpdateService service(&source, StatePath);
+    InstalledTitle t1 = title("0100000000000001", "65536");
+    InstalledTitle t2 = title("0100000000000002", "65536");
+    InstalledTitle t3 = title("0100000000000003", "65536");
+    InstalledTitle archived = title("0100000000000004", "0");
+    archived.isArchived = true;
+    InstalledTitle retro = title("0100000000000005", "0");
+    retro.publisher = "pipensx Retro";
+    const std::vector<InstalledTitle> all = {t1, t2, t3, archived, retro};
+
+    const auto batch = service.inspectAll(all);
+    assert(batch.size() == all.size());
+    assert(batch[0].state == GameUpdateState::UpdateAvailable);
+    assert(batch[0].foundVersion == "131072");
+    assert(batch[1].state == GameUpdateState::UpToDate);
+    assert(batch[2].state == GameUpdateState::SourceUnknown);
+    assert(batch[3].state == GameUpdateState::NotChecked);
+    assert(batch[4].state == GameUpdateState::NotChecked);
+
+    const auto snap = service.inspectAll(all, &metaSnap, &catEntries);
+    assert(snap.size() == all.size());
+    assert(snap[0].state == GameUpdateState::UpdateAvailable);
+    assert(snap[0].foundVersion == "131072");
+    assert(snap[1].state == GameUpdateState::UpToDate);
+    assert(snap[2].state == GameUpdateState::UpdateAvailable);
+    assert(snap[2].foundVersion == "196608");
+    assert(snap[3].state == GameUpdateState::NotChecked);
+    assert(snap[4].state == GameUpdateState::NotChecked);
+    reset();
+}
+
 } // namespace
 
 int main() {
@@ -441,6 +487,7 @@ int main() {
     testSaveLoadRoundTrip();
     testResultsGenerationBumpsOnRecheck();
     testArchivedTitlesAreSkipped();
+    testInspectAllBatchAndSnapshot();
     testIgnoredPersistsAndSkipsAvailableCount();
     testLoadMissingFileIsEmpty();
     testLoadCorruptFileFails();

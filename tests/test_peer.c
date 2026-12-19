@@ -7,6 +7,7 @@
 
 #include <assert.h>
 #include <errno.h>
+#include <pthread.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -80,6 +81,10 @@ static void send_all(int fd, const uint8_t *data, size_t length) {
 static void peer_fini(peer_t *p) {
     free(p->rbuf);
     p->rbuf = NULL;
+    p->rbuf_cap = 0;
+    free(p->sbuf_heap);
+    p->sbuf_heap = NULL;
+    p->sbuf_cap = 0;
     free(p->bitfield);
     p->bitfield = NULL;
     free(p->pex_buf);
@@ -249,43 +254,172 @@ static void test_receive_buffer_falls_back_after_enobufs(void) {
     close(sockets[1]);
 }
 
-static void test_handshake_applies_large_receive_buffer(void) {
+static void test_handshake_defers_large_receive_buffer_until_unchoke(void) {
+    /* 1. Download mode: handshake keeps SO_RCVBUF & rbuf small; MSG_UNCHOKE enlarges both. */
+    {
+        int sockets[2];
+        assert(socketpair(AF_UNIX, SOCK_STREAM, 0, sockets) == 0);
+        assert(net_set_nonblock(sockets[0]));
+        int smallBuffer = 4096;
+        assert(setsockopt(sockets[0], SOL_SOCKET, SO_RCVBUF, &smallBuffer,
+                          sizeof(smallBuffer)) == 0);
+
+        uint8_t infoHash[20] = {0};
+        uint8_t peerId[20] = {0};
+        uint8_t bitfield = 0;
+        peer_ctx_t context = {
+            .info_hash = infoHash,
+            .peer_id = peerId,
+            .num_pieces = 1,
+            .bf_bytes = 1,
+            .our_bf = &bitfield,
+            .listen_port = 0,
+            .upload_only = 0,
+        };
+        peer_t peer;
+        memset(&peer, 0, sizeof(peer));
+        peer.fd = sockets[0];
+        peer.state = PS_HANDSHAKE;
+        peer.am_choked = 1;
+        uint8_t handshake[BT_HANDSHAKE_LEN];
+        memset(handshake, 0, sizeof(handshake));
+        handshake[0] = 19;
+        memcpy(handshake + 1, "BitTorrent protocol", 19);
+        memcpy(handshake + 28, infoHash, sizeof(infoHash));
+        assert(peer_rbuf_append(&peer, handshake, BT_HANDSHAKE_LEN) == 0);
+
+        assert(peer_recv(&peer, &context, NULL, NULL, NULL, NULL) == 0);
+        assert(peer.state == PS_ACTIVE);
+        assert(peer.rx_buf_enlarged == 0);
+        assert(peer.rbuf_cap == PEER_RECV_INITIAL_SIZE);
+        int receiveBufferSize = 0;
+        socklen_t optionSize = sizeof(receiveBufferSize);
+        assert(getsockopt(sockets[0], SOL_SOCKET, SO_RCVBUF, &receiveBufferSize,
+                          &optionSize) == 0);
+        assert(receiveBufferSize < NET_TCP_RECEIVE_BUFFER_SIZE);
+
+        /* Now peer unchokes us -> both SO_RCVBUF and rbuf enlarge. */
+        uint8_t unchoke[5] = {0, 0, 0, 1, MSG_UNCHOKE};
+        send_all(sockets[1], unchoke, sizeof(unchoke));
+        assert(peer_recv(&peer, &context, NULL, NULL, NULL, NULL) == 0);
+        assert(peer.am_choked == 0);
+        assert(peer.rx_buf_enlarged == 1);
+        assert(peer.rbuf_cap == PEER_RECV_BUFFER_SIZE);
+        assert(getsockopt(sockets[0], SOL_SOCKET, SO_RCVBUF, &receiveBufferSize,
+                          &optionSize) == 0);
+        assert(receiveBufferSize >= NET_TCP_RECEIVE_BUFFER_SIZE);
+
+        peer_fini(&peer);
+        close(sockets[0]);
+        close(sockets[1]);
+    }
+
+    /* 2. Upload-only mode: MSG_UNCHOKE must NOT enlarge SO_RCVBUF or rbuf. */
+    {
+        int sockets[2];
+        assert(socketpair(AF_UNIX, SOCK_STREAM, 0, sockets) == 0);
+        assert(net_set_nonblock(sockets[0]));
+        int smallBuffer = 4096;
+        assert(setsockopt(sockets[0], SOL_SOCKET, SO_RCVBUF, &smallBuffer,
+                          sizeof(smallBuffer)) == 0);
+
+        peer_ctx_t context = {0};
+        context.num_pieces = 1;
+        context.upload_only = 1;
+        peer_t peer = {0};
+        peer.fd = sockets[0];
+        peer.state = PS_ACTIVE;
+        peer.am_choked = 1;
+        peer.upload_only = 1;
+
+        uint8_t unchoke[5] = {0, 0, 0, 1, MSG_UNCHOKE};
+        send_all(sockets[1], unchoke, sizeof(unchoke));
+        assert(peer_recv(&peer, &context, NULL, NULL, NULL, NULL) == 0);
+        assert(peer.am_choked == 0);
+        assert(peer.rx_buf_enlarged == 0);
+        assert(peer.rbuf_cap == PEER_RECV_INITIAL_SIZE);
+        int receiveBufferSize = 0;
+        socklen_t optionSize = sizeof(receiveBufferSize);
+        assert(getsockopt(sockets[0], SOL_SOCKET, SO_RCVBUF, &receiveBufferSize,
+                          &optionSize) == 0);
+        assert(receiveBufferSize < NET_TCP_RECEIVE_BUFFER_SIZE);
+
+        peer_fini(&peer);
+        close(sockets[0]);
+        close(sockets[1]);
+    }
+}
+
+static void test_rbuf_grows_for_oversized_frame_while_choked(void) {
     int sockets[2];
     assert(socketpair(AF_UNIX, SOCK_STREAM, 0, sockets) == 0);
     assert(net_set_nonblock(sockets[0]));
-    int smallBuffer = 4096;
-    assert(setsockopt(sockets[0], SOL_SOCKET, SO_RCVBUF, &smallBuffer,
-                      sizeof(smallBuffer)) == 0);
 
-    uint8_t infoHash[20] = {0};
-    uint8_t peerId[20] = {0};
-    uint8_t bitfield = 0;
-    peer_ctx_t context = {
-        .info_hash = infoHash,
-        .peer_id = peerId,
-        .num_pieces = 1,
-        .bf_bytes = 1,
-        .our_bf = &bitfield,
-        .listen_port = 0,
-    };
-    peer_t peer;
-    memset(&peer, 0, sizeof(peer));
+    enum { BF_BYTES = 24000 }; /* > PEER_RECV_INITIAL_SIZE (16 KiB) */
+    peer_t peer = {0};
     peer.fd = sockets[0];
-    peer.state = PS_HANDSHAKE;
-    uint8_t handshake[BT_HANDSHAKE_LEN];
-    memset(handshake, 0, sizeof(handshake));
-    handshake[0] = 19;
-    memcpy(handshake + 1, "BitTorrent protocol", 19);
-    memcpy(handshake + 28, infoHash, sizeof(infoHash));
-    assert(peer_rbuf_append(&peer, handshake, BT_HANDSHAKE_LEN) == 0);
+    peer.state = PS_ACTIVE;
+    peer.am_choked = 1;
+    peer.bf_bytes = BF_BYTES;
+    peer.bitfield = calloc(1, BF_BYTES);
+    assert(peer.bitfield != NULL);
+
+    peer_ctx_t context = {0};
+    context.num_pieces = BF_BYTES * 8;
+    context.bf_bytes = BF_BYTES;
+
+    uint32_t msg_len = 1 + BF_BYTES;
+    uint8_t *frame = malloc(4 + msg_len);
+    assert(frame != NULL);
+    frame[0] = (uint8_t)(msg_len >> 24);
+    frame[1] = (uint8_t)(msg_len >> 16);
+    frame[2] = (uint8_t)(msg_len >> 8);
+    frame[3] = (uint8_t)msg_len;
+    frame[4] = MSG_BITFIELD;
+    memset(frame + 5, 0xAA, BF_BYTES);
+    send_all(sockets[1], frame, 4 + msg_len);
+    free(frame);
 
     assert(peer_recv(&peer, &context, NULL, NULL, NULL, NULL) == 0);
-    assert(peer.state == PS_ACTIVE);
-    int receiveBufferSize = 0;
-    socklen_t optionSize = sizeof(receiveBufferSize);
-    assert(getsockopt(sockets[0], SOL_SOCKET, SO_RCVBUF, &receiveBufferSize,
-                      &optionSize) == 0);
-    assert(receiveBufferSize >= NET_TCP_RECEIVE_BUFFER_SIZE);
+    assert(peer.rbuf_cap >= 4 + msg_len);
+    assert(peer.bitfield[0] == 0xAA && peer.bitfield[BF_BYTES - 1] == 0xAA);
+
+    peer_fini(&peer);
+    close(sockets[0]);
+    close(sockets[1]);
+}
+
+static void test_sbuf_shrinks_and_frees_after_flush(void) {
+    assert(sizeof(((peer_t *)0)->sbuf_inline) == PEER_SBUF_INLINE_SIZE);
+    assert(PEER_SBUF_INLINE_SIZE < PEER_SBUF_MAX_SIZE);
+
+    int sockets[2];
+    assert(socketpair(AF_UNIX, SOCK_STREAM, 0, sockets) == 0);
+    assert(net_set_nonblock(sockets[0]));
+    int sndbuf = 1;
+    assert(setsockopt(sockets[0], SOL_SOCKET, SO_SNDBUF, &sndbuf, sizeof(sndbuf)) == 0);
+
+    peer_t peer = {0};
+    peer.fd = sockets[0];
+    peer.state = PS_ACTIVE;
+
+    /* Small corked burst stays in inline sbuf without heap allocation. */
+    peer_cork(&peer);
+    assert(peer_send_keepalive(&peer));
+    assert(peer.sbuf_heap == NULL && peer.sbuf_len == 4);
+    assert(peer_uncork(&peer));
+
+    /* Large bitfield spills to sbuf_heap, then frees it once drained. */
+    uint8_t bf[12000];
+    memset(bf, 0x55, sizeof(bf));
+    assert(peer_send_bitfield(&peer, bf, sizeof(bf)));
+    assert(peer.sbuf_heap != NULL);
+    uint8_t sink[16384];
+    while (peer.sbuf_len > 0) {
+        (void)recv(sockets[1], sink, sizeof(sink), MSG_DONTWAIT);
+        assert(peer_flush(&peer));
+    }
+    assert(peer.sbuf_heap == NULL && peer.sbuf_cap == 0);
 
     peer_fini(&peer);
     close(sockets[0]);
@@ -1015,9 +1149,129 @@ static void test_remote_upload_only_updates(void) {
     close(fds[0]); close(fds[1]);
 }
 
+static void test_peer_send_pex_bounds(void) {
+    int fds[2];
+    assert(socketpair(AF_UNIX, SOCK_STREAM, 0, fds) == 0);
+    assert(net_set_nonblock(fds[0]));
+    assert(net_set_nonblock(fds[1]));
+
+    peer_t peer = {0};
+    peer.fd = fds[0];
+    peer.state = PS_ACTIVE;
+    peer.peer_ext_pex = 7;
+
+    uint8_t peers[80 * 6];
+    for (size_t i = 0; i < sizeof(peers); ++i)
+        peers[i] = (uint8_t)(i + 1);
+
+    /* cnt >= 69 fails exact off + cnt*7 + 16 <= 512 (cnt = 70 used to overflow buf[512]). */
+    assert(peer_send_pex(&peer, peers, 70) == 0);
+    assert(peer_send_pex(&peer, peers, 69) == 0);
+    assert(peer_send_pex(&peer, peers, 0x40000000u) == 0);
+    assert(peer_send_pex(&peer, NULL, 1) == 0);
+    uint8_t wire[600];
+    assert(recv(fds[1], wire, sizeof(wire), MSG_DONTWAIT) == -1);
+
+    /* Largest cnt that satisfies off + cnt*7 + 16 <= 512 (cnt = 68) succeeds. */
+    assert(peer_send_pex(&peer, peers, 68) == 1);
+    ssize_t n = recv(fds[1], wire, sizeof(wire), 0);
+    assert(n > 6 && n <= 512 + 4);
+    assert(wire[4] == MSG_EXTENDED && wire[5] == 7);
+    be_node_t added, flags;
+    assert(be_dict_get((const char *)wire + 6, (const char *)wire + n, "added", 5, &added));
+    assert(added.type == BE_STR && added.slen == 68 * 6);
+    assert(memcmp(added.sval, peers, 68 * 6) == 0);
+    assert(be_dict_get((const char *)wire + 6, (const char *)wire + n, "added.f", 7, &flags));
+    assert(flags.type == BE_STR && flags.slen == 68);
+
+    peer_fini(&peer);
+    close(fds[0]);
+    close(fds[1]);
+}
+
+typedef struct {
+    int fd;
+    uint32_t count;
+} burst_writer_arg_t;
+
+static void *burst_piece_writer(void *arg) {
+    const burst_writer_arg_t *w = (const burst_writer_arg_t *)arg;
+    uint8_t msg[4 + 1 + 8 + 8192];
+    for (uint32_t i = 0; i < w->count; ++i) {
+        fill_piece(msg, i);
+        send_all(w->fd, msg, sizeof(msg));
+    }
+    return NULL;
+}
+
+static void test_recv_drain_cap_and_fifo_pipeline(void) {
+    /* 80 x 8205-byte PIECE frames (~656 KiB) exceeds the 512 KiB per-tick cap. */
+    const uint32_t total_frames = 80;
+    int fds[2];
+    assert(socketpair(AF_UNIX, SOCK_STREAM, 0, fds) == 0);
+    assert(net_set_nonblock(fds[0]));
+
+    peer_t peer = {0};
+    peer.fd = fds[0];
+    peer.state = PS_ACTIVE;
+    peer_ctx_t ctx = {0};
+    ctx.num_pieces = total_frames;
+    for (uint32_t i = 0; i < total_frames; ++i)
+        peer.pipeline[peer.pipeline_len++] = (block_req_t){(int)i, 0, 8192, 100 + i};
+
+    burst_writer_arg_t warg = {fds[1], total_frames};
+    pthread_t writer;
+    assert(pthread_create(&writer, NULL, burst_piece_writer, &warg) == 0);
+
+    block_capture_t capture = {0};
+    /* Wait until at least one byte is readable, then verify one peer_recv caps
+       at 512 KiB (leaving frames for the next tick) and preserves FIFO order. */
+    struct pollfd pfd = {fds[0], POLLIN, 0};
+    assert(poll(&pfd, 1, 2000) > 0);
+    assert(peer_recv(&peer, &ctx, capture_block, NULL, NULL, &capture) == 0);
+    assert(capture.count > 0 && capture.count < (int)total_frames);
+    /* Remaining pipeline entries must stay strictly FIFO-ordered. */
+    for (int i = 1; i < peer.pipeline_len; ++i)
+        assert(peer.pipeline[i].index == peer.pipeline[i - 1].index + 1);
+
+    /* Drain the remainder across subsequent ticks until all frames arrive. */
+    int ticks = 0;
+    while (capture.count < (int)total_frames && ticks++ < 20) {
+        assert(poll(&pfd, 1, 2000) > 0);
+        assert(peer_recv(&peer, &ctx, capture_block, NULL, NULL, &capture) == 0);
+    }
+    assert(pthread_join(writer, NULL) == 0);
+    assert(capture.count == (int)total_frames);
+    assert(peer.pipeline_len == 0);
+
+    /* Test 32 KiB compaction threshold: seed a partial frame near rbuf_cap
+       with space < 32 KiB and rbuf_head > 0, then send the tail. */
+    uint8_t frame[4 + 1 + 8 + 8192];
+    fill_piece(frame, 0);
+    peer.pipeline[0] = (block_req_t){0, 0, 8192, 500};
+    peer.pipeline_len = 1;
+    free(peer.rbuf);
+    peer.rbuf_cap = PEER_RECV_BUFFER_SIZE;
+    peer.rbuf = (uint8_t *)calloc(1, peer.rbuf_cap);
+    assert(peer.rbuf);
+    peer.rbuf_head = peer.rbuf_cap - 1024;
+    peer.rbuf_len = peer.rbuf_head + 16;
+    memcpy(peer.rbuf + peer.rbuf_head, frame, 16);
+    send_all(fds[1], frame + 16, sizeof(frame) - 16);
+    capture.count = 0;
+    assert(peer_recv(&peer, &ctx, capture_block, NULL, NULL, &capture) == 0);
+    assert(capture.count == 1);
+    assert(peer.rbuf_head == 0 && peer.rbuf_len == 0);
+
+    peer_fini(&peer);
+    close(fds[0]);
+    close(fds[1]);
+}
+
 int main(void) {
     test_holepunch_extension_wire();
     test_peer_exchange_uses_receiver_extension_id();
+    test_peer_send_pex_bounds();
     test_remote_upload_only_updates();
     for (int seed = 0; seed < 2; ++seed) {
         int fds[2];
@@ -1043,11 +1297,14 @@ int main(void) {
     test_partial_send_queues_tail_and_flush_completes_frame();
     test_tcp_connect_defers_large_receive_buffer();
     test_receive_buffer_falls_back_after_enobufs();
-    test_handshake_applies_large_receive_buffer();
+    test_handshake_defers_large_receive_buffer_until_unchoke();
+    test_rbuf_grows_for_oversized_frame_while_choked();
+    test_sbuf_shrinks_and_frees_after_flush();
     test_keepalive_is_empty_length_prefix();
     test_recv_drains_socket_until_would_block();
     test_receive_buffer_holds_256_kib();
     test_recv_reassembles_message_split_across_reads();
+    test_recv_drain_cap_and_fifo_pipeline();
     test_piece_receipt_samples_block_latency();
     test_late_piece_after_expire_is_not_a_strike();
     test_late_piece_after_mass_expire_is_not_a_strike();

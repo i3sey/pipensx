@@ -4,6 +4,7 @@
 #include <atomic>
 #include <memory>
 #include <string>
+#include <unordered_map>
 
 #include <borealis.hpp>
 
@@ -174,6 +175,9 @@ public:
         autorunButton_ = addActionButton(sidebar, tr("pipensx/autorun/action_create_forwarder"),
                                          &brls::BUTTONSTYLE_PRIMARY);
         setActionVisible(autorunButton_, false);
+        retroCancelButton_ = addActionButton(sidebar, tr("pipensx/retro/prepare_cancel"),
+                                             &brls::BUTTONSTYLE_DEFAULT);
+        setActionVisible(retroCancelButton_, false);
 
         pauseButton_->registerClickAction([this](brls::View*) {
             onPauseResume();
@@ -214,6 +218,13 @@ public:
                     return;
                 refresh();
             });
+            return true;
+        });
+        retroCancelButton_->registerClickAction([this](brls::View*) {
+            if (requestRetroAutoPrepareCancel(taskId_)) {
+                brls::Application::notify(tr("pipensx/retro/prepare_cancelling"));
+                refresh();
+            }
             return true;
         });
 
@@ -321,9 +332,10 @@ private:
     static void setActionVisible(brls::Button* button, bool visible) {
         if (!button)
             return;
-        button->setFocusable(visible);
-        button->setVisibility(visible ? brls::Visibility::VISIBLE
-                                      : brls::Visibility::GONE);
+        if (button->isFocusable() != visible)
+            button->setFocusable(visible);
+        setVisibilityIfChanged(button, visible ? brls::Visibility::VISIBLE
+                                               : brls::Visibility::GONE);
     }
 
     static std::string healthText(TorrentHealth health) {
@@ -377,13 +389,24 @@ private:
     }
 
     void setSwitchFilesVisible(bool visible) {
+        if (!visible) {
+            brls::View* focused = brls::Application::getCurrentFocus();
+            if (focused && (viewContains(filesButton_, focused) ||
+                            viewContains(copyButton_, focused))) {
+                if (brls::View* fallback =
+                        firstVisibleActionButtonExcluding(filesButton_,
+                                                          copyButton_)) {
+                    brls::Application::giveFocus(fallback);
+                }
+            }
+        }
         const auto v = visible ? brls::Visibility::VISIBLE
                                : brls::Visibility::GONE;
-        filesCard_->setVisibility(v);
+        setVisibilityIfChanged(filesCard_, v);
         setActionVisible(filesButton_, visible);
         setActionVisible(copyButton_, visible);
         if (!visible)
-            deployProgress_->setVisibility(brls::Visibility::GONE);
+            setVisibilityIfChanged(deployProgress_, brls::Visibility::GONE);
     }
 
     void loadDeployAvailability() {
@@ -502,6 +525,7 @@ private:
         auto alive = alive_;
         const std::string taskId = taskId_;
         SwitchDeployService* deploy = deploy_;
+        buttonAvailableCache_.erase(copyButton_);
         copyButton_->setState(brls::ButtonState::DISABLED);
         setTextIfChanged(deployPhase_, tr("pipensx/deploy/preparing"));
         setTextIfChanged(deployStatus_, "");
@@ -511,12 +535,14 @@ private:
                         inspection = std::move(inspection)]() mutable {
                 if (!alive->load())
                     return;
+                buttonAvailableCache_.erase(copyButton_);
                 copyButton_->setState(brls::ButtonState::ENABLED);
                 if (!switchDeployOffersCopy(inspection.problem)) {
                     copyAvailable_ = false;
                     setTextIfChanged(deployPhase_, "");
                     setTextIfChanged(deployStatus_, "");
                     setSwitchFilesVisible(false);
+                    syncActionButtonSpacingAndFocus();
                     return;
                 }
                 copyAvailable_ = true;
@@ -553,7 +579,7 @@ private:
     }
 
     void refreshDeploy(const DownloadTask& task) {
-        if (!deploy_ || (manager_ && isRetroDownloadTask(manager_->rootPath(), taskId_))) {
+        if (!deploy_ || cachedIsRetro_) {
             setSwitchFilesVisible(false);
             return;
         }
@@ -561,7 +587,7 @@ private:
         if (state.taskId == taskId_ && state.active()) {
             receiptChecked_ = false;
             setSwitchFilesVisible(true);
-            deployProgress_->setVisibility(brls::Visibility::VISIBLE);
+            setVisibilityIfChanged(deployProgress_, brls::Visibility::VISIBLE);
             const float fraction = state.totalBytes
                 ? static_cast<float>(state.bytesCopied) /
                       static_cast<float>(state.totalBytes)
@@ -604,7 +630,7 @@ private:
                     setTextIfChanged(deployStatus_, "");
                 }
             } else if (state.phase == SwitchDeployPhase::Failed) {
-                deployProgress_->setVisibility(brls::Visibility::GONE);
+                setVisibilityIfChanged(deployProgress_, brls::Visibility::GONE);
                 setTextIfChanged(deployPhase_,
                                  deployProblemText(state.problem,
                                                    state.detail,
@@ -612,7 +638,7 @@ private:
                 deployPhase_->setTextColor(theme::error());
                 setTextIfChanged(deployStatus_, "");
             } else if (state.phase == SwitchDeployPhase::Cancelled) {
-                deployProgress_->setVisibility(brls::Visibility::GONE);
+                setVisibilityIfChanged(deployProgress_, brls::Visibility::GONE);
                 setTextIfChanged(deployPhase_,
                                  tr("pipensx/deploy/cancelled"));
                 setTextIfChanged(deployStatus_, "");
@@ -633,34 +659,48 @@ private:
         brls::Application::popActivity();
     }
 
-    brls::View* firstVisibleActionButton() const {
+    brls::View* firstVisibleActionButtonExcluding(
+        brls::Button* skipA = nullptr, brls::Button* skipB = nullptr) const {
         brls::Button* const buttons[] = {
             pauseButton_, verifyButton_, removeButton_, detailsButton_,
-            filesButton_, instructionButton_, copyButton_, autorunButton_};
+            filesButton_, instructionButton_, copyButton_, autorunButton_,
+            retroCancelButton_};
         for (brls::Button* button : buttons) {
-            if (button && button->getVisibility() == brls::Visibility::VISIBLE &&
+            if (button && button != skipA && button != skipB &&
+                button->getVisibility() == brls::Visibility::VISIBLE &&
                 button->isFocusable())
                 return button;
         }
         return removeButton_;
     }
 
+    brls::View* firstVisibleActionButton() const {
+        return firstVisibleActionButtonExcluding();
+    }
+
     void syncActionButtonSpacingAndFocus() {
-        brls::Button* const buttons[] = {
+        brls::Button* const buttons[9] = {
             pauseButton_, verifyButton_, removeButton_, detailsButton_,
-            filesButton_, instructionButton_, copyButton_, autorunButton_};
-        brls::Button* lastVisible = nullptr;
-        for (brls::Button* button : buttons) {
+            filesButton_, instructionButton_, copyButton_, autorunButton_,
+            retroCancelButton_};
+        int lastVisible = -1;
+        for (int i = 0; i < 9; ++i) {
+            if (buttons[i] &&
+                buttons[i]->getVisibility() == brls::Visibility::VISIBLE)
+                lastVisible = i;
+        }
+        for (int i = 0; i < 9; ++i) {
+            brls::Button* button = buttons[i];
             if (!button)
                 continue;
             const bool visible =
                 button->getVisibility() == brls::Visibility::VISIBLE;
-            button->setMarginBottom(visible ? 10 : 0);
-            if (visible)
-                lastVisible = button;
+            const float wantMargin = (visible && i != lastVisible) ? 10.0f : 0.0f;
+            if (actionButtonMarginBottom_[i] != wantMargin) {
+                actionButtonMarginBottom_[i] = wantMargin;
+                button->setMarginBottom(wantMargin);
+            }
         }
-        if (lastVisible)
-            lastVisible->setMarginBottom(0);
 
         brls::View* focused = brls::Application::getCurrentFocus();
         for (brls::Button* button : buttons) {
@@ -718,7 +758,7 @@ private:
                      ? "pipensx/downloads/screen_indicator_off"
                      : "pipensx/downloads/screen_indicator_on")
             : std::string());
-        screenMode_->setVisibility(screenModeActive
+        setVisibilityIfChanged(screenMode_, screenModeActive
             ? brls::Visibility::VISIBLE : brls::Visibility::GONE);
         if (deploying) {
             const char* phaseKey =
@@ -737,14 +777,25 @@ private:
                                          tr(phaseKey)));
             status_->setTextColor(theme::accent());
         } else if (retroPreparing) {
-            const char* retroPhaseKey = retroPrep.creatingForwarder
-                ? "pipensx/retro/home_working"
-                : retroPrep.installingEmulator
-                      ? "pipensx/retro/installing"
-                      : "pipensx/retro/preparing";
+            const char* retroPhaseKey = retroPrep.cancelling
+                ? "pipensx/retro/prepare_cancelling"
+                : retroPrep.creatingForwarder
+                      ? "pipensx/retro/home_working"
+                      : retroPrep.installingEmulator
+                            ? "pipensx/retro/installing"
+                            : "pipensx/retro/preparing";
             setTextIfChanged(status_, tr("pipensx/downloads/status_line",
                                          tr(retroPhaseKey)));
             status_->setTextColor(theme::accent());
+        } else if (isRetro && retroPrep.cancelled) {
+            setTextIfChanged(status_, tr("pipensx/downloads/status_line",
+                                         tr("pipensx/retro/prepare_cancelled")));
+            status_->setTextColor(theme::textSecondary());
+        } else if (isRetro && retroPrep.failed) {
+            setTextIfChanged(status_, tr("pipensx/downloads/status_line",
+                                         tr("pipensx/retro/preparation_failed",
+                                            retroPrep.error)));
+            status_->setTextColor(theme::error());
         } else {
             setTextIfChanged(status_, tr("pipensx/downloads/status_line",
                                          taskStatusText(*task)));
@@ -892,9 +943,9 @@ private:
                              tr("pipensx/downloads/speed_install",
                                 formatSpeed(installSpeed)));
         } else {
-            installSpeedItem_->setVisibility(brls::Visibility::GONE);
+            setVisibilityIfChanged(installSpeedItem_, brls::Visibility::GONE);
         }
-        networkCard_->setVisibility(expanded && direct
+        setVisibilityIfChanged(networkCard_, expanded && direct
             ? brls::Visibility::VISIBLE : brls::Visibility::GONE);
         setActionVisible(detailsButton_, hasCollapsibleDetails);
         setTextIfChanged(detailsButton_, tr(showDetails_
@@ -960,6 +1011,12 @@ private:
             task.status == DownloadStatus::Completed;
         setActionVisible(autorunButton_, showAutorun);
         setButtonAvailable(autorunButton_, showAutorun);
+        const bool showRetroCancel = isRetro && retroPrep.active;
+        setActionVisible(retroCancelButton_, showRetroCancel);
+        setTextIfChanged(retroCancelButton_,
+                         tr(retroPrep.cancelling ? "pipensx/retro/prepare_cancelling"
+                                                 : "pipensx/retro/prepare_cancel"));
+        setButtonAvailable(retroCancelButton_, showRetroCancel && !retroPrep.cancelling);
         syncActionButtonSpacingAndFocus();
         const bool copyEnabled = showSwitchFiles && !installed_ &&
             ((deploy.active() && deploy.taskId == taskId_) ||
@@ -976,7 +1033,13 @@ private:
         }
     }
 
-    static void setButtonAvailable(brls::Button* button, bool available) {
+    void setButtonAvailable(brls::Button* button, bool available) {
+        if (!button)
+            return;
+        auto it = buttonAvailableCache_.find(button);
+        if (it != buttonAvailableCache_.end() && it->second == available)
+            return;
+        buttonAvailableCache_[button] = available;
         button->setState(available ? brls::ButtonState::ENABLED
                                    : brls::ButtonState::DISABLED);
         button->setAlpha(available ? 1.0f : 0.32f);
@@ -1079,6 +1142,7 @@ private:
     brls::Button* filesButton_;
     brls::Button* copyButton_;
     brls::Button* autorunButton_;
+    brls::Button* retroCancelButton_;
     brls::Button* instructionButton_;
     brls::Label* error_;
     brls::RepeatingTimer timer_;
@@ -1092,6 +1156,9 @@ private:
     bool cachedIsRetro_ = false;
     bool cachedHasPortOrArchive_ = false;
     DownloadStatus cachedTaskFlagsStatus_ = DownloadStatus::Queued;
+    float actionButtonMarginBottom_[9] = {-1.0f, -1.0f, -1.0f, -1.0f,
+                                          -1.0f, -1.0f, -1.0f, -1.0f, -1.0f};
+    std::unordered_map<brls::Button*, bool> buttonAvailableCache_;
     SwitchDeployReceiptState receiptState_ = SwitchDeployReceiptState::None;
     std::vector<DownloadTask> cache_;
     std::vector<uint64_t> downloadSpeedSamples_;

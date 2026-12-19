@@ -59,7 +59,7 @@ inline bool isCartridgeName(const std::string& name) {
 // Zstd-compressed installable package (.nsz). Used for space estimation,
 // where a compressed package has an unknown expanded size.
 inline bool isCompressedName(const std::string& name) {
-    return hasFileExtension(name, ".nsz");
+    return hasFileExtension(name, ".nsz") || hasFileExtension(name, ".xcz");
 }
 
 // Supported port payload archives. Releases use both the conventional
@@ -222,6 +222,103 @@ inline bool isLayeredFsExefsPath(const std::string& path,
                                  destination);
 }
 
+// Atmosphere cheat files under [prefix/](atmosphere/)contents/<tid>/cheats/,
+// [prefix/]titles/<tid>/cheats/, or [prefix/]<tid>/cheats/.
+inline bool isLayeredFsCheatsPath(const std::string& path,
+                                  std::string* destination = nullptr,
+                                  std::string* titleId = nullptr) {
+    if (locateLayeredFsMember(path, "cheats", nullptr, titleId, destination))
+        return true;
+    size_t start = 0;
+    std::string parts[3];
+    size_t partStarts[3] {};
+    size_t count = 0;
+    while (start < path.size()) {
+        const size_t slash = path.find_first_of("/\\", start);
+        const std::string component = path.substr(
+            start, slash == std::string::npos ? std::string::npos
+                                               : slash - start);
+        if (component.empty())
+            return false;
+        if (count < 3) {
+            parts[count] = component;
+            partStarts[count] = start;
+            ++count;
+        } else {
+            parts[0] = std::move(parts[1]);
+            parts[1] = std::move(parts[2]);
+            parts[2] = component;
+            partStarts[0] = partStarts[1];
+            partStarts[1] = partStarts[2];
+            partStarts[2] = start;
+        }
+        if (count == 3 &&
+            isHexTitleId(parts[0]) &&
+            layeredFsComponentEqual(parts[1], "cheats")) {
+            if (titleId)
+                *titleId = parts[0];
+            if (destination) {
+                std::string member = path.substr(partStarts[2]);
+                for (char& ch : member)
+                    if (ch == '\\')
+                        ch = '/';
+                *destination = "atmosphere/contents/" + parts[0] +
+                               "/cheats/" + member;
+            }
+            return true;
+        }
+        if (slash == std::string::npos)
+            break;
+        start = slash + 1;
+    }
+    return false;
+}
+
+// Atmosphere IPS/PCHTXT code patches under [prefix/]atmosphere/exefs_patches/<name>/<file>.
+inline bool isAtmosphereExefsPatchesPath(const std::string& path,
+                                         std::string* destination = nullptr) {
+    size_t start = 0;
+    std::string parts[3];
+    size_t partStarts[3] {};
+    size_t count = 0;
+    while (start < path.size()) {
+        const size_t slash = path.find_first_of("/\\", start);
+        const std::string component = path.substr(
+            start, slash == std::string::npos ? std::string::npos
+                                               : slash - start);
+        if (component.empty())
+            return false;
+        if (count < 3) {
+            parts[count] = component;
+            partStarts[count] = start;
+            ++count;
+        } else {
+            parts[0] = std::move(parts[1]);
+            parts[1] = std::move(parts[2]);
+            parts[2] = component;
+            partStarts[0] = partStarts[1];
+            partStarts[1] = partStarts[2];
+            partStarts[2] = start;
+        }
+        if (count == 3 &&
+            layeredFsComponentEqual(parts[0], "atmosphere") &&
+            layeredFsComponentEqual(parts[1], "exefs_patches")) {
+            if (destination) {
+                std::string rel = path.substr(partStarts[0]);
+                for (char& ch : rel)
+                    if (ch == '\\')
+                        ch = '/';
+                *destination = std::move(rel);
+            }
+            return true;
+        }
+        if (slash == std::string::npos)
+            break;
+        start = slash + 1;
+    }
+    return false;
+}
+
 inline bool isPortPayloadName(const std::string& path) {
     return isPortArchiveName(path) || pathContainsSwitchComponent(path) ||
            isLayeredFsRomfsPath(path);
@@ -318,10 +415,61 @@ inline bool containsDelimitedWord(const std::string& text,
     return false;
 }
 
+// Extract the first 16-hex Nintendo Switch Title ID from a filename/path.
+inline bool extractSwitchTitleId(const std::string& path, uint64_t* outId) {
+    for (size_t i = 0; i + 16 <= path.size(); ++i) {
+        if (i > 0 && isFilenameWordChar(path[i - 1]))
+            continue;
+        if (i + 16 < path.size() && isFilenameWordChar(path[i + 16]))
+            continue;
+        uint64_t id = 0;
+        bool hex = true;
+        for (size_t j = 0; j < 16; ++j) {
+            const unsigned char ch = static_cast<unsigned char>(path[i + j]);
+            unsigned digit = 0;
+            if (ch >= '0' && ch <= '9')
+                digit = ch - '0';
+            else if (ch >= 'a' && ch <= 'f')
+                digit = 10 + (ch - 'a');
+            else if (ch >= 'A' && ch <= 'F')
+                digit = 10 + (ch - 'A');
+            else {
+                hex = false;
+                break;
+            }
+            id = (id << 4) | digit;
+        }
+        if (hex && (id >> 48) == 0x0100ULL) {
+            if (outId)
+                *outId = id;
+            return true;
+        }
+    }
+    return false;
+}
+
+inline bool pathLooksLikeDlcPackage(const std::string& path) {
+    uint64_t id = 0;
+    if (extractSwitchTitleId(path, &id)) {
+        const uint64_t low = id & 0xFFFULL;
+        if (low != 0x000ULL && low != 0x800ULL)
+            return true;
+    }
+    std::string lower;
+    lower.resize(path.size());
+    for (size_t i = 0; i < path.size(); ++i)
+        lower[i] = static_cast<char>(
+            std::tolower(static_cast<unsigned char>(path[i])));
+    return containsDelimitedWord(lower, "dlc", 3);
+}
+
 // Patch NSPs are tagged [vN] with N>0, named update/patch, or carry the
 // …800 title id. Lower rank installs first so a dump that lists the patch
 // before the [v0] base still commits the application package first.
 inline bool pathLooksLikeUpdatePackage(const std::string& path) {
+    uint64_t id = 0;
+    if (extractSwitchTitleId(path, &id) && (id & 0xFFFULL) == 0x800ULL)
+        return true;
     std::string lower;
     lower.resize(path.size());
     for (size_t i = 0; i < path.size(); ++i)
@@ -342,28 +490,65 @@ inline bool pathLooksLikeUpdatePackage(const std::string& path) {
             lower[i + 2] >= '1' && lower[i + 2] <= '9')
             return true;
     }
-    for (size_t i = 0; i + 16 <= path.size(); ++i) {
-        uint64_t id = 0;
-        bool hex = true;
-        for (size_t j = 0; j < 16; ++j) {
-            const unsigned char ch = static_cast<unsigned char>(path[i + j]);
-            unsigned digit = 0;
-            if (ch >= '0' && ch <= '9')
-                digit = ch - '0';
-            else if (ch >= 'a' && ch <= 'f')
-                digit = 10 + (ch - 'a');
-            else if (ch >= 'A' && ch <= 'F')
-                digit = 10 + (ch - 'A');
-            else {
-                hex = false;
-                break;
-            }
-            id = (id << 4) | digit;
-        }
-        if (hex && (id & 0xFFFULL) == 0x800ULL)
-            return true;
-    }
     return false;
+}
+
+enum class SwitchPackageRole {
+    Base,
+    Update,
+    Dlc,
+};
+
+inline SwitchPackageRole classifySwitchPackageRole(const std::string& path) {
+    if (pathLooksLikeDlcPackage(path))
+        return SwitchPackageRole::Dlc;
+    if (pathLooksLikeUpdatePackage(path))
+        return SwitchPackageRole::Update;
+    return SwitchPackageRole::Base;
+}
+
+// Detailed name/path-only role classifier for the autonomous planner and
+// offline benchmark harness. Keeps legacy SwitchPathKind callers untouched.
+enum class SwitchDetailedPathKind {
+    PackageBase,
+    PackageUpdate,
+    PackageDlc,
+    Cartridge,
+    Nro,
+    LayeredFsRomfs,
+    LayeredFsExefs,
+    ExefsPatches,
+    Cheats,
+    ArchiveZip7z,
+    ArchiveRar,
+    Junk,
+};
+
+inline SwitchDetailedPathKind classifySwitchPathDetailed(const std::string& path) {
+    if (isPackageName(path)) {
+        switch (classifySwitchPackageRole(path)) {
+            case SwitchPackageRole::Update: return SwitchDetailedPathKind::PackageUpdate;
+            case SwitchPackageRole::Dlc:    return SwitchDetailedPathKind::PackageDlc;
+            case SwitchPackageRole::Base:   return SwitchDetailedPathKind::PackageBase;
+        }
+    }
+    if (isCartridgeName(path))
+        return SwitchDetailedPathKind::Cartridge;
+    if (hasNroExtension(path))
+        return SwitchDetailedPathKind::Nro;
+    if (isLayeredFsRomfsPath(path))
+        return SwitchDetailedPathKind::LayeredFsRomfs;
+    if (isLayeredFsExefsPath(path))
+        return SwitchDetailedPathKind::LayeredFsExefs;
+    if (isAtmosphereExefsPatchesPath(path))
+        return SwitchDetailedPathKind::ExefsPatches;
+    if (isLayeredFsCheatsPath(path))
+        return SwitchDetailedPathKind::Cheats;
+    if (isPortArchiveName(path))
+        return SwitchDetailedPathKind::ArchiveZip7z;
+    if (isRarName(path))
+        return SwitchDetailedPathKind::ArchiveRar;
+    return SwitchDetailedPathKind::Junk;
 }
 
 inline int packageInstallRank(const std::string& path) {

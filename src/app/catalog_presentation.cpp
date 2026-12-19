@@ -602,6 +602,20 @@ bool catalogEntryMatchesGenreFilter(
     return false;
 }
 
+bool catalogEntryMatchesTitleIds(
+    const CatalogEntry& entry,
+    const std::unordered_set<std::string>& titleIdsLower) {
+    if (titleIdsLower.empty())
+        return false;
+    if (!entry.titleId.empty() && titleIdsLower.count(foldAscii(entry.titleId)) != 0)
+        return true;
+    for (const CatalogTitle& title : entry.titles) {
+        if (!title.titleId.empty() && titleIdsLower.count(foldAscii(title.titleId)) != 0)
+            return true;
+    }
+    return false;
+}
+
 namespace {
 
 using SearchWord = std::u32string;
@@ -895,6 +909,13 @@ bool buildCatalogBrowse(const CatalogBrowseRequest& request,
 
     std::unordered_set<std::string> genres;
     std::unordered_set<std::string> collectionHashes;
+    std::unordered_set<std::string> normalizedTitleFilter;
+    if (request.titleIdsFilterActive && !request.titleIdsFilter.empty()) {
+        normalizedTitleFilter.reserve(request.titleIdsFilter.size());
+        for (const std::string& raw : request.titleIdsFilter) {
+            normalizedTitleFilter.insert(foldAscii(raw));
+        }
+    }
     for (size_t i = 0; i < all.size(); ++i) {
         if ((i & 127u) == 0 && isCancelled())
             return false;
@@ -954,11 +975,19 @@ bool buildCatalogBrowse(const CatalogBrowseRequest& request,
         searchRanks[i] = needle.empty() ? 0 : entrySearchRank(entry, meta, needle, queryWords);
         if (searchRanks[i] < 0)
             continue;
+        bool needsCollectionDedup = false;
         if (!request.collection.empty()) {
             if (std::find(entry.collections.begin(), entry.collections.end(),
                           request.collection) == entry.collections.end()) continue;
-            if (!collectionHashes.insert(hash).second) continue;
+            needsCollectionDedup = true;
         }
+        if (request.titleIdsFilterActive) {
+            if (!catalogEntryMatchesTitleIds(entry, normalizedTitleFilter))
+                continue;
+            needsCollectionDedup = true;
+        }
+        if (needsCollectionDedup && !collectionHashes.insert(hash).second)
+            continue;
         result.indices.push_back(static_cast<int>(i));
     }
     result.genres.assign(genres.begin(), genres.end());

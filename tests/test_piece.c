@@ -1062,7 +1062,8 @@ static void test_async_hash_mismatch_resets_and_redownloads(void) {
     piece_mgr_hash_flush(pm);
     assert(pm->slots[0].state == PS_EMPTY);
     assert(pm->slots[0].num_blocks_done == 0);
-    assert(pm->slots[0].buf != NULL); /* reattached for re-download */
+    assert(pm->slots[0].buf == NULL); /* returned to buf_pool on reset */
+    assert(pm->buf_pool_count == 1);
     assert(!piece_mgr_has_block(pm, 0, 0));
     assert(pm->num_done == 0);
     assert(piece_mgr_head_piece(pm) == 0);
@@ -1415,6 +1416,160 @@ static void test_got_block_geometry_sets_storage_error(void) {
     cleanup_output(outdir, "geom.bin");
 }
 
+static void test_non_strict_pick_bitfield_words_and_buf_cap(void) {
+    const uint32_t num_pieces = 200; /* 3 full 64-bit words + 1 tail byte */
+    metainfo_t mi;
+    init_single_file_metainfo(&mi, "nonstrict.bin", 2 * BLOCK_SIZE,
+                              (int64_t)num_pieces * 2 * BLOCK_SIZE);
+    piece_mgr_t *pm = piece_mgr_create_ex(&mi, NULL, 0, NULL, 0);
+    assert(pm);
+
+    uint8_t have[25] = {0};
+    for (uint32_t i = 0; i < 67; i++) {
+        pm->slots[i].state = PS_DONE;
+        bf_set(pm->have_bf, i);
+        bf_set(have, i);
+    }
+    pm->order_cursor = 67; /* unaligned inside word 1 (bit 3 of byte 8) */
+
+    uint8_t peer_bf[25] = {0};
+    /* Peer has pieces before order_cursor, plus 67, 130, and tail piece 199. */
+    bf_set(peer_bf, 0);
+    bf_set(peer_bf, 66);
+    bf_set(peer_bf, 67);
+    bf_set(peer_bf, 130);
+    bf_set(peer_bf, 199);
+
+    assert(piece_mgr_pick(pm, peer_bf, sizeof(peer_bf)) == 67);
+    assert(piece_mgr_pick_excluding(pm, peer_bf, sizeof(peer_bf), 67) == 130);
+
+    /* Peer only has tail piece 199 past zero 64-bit words. */
+    uint8_t tail_bf[25] = {0};
+    bf_set(tail_bf, 199);
+    assert(piece_mgr_pick(pm, tail_bf, sizeof(tail_bf)) == 199);
+    assert(piece_mgr_pick_excluding(pm, tail_bf, sizeof(tail_bf), 199) ==
+           (uint32_t)-1);
+
+    /* Non-strict buf cap: only active PS_PENDING slots are picked, never PS_EMPTY. */
+    piece_mgr_set_buf_limit(pm, 2);
+    piece_mgr_mark_pending(pm, 150);
+    piece_mgr_mark_pending(pm, 130);
+    assert(pm->inflight_pieces == 2);
+    assert(pm->pending_count == 2);
+
+    bf_set(peer_bf, 150);
+    /* Piece 67 is PS_EMPTY and must NOT be picked at buf cap; lowest pending 130 wins. */
+    assert(piece_mgr_pick(pm, peer_bf, sizeof(peer_bf)) == 130);
+    assert(piece_mgr_pick_excluding(pm, peer_bf, sizeof(peer_bf), 130) == 150);
+
+    /* Mark all blocks of piece 130 requested -> 150 is chosen. */
+    piece_mgr_mark_block_requested(pm, 130, 0);
+    piece_mgr_mark_block_requested(pm, 130, 1);
+    assert(piece_mgr_pick(pm, peer_bf, sizeof(peer_bf)) == 150);
+
+    /* Mark all blocks of piece 150 requested -> nothing pickable at cap. */
+    piece_mgr_mark_block_requested(pm, 150, 0);
+    piece_mgr_mark_block_requested(pm, 150, 1);
+    assert(piece_mgr_pick(pm, peer_bf, sizeof(peer_bf)) == (uint32_t)-1);
+
+    piece_mgr_destroy(pm);
+    free_test_metainfo(&mi);
+}
+
+static void test_verify_buf_and_upload_only_release(void) {
+    const size_t piece_length = 2 * BLOCK_SIZE;
+    char outdir[] = "/tmp/pipensx-piece-rel-XXXXXX";
+    assert(mkdtemp(outdir));
+
+    metainfo_t mi;
+    init_single_file_metainfo(&mi, "rel.bin", (int64_t)piece_length,
+                              (int64_t)piece_length * 2);
+    uint8_t *data = (uint8_t*)malloc(piece_length * 2);
+    assert(data);
+    fill_pattern(data, piece_length * 2, 91);
+    sha1(data, piece_length, mi.piece_hashes);
+    sha1(data + piece_length, piece_length, mi.piece_hashes + 20);
+
+    storage_t *store = storage_open(&mi, outdir);
+    assert(store);
+    piece_mgr_t *pm = piece_mgr_create(&mi, store);
+    assert(pm);
+
+    /* Piece 0 completes via async hash worker -> spawns hash_thread, populates buf_pool. */
+    assert(got_block_sync(pm, 0, 0, data, BLOCK_SIZE) == 1);
+    assert(got_block_sync(pm, 0, BLOCK_SIZE, data + BLOCK_SIZE, BLOCK_SIZE) == 2);
+    assert(pm->hash_started == 1);
+    assert(pm->buf_pool_count == 1);
+
+    /* Piece 1 starts partially (holds a slot buffer). */
+    assert(piece_mgr_got_block(pm, 1, 0, data + piece_length, BLOCK_SIZE) == 1);
+    assert(pm->slots[1].buf != NULL);
+
+    /* Single verify allocates verify_buf; explicit release frees it. */
+    assert(piece_mgr_verify_piece(pm, 0) == 1);
+    assert(pm->verify_buf != NULL);
+    piece_mgr_release_verify_buf(pm);
+    assert(pm->verify_buf == NULL);
+
+    /* verify_all also frees verify_buf before returning. */
+    assert(piece_mgr_verify_piece(pm, 0) == 1);
+    assert(pm->verify_buf != NULL);
+    (void)piece_mgr_verify_all(pm);
+    assert(pm->verify_buf == NULL);
+
+    /* Re-allocate verify_buf, then enter upload-only: must join hash_thread and
+       free slot bufs, buf_pool, and verify_buf. */
+    assert(piece_mgr_verify_piece(pm, 0) == 1);
+    assert(pm->verify_buf != NULL);
+    piece_mgr_enter_upload_only(pm);
+    assert(pm->hash_started == 0);
+    assert(pm->buf_pool_count == 0);
+    assert(pm->verify_buf == NULL);
+    assert(pm->slots[1].buf == NULL);
+
+    piece_mgr_destroy(pm);
+    storage_close(store);
+    free(data);
+    free_test_metainfo(&mi);
+    cleanup_output(outdir, "rel.bin");
+}
+
+static void test_first_requestable_block_cursor(void) {
+    metainfo_t mi;
+    init_single_file_metainfo(&mi, "cursor.bin", 8 * BLOCK_SIZE, 8 * BLOCK_SIZE);
+    piece_mgr_t *pm = piece_mgr_create(&mi, NULL);
+    assert(pm);
+
+    piece_slot_t *sl = &pm->slots[0];
+    assert(sl->first_requestable_block == 0);
+
+    piece_mgr_mark_block_requested(pm, 0, 0);
+    assert(sl->first_requestable_block == 1);
+    piece_mgr_mark_block_requested(pm, 0, 1);
+    assert(sl->first_requestable_block == 2);
+    /* Marking a later block does not skip block 2. */
+    piece_mgr_mark_block_requested(pm, 0, 4);
+    assert(sl->first_requestable_block == 2);
+    piece_mgr_mark_block_requested(pm, 0, 2);
+    assert(sl->first_requestable_block == 3);
+
+    /* Clearing a requested block before cursor rewinds it. */
+    piece_mgr_clear_block_requested(pm, 0, 1);
+    assert(sl->first_requestable_block == 1);
+
+    /* Hedged request (count 2 -> 1) does NOT rewind because block is still requested. */
+    piece_mgr_mark_block_requested(pm, 0, 1);
+    piece_mgr_mark_block_requested(pm, 0, 1);
+    assert(sl->first_requestable_block == 2);
+    piece_mgr_clear_block_requested(pm, 0, 1);
+    assert(sl->first_requestable_block == 2);
+    piece_mgr_clear_all_block_requests(pm, 0, 1);
+    assert(sl->first_requestable_block == 1);
+
+    piece_mgr_destroy(pm);
+    free_test_metainfo(&mi);
+}
+
 int main(void) {
     test_large_piece_and_short_last_piece();
     test_hash_mismatch_resets_all_blocks();
@@ -1438,6 +1593,7 @@ int main(void) {
     test_strict_order_prefers_requestable_pending_piece();
     test_strict_order_pick_excluding_head();
     test_non_strict_pick_skips_fully_requested_pending();
+    test_non_strict_pick_bitfield_words_and_buf_cap();
     test_metainfo_web_seeds_parse();
     test_async_hash_defers_completion_until_drain();
     test_async_hash_mismatch_resets_and_redownloads();
@@ -1450,6 +1606,8 @@ int main(void) {
     test_buf_limit_blocks_new_empty_pieces();
     test_piece_buffer_oom_is_transient();
     test_got_block_geometry_sets_storage_error();
+    test_verify_buf_and_upload_only_release();
+    test_first_requestable_block_cursor();
     puts("piece tests passed");
     return 0;
 }

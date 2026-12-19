@@ -22,6 +22,8 @@
 
 namespace pipensx {
 struct GameMetadataIndexSnapshot;
+class IdentityService;
+class UserCollectionsService;
 
 // The web companion: REST + SSE API and the static SPA, served over the LAN
 // so a phone/PC can watch progress, control the queue, browse the catalog and
@@ -102,6 +104,11 @@ public:
     using MaintenanceHandler = std::function<bool(const std::string& action,
         std::string& json, std::string& error)>;
     void setMaintenanceHandler(MaintenanceHandler handler);
+    void setCollectionsServices(
+        IdentityService* identity,
+        UserCollectionsService* collections,
+        std::function<std::vector<std::string>()> favoritesTitleIdsGetter = {},
+        std::function<std::string()> proxyUrlGetter = {});
 
     // UI-thread callers (startup + after every CatalogService::adopt()):
     // copies the entries so the server thread never touches CatalogService.
@@ -141,6 +148,17 @@ private:
     void libraryWorkerMain();
     HttpResponse handlePortRequest(const HttpRequest& req, const std::string& action,
                                    const std::string& taskId, const std::string& body);
+    HttpResponse handleCollectionsGet(const HttpRequest& req);
+    HttpResponse handleCollectionsExport(const HttpRequest& req,
+                                         const std::string& id);
+    HttpResponse handleCollectionsPost(const HttpRequest& req,
+                                       const std::vector<std::string>& parts);
+    HttpResponse handleCollectionsPut(const HttpRequest& req,
+                                      const std::vector<std::string>& parts);
+    HttpResponse handleCollectionsDelete(const HttpRequest& req,
+                                         const std::vector<std::string>& parts);
+    void ensureCollectionsLoaded(IdentityService* identity,
+                                 UserCollectionsService* collections);
     bool authorized(const HttpRequest& req) const;
     // False when the request names an origin other than the host it reached.
     static bool sameOrigin(const HttpRequest& req);
@@ -171,6 +189,11 @@ private:
     PortHandler portHandler_;
     FavoritesHandler favoritesHandler_;
     MaintenanceHandler maintenanceHandler_;
+    IdentityService* identity_ = nullptr;
+    UserCollectionsService* collections_ = nullptr;
+    std::function<std::vector<std::string>()> favoritesTitleIdsGetter_;
+    std::function<std::string()> proxyUrlGetter_;
+    bool collectionsLoaded_ = false;
     std::string maintenanceJson_ = "{}";
     std::string updateTargetPath_;
     bool updateCanApply_ = false;

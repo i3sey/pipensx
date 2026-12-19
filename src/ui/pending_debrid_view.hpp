@@ -228,17 +228,29 @@ public:
             return true;
         });
 
+        pendingTimer_.setCallback([this] { flushPendingReload(); });
         rebuild();
         refresh();
     }
 
     ~PendingDebridView() override {
+        pendingTimer_.stop();
         alive_->store(false);
     }
 
     void willAppear(bool resetState) override {
         brls::Box::willAppear(resetState);
+        flushPendingReload();
+        if (pendingReload_) {
+            pendingTimer_.stop();
+            pendingTimer_.start(100);
+        }
         ensureValidFocus();
+    }
+
+    void willDisappear(bool resetState) override {
+        pendingTimer_.stop();
+        brls::Box::willDisappear(resetState);
     }
 
     static void push(AppSettings* settings, DownloadManager* manager,
@@ -292,11 +304,31 @@ private:
         }
     }
 
+    void flushPendingReload() {
+        if (!pendingReload_) {
+            pendingTimer_.stop();
+            return;
+        }
+        if (activityStackHasOverlay(this))
+            return;
+        pendingTimer_.stop();
+        pendingReload_ = false;
+        rebuild();
+    }
+
     void rebuild() {
         if (!listBox_)
             return;
         const bool hadFocus = viewContains(
             this, brls::Application::getCurrentFocus());
+        if (activityStackHasOverlay(this) && !hadFocus) {
+            pendingReload_ = true;
+            pendingTimer_.stop();
+            pendingTimer_.start(100);
+            return;
+        }
+        pendingReload_ = false;
+        pendingTimer_.stop();
         firstFocusable_ = nullptr;
         listBox_->clearViews();
 
@@ -356,10 +388,14 @@ private:
                           const std::string& displayTitle) {
         if (removing_)
             return;
+        auto alive = alive_;
         auto* dialog = new brls::Dialog(
             tr("pipensx/debrid/pending_remove_confirm", displayTitle));
         dialog->addButton(tr("pipensx/debrid/pending_remove_one"),
-                          [this, entry] { removeOne(entry); });
+                          [this, alive, entry] {
+            if (alive->load())
+                removeOne(entry);
+        });
         dialog->addButton(tr("pipensx/common/cancel"), [] {});
         dialog->open();
     }
@@ -367,10 +403,14 @@ private:
     void confirmClearAll(size_t count) {
         if (removing_ || count == 0)
             return;
+        auto alive = alive_;
         auto* dialog = new brls::Dialog(
             tr("pipensx/debrid/pending_clear_all_confirm", count));
         dialog->addButton(tr("pipensx/common/clear"),
-                          [this] { clearAll(); });
+                          [this, alive] {
+            if (alive->load())
+                clearAll();
+        });
         dialog->addButton(tr("pipensx/common/cancel"), [] {});
         dialog->open();
     }
@@ -482,6 +522,8 @@ private:
     brls::View* firstFocusable_ = nullptr;
     bool refreshing_ = false;
     bool removing_ = false;
+    bool pendingReload_ = false;
+    brls::RepeatingTimer pendingTimer_;
     std::string lastError_;
 };
 

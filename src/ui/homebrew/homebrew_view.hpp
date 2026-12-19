@@ -21,10 +21,12 @@ public:
                  std::function<void()> onOpenSelfUpdate = {});
     ~HomebrewView() override;
     void willAppear(bool resetState) override;
+    void willDisappear(bool resetState) override;
 
 private:
     void update(bool refresh);
     void rebuild();
+    void flushPendingReload();
     void search();
     void open(const HomebrewPackage& package);
     void pickRandomPackage();
@@ -35,6 +37,9 @@ private:
     std::vector<HomebrewPackage> packages_;
     std::string query_;
     bool busy_ = false, initialized_ = false;
+    bool pendingReload_ = false, loadFailed_ = false, loadHadCache_ = false;
+    std::string loadError_;
+    brls::RepeatingTimer pendingTimer_;
     bool installedOnly_ = false;
     std::function<void()> onOpenSelfUpdate_;
     brls::Label* status_;

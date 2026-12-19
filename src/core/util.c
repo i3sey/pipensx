@@ -8,6 +8,13 @@
 #include <pthread.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#if !defined(__SWITCH__)
+#include <errno.h>
+#include <fcntl.h>
+#if defined(__linux__)
+#include <sys/random.h>
+#endif
+#endif
 
 #ifdef __SWITCH__
 #  include <switch.h>
@@ -78,14 +85,13 @@ static void drain_log_to_file(void) {
     pthread_mutex_unlock(&g_log_file_mutex);
 }
 
-static void *log_flush_worker(void *unused) {
-    (void)unused;
+void thread_pin_background(int preferred_core_ordinal, uint32_t priority) {
 #ifdef __SWITCH__
     s32 preferred = -1;
     u64 mask = 0;
     if (R_SUCCEEDED(svcGetThreadCoreMask(&preferred, &mask, CUR_THREAD_HANDLE))) {
         s32 target = -1;
-        int rem = 2;
+        int rem = preferred_core_ordinal;
         for (s32 core = 0; core < 4; ++core) {
             if ((mask & (1ULL << core)) == 0) continue;
             target = core;
@@ -94,8 +100,16 @@ static void *log_flush_worker(void *unused) {
         if (target >= 0 && target != preferred)
             svcSetThreadCoreMask(CUR_THREAD_HANDLE, target, (u32)mask);
     }
-    svcSetThreadPriority(CUR_THREAD_HANDLE, 0x3A);
+    svcSetThreadPriority(CUR_THREAD_HANDLE, priority);
+#else
+    (void)preferred_core_ordinal;
+    (void)priority;
 #endif
+}
+
+static void *log_flush_worker(void *unused) {
+    (void)unused;
+    thread_pin_background(2, 0x3A);
     pthread_mutex_lock(&g_log_mutex);
     while (!g_log_stop) {
         struct timespec deadline;
@@ -397,5 +411,62 @@ void rand_bytes(uint8_t *buf, size_t n) {
     FILE *f = fopen("/dev/urandom", "rb");
     if (f) { fread(buf, 1, n, f); fclose(f); }
     else { for (size_t i = 0; i < n; i++) buf[i] = (uint8_t)(rand() >> 3); }
+#endif
+}
+
+int crypto_random_bytes(uint8_t *out, size_t len) {
+    if (len == 0)
+        return 1;
+    if (!out)
+        return 0;
+#ifdef __SWITCH__
+    extern void randomGet(void *buf, size_t len);
+    randomGet(out, len);
+    return 1;
+#else
+    size_t offset = 0;
+#if defined(__linux__)
+    while (offset < len) {
+        ssize_t got = getrandom(out + offset, len - offset, 0);
+        if (got < 0) {
+            if (errno == EINTR)
+                continue;
+            if (errno == ENOSYS)
+                break; /* fall through to verified /dev/urandom read */
+            memset(out, 0, len);
+            return 0;
+        }
+        if (got == 0) {
+            memset(out, 0, len);
+            return 0;
+        }
+        offset += (size_t)got;
+    }
+    if (offset == len)
+        return 1;
+#endif
+    int fd = open("/dev/urandom", O_RDONLY);
+    if (fd < 0) {
+        memset(out, 0, len);
+        return 0;
+    }
+    while (offset < len) {
+        ssize_t got = read(fd, out + offset, len - offset);
+        if (got < 0) {
+            if (errno == EINTR)
+                continue;
+            close(fd);
+            memset(out, 0, len);
+            return 0;
+        }
+        if (got == 0) {
+            close(fd);
+            memset(out, 0, len);
+            return 0;
+        }
+        offset += (size_t)got;
+    }
+    close(fd);
+    return 1;
 #endif
 }

@@ -3,6 +3,8 @@
 
 #include <algorithm>
 #include <array>
+#include <chrono>
+#include <condition_variable>
 #include <cstdlib>
 #include <cstring>
 #include <limits>
@@ -34,12 +36,24 @@ namespace {
 
 constexpr size_t kDefaultNczDecodeArenaBytes = 136u * 1024u * 1024u;
 constexpr unsigned kNczZstdWindowLogMax = 27u;
+// NCZBLOCK block sizes are 2^exponent. nsz defaults to 2^20; anything above
+// 2^26 (64 MiB) per decode buffer is rejected instead of risking a 1 GiB
+// std::bad_alloc on the Switch heap (BUG-074).
+constexpr unsigned kNczBlockExponentMin = 14u;
+constexpr unsigned kNczBlockExponentMax = 26u;
 
 struct NczDecodeArenaState {
     std::mutex mutex;
+    std::condition_variable released;
     uint8_t* base = nullptr;
     size_t capacity = 0;
     bool leased = false;
+    // One solid (windowLog up to 27, ~128 MiB) Zstandard decoder at a time,
+    // process-wide. The pre-reserved arena covers exactly one; a second
+    // concurrent solid NSZ would otherwise malloc another ~128 MiB outside
+    // the StreamBudgetArbiter's accounting and OOM against the seed cache
+    // (BUG-074), so it waits for the slot instead.
+    bool solidActive = false;
 };
 
 NczDecodeArenaState& nczDecodeArenaState() {
@@ -77,11 +91,14 @@ void logHeapDiagnosticsOnZstdAllocFail(size_t requestedBytes,
 // active ZSTD_DStream. Satisfies zstd's allocations (DCtx + ring buffer up to
 // ~128.4 MiB) out of the unfragmented arena using a tiny first-fit block
 // table, and falls back to std::malloc/std::free if the arena was not
-// reserved, is held by another stream, or is too small.
+// reserved or is too small. acquire() also takes the process-wide solid
+// decoder slot, so a second solid stream waits rather than allocating a
+// second untracked window.
 class NczArenaLease {
 public:
     static constexpr size_t kAlign = 64;
     static constexpr size_t kMaxSlots = 32;
+    static constexpr auto kWaitSlice = std::chrono::milliseconds(100);
 
     NczArenaLease() = default;
     ~NczArenaLease() { release(); }
@@ -89,11 +106,27 @@ public:
     NczArenaLease(const NczArenaLease&) = delete;
     NczArenaLease& operator=(const NczArenaLease&) = delete;
 
-    void acquire() {
-        if (base_)
-            return;
+    // Blocks while another solid decoder holds the slot. Returns false only
+    // when `cancelled` reports true during that wait.
+    bool acquire(const std::function<bool()>& cancelled,
+                 const std::string& tag) {
+        if (solidSlot_)
+            return true;
         auto& state = nczDecodeArenaState();
-        std::lock_guard<std::mutex> lock(state.mutex);
+        std::unique_lock<std::mutex> lock(state.mutex);
+        if (state.solidActive) {
+            log_msg("[install] NCZ solid decoder busy task=%s; waiting for "
+                    "the other solid NSZ to finish\n", tag.c_str());
+            while (state.solidActive) {
+                if (cancelled && cancelled())
+                    return false;
+                state.released.wait_for(lock, kWaitSlice);
+            }
+            log_msg("[install] NCZ solid decoder acquired task=%s\n",
+                    tag.c_str());
+        }
+        state.solidActive = true;
+        solidSlot_ = true;
         if (state.base && state.capacity > 0 && !state.leased) {
             state.leased = true;
             base_ = state.base;
@@ -101,15 +134,22 @@ public:
             slotCount_ = 0;
             usedBytes_ = 0;
         }
+        return true;
     }
 
     void release() {
-        if (!base_)
+        if (!solidSlot_ && !base_)
             return;
         auto& state = nczDecodeArenaState();
-        std::lock_guard<std::mutex> lock(state.mutex);
-        if (state.base == base_)
-            state.leased = false;
+        {
+            std::lock_guard<std::mutex> lock(state.mutex);
+            if (base_ && state.base == base_)
+                state.leased = false;
+            if (solidSlot_)
+                state.solidActive = false;
+        }
+        state.released.notify_all();
+        solidSlot_ = false;
         base_ = nullptr;
         capacity_ = 0;
         slotCount_ = 0;
@@ -207,6 +247,7 @@ private:
         static_cast<NczArenaLease*>(opaque)->freePtr(address);
     }
 
+    bool solidSlot_ = false;
     uint8_t* base_ = nullptr;
     size_t capacity_ = 0;
     Slot slots_[kMaxSlots] {};
@@ -397,11 +438,13 @@ class NczDecoder {
 public:
     using Ready = std::function<bool(uint64_t)>;
     using Writer = std::function<bool(const uint8_t*, size_t)>;
+    using Cancelled = std::function<bool()>;
 
     NczDecoder(uint64_t inputSize, std::string telemetryTag,
-               Ready ready, Writer writer)
+               Ready ready, Writer writer, Cancelled cancelled = {})
         : inputSize_(inputSize), inputRemaining_(inputSize), ready_(std::move(ready)),
-          writer_(std::move(writer)), telemetryTag_(std::move(telemetryTag)) {
+          writer_(std::move(writer)), cancelled_(std::move(cancelled)),
+          telemetryTag_(std::move(telemetryTag)) {
         telemetryStartMs_ = now_ms();
         resetTelemetry(telemetryStartMs_);
     }
@@ -440,13 +483,17 @@ public:
     // back), at block-mode block boundaries (blocks are compressed
     // independently), or before a solid Zstandard stream consumed its first
     // byte. Mid-frame solid state lives inside ZSTD_DStream and cannot be
-    // serialized, so a solid entry in flight is not checkpointable.
+    // serialized, so a solid entry in flight is not checkpointable. Partial
+    // header/block/solid emits set emitDirty_ so an interrupted write never
+    // produces a corrupt checkpoint.
     bool checkpointable() const {
+        if (emitDirty_)
+            return false;
         if (!headerReady_)
             return true;
         if (blockMode_)
             return true;
-        return solidConsumed_ == 0;
+        return solidConsumed_ == 0 && outputPosition_ == 0x4000;
     }
 
     size_t pendingSize() const { return pending_.size(); }
@@ -530,7 +577,8 @@ public:
         headerReady_ = true;
         if (blockMode_) {
             bool sizeValid = false;
-            for (unsigned exponent = 14; exponent <= 30; ++exponent)
+            for (unsigned exponent = kNczBlockExponentMin;
+                 exponent <= kNczBlockExponentMax; ++exponent)
                 if (in.blockSize == (uint64_t{1} << exponent))
                     sizeValid = true;
             if (!sizeValid || in.blockSizes.empty() ||
@@ -558,14 +606,8 @@ public:
                 error = "NCZ restore solid state is invalid.";
                 return false;
             }
-            arenaLease_.acquire();
-            stream_ = ZSTD_createDStream_advanced(arenaLease_.customMem());
-            if (!stream_ || ZSTD_isError(ZSTD_initDStream(stream_))) {
-                error = "Unable to initialize Zstandard decoder.";
+            if (!createSolidStream(error))
                 return false;
-            }
-            ZSTD_DCtx_setParameter(stream_, ZSTD_d_windowLogMax,
-                                   kNczZstdWindowLogMax);
         }
         return true;
     }
@@ -606,6 +648,21 @@ public:
     uint64_t outputSize() const { return outputSize_; }
 
 private:
+    bool createSolidStream(std::string& error) {
+        if (!arenaLease_.acquire(cancelled_, telemetryTag_)) {
+            error = "Install cancelled while waiting for the NCZ decoder.";
+            return false;
+        }
+        stream_ = ZSTD_createDStream_advanced(arenaLease_.customMem());
+        if (!stream_ || ZSTD_isError(ZSTD_initDStream(stream_))) {
+            error = "Unable to initialize Zstandard decoder.";
+            return false;
+        }
+        ZSTD_DCtx_setParameter(stream_, ZSTD_d_windowLogMax,
+                               kNczZstdWindowLogMax);
+        return true;
+    }
+
     struct NczLayout {
         const char* name;
         bool hasCount;
@@ -824,7 +881,8 @@ private:
             uint8_t exponent = pending_[headerSize + 11];
             uint32_t countBlocks = read32(pending_.data() + headerSize + 12);
             uint64_t decompressed = read64(pending_.data() + headerSize + 16);
-            if (exponent < 14 || exponent > 30 || countBlocks == 0 ||
+            if (exponent < kNczBlockExponentMin ||
+                exponent > kNczBlockExponentMax || countBlocks == 0 ||
                 countBlocks > (1u << 24)) {
                 error = "Invalid NCZBLOCK header.";
                 return false;
@@ -846,14 +904,8 @@ private:
                 blockSizes_.push_back(read32(sizes + i * 4));
             headerSize = static_cast<size_t>(fullHeader);
         } else {
-            arenaLease_.acquire();
-            stream_ = ZSTD_createDStream_advanced(arenaLease_.customMem());
-            if (!stream_ || ZSTD_isError(ZSTD_initDStream(stream_))) {
-                error = "Unable to initialize Zstandard decoder.";
+            if (!createSolidStream(error))
                 return false;
-            }
-            ZSTD_DCtx_setParameter(stream_, ZSTD_d_windowLogMax,
-                                   kNczZstdWindowLogMax);
         }
 
         uint64_t readyStartedUs = telemetry_enabled() ? now_us() : 0;
@@ -867,6 +919,7 @@ private:
             error = "Installer rejected the NCZ output size.";
             return false;
         }
+        emitDirty_ = true;
         uint64_t headerWriterStartedUs = telemetry_enabled() ? now_us() : 0;
         bool headerWritten = writer_(pending_.data(), ncaHeaderSize);
         if (headerWriterStartedUs) {
@@ -890,6 +943,7 @@ private:
         dbgFinalHeaderSize_ = headerSize;
         pending_.consume(headerSize);
         headerReady_ = true;
+        emitDirty_ = false;
         telemetry_log("decode", telemetryTag_.c_str(),
             "event=header mode=%s output_bytes=%llu block_bytes=%llu blocks=%zu",
             blockMode_ ? "block" : "solid",
@@ -953,6 +1007,7 @@ private:
                 error = "Installer rejected decompressed NCZ data.";
                 return false;
             }
+            emitDirty_ = true;
             outputPosition_ += count;
             telemetryOutputBytes_ += count;
             telemetryTotalOutputBytes_ += count;
@@ -990,6 +1045,7 @@ private:
         ZSTD_inBuffer input { pending_.data(), pending_.size(), 0 };
         while (input.pos < input.size) {
             ZSTD_outBuffer out { outputBuffer_.data(), outputBuffer_.size(), 0 };
+            const size_t prevPos = input.pos;
             uint64_t zstdStartedUs = telemetry_enabled() ? now_us() : 0;
             size_t result = ZSTD_decompressStream(stream_, &out, &input);
             if (zstdStartedUs) {
@@ -1043,6 +1099,10 @@ private:
                         "]";
                 return false;
             }
+            if (input.pos > prevPos || out.pos > 0) {
+                solidConsumed_ += (input.pos - prevPos);
+                emitDirty_ = true;
+            }
             if (out.pos && !emit(outputBuffer_.data(), out.pos, error))
                 return false;
             if (result == 0) {
@@ -1066,7 +1126,6 @@ private:
             if (out.pos == 0 && input.pos == input.size)
                 break;
         }
-        solidConsumed_ += input.pos;
         pending_.consume(input.pos);
         return true;
     }
@@ -1110,6 +1169,7 @@ private:
                 return false;
             pending_.consume(compressed);
             ++nextBlock_;
+            emitDirty_ = false;
         }
         return true;
     }
@@ -1191,6 +1251,7 @@ private:
     uint64_t inputRemaining_;
     Ready ready_;
     Writer writer_;
+    Cancelled cancelled_;
     std::string telemetryTag_;
     ByteQueue pending_;
     std::vector<NczSection> sections_;
@@ -1209,6 +1270,7 @@ private:
     bool headerReady_ = false;
     bool blockMode_ = false;
     bool solidEnded_ = false;
+    bool emitDirty_ = false;
     bool frameHeaderLogged_ = false;
     // Diagnostics captured at header parse to characterise a decode failure.
     const char* dbgLayout_ = "none";
@@ -1369,7 +1431,8 @@ public:
                 [this](const uint8_t* data, size_t size) {
                     return callbacks_.writeFile &&
                            callbacks_.writeFile(data, size);
-                });
+                },
+                callbacks_.cancelled);
             if (!currentDecoder_->restore(state, currentInputRemaining_,
                                           error_))
                 return fail();
@@ -1563,7 +1626,8 @@ private:
                 [this](const uint8_t* data, size_t size) {
                     return callbacks_.writeFile &&
                            callbacks_.writeFile(data, size);
-                });
+                },
+                callbacks_.cancelled);
         }
         return true;
     }
@@ -1603,8 +1667,11 @@ private:
                 }
                 if (!beginCurrentFile())
                     return false;
-                if (currentInputRemaining_ == 0 && !endCurrentFile())
-                    return false;
+                if (currentInputRemaining_ == 0) {
+                    if (!endCurrentFile())
+                        return false;
+                    continue;
+                }
             }
             if (offset == size)
                 return true;
@@ -1653,8 +1720,11 @@ private:
                 }
                 if (!beginCurrentFile())
                     return false;
-                if (currentInputRemaining_ == 0 && !endCurrentFile())
-                    return false;
+                if (currentInputRemaining_ == 0) {
+                    if (!endCurrentFile())
+                        return false;
+                    continue;
+                }
             }
             if (pending_.empty())
                 return true;

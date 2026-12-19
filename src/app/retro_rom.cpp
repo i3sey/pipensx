@@ -475,6 +475,10 @@ Json encode(const RetroRomOperation& op) {
     };
     if (!op.coverUrl.empty())
         out["cover"] = op.coverUrl;
+    if (!op.prepareState.empty())
+        out["prepare_state"] = op.prepareState;
+    if (!op.lastError.empty())
+        out["last_error"] = op.lastError;
     return out;
 }
 
@@ -529,6 +533,21 @@ bool decode(const Json& json, RetroRomOperation& out) {
         if (!json["create_forwarder"].is_boolean())
             return false;
         op.createForwarder = json["create_forwarder"].get<bool>();
+    }
+    if (json.contains("prepare_state")) {
+        if (!json["prepare_state"].is_string())
+            return false;
+        const std::string state = json["prepare_state"].get<std::string>();
+        if (!state.empty() && state != "failed" && state != "cancelled")
+            return false;
+        op.prepareState = state;
+    }
+    if (json.contains("last_error")) {
+        if (!json["last_error"].is_string())
+            return false;
+        op.lastError = json["last_error"].get<std::string>();
+        if (op.lastError.size() > 1024)
+            op.lastError.resize(1024);
     }
     std::set<std::string> paths, ids;
     for (const auto& game : json["games"]) {
@@ -1084,6 +1103,44 @@ bool archiveContainsExtension(const std::string& archivePath, const std::string&
     return false;
 }
 
+bool scanArchiveUncompressedTotals(const std::string& path, const std::atomic<bool>& cancelled,
+                                   size_t maxFiles, uint64_t& totalBytesOut, size_t& totalFilesOut) {
+    totalBytesOut = 0;
+    totalFilesOut = 0;
+    archive* reader = archive_read_new();
+    if (!reader)
+        return false;
+    struct Release {
+        archive* a;
+        ~Release() { archive_read_free(a); }
+    } release{reader};
+    archive_read_support_format_zip(reader);
+    archive_read_support_format_7zip(reader);
+    if (archive_read_open_filename(reader, path.c_str(), 64 * 1024) != ARCHIVE_OK)
+        return false;
+    archive_entry* entry = nullptr;
+    int status = ARCHIVE_OK;
+    bool allSizesKnown = true;
+    while ((status = archive_read_next_header(reader, &entry)) == ARCHIVE_OK) {
+        if (cancelled)
+            return false;
+        if (archive_entry_filetype(entry) == AE_IFREG) {
+            if (++totalFilesOut > maxFiles)
+                return false;
+            if (!archive_entry_size_is_set(entry) || archive_entry_size(entry) < 0) {
+                allSizesKnown = false;
+            } else {
+                const uint64_t entrySize = static_cast<uint64_t>(archive_entry_size(entry));
+                if (entrySize > UINT64_MAX - totalBytesOut)
+                    return false;
+                totalBytesOut += entrySize;
+            }
+        }
+        archive_read_data_skip(reader);
+    }
+    return status == ARCHIVE_EOF && allSizesKnown;
+}
+
 struct Workspace {
     std::string root;
     const std::atomic<bool>& cancelled;
@@ -1096,14 +1153,29 @@ struct Workspace {
     uint64_t progressTotalBytes = 0;
     size_t progressDoneFiles = 0;
     size_t progressTotalFiles = 0;
+    bool progressTotalUnknown = false;
     struct File {
         std::string relativePath;
         std::string sourcePath; // empty => root + "/" + relativePath
         unsigned depth;
         bool extracted;
+        uint64_t archiveSeedBytes = 0; // compressed size initially seeded into progressTotalBytes
     };
     std::vector<File> queue;
     std::vector<std::string> stagedRegularFiles; // relative inside root
+
+    void reportProgress() const {
+        if (!progressCb)
+            return;
+        const uint64_t reportedTotalBytes =
+            progressTotalUnknown
+                ? 0
+                : (progressTotalBytes >= progressDoneBytes ? progressTotalBytes : 0);
+        progressCb(progressDoneBytes,
+                   reportedTotalBytes,
+                   progressDoneFiles,
+                   std::max(progressDoneFiles, progressTotalFiles));
+    }
 
     bool output(const std::string& relative, uint64_t size,
                 const std::function<ssize_t(char*, size_t)>& reader, bool unpacked,
@@ -1155,12 +1227,7 @@ struct Workspace {
             }
             written += static_cast<uint64_t>(count);
             progressDoneBytes += static_cast<uint64_t>(count);
-            if (progressCb) {
-                progressCb(std::min(progressDoneBytes, std::max(progressDoneBytes, progressTotalBytes)),
-                           std::max(progressDoneBytes, progressTotalBytes),
-                           progressDoneFiles,
-                           std::max(progressDoneFiles, progressTotalFiles));
-            }
+            reportProgress();
         }
         if (ok && expectedCrc && crc != *expectedCrc) {
             error = "ROM archive file CRC mismatch: " + relative;
@@ -1169,7 +1236,7 @@ struct Workspace {
         // Only fsync extracted archive members or the final file in a multi-file batch.
         // Calling fsync() 3000+ times on Switch SD card during unpacked folder copies stalls for minutes.
         const bool needSync = unpacked || (progressDoneFiles + 1 >= progressTotalFiles);
-        if (written != size || (needSync && fsync(fd) != 0))
+        if (ok && (written != size || (needSync && fsync(fd) != 0)))
             ok = false;
         if (close(fd) != 0)
             ok = false;
@@ -1181,12 +1248,7 @@ struct Workspace {
         if (unpacked)
             expanded += written;
         ++progressDoneFiles;
-        if (progressCb) {
-            progressCb(std::min(progressDoneBytes, std::max(progressDoneBytes, progressTotalBytes)),
-                       std::max(progressDoneBytes, progressTotalBytes),
-                       progressDoneFiles,
-                       std::max(progressDoneFiles, progressTotalFiles));
-        }
+        reportProgress();
         stagedRegularFiles.push_back(relative);
         return true;
     }
@@ -1204,6 +1266,31 @@ struct Workspace {
             if (entry.size > maxExpandedBytes - expanded - declared)
                 return fail(error, "RAR unpacked data exceeds the preparation limit.");
             declared += entry.size;
+        }
+        if (file.archiveSeedBytes > 0) {
+            progressTotalBytes -= std::min(progressTotalBytes, file.archiveSeedBytes);
+            if (progressTotalFiles > 0)
+                --progressTotalFiles;
+        }
+        uint64_t archiveTotalBytes = 0;
+        size_t archiveTotalFiles = 0;
+        bool archiveTotalsKnown = false;
+        if (rar.version) {
+            archiveTotalBytes = declared;
+            archiveTotalFiles = rar.files.size();
+            archiveTotalsKnown = true;
+        } else {
+            archiveTotalsKnown = scanArchiveUncompressedTotals(
+                archiveDiskPath, cancelled, maxFiles, archiveTotalBytes, archiveTotalFiles);
+        }
+        if (archiveTotalsKnown) {
+            if (archiveTotalBytes <= UINT64_MAX - progressTotalBytes)
+                progressTotalBytes += archiveTotalBytes;
+            else
+                progressTotalUnknown = true;
+            progressTotalFiles += archiveTotalFiles;
+        } else {
+            progressTotalUnknown = true;
         }
         size_t rarIndex = 0;
         archive* reader = archive_read_new();
@@ -1273,6 +1360,8 @@ struct Workspace {
                 return false;
             queue.push_back({target, {}, file.depth + 1, true});
         }
+        if (cancelled)
+            return fail(error, "Cancelled.");
         if (status != ARCHIVE_EOF || archive_read_has_encrypted_entries(reader) > 0) {
             return fail(
                 error,
@@ -1944,6 +2033,8 @@ bool RetroRomStore::prepare(const std::string& id, const std::vector<RetroRomInp
     uint64_t totalAllBytes = 0;
     std::set<std::string> paths;
     for (const auto& file : files) {
+        if (cancelled)
+            return fail(error, "Cancelled.");
         uint64_t bytes = 0;
         if (!safe(file.path) || !regularOrSplit(file.absolutePath, &bytes) || bytes != file.bytes ||
             bytes > maxSizeLimit - totalAllBytes)
@@ -1975,7 +2066,7 @@ bool RetroRomStore::prepare(const std::string& id, const std::vector<RetroRomInp
     } cleanup{stage};
 
     Workspace workspace{stage, cancelled, maxSizeLimit, maxFileCount, 0, 0,
-                        std::move(progress), 0, totalAllBytes, 0, files.size(), {}, {}};
+                        std::move(progress), 0, totalAllBytes, 0, files.size(), false, {}, {}};
 
     // Stage raw files directly; extract top-level archives directly from source path without double copy.
     for (const auto& file : files) {
@@ -1987,7 +2078,7 @@ bool RetroRomStore::prepare(const std::string& id, const std::vector<RetroRomInp
             unpackDirect = archiveContainsExtension(file.absolutePath, ".vpk", &cancelled);
         }
         if (unpackDirect) {
-            workspace.queue.push_back({"files/" + file.path, file.absolutePath, 0, false});
+            workspace.queue.push_back({"files/" + file.path, file.absolutePath, 0, false, file.bytes});
             continue;
         }
         const auto relative = "files/" + file.path;
@@ -2050,6 +2141,8 @@ bool RetroRomStore::prepare(const std::string& id, const std::vector<RetroRomInp
     }
 
     for (size_t i = 0; i < workspace.queue.size(); ++i) {
+        if (cancelled)
+            return fail(error, "Cancelled.");
         const auto item = workspace.queue[i];
         if (isMultiVolumeArchive(item.relativePath))
             return fail(error, "Multi-volume ROM archives are not supported.");
@@ -2086,6 +2179,8 @@ bool RetroRomStore::prepare(const std::string& id, const std::vector<RetroRomInp
     std::vector<RawCandidate> candidates;
 
     for (const auto& rel : workspace.stagedRegularFiles) {
+        if (cancelled)
+            return fail(error, "Cancelled.");
         const std::string ext = suffix(rel);
         if (!consoleHasExtension(*console, ext))
             continue;
@@ -2275,6 +2370,8 @@ bool RetroRomStore::prepare(const std::string& id, const std::vector<RetroRomInp
     if (op.games.size() == 1)
         op.games[0].selected = true;
     op.ready = true;
+    op.prepareState.clear();
+    op.lastError.clear();
     if (!write(stage + "/receipt.json", encode(op)))
         return fail(error, "Unable to save prepared ROM receipt.");
     if (cancelled)
@@ -2287,6 +2384,24 @@ bool RetroRomStore::prepare(const std::string& id, const std::vector<RetroRomInp
     if (!write(operationsRoot() + "/" + id + ".json", encode(op)))
         return fail(error, "ROMs published; operation record needs recovery.");
     result = std::move(op);
+    return true;
+}
+
+bool RetroRomStore::setPrepareOutcome(const std::string& id, const std::string& state,
+                                      const std::string& lastError, std::string& error) const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    error.clear();
+    if (!state.empty() && state != "failed" && state != "cancelled")
+        return fail(error, "Invalid retro preparation state.");
+    RetroRomOperation op;
+    if (!loadUnlocked(id, op, error))
+        return false;
+    op.prepareState = state;
+    op.lastError = lastError;
+    if (op.lastError.size() > 1024)
+        op.lastError.resize(1024);
+    if (!write(operationsRoot() + "/" + id + ".json", encode(op)))
+        return fail(error, "Unable to save retro operation state.");
     return true;
 }
 

@@ -450,7 +450,7 @@ inline void TaskFilesDataSource::didSelectRowAt(
         owner_->showFile(static_cast<size_t>(index.row));
 }
 
-class DeployPreviewRow : public brls::Box {
+class DeployPreviewRow : public brls::RecyclerCell {
 public:
     DeployPreviewRow() {
         setFocusable(true);
@@ -489,18 +489,46 @@ public:
     }
 
     void onFocusGained() override {
-        brls::Box::onFocusGained();
+        brls::RecyclerCell::onFocusGained();
         destination_->setAnimated(true);
     }
 
     void onFocusLost() override {
-        brls::Box::onFocusLost();
+        brls::RecyclerCell::onFocusLost();
         destination_->setAnimated(false);
     }
 
 private:
     brls::Label* destination_;
     brls::Label* state_;
+};
+
+class DeployPreviewDataSource : public brls::RecyclerDataSource {
+public:
+    explicit DeployPreviewDataSource(std::vector<SwitchDeployEntry> entries)
+        : entries_(std::move(entries)) {}
+
+    int numberOfSections(brls::RecyclerFrame*) override { return 1; }
+    int numberOfRows(brls::RecyclerFrame*, int) override {
+        return static_cast<int>(entries_.size());
+    }
+    float heightForRow(brls::RecyclerFrame*, brls::IndexPath) override {
+        return 64.0f;
+    }
+    brls::RecyclerCell* cellForRow(brls::RecyclerFrame* recycler,
+                                   brls::IndexPath index) override {
+        auto* cell = static_cast<DeployPreviewRow*>(
+            recycler->dequeueReusableCell("DeployRow"));
+        if (index.row >= 0 &&
+            static_cast<size_t>(index.row) < entries_.size()) {
+            cell->setEntry(entries_[static_cast<size_t>(index.row)]);
+        }
+        return cell;
+    }
+    void didSelectRowAt(brls::RecyclerFrame*, brls::IndexPath) override {}
+
+private:
+    std::vector<SwitchDeployEntry> entries_;
 };
 
 class SwitchDeployPreviewActivity : public brls::Activity {
@@ -598,25 +626,6 @@ public:
         warning->setMarginBottom(8);
         content->addView(warning);
 
-        // Compact rows (no grow-1 recycler): a grow recycler shoved the primary
-        // button to the footer with a dead gap when only a couple of NROs exist.
-        auto* list = new brls::Box(brls::Axis::COLUMN);
-        for (const SwitchDeployEntry& entry : inspection_.plan.files) {
-            auto* row = new DeployPreviewRow();
-            row->setEntry(entry);
-            list->addView(row);
-        }
-        constexpr size_t kDeployPreviewScrollAfter = 6;
-        if (inspection_.plan.files.size() > kDeployPreviewScrollAfter) {
-            auto* scroll = new brls::ScrollingFrame();
-            scroll->setGrow(1.0f);
-            scroll->setShrink(1.0f);
-            scroll->setContentView(list);
-            content->addView(scroll);
-        } else {
-            content->addView(list);
-        }
-
         auto* copy = new brls::Button();
         copy->setHeight(52);
         copy->setShrink(0.0f);
@@ -663,6 +672,33 @@ public:
                 brls::Application::giveFocus(stack.back()->getContentView());
             return true;
         });
+
+        constexpr size_t kDeployPreviewScrollAfter = 6;
+        if (!inspection_.plan.files.empty()) {
+            auto* recycler = new SmoothRecyclerFrame();
+            recycler->setGrow(1.0f);
+            recycler->estimatedRowHeight = 64.0f;
+            recycler->registerCell("DeployRow", [copy] {
+                auto* row = new DeployPreviewRow();
+                row->setCustomNavigationRoute(brls::FocusDirection::RIGHT, copy);
+                return row;
+            });
+            recycler->setDataSource(
+                new DeployPreviewDataSource(inspection_.plan.files));
+            auto* listHost = recyclerHost(recycler);
+            if (inspection_.plan.files.size() <= kDeployPreviewScrollAfter) {
+                listHost->setGrow(0.0f);
+                listHost->setShrink(1.0f);
+                listHost->setHeight(
+                    64.0f * static_cast<float>(inspection_.plan.files.size()));
+            } else {
+                listHost->setGrow(1.0f);
+                listHost->setShrink(1.0f);
+            }
+            content->addView(listHost);
+            copy->setCustomNavigationRoute(brls::FocusDirection::UP, recycler);
+        }
+
         content->addView(copy);
         content->setDefaultFocusedIndex(
             static_cast<int>(content->getChildren().size()) - 1);

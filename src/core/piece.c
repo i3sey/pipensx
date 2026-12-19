@@ -101,11 +101,41 @@ static int state_inflight(piece_state_t state) {
     return state == PS_PENDING || state == PS_HASHING;
 }
 
+static void pending_list_add(piece_mgr_t *pm, uint32_t idx) {
+    if (pm->pending_count == pm->pending_cap) {
+        uint32_t next_cap = pm->pending_cap ? pm->pending_cap * 2u : 16u;
+        uint32_t *next = (uint32_t*)realloc(
+            pm->pending_pieces, (size_t)next_cap * sizeof(uint32_t));
+        if (!next) {
+            pm->pending_overflow = 1;
+            return;
+        }
+        pm->pending_pieces = next;
+        pm->pending_cap = next_cap;
+    }
+    pm->pending_pieces[pm->pending_count++] = idx;
+}
+
+static void pending_list_remove(piece_mgr_t *pm, uint32_t idx) {
+    for (uint32_t k = 0; k < pm->pending_count; k++) {
+        if (pm->pending_pieces[k] == idx) {
+            pm->pending_pieces[k] = pm->pending_pieces[--pm->pending_count];
+            return;
+        }
+    }
+}
+
 static void slot_set_state(piece_mgr_t *pm, piece_slot_t *sl,
                            piece_state_t state) {
-    int was = state_inflight(sl->state);
+    piece_state_t prev = sl->state;
+    int was = state_inflight(prev);
     int now = state_inflight(state);
     sl->state = state;
+    if (prev != PS_PENDING && state == PS_PENDING) {
+        pending_list_add(pm, (uint32_t)(sl - pm->slots));
+    } else if (prev == PS_PENDING && state != PS_PENDING) {
+        pending_list_remove(pm, (uint32_t)(sl - pm->slots));
+    }
     if (was == now)
         return;
     if (now)
@@ -126,13 +156,17 @@ static void reset_piece(piece_mgr_t *pm, uint32_t idx) {
         pm->available_bf[idx / 8] &=
             (uint8_t)~(1u << (7 - idx % 8));
     }
-    /* sl->buf is kept as-is: the block bitmap below is what guards against
-       stale data, and every block is fully rewritten before the piece is
-       hashed again. */
+    /* Return any attached piece buffer to the pool so a reset PS_EMPTY slot
+       cannot strand piece_length RAM outside max_inflight_pieces. */
+    if (sl->buf) {
+        piece_buf_put(pm, sl->buf);
+        sl->buf = NULL;
+    }
     memset(sl->have_blocks, 0, block_bitmap_size(sl->num_blocks));
     memset(sl->request_counts, 0, sl->num_blocks);
     sl->num_blocks_done = 0;
     sl->num_blocks_requestable = sl->num_blocks;
+    sl->first_requestable_block = 0;
     slot_set_state(pm, sl, PS_EMPTY);
     order_cursor_rewind(pm, idx);
 }
@@ -159,6 +193,9 @@ static void mark_piece_done(piece_mgr_t *pm, uint32_t idx, uint32_t plen) {
    thread (same pattern as announce_worker in torrent.c). */
 static void *hash_worker(void *arg) {
     piece_mgr_t *pm = (piece_mgr_t*)arg;
+    /* Pin SHA-1 hashing to Core 2 so it runs in parallel with Core 1 networking
+       and RC4 instead of inheriting Core 1 from the torrent thread. */
+    thread_pin_background(2, 0x34);
     for (;;) {
         pthread_mutex_lock(&pm->hash_mutex);
         while (!pm->hash_shutdown && pm->hash_q_hashed == pm->hash_q_count)
@@ -201,7 +238,7 @@ static void hash_apply(piece_mgr_t *pm, const piece_hash_job_t *job) {
     }
     if (!job->ok) {
         log_msg("[piece] SHA1 MISMATCH piece %u — resetting\n", job->idx);
-        sl->buf = job->buf; /* keep for re-download, like reset_piece */
+        piece_buf_put(pm, job->buf);
         reset_piece(pm, job->idx);
         status = 0;
     } else {
@@ -210,7 +247,7 @@ static void hash_apply(piece_mgr_t *pm, const piece_hash_job_t *job) {
             const char *error = storage_error(pm->store);
             log_msg("[piece] write error piece %u: %s\n", job->idx,
                     error[0] ? error : "storage_write failed");
-            sl->buf = job->buf;
+            piece_buf_put(pm, job->buf);
             reset_piece(pm, job->idx);
             status = -1;
         } else {
@@ -253,6 +290,40 @@ void piece_mgr_hash_flush(piece_mgr_t *pm) {
         pthread_cond_wait(&pm->hash_done_cond, &pm->hash_mutex);
     pthread_mutex_unlock(&pm->hash_mutex);
     piece_mgr_drain_hash_results(pm);
+}
+
+void piece_mgr_release_verify_buf(piece_mgr_t *pm) {
+    if (!pm)
+        return;
+    free(pm->verify_buf);
+    pm->verify_buf = NULL;
+}
+
+void piece_mgr_enter_upload_only(piece_mgr_t *pm) {
+    if (!pm)
+        return;
+    piece_mgr_hash_flush(pm);
+    if (pm->hash_started) {
+        pthread_mutex_lock(&pm->hash_mutex);
+        pm->hash_shutdown = 1;
+        pthread_cond_signal(&pm->hash_cond);
+        pthread_mutex_unlock(&pm->hash_mutex);
+        pthread_join(pm->hash_thread, NULL);
+        pm->hash_started = 0;
+        pm->hash_shutdown = 0;
+    }
+    for (uint32_t i = 0; i < pm->num_pieces; i++) {
+        if (pm->slots[i].buf) {
+            free(pm->slots[i].buf);
+            pm->slots[i].buf = NULL;
+        }
+    }
+    for (uint32_t i = 0; i < pm->buf_pool_count; i++) {
+        free(pm->buf_pool[i]);
+        pm->buf_pool[i] = NULL;
+    }
+    pm->buf_pool_count = 0;
+    piece_mgr_release_verify_buf(pm);
 }
 
 /* Detach the slot's buffer into the hash ring. Returns 1 on success (slot is
@@ -425,6 +496,7 @@ void piece_mgr_destroy(piece_mgr_t *pm) {
     free(pm->available_bf);
     free(pm->piece_order);
     free(pm->order_pos);
+    free(pm->pending_pieces);
     free(pm->verify_buf);
     for (uint32_t i = 0; i < pm->buf_pool_count; i++)
         free(pm->buf_pool[i]);
@@ -512,6 +584,8 @@ int piece_mgr_got_block(piece_mgr_t *pm, uint32_t idx, uint32_t offset,
             sl->num_blocks_requestable--;
         block_set(sl, blk);
         sl->num_blocks_done++;
+        if (blk == sl->first_requestable_block)
+            sl->first_requestable_block++;
     }
     piece_mgr_clear_all_block_requests(pm, idx, blk);
     if (sl->num_blocks_done != sl->num_blocks)
@@ -595,6 +669,7 @@ static void mark_done_unhashed(piece_mgr_t *pm, uint32_t idx, int readable) {
     slot_set_state(pm, sl, PS_DONE);
     sl->num_blocks_done = sl->num_blocks;
     sl->num_blocks_requestable = 0;
+    sl->first_requestable_block = sl->num_blocks;
     memset(sl->have_blocks, 0xff, block_bitmap_size(sl->num_blocks));
     bf_set(pm->have_bf, idx);
     if (readable)
@@ -666,6 +741,7 @@ int piece_mgr_verify_all(piece_mgr_t *pm) {
         if (!piece_mgr_verify_piece(pm, idx))
             all_valid = 0;
     }
+    piece_mgr_release_verify_buf(pm);
     return all_valid && pm->num_done == pm->num_pieces;
 }
 
@@ -697,6 +773,8 @@ void piece_mgr_mark_block_requested(piece_mgr_t *pm, uint32_t idx,
         sl->num_blocks_requestable--;
     if (sl->request_counts[block] != UINT8_MAX)
         sl->request_counts[block]++;
+    if (block == sl->first_requestable_block)
+        sl->first_requestable_block++;
 }
 
 void piece_mgr_clear_block_requested(piece_mgr_t *pm, uint32_t idx,
@@ -706,8 +784,11 @@ void piece_mgr_clear_block_requested(piece_mgr_t *pm, uint32_t idx,
     if (!sl->request_counts || block >= sl->num_blocks) return;
     if (sl->request_counts[block] > 0) {
         sl->request_counts[block]--;
-        if (sl->request_counts[block] == 0 && !block_is_set(sl, block))
+        if (sl->request_counts[block] == 0 && !block_is_set(sl, block)) {
             sl->num_blocks_requestable++;
+            if (block < sl->first_requestable_block)
+                sl->first_requestable_block = block;
+        }
     }
 }
 
@@ -718,8 +799,11 @@ void piece_mgr_clear_all_block_requests(piece_mgr_t *pm, uint32_t idx,
     if (!sl->request_counts || block >= sl->num_blocks) return;
     if (sl->request_counts[block] > 0) {
         sl->request_counts[block] = 0;
-        if (!block_is_set(sl, block))
+        if (!block_is_set(sl, block)) {
             sl->num_blocks_requestable++;
+            if (block < sl->first_requestable_block)
+                sl->first_requestable_block = block;
+        }
     }
 }
 
@@ -732,9 +816,21 @@ static int slot_has_requestable_block(const piece_slot_t *slot) {
     return slot && slot->num_blocks_requestable > 0;
 }
 
+static inline uint64_t load_be64(const uint8_t *p) {
+    uint64_t v;
+    memcpy(&v, p, sizeof(v));
+#if defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
+    return __builtin_bswap64(v);
+#else
+    return v;
+#endif
+}
+
 uint32_t piece_mgr_pick_excluding(const piece_mgr_t *pm,
                                   const uint8_t *peer_bf, uint32_t bf_bytes,
                                   uint32_t exclude) {
+    if (!pm || !peer_bf || bf_bytes == 0)
+        return (uint32_t)-1;
     if (pm->strict_order) {
         uint32_t count = order_count(pm);
         uint32_t unfinished = 0;
@@ -783,36 +879,100 @@ uint32_t piece_mgr_pick_excluding(const piece_mgr_t *pm,
         return (uint32_t)-1;
     }
 
-    /* Rarest-first would be ideal, but for minimality we do sequential:
-       find the first piece the peer has and we don't (not DONE, not PENDING). */
-    if (!at_buf_cap(pm)) {
-        for (uint32_t i = 0; i < pm->num_pieces; i++) {
-            if (i == exclude) continue;
-            if (!request_allowed(pm, i)) continue;
-            if (pm->slots[i].state != PS_EMPTY) continue;
-            if (!bf_has(pm->have_bf, i)) {
-                if (i / 8 < bf_bytes && bf_has(peer_bf, i))
+    uint32_t max_bytes = (pm->num_pieces + 7u) / 8u;
+    if (bf_bytes < max_bytes)
+        max_bytes = bf_bytes;
+    uint32_t limit_pieces = pm->num_pieces;
+    if (max_bytes < (UINT32_MAX / 8u) && max_bytes * 8u < limit_pieces)
+        limit_pieces = max_bytes * 8u;
+
+    int allow_empty = !at_buf_cap(pm);
+    if (!allow_empty && !pm->pending_overflow) {
+        /* At the in-flight buffer cap we can only help already-pending pieces:
+           walk the compact active list instead of scanning slots[]. */
+        uint32_t best = (uint32_t)-1;
+        for (uint32_t k = 0; k < pm->pending_count; k++) {
+            uint32_t i = pm->pending_pieces[k];
+            if (i >= limit_pieces || i == exclude || i >= best)
+                continue;
+            if (pm->slots[i].state != PS_PENDING ||
+                !slot_has_requestable_block(&pm->slots[i]))
+                continue;
+            if (bf_has(pm->have_bf, i) || !bf_has(peer_bf, i))
+                continue;
+            if (!request_allowed(pm, i))
+                continue;
+            best = i;
+        }
+        return best;
+    }
+
+    /* Non-strict single-pass bitfield scan starting at order_cursor: filter
+       64 pieces per word via (peer_bf & ~have_bf) before touching slots[],
+       returning the first PS_EMPTY piece and remembering the first requestable
+       PS_PENDING piece as fallback without a second full-array pass. */
+    uint32_t start = pm->piece_order_count ? 0u : pm->order_cursor;
+    uint32_t start_byte = start / 8u;
+    uint32_t byte_off = start_byte;
+    uint32_t pending_fallback = (uint32_t)-1;
+
+    while (byte_off < max_bytes && max_bytes - byte_off >= 8u) {
+        uint64_t cand = load_be64(peer_bf + byte_off) &
+                        ~load_be64(pm->have_bf + byte_off);
+        if (byte_off == start_byte && (start & 7u))
+            cand &= UINT64_MAX >> (start & 7u);
+        while (cand) {
+            uint32_t bit = (uint32_t)__builtin_clzll(cand);
+            cand ^= 1ULL << (63u - bit);
+            uint32_t i = byte_off * 8u + bit;
+            if (i >= limit_pieces)
+                break;
+            if (i == exclude)
+                continue;
+            piece_state_t st = pm->slots[i].state;
+            if (allow_empty && st == PS_EMPTY) {
+                if (request_allowed(pm, i))
                     return i;
+            } else if (st == PS_PENDING &&
+                       pending_fallback == (uint32_t)-1 &&
+                       slot_has_requestable_block(&pm->slots[i]) &&
+                       request_allowed(pm, i)) {
+                if (!allow_empty)
+                    return i;
+                pending_fallback = i;
+            }
+        }
+        byte_off += 8u;
+    }
+    for (; byte_off < max_bytes; byte_off++) {
+        uint8_t cand = (uint8_t)(peer_bf[byte_off] &
+                                 (uint8_t)~pm->have_bf[byte_off]);
+        if (byte_off == start_byte && (start & 7u))
+            cand &= (uint8_t)(0xFFu >> (start & 7u));
+        while (cand) {
+            uint32_t bit = (uint32_t)__builtin_clz((unsigned)cand) -
+                           (uint32_t)(sizeof(unsigned) * 8u - 8u);
+            cand ^= (uint8_t)(0x80u >> bit);
+            uint32_t i = byte_off * 8u + bit;
+            if (i >= limit_pieces)
+                break;
+            if (i == exclude)
+                continue;
+            piece_state_t st = pm->slots[i].state;
+            if (allow_empty && st == PS_EMPTY) {
+                if (request_allowed(pm, i))
+                    return i;
+            } else if (st == PS_PENDING &&
+                       pending_fallback == (uint32_t)-1 &&
+                       slot_has_requestable_block(&pm->slots[i]) &&
+                       request_allowed(pm, i)) {
+                if (!allow_empty)
+                    return i;
+                pending_fallback = i;
             }
         }
     }
-    /* Second pass: fill remaining blocks of PENDING pieces. Skip a piece
-       whose leftover blocks are already requested — otherwise the scheduler
-       queues nothing and stops filling this peer. */
-    for (uint32_t i = 0; i < pm->num_pieces; i++) {
-        if (i == exclude) continue;
-        if (!request_allowed(pm, i)) continue;
-        if (pm->slots[i].state == PS_DONE ||
-            pm->slots[i].state == PS_HASHING) continue;
-        if (pm->slots[i].state == PS_PENDING &&
-            !slot_has_requestable_block(&pm->slots[i]))
-            continue;
-        if (!bf_has(pm->have_bf, i)) {
-            if (i / 8 < bf_bytes && bf_has(peer_bf, i))
-                return i;
-        }
-    }
-    return (uint32_t)-1;
+    return pending_fallback;
 }
 
 uint32_t piece_mgr_pick(const piece_mgr_t *pm,

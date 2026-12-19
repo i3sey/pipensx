@@ -6,6 +6,7 @@
 #include <sys/socket.h>
 #include <cerrno>
 
+#include <mutex>
 #include <string>
 
 namespace pipensx {
@@ -58,6 +59,49 @@ inline int curlEnlargeReceiveBuffer(void* userdata, curl_socket_t socket,
     return CURL_SOCKOPT_OK;
 }
 
+inline constexpr const char* kCurlNoProxy = "localhost,127.0.0.1,::1";
+
+namespace detail {
+
+struct CurlProxyState {
+    std::mutex mutex;
+    std::string proxyUrl;
+};
+
+inline CurlProxyState& curlProxyState() {
+    static CurlProxyState state;
+    return state;
+}
+
+} // namespace detail
+
+inline void curlSetProxy(const std::string& proxyUrl) {
+    auto& state = detail::curlProxyState();
+    std::lock_guard<std::mutex> lock(state.mutex);
+    state.proxyUrl = proxyUrl;
+}
+
+inline std::string curlGetProxy() {
+    auto& state = detail::curlProxyState();
+    std::lock_guard<std::mutex> lock(state.mutex);
+    return state.proxyUrl;
+}
+
+// Apply the configured proxy per handle instead of mutating process environ
+// via setenv()/unsetenv(), which is UB while background curl threads run.
+inline void curlApplyProxy(CURL* curl) {
+    if (!curl)
+        return;
+    const std::string proxy = curlGetProxy();
+    if (proxy.empty()) {
+        curl_easy_setopt(curl, CURLOPT_PROXY, "");
+        curl_easy_setopt(curl, CURLOPT_NOPROXY, "");
+        return;
+    }
+    curl_easy_setopt(curl, CURLOPT_PROXY, proxy.c_str());
+    curl_easy_setopt(curl, CURLOPT_NOPROXY, kCurlNoProxy);
+}
+
 inline void curlTuneDownloadSocket(CURL* curl, CurlSocketTuning* tuning = nullptr) {
     curl_easy_setopt(curl, CURLOPT_HTTP_VERSION, CURL_HTTP_VERSION_1_1);
     curl_easy_setopt(curl, CURLOPT_BUFFERSIZE, 256L * 1024L);
@@ -69,6 +113,7 @@ inline void curlTuneDownloadSocket(CURL* curl, CurlSocketTuning* tuning = nullpt
     curl_easy_setopt(curl, CURLOPT_TCP_KEEPALIVE, 1L);
     curl_easy_setopt(curl, CURLOPT_TCP_KEEPIDLE, 30L);
     curl_easy_setopt(curl, CURLOPT_TCP_KEEPINTVL, 15L);
+    curlApplyProxy(curl);
 }
 
 // HTTPS stays pinned so a debrid CDN cannot redirect onto plaintext. Plain
@@ -127,6 +172,7 @@ inline void curlApplyTrustedSsl(CURL* curl) {
 #ifdef __SWITCH__
     curl_easy_setopt(curl, CURLOPT_CAINFO, "romfs:/ssl/cacert.pem");
 #endif
+    curlApplyProxy(curl);
 }
 
 // True for curl/OpenSSL peer-verify failure strings we surface with a

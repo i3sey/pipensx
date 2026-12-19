@@ -1,4 +1,5 @@
 #include "http_server.hpp"
+#include "../platform/thread_affinity.hpp"
 
 extern "C" {
 #include "../core/net.h"
@@ -102,6 +103,12 @@ HttpResponse HttpResponse::empty(int status) {
     return r;
 }
 
+HttpResponse HttpResponse::defer(AsyncTask task) {
+    HttpResponse r;
+    r.asyncTask = std::move(task);
+    return r;
+}
+
 std::string httpUrlDecode(const std::string& in) {
     std::string out;
     out.reserve(in.size());
@@ -151,7 +158,8 @@ long httpParseHeaders(const std::string& data, size_t headerCap,
         return -1;
     }
     out.version = version;
-    if (out.method != "GET" && out.method != "POST" && out.method != "PATCH" &&
+    if (out.method != "GET" && out.method != "POST" && out.method != "PUT" &&
+        out.method != "PATCH" && out.method != "DELETE" &&
         out.method != "HEAD") {
         errStatus = 405;
         return -1;
@@ -188,8 +196,9 @@ long httpParseHeaders(const std::string& data, size_t headerCap,
 }
 
 struct HttpServer::Conn {
+    uint64_t id = 0;
     int fd = -1;
-    enum State { ReadHeaders, ReadBody, Write, Sse } state = ReadHeaders;
+    enum State { ReadHeaders, ReadBody, Deferred, Write, Sse } state = ReadHeaders;
     std::string inbuf;
     HttpRequest req;
     size_t bodyExpected = 0;
@@ -236,9 +245,16 @@ bool HttpServer::start(uint16_t port, Handler handler, std::string& error) {
 }
 
 void HttpServer::stop() {
-    if (!running_.load() && !thread_.joinable()) return;
+    if (!running_.load() && !thread_.joinable() && !asyncWorker_.joinable()) return;
     stopping_.store(true);
+    asyncCv_.notify_all();
     if (thread_.joinable()) thread_.join();
+    if (asyncWorker_.joinable()) asyncWorker_.join();
+    {
+        std::lock_guard<std::mutex> lock(asyncMutex_);
+        asyncPending_.clear();
+        asyncCompleted_.clear();
+    }
     for (auto& c : conns_) net_close(c->fd);
     conns_.clear();
     sseClients_.store(0);
@@ -247,6 +263,70 @@ void HttpServer::stop() {
         listenFd_ = -1;
     }
     running_.store(false);
+}
+
+void HttpServer::asyncWorkerMain() {
+    configureBackgroundThread(2, 0x38);
+    for (;;) {
+        PendingAsync job;
+        {
+            std::unique_lock<std::mutex> lock(asyncMutex_);
+            asyncCv_.wait(lock, [this] {
+                return stopping_.load() || !asyncPending_.empty();
+            });
+            if (stopping_.load()) return;
+            job = std::move(asyncPending_.front());
+            asyncPending_.pop_front();
+        }
+        HttpResponse resp;
+        try {
+            resp = job.task(std::move(job.body), stopping_);
+        } catch (const std::exception& e) {
+            log_msg("[http] async handler exception: %s\n", e.what());
+            resp = HttpResponse::text(500, "{\"error\":\"internal\"}");
+        } catch (...) {
+            resp = HttpResponse::text(500, "{\"error\":\"internal\"}");
+        }
+        if (stopping_.load()) return;
+        std::lock_guard<std::mutex> lock(asyncMutex_);
+        asyncCompleted_.push_back({job.connId, std::move(resp)});
+    }
+}
+
+void HttpServer::enqueueAsync(Conn& c, HttpResponse::AsyncTask task) {
+    c.state = Conn::Deferred;
+    c.lastActivity = nowMs();
+    {
+        std::lock_guard<std::mutex> lock(asyncMutex_);
+        asyncPending_.push_back({c.id, std::move(c.req.body), std::move(task)});
+        if (!asyncWorker_.joinable())
+            asyncWorker_ = std::thread(&HttpServer::asyncWorkerMain, this);
+    }
+    asyncCv_.notify_one();
+}
+
+void HttpServer::drainCompletedAsync() {
+    std::vector<CompletedAsync> ready;
+    {
+        std::lock_guard<std::mutex> lock(asyncMutex_);
+        if (asyncCompleted_.empty()) return;
+        ready.swap(asyncCompleted_);
+    }
+    for (auto& done : ready) {
+        for (auto& c : conns_) {
+            if (c->id != done.connId) continue;
+            if (!c->dead && c->state == Conn::Deferred) {
+                if (done.response.sse &&
+                    sseClients_.load() >= options_.maxSseClients) {
+                    done.response =
+                        HttpResponse::text(503, "{\"error\":\"sse slots busy\"}");
+                    done.response.extraHeaders.push_back({"Retry-After", "5"});
+                }
+                respond(*c, done.response);
+            }
+            break;
+        }
+    }
 }
 
 void HttpServer::broadcastSse(const std::string& frame) {
@@ -299,40 +379,68 @@ void HttpServer::acceptPending() {
             conns_.erase(reusable);
         }
         auto c = std::make_unique<Conn>();
+        c->id = nextConnId_++;
         c->fd = fd;
         c->lastActivity = nowMs();
         conns_.push_back(std::move(c));
     }
 }
 
-void HttpServer::handleReadable(Conn& c) {
-    uint8_t buf[4096];
+void HttpServer::handleReadable(Conn& c, uint8_t* readBuf, size_t readBufSize) {
     for (;;) {
-        int n = net_recv(c.fd, buf, sizeof(buf));
-        if (n > 0) {
-            c.lastActivity = nowMs();
-            if (c.state == Conn::Sse || c.state == Conn::Write) {
-                // Data during a response (or SSE chatter): ignore the bytes;
-                // for SSE a read of 0 below is how we learn the tab closed.
-                continue;
-            }
-            c.inbuf.append((const char*)buf, (size_t)n);
-            if (c.inbuf.size() > options_.headerCap + options_.bodyCap + 16) {
+        const bool needBytes =
+            c.state == Conn::Sse || c.state == Conn::Write ||
+            c.state == Conn::Deferred ||
+            (c.state == Conn::ReadHeaders &&
+             c.inbuf.size() <= options_.headerCap &&
+             c.inbuf.find("\r\n\r\n") == std::string::npos) ||
+            (c.state == Conn::ReadBody && c.inbuf.size() < c.bodyExpected);
+
+        bool socketDrained = !needBytes;
+        if (needBytes) {
+            for (;;) {
+                size_t want = readBufSize;
+                if (c.state == Conn::ReadBody && c.inbuf.size() < c.bodyExpected) {
+                    const size_t remaining = c.bodyExpected - c.inbuf.size();
+                    if (remaining < want) want = remaining;
+                }
+                int n = net_recv(c.fd, readBuf, want);
+                if (n > 0) {
+                    c.lastActivity = nowMs();
+                    if (c.state == Conn::Sse || c.state == Conn::Write) {
+                        // Data during a response (or SSE chatter): ignore the bytes;
+                        // for SSE a read of 0 below is how we learn the tab closed.
+                        continue;
+                    }
+                    c.inbuf.append((const char*)readBuf, (size_t)n);
+                    if (c.inbuf.size() > options_.headerCap + options_.bodyCap + 16) {
+                        c.dead = true;
+                        return;
+                    }
+                    if (c.state == Conn::ReadHeaders &&
+                        (c.inbuf.size() > options_.headerCap ||
+                         c.inbuf.find("\r\n\r\n") != std::string::npos)) {
+                        break;
+                    }
+                    if (c.state == Conn::ReadBody &&
+                        c.inbuf.size() >= c.bodyExpected) {
+                        break;
+                    }
+                    continue;
+                }
+                if (n == 0) {
+                    c.dead = true;
+                    return;
+                }
+                if (errno == EAGAIN || errno == EWOULDBLOCK) {
+                    socketDrained = true;
+                    break;
+                }
                 c.dead = true;
                 return;
             }
-            continue;
         }
-        if (n == 0) {
-            c.dead = true;
-            return;
-        }
-        if (errno == EAGAIN || errno == EWOULDBLOCK) break;
-        c.dead = true;
-        return;
-    }
 
-    for (;;) {
         if (c.state == Conn::ReadHeaders) {
             int errStatus = 0;
             long consumed =
@@ -355,7 +463,8 @@ void HttpServer::handleReadable(Conn& c) {
             }
             std::string cl = c.req.header("content-length");
             if (cl.empty()) {
-                if (c.req.method == "POST" || c.req.method == "PATCH") {
+                if (c.req.method == "POST" || c.req.method == "PUT" ||
+                    c.req.method == "PATCH") {
                     respond(c, HttpResponse::text(
                                    411, "{\"error\":\"length required\"}"));
                     c.closeAfter = true;
@@ -379,13 +488,22 @@ void HttpServer::handleReadable(Conn& c) {
                 }
                 c.bodyExpected = (size_t)v;
             }
+            if (c.bodyExpected > c.inbuf.capacity())
+                c.inbuf.reserve(c.bodyExpected);
             c.state = Conn::ReadBody;
+            if (c.inbuf.size() < c.bodyExpected) {
+                if (socketDrained) return;
+                continue;
+            }
         }
         if (c.state == Conn::ReadBody) {
-            if (c.inbuf.size() < c.bodyExpected) return;
-            // Large remote NRO uploads are commonly the only body buffered on
-            // this connection. Swap instead of copying so a 15+ MiB upload
-            // does not momentarily require twice its size on the Switch.
+            if (c.inbuf.size() < c.bodyExpected) {
+                if (socketDrained) return;
+                continue;
+            }
+            // Large remote NRO/catalog uploads are commonly the only body
+            // buffered on this connection. Swap instead of copying so a
+            // 15+ MiB upload does not momentarily require twice its size.
             if (c.inbuf.size() == c.bodyExpected) {
                 c.req.body.swap(c.inbuf);
             } else {
@@ -395,7 +513,10 @@ void HttpServer::handleReadable(Conn& c) {
             dispatch(c);
             if (c.state != Conn::ReadHeaders) return;
             // keep-alive with pipelined bytes already buffered: parse again
-            if (c.inbuf.empty()) return;
+            if (c.inbuf.empty()) {
+                if (socketDrained) return;
+                continue;
+            }
             continue;
         }
         return;
@@ -415,6 +536,10 @@ void HttpServer::dispatch(Conn& c) {
         } catch (...) {
             resp = HttpResponse::text(500, "{\"error\":\"internal\"}");
         }
+    }
+    if (resp.asyncTask) {
+        enqueueAsync(c, std::move(resp.asyncTask));
+        return;
     }
     if (resp.sse && sseClients_.load() >= options_.maxSseClients) {
         resp = HttpResponse::text(503, "{\"error\":\"sse slots busy\"}");
@@ -511,6 +636,8 @@ void HttpServer::pumpWrite(Conn& c) {
     c.state = Conn::ReadHeaders;
     c.servedRequest = true;
     c.req = HttpRequest{};
+    if (c.inbuf.empty() && c.inbuf.capacity() > 64 * 1024)
+        std::string().swap(c.inbuf);
     c.outHead.clear();
     c.outHeadOff = 0;
     c.outBody = nullptr;
@@ -524,9 +651,12 @@ void HttpServer::pumpWrite(Conn& c) {
 }
 
 void HttpServer::loopMain() {
+    configureBackgroundThread(1, 0x34);
     uint64_t lastTick = nowMs();
     std::vector<struct pollfd> pfds;
+    std::vector<uint8_t> readBuf(32 * 1024);
     while (!stopping_.load()) {
+        drainCompletedAsync();
         ensureListener();
         pfds.clear();
         size_t listenerIdx = (size_t)-1;
@@ -535,13 +665,17 @@ void HttpServer::loopMain() {
             pfds.push_back({listenFd_, POLLIN, 0});
         }
         size_t connBase = pfds.size();
+        bool hasDeferred = false;
         for (auto& c : conns_) {
+            if (c->state == Conn::Deferred) hasDeferred = true;
             short ev = POLLIN;
             if (c->wantsWrite()) ev |= POLLOUT;
             pfds.push_back({c->fd, ev, 0});
         }
 
-        int r = poll(pfds.data(), (nfds_t)pfds.size(), 250);
+        const int pollTimeoutMs = hasDeferred ? 20 : 250;
+        int r = poll(pfds.data(), (nfds_t)pfds.size(), pollTimeoutMs);
+        drainCompletedAsync();
         uint64_t now = nowMs();
 
         if (r > 0) {
@@ -555,8 +689,9 @@ void HttpServer::loopMain() {
                 }
                 if (rev & POLLOUT) pumpWrite(c);
                 if (c.dead) continue;
-                if ((rev & (POLLIN | POLLHUP)) || !c.inbuf.empty())
-                    handleReadable(c);
+                if ((rev & (POLLIN | POLLHUP)) ||
+                    (c.state != Conn::Deferred && !c.inbuf.empty()))
+                    handleReadable(c, readBuf.data(), readBuf.size());
             }
             if (listenerIdx != (size_t)-1) {
                 short rev = pfds[listenerIdx].revents;
@@ -590,6 +725,8 @@ void HttpServer::loopMain() {
                 case Conn::ReadBody:
                     if (idle > options_.readTimeoutMs) c->dead = true;
                     break;
+                case Conn::Deferred:
+                    break;  // bounded by async task lifetime / client close
                 case Conn::Write:
                     if (idle > options_.writeTimeoutMs) c->dead = true;
                     break;

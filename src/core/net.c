@@ -91,6 +91,18 @@ socket_t net_udp_socket(uint16_t local_port) {
     return fd;
 }
 
+int net_set_udp_buffers(socket_t fd) {
+    int rx = NET_UDP_RECEIVE_BUFFER_SIZE;
+    int tx = NET_UDP_SEND_BUFFER_SIZE;
+    int ok_rx = (setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &rx, sizeof(rx)) == 0);
+    int ok_tx = (setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &tx, sizeof(tx)) == 0);
+    if (!ok_rx)
+        log_msg("[net] set UDP receive buffer (%d): %s\n", rx, strerror(errno));
+    if (!ok_tx)
+        log_msg("[net] set UDP send buffer (%d): %s\n", tx, strerror(errno));
+    return ok_rx && ok_tx;
+}
+
 socket_t net_tcp_listen(uint16_t port, int backlog) {
     socket_t fd = socket(AF_INET, SOCK_STREAM, 0);
     if (fd < 0) return INVALID_SOCK;

@@ -36,10 +36,17 @@ inline uint64_t requiredBytesOnInstallTarget(
         ? estimate.requiredBytes : estimate.packageBytes;
 }
 
+enum class StoragePoolKind {
+    Unknown,
+    SdCard,
+    Nand,
+};
+
 struct StorageSpaceSnapshot {
     uint64_t totalBytes = 0;
     uint64_t freeBytes = 0;
     bool available = false;
+    StoragePoolKind pool = StoragePoolKind::Unknown;
     std::string error;
 };
 
@@ -86,6 +93,17 @@ inline uint64_t installTargetSafetyMarginBytes(
 // unavailable without failing the other when that pool needs 0 bytes.
 // packageSafetyMarginBytes enforces extra headroom (e.g. kNandSafetyMarginBytes)
 // for target storage to protect system integrity.
+// Pass samePool explicitly when the caller knows whether both snapshots refer
+// to the same physical pool; the 4-argument overload derives samePool from
+// StorageSpaceSnapshot::pool (stamped by queryStorageSpace /
+// queryInstallStorageSpace) rather than fragile freeBytes equality.
+InstallSpaceCheck assessTransferSpace(
+    const InstallSpaceEstimate& estimate,
+    const StorageSpaceSnapshot& downloadStorage,
+    const StorageSpaceSnapshot& packageStorage,
+    uint64_t packageSafetyMarginBytes,
+    bool samePool);
+
 InstallSpaceCheck assessTransferSpace(
     const InstallSpaceEstimate& estimate,
     const StorageSpaceSnapshot& downloadStorage,

@@ -56,6 +56,11 @@ void dht_engine_set_idle_grace_ms(int ms);
  * Returns 0 without changing state if any attachment is still live. */
 int dht_engine_shutdown(void);
 
+/* Register an optional teardown hook invoked by dht_engine_shutdown() after
+ * the DHT engine stops (used by torrent.c to drain stopped-announce threads
+ * before curl_global_cleanup/socketExit). */
+void dht_engine_set_shutdown_hook(void (*hook)(void));
+
 /*
  * Cache file codec, exposed for tests. Format: "PXD1" magic, 20-byte node
  * ID, u16 LE count (<= DHT_CACHE_MAX_NODES), then count compact endpoints

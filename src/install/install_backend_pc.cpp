@@ -355,6 +355,39 @@ public:
         return true;
     }
 
+    bool discardCheckpoint(const std::string& taskId,
+                           const std::string& packageName,
+                           const std::string& state) override {
+        (void)taskId;
+        (void)packageName;
+        rollbackPackage();
+        error_.clear();
+        BlobReader in { state.data(), state.size(), 0 };
+        char magic[4] = {};
+        uint8_t fileOpen = 0;
+        std::string directory;
+        std::string filePath;
+        uint64_t expectedFile = 0;
+        uint64_t writtenFile = 0;
+        uint64_t expected = 0;
+        uint64_t installed = 0;
+        if (!in.raw(magic, sizeof(magic)) ||
+            std::memcmp(magic, "PCB1", sizeof(magic)) != 0 ||
+            !in.u8(fileOpen) || !in.str(directory) || !in.str(filePath) ||
+            !in.u64(expectedFile) || !in.u64(writtenFile) ||
+            !in.u64(expected) || !in.u64(installed) || !in.done() ||
+            fileOpen > 1 || writtenFile > expectedFile) {
+            return true;
+        }
+        if (!filePath.empty() && unlink(filePath.c_str()) != 0 &&
+            errno != ENOENT) {
+            error_ = std::string("Unable to remove partial PC installation file: ") +
+                     std::strerror(errno);
+            return false;
+        }
+        return true;
+    }
+
     uint64_t installedBytes() const override { return installed_; }
     uint64_t expectedBytes() const override { return expected_; }
     const std::string& error() const override { return error_; }

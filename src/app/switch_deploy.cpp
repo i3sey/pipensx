@@ -1,4 +1,5 @@
 #include "switch_deploy.hpp"
+#include "../platform/thread_affinity.hpp"
 #include "autorun_service.hpp"
 #include "port_archive_choice.hpp"
 #include <borealis/extern/nlohmann/json.hpp>
@@ -2040,6 +2041,10 @@ bool SwitchDeployService::remotePortRequest(const std::string& action, const std
     const std::string& body, std::string& json, std::string& error) {
     using Json = nlohmann::json;
     std::lock_guard<std::recursive_mutex> lock(layoutMutex_);
+    if (stopping_.load(std::memory_order_acquire)) {
+        error = "Deployment service is shutting down.";
+        return false;
+    }
     const auto sdRoot = sdRootForSwitchRoot(targetRoot_);
     if (action == "folders") {
         const auto request = Json::parse(body, nullptr, false);
@@ -2130,6 +2135,7 @@ bool SwitchDeployService::remotePortRequest(const std::string& action, const std
                 std::remove(temp.c_str()); error = "Unable to persist port destinations."; return false;
             }
             log_msg("[deploy] manual port destinations saved task=%s files=%zu\n", id.c_str(), rules.size());
+            offerPollGeneration_.fetch_add(1, std::memory_order_release);
         }
     } else if (action == "start") {
         if (!manual) { error = "Save and review port destinations first."; return false; }
@@ -2309,6 +2315,10 @@ bool SwitchDeployService::start(const std::string& taskId,
                                 bool overwriteConflicts,
                                 const SwitchDeployInspection* precomputedInspection) {
     std::lock_guard<std::recursive_mutex> layoutLock(layoutMutex_);
+    if (stopping_.load(std::memory_order_acquire)) {
+        error = "Deployment service is shutting down.";
+        return false;
+    }
     PortLayoutRules rules;
     bool manual = false;
     if (!loadLayout(taskId, rules, manual, error)) return false;
@@ -2414,8 +2424,23 @@ bool SwitchDeployService::start(const std::string& taskId,
     worker_ = std::thread([this, lease = std::move(*lease),
                            includeArchives, overwriteConflicts,
                            reusable = std::move(reusableInspection)]() mutable {
-        run(std::move(lease), includeArchives, overwriteConflicts,
-            std::move(reusable));
+        configureBackgroundThread(2, 0x36);
+        try {
+            run(std::move(lease), includeArchives, overwriteConflicts,
+                std::move(reusable));
+        } catch (const std::bad_alloc&) {
+            log_msg("[deploy] worker out of memory\n");
+            finish(SwitchDeployPhase::Failed, SwitchDeployProblem::NoRam,
+                   "Not enough free RAM to complete deployment.");
+        } catch (const std::exception& e) {
+            log_msg("[deploy] worker threw exception: %s\n", e.what());
+            finish(SwitchDeployPhase::Failed, SwitchDeployProblem::Io,
+                   std::string("Deployment failed: ") + e.what());
+        } catch (...) {
+            log_msg("[deploy] worker threw unknown exception\n");
+            finish(SwitchDeployPhase::Failed, SwitchDeployProblem::Io,
+                   "Deployment failed unexpectedly.");
+        }
     });
     log_msg("[deploy] worker started %s archives=%d overwrite=%d\n",
             taskId.c_str(), includeArchives ? 1 : 0,
@@ -2949,6 +2974,7 @@ void SwitchDeployService::finish(SwitchDeployPhase phase,
         offerHandled_.insert(std::move(taskId));
     }
     workerBusy_.store(false);
+    offerPollGeneration_.fetch_add(1, std::memory_order_release);
 }
 
 void SwitchDeployService::cancel() {
@@ -2956,11 +2982,20 @@ void SwitchDeployService::cancel() {
 }
 
 void SwitchDeployService::shutdown() {
-    cancel();
-    if (pollWorker_.joinable())
-        pollWorker_.join();
-    if (worker_.joinable())
-        worker_.join();
+    std::thread pollToJoin;
+    std::thread workerToJoin;
+    {
+        std::lock_guard<std::recursive_mutex> layoutLock(layoutMutex_);
+        stopping_.store(true, std::memory_order_release);
+        cancel();
+        pollToJoin = std::move(pollWorker_);
+        workerToJoin = std::move(worker_);
+    }
+    if (pollToJoin.joinable())
+        pollToJoin.join();
+    if (workerToJoin.joinable())
+        workerToJoin.join();
+    pollInFlight_.store(false, std::memory_order_release);
     workerBusy_.store(false);
 }
 
@@ -3038,11 +3073,15 @@ bool SwitchDeployService::deployAutorun(const std::string& taskId, std::string& 
 }
 
 bool SwitchDeployService::armAutoCopy(const std::string& taskId) {
-    return atomicWrite(autoCopyPath(appRoot_, taskId), "1");
+    const bool ok = atomicWrite(autoCopyPath(appRoot_, taskId), "1");
+    if (ok)
+        offerPollGeneration_.fetch_add(1, std::memory_order_release);
+    return ok;
 }
 
 void SwitchDeployService::clearAutoCopy(const std::string& taskId) {
     std::remove(autoCopyPath(appRoot_, taskId).c_str());
+    offerPollGeneration_.fetch_add(1, std::memory_order_release);
 }
 
 bool SwitchDeployService::autoCopyArmed(const std::string& taskId) const {
@@ -3240,20 +3279,43 @@ void SwitchDeployService::clearInspecting(const std::string& taskId) {
     }
 
 void SwitchDeployService::scheduleDeployOfferPoll() {
-    if (pollInFlight_.exchange(true))
+    std::lock_guard<std::recursive_mutex> layoutLock(layoutMutex_);
+    if (stopping_.load(std::memory_order_acquire))
         return;
+    if (workerBusy_.load() || snapshot().active())
+        return;
+    const uint64_t queueGen = manager_.queueGeneration();
+    const uint64_t offerGen =
+        offerPollGeneration_.load(std::memory_order_acquire);
+    if (queueGen == lastPolledQueueGeneration_ &&
+        offerGen == lastPolledOfferGeneration_)
+        return;
+    if (pollInFlight_.exchange(true, std::memory_order_acq_rel))
+        return;
+    lastPolledQueueGeneration_ = queueGen;
+    lastPolledOfferGeneration_ = offerGen;
     if (pollWorker_.joinable())
         pollWorker_.join();
+    offerPollRuns_.fetch_add(1, std::memory_order_relaxed);
     pollWorker_ = std::thread([this]() {
-        pollDeployOffers();
-        pollInFlight_.store(false);
+        configureBackgroundThread(2, 0x38);
+        try {
+            pollDeployOffers();
+        } catch (const std::exception& e) {
+            log_msg("[deploy] offer poll threw: %s\n", e.what());
+        } catch (...) {
+            log_msg("[deploy] offer poll threw unknown exception\n");
+        }
+        pollInFlight_.store(false, std::memory_order_release);
     });
 }
 
 void SwitchDeployService::pollDeployOffers() {
-    if (snapshot().active())
+    if (snapshot().active()) {
+        offerPollGeneration_.fetch_add(1, std::memory_order_release);
         return;
-    for (const DownloadTask& task : manager_.snapshot()) {
+    }
+    for (const DownloadTask& task : manager_.snapshotUi()) {
         if (!taskReadyForSwitchDeploy(task))
             continue;
         if (considerDeployOffer(task.id))
@@ -3277,6 +3339,7 @@ void SwitchDeployService::pollDeployOffers() {
                 pendingOffer_.reset();
         }
         clearInspecting(taskId);
+        offerPollGeneration_.fetch_add(1, std::memory_order_release);
         log_msg("[deploy] offer dismissed %s\n", taskId.c_str());
     }
 

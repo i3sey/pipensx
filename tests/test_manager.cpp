@@ -17,6 +17,7 @@ extern "C" {
 #include <string>
 #include <sys/stat.h>
 #include <thread>
+#include <type_traits>
 #include <vector>
 #include <unistd.h>
 
@@ -1305,6 +1306,10 @@ int main() {
     {
         std::string crashRoot = std::string(root) + "/crash-checkpoint-app";
         DownloadManager manager(crashRoot, true);
+        // Default periodic checkpoint cadence is 20-30s (25s) without fsync.
+        assert(manager.periodicCheckpointIntervalMs() >= 20000 &&
+               manager.periodicCheckpointIntervalMs() <= 30000);
+        manager.setPeriodicCheckpointIntervalMs(250);
         manager.setTorrentingEnabled(true);  // torrenting is off by default
         std::string crashId;
         assert(manager.importTorrent(downloadOnlySource,
@@ -1317,8 +1322,12 @@ int main() {
             usleep(10000);
         }
         assert(manager.snapshot()[0].status == DownloadStatus::Downloading);
+        // Wait briefly for the initial Downloading transition save to settle,
+        // then observe a periodic checkpoint firing without an fsync().
+        usleep(50000);
+        const uint64_t fsyncBeforeCheckpoint = manager.persistenceFsyncCount();
         bool checkpointed = false;
-        for (int i = 0; i < 1500; ++i) {
+        for (int i = 0; i < 500; ++i) {
             auto task = manager.snapshot()[0];
             if (task.status == DownloadStatus::Downloading &&
                 !task.resumeBitfield.empty()) {
@@ -1328,7 +1337,11 @@ int main() {
             usleep(10000);
         }
         assert(checkpointed);
+        usleep(50000);
+        assert(manager.persistenceFsyncCount() == fsyncBeforeCheckpoint);
         manager.shutdown();
+        // Clean shutdown must fsync the latest non-fsync checkpoint durably.
+        assert(manager.persistenceFsyncCount() > fsyncBeforeCheckpoint);
         {
             DownloadManager reloaded(crashRoot, false);
             assert(reloaded.snapshot()[0].resumeBitfield ==
@@ -1791,6 +1804,75 @@ int main() {
             assert(tasks[0].resumeBitfield.size() == 1 &&
                    tasks[0].resumeBitfield[0] == 0x80);
         }
+    }
+
+    // BUG-076: autorun*Root() return by value, queueGeneration() tracks
+    // mutations, import rollback removes by taskId on persist failure without
+    // corrupting other tasks, and shutdown() exits debrid cleanup immediately.
+    {
+        const std::string bugRoot = std::string(root) + "/bug076";
+        removeAll(bugRoot);
+        DownloadManager manager(bugRoot, false);
+        static_assert(std::is_same_v<decltype(manager.autorunWineRoot()), std::string>,
+                      "autorunWineRoot() must return std::string by value");
+        static_assert(std::is_same_v<decltype(manager.autorunGamesRoot()), std::string>,
+                      "autorunGamesRoot() must return std::string by value");
+        manager.setAutorunWineRoot("/tmp/wine-test");
+        manager.setAutorunGamesRoot("/tmp/games-test");
+        assert(manager.autorunWineRoot() == "/tmp/wine-test");
+        assert(manager.autorunGamesRoot() == "/tmp/games-test");
+
+        const uint64_t gen0 = manager.queueGeneration();
+        pipensx::DebridImport first;
+        first.infoHash = "1111111111111111111111111111111111111111";
+        first.name = "FirstTask";
+        first.totalBytes = 1024;
+        first.mode = TransferMode::DownloadOnly;
+        first.provider = pipensx::DebridProviderKind::TorBox;
+        std::string firstId, err;
+        assert(manager.importDebrid(first, firstId, err));
+        const uint64_t gen1 = manager.queueGeneration();
+        assert(gen1 > gen0);
+        assert(manager.queueGeneration() == gen1); // Stable while idle.
+
+        // Force persistState() to fail by replacing queue.bencode.tmp with a
+        // non-empty directory so the writer cannot open/overwrite it.
+        const std::string blocker = bugRoot + "/queue.bencode.tmp";
+        assert(mkdir(blocker.c_str(), 0755) == 0);
+        {
+            std::ofstream child(blocker + "/lock", std::ios::binary);
+            child << "block";
+        }
+        pipensx::DebridImport second;
+        second.infoHash = "2222222222222222222222222222222222222222";
+        second.name = "FailingTask";
+        second.totalBytes = 2048;
+        second.mode = TransferMode::DownloadOnly;
+        second.provider = pipensx::DebridProviderKind::TorBox;
+        std::string secondId;
+        err.clear();
+        assert(!manager.importDebrid(second, secondId, err));
+        assert(!err.empty());
+        // First task remains intact; second task was rolled back by taskId.
+        const auto remaining = manager.snapshot();
+        assert(remaining.size() == 1);
+        assert(remaining[0].id == firstId);
+        assert(!manager.hasTask(second.infoHash));
+        removeAll(blocker);
+
+        // Queue several unreachable TorrServer cleanups (non-routable port on
+        // loopback) and verify shutdown() does not hang draining the queue.
+        manager.setTorrserverUrl("http://127.0.0.1:1");
+        for (int i = 0; i < 5; ++i) {
+            manager.cleanupDebridAsync(pipensx::DebridProviderKind::TorrServer,
+                                       "deadbeef" + std::to_string(i));
+        }
+        const auto stopStart = std::chrono::steady_clock::now();
+        manager.shutdown();
+        const auto stopElapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now() - stopStart).count();
+        assert(stopElapsed < 5000);
+        removeAll(bugRoot);
     }
 
     dht_engine_shutdown();

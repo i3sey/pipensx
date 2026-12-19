@@ -1,4 +1,5 @@
 #include "web_add_queue.hpp"
+#include "../platform/thread_affinity.hpp"
 
 #include "add_release.hpp"
 #include "install_space.hpp"
@@ -194,6 +195,7 @@ void WebAddQueue::shutdown() {
 }
 
 void WebAddQueue::workerMain() {
+    configureBackgroundThread(1, 0x34);
     for (;;) {
         std::string jobId;
         {

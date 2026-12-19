@@ -1,0 +1,8 @@
+name = "pipensx-collections"
+main = "src/index.js"
+compatibility_date = "2026-01-01"
+
+[[d1_databases]]
+binding = "DB"
+database_name = "pipensx-collections"
+database_id = "8308a328-6304-45fc-9ace-452784710c73"

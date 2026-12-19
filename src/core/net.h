@@ -27,6 +27,8 @@ typedef int socket_t;
 #define INVALID_SOCK (-1)
 #define NET_TCP_RECEIVE_BUFFER_SIZE (256 * 1024)
 #define NET_TCP_RECEIVE_BUFFER_FALLBACK_SIZE (128 * 1024)
+#define NET_UDP_RECEIVE_BUFFER_SIZE (256 * 1024)
+#define NET_UDP_SEND_BUFFER_SIZE    (64 * 1024)
 
 /* Resolve hostname to IPv4 address; returns 1 on success */
 int net_resolve(const char *host, uint16_t port, struct sockaddr_in *out);
@@ -41,6 +43,9 @@ int net_set_tcp_receive_buffer(socket_t fd);
 
 /* Create nonblocking UDP socket bound to local_port (0 = any) */
 socket_t net_udp_socket(uint16_t local_port);
+
+/* Best-effort enlargement of UDP SO_RCVBUF/SO_SNDBUF for μTP bursts. */
+int net_set_udp_buffers(socket_t fd);
 
 /* Create nonblocking listening TCP socket bound to port (0 = ephemeral).
    Returns INVALID_SOCK on failure. */

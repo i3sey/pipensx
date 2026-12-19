@@ -30,6 +30,8 @@ struct RetroRomOperation {
     std::string coverUrl;
     bool ready = false;
     bool createForwarder = false;
+    std::string prepareState;
+    std::string lastError;
     std::vector<RetroRomGame> games;
 
     bool imported() const { return id.rfind("import-", 0) == 0; }
@@ -104,6 +106,8 @@ class RetroRomStore {
                  std::string& error, PrepareProgress progress = {}) const;
     bool select(const std::string& id, const std::vector<std::string>& games,
                 std::string& error) const;
+    bool setPrepareOutcome(const std::string& id, const std::string& state,
+                           const std::string& lastError, std::string& error) const;
     bool removeOperation(const std::string& operationId, bool deletePreparedFiles,
                          std::string& error) const;
 

@@ -18,12 +18,15 @@ const bytes = value => {
 };
 const speed = value => bytes(value) + (lang === "ru" ? "/с" : "/s");
 const activeStates = new Set(["Checking", "Fetching", "Downloading", "Installing", "Committing", "Verifying", "Removing"]);
-const pages = ["downloads", "catalog", "library", "settings", "maintenance", "add"];
+const pages = ["downloads", "catalog", "collections", "library", "settings", "maintenance", "add"];
 let state = { tasks: [], jobs: [], summary: {}, storage: {}, source: {} };
 let stateLoaded = false, features = {}, online = null, restarting = false;
 let catalog = null, catalogBusy = false, catalogSection = "games", favoritesOnly = false;
 let catalogGeneration = null;
 let favorites = new Set(), selected = new Set(), filteredCatalog = [], shown = 0;
+let collectionsData = null, collectionsBusy = false, collectionsTab = "mine";
+let openCollectionDetails = new Set();
+let activeCollectionFilter = null, titleIdToName = new Map();
 let library = null, libraryBusy = false, settings = null, logText = "", logBusy = false;
 let updateStatus = null, updateBusy = false, toastTimer, pendingPin, navigating = false;
 let instanceId = null;
@@ -166,6 +169,7 @@ function showPage() {
   navigating = true;
   if (current === "downloads") renderDownloads();
   if (current === "catalog") loadCatalog();
+  if (current === "collections") loadCollections();
   if (current === "library") loadLibrary();
   if (current === "settings" && !settings) loadSettings();
   if (current === "maintenance") { loadUpdate(); loadLogs(); loadMaintenance(); }
@@ -356,6 +360,12 @@ async function loadCatalog(force = false) {
   $("catalog-status").textContent = t("web.loading");
   try {
     catalog = (await api("/api/catalog")).filter(entry => entry.section !== "autorun");
+    titleIdToName = new Map();
+    for (const entry of catalog) {
+      const tid = String(entry.titleId || "").trim().toLowerCase();
+      if (/^[0-9a-f]{16}$/.test(tid) && !titleIdToName.has(tid))
+        titleIdToName.set(tid, entry.title || tid);
+    }
     catalogGeneration = state.catalogGeneration;
     if (features.favorites) favorites = new Set((await api("/api/favorites")).hashes);
     for (const [id, field, empty] of [["flt-genre", "genre", "catalog.allGenres"], ["flt-year", "year", "catalog.allYears"]]) {
@@ -382,7 +392,11 @@ function ruTier(entry) {
 function renderCatalog() {
   if (!catalog) return;
   const query = $("catalog-search").value.trim().toLowerCase(), genre = $("flt-genre").value, year = $("flt-year").value, size = $("flt-size").value, langFilter = $("flt-lang").value;
-  const section = catalog.filter(entry => favoritesOnly ? favorites.has(entry.infoHash) : entry.section === catalogSection);
+  $("catalog-collection-bar").hidden = !activeCollectionFilter;
+  if (activeCollectionFilter) $("catalog-collection-label").textContent = t("col.filtering", activeCollectionFilter.title);
+  const section = activeCollectionFilter
+    ? activeCollectionFilter.items
+    : catalog.filter(entry => favoritesOnly ? favorites.has(entry.infoHash) : entry.section === catalogSection);
   filteredCatalog = section.filter(entry => [entry.title, entry.developer, entry.publisher].some(value => String(value || "").toLowerCase().includes(query)) &&
     (!genre || entry.genre === genre) && (!year || String(entry.year) === year) &&
     (!size || (size === "small" ? entry.size < 4 * 1024 ** 3 : size === "medium" ? entry.size >= 4 * 1024 ** 3 && entry.size <= 10 * 1024 ** 3 : entry.size > 10 * 1024 ** 3)) &&
@@ -444,11 +458,13 @@ function renderSelection() {
   $("selected-count").textContent = t("web.selected", selected.size);
 }
 for (const section of ["games", "ports", "favorites"]) $("catalog-" + section).onclick = () => {
+  activeCollectionFilter = null;
   favoritesOnly = section === "favorites";
   if (!favoritesOnly) catalogSection = section;
   for (const name of ["games", "ports", "favorites"]) $("catalog-" + name).setAttribute("aria-pressed", String(name === section));
   renderCatalog();
 };
+$("catalog-collection-clear").onclick = () => { activeCollectionFilter = null; renderCatalog(); };
 for (const id of ["catalog-search", "flt-genre", "flt-year", "flt-size", "flt-lang", "flt-sort"]) $(id).addEventListener(id.endsWith("search") ? "input" : "change", renderCatalog);
 $("catalog-select-mode").onchange = () => { if (!$("catalog-select-mode").checked) selected.clear(); renderCatalog(); };
 $("catalog-more").onclick = appendCatalog;
@@ -759,6 +775,7 @@ $("browser-language").onchange = () => {
   translate(); renderDevice(); if (online !== null) setConnection(online);
   if (page() === "downloads") renderDownloads();
   if (catalog) renderCatalog();
+  if (collectionsData) renderCollections();
   if (library) renderLibrary();
   document.title = (page() === "maintenance" ? t("web.maintenance") : page() === "add" ? t("web.add") : t("tabs." + page())) + " · pipensx";
 };
@@ -1090,6 +1107,378 @@ async function showPortFolders(index, path) {
     () => showPortFolders(index, button.dataset.portFolder)));
 }
 
+function safeHttpUrl(url) {
+  try { return ["http:", "https:"].includes(new URL(url).protocol); }
+  catch { return false; }
+}
+async function loadCollections(force = false) {
+  if (!features.collections || collectionsBusy) return;
+  if (collectionsData && !force) { renderCollections(); return; }
+  collectionsBusy = true;
+  $("col-status").hidden = false;
+  $("col-status").textContent = t("web.loading");
+  try {
+    collectionsData = await api("/api/collections");
+    renderCollections();
+  } catch (error) {
+    $("col-status").hidden = false;
+    $("col-status").textContent = errorText(error);
+  } finally { collectionsBusy = false; }
+}
+function renderCollectionGamesPreview(scopeKey, col) {
+  const tids = col.title_ids || [];
+  if (!tids.length) return "";
+  const notes = col.notes && typeof col.notes === "object" ? col.notes : {};
+  let noteCount = 0;
+  const rows = tids.map(rawTid => {
+    const tid = String(rawTid || "").trim().toLowerCase();
+    const name = titleIdToName.get(tid);
+    const note = typeof notes[tid] === "string" ? notes[tid].trim() : "";
+    if (note) noteCount++;
+    return '<li><div class="col-game-row"><span>' + esc(name || tid) + '</span>' +
+      (name ? '<small>' + esc(tid) + '</small>' : "") + '</div>' +
+      (note ? '<p class="col-game-note">' + esc("«" + note + "»") + '</p>' : "") + '</li>';
+  }).join("");
+  const summary = noteCount > 0
+    ? t("col.gamesWithNotes", tids.length, noteCount)
+    : t("col.showGames", tids.length);
+  const openAttr = openCollectionDetails.has(scopeKey) ? " open" : "";
+  return '<details class="col-games-details" data-col-details="' + esc(scopeKey) + '"' + openAttr + '>' +
+    '<summary>' + esc(summary) + '</summary>' +
+    '<ul class="col-games-list">' + rows + '</ul></details>';
+}
+function renderCollections() {
+  if (!collectionsData) return;
+  const identity = collectionsData.identity || {};
+  if (document.activeElement !== $("col-default-author"))
+    $("col-default-author").value = identity.author || "";
+  $("col-pubkey").textContent = identity.has_identity && identity.pubkey
+    ? "ID: " + identity.pubkey.slice(0, 12) + "…" : "";
+  $("col-tab-mine").setAttribute("aria-pressed", String(collectionsTab === "mine"));
+  $("col-tab-community").setAttribute("aria-pressed", String(collectionsTab === "community"));
+  const items = collectionsTab === "mine" ? (collectionsData.local || []) : (collectionsData.community || []);
+  $("col-status").hidden = items.length > 0;
+  $("col-status").textContent = t(collectionsTab === "mine" ? "col.emptyMine" : "col.emptyCommunity");
+  if (collectionsTab === "mine") {
+    $("col-list").innerHTML = items.map(col => {
+      const count = (col.title_ids || []).length;
+      const badge = col.published
+        ? '<span class="col-badge published">' + esc(t("col.published")) + "</span>" +
+          '<span class="col-badge">♥ ' + esc(col.remote_likes || 0) + "</span>"
+        : '<span class="col-badge">' + esc(t("col.draft")) + "</span>";
+      const share = col.published && safeHttpUrl(col.share_url)
+        ? '<a class="col-share" href="' + esc(col.share_url) + '" target="_blank" rel="noopener noreferrer">' + esc(col.share_url) + "</a>"
+        : "";
+      return '<article class="task"><div class="task-heading"><h2>' + esc(col.title) +
+        '</h2><div class="col-badges">' + badge + '</div></div>' +
+        (col.description ? "<p>" + esc(col.description) + "</p>" : "") +
+        '<div class="task-meta"><span>' + esc(col.author || "") + '</span><span>' +
+        esc(t("col.gamesCount", count)) + "</span></div>" + share +
+        renderCollectionGamesPreview("user:" + col.id, col) +
+        '<div class="task-actions">' +
+        '<button class="primary" type="button" data-col-view="user:' + esc(col.id) + '" data-col-title="' + esc(col.title) + '">' + esc(t("col.viewCatalog")) + "</button>" +
+        '<button type="button" data-col-edit="' + esc(col.id) + '">' + esc(t("col.edit")) + "</button>" +
+        '<button type="button" data-col-publish="' + esc(col.id) + '"' + (count === 0 ? " disabled" : "") + ">" +
+          esc(t(col.published ? "col.updateRemote" : "col.publish")) + "</button>" +
+        (col.published ? '<button type="button" data-col-unpublish="' + esc(col.id) + '">' + esc(t("col.unpublish")) + "</button>" : "") +
+        '<button type="button" data-col-export="' + esc(col.id) + '">' + esc(t("col.export")) + "</button>" +
+        '<button type="button" class="danger" data-col-delete="' + esc(col.id) + '">' + esc(t("task.remove")) + "</button>" +
+        "</div></article>";
+    }).join("");
+  } else {
+    $("col-list").innerHTML = items.map(col => {
+      const count = (col.title_ids || []).length;
+      const liked = Boolean(col.liked);
+      return '<article class="task"><div class="task-heading"><h2>' + esc(col.title) +
+        '</h2><div class="col-badges"><span class="col-badge">♥ ' + esc(col.likes || 0) + '</span></div></div>' +
+        (col.description ? "<p>" + esc(col.description) + "</p>" : "") +
+        '<div class="task-meta"><span>' + esc(col.author || "") + '</span><span>' +
+        esc(t("col.gamesCount", count)) + "</span></div>" +
+        renderCollectionGamesPreview("comm:" + col.id, col) +
+        '<div class="task-actions">' +
+        '<button class="primary" type="button" data-col-view="comm:' + esc(col.id) + '" data-col-title="' + esc(col.title) + '">' + esc(t("col.viewCatalog")) + "</button>" +
+        '<button type="button" data-col-like="' + esc(col.id) + '" aria-pressed="' + liked + '">♥ ' + esc(t(liked ? "col.unlike" : "col.like")) + "</button>" +
+        '<button type="button" data-col-copy="' + esc(col.id) + '">' + esc(t("col.copyLocal")) + "</button>" +
+        "</div></article>";
+    }).join("");
+  }
+}
+async function viewCollectionInCatalog(key, title) {
+  if (!catalog) await loadCatalog();
+  const items = await api("/api/catalog?collection=" + encodeURIComponent(key));
+  activeCollectionFilter = { key, title, items };
+  favoritesOnly = false;
+  location.hash = "#catalog";
+  renderCatalog();
+}
+function openCollectionEditor(existing = null) {
+  const picked = [...(existing?.title_ids || [])].map(tid => String(tid || "").trim().toLowerCase());
+  const notes = {};
+  if (existing?.notes && typeof existing.notes === "object") {
+    for (const [k, v] of Object.entries(existing.notes)) {
+      const tid = String(k || "").trim().toLowerCase();
+      if (typeof v === "string" && v.trim()) notes[tid] = v;
+    }
+  }
+  const defaultAuthor = existing?.author || collectionsData?.identity?.author || "";
+  modal(t(existing ? "col.edit" : "col.create"),
+    '<form id="col-edit-form" class="col-form">' +
+    '<label><span>' + esc(t("col.title")) + '</span><input id="col-edit-title" type="text" required minlength="3" maxlength="64" value="' + esc(existing?.title || "") + '"></label>' +
+    '<label><span>' + esc(t("col.description")) + '</span><textarea id="col-edit-desc" rows="2" maxlength="280">' + esc(existing?.description || "") + '</textarea></label>' +
+    '<label><span>' + esc(t("col.author")) + '</span><input id="col-edit-author" type="text" maxlength="32" value="' + esc(defaultAuthor) + '"></label>' +
+    '<div class="col-search-row"><label><span>' + esc(t("col.searchGames")) + '</span><input id="col-game-search" type="search" autocomplete="off"></label>' +
+    '<button id="col-add-manual" type="button">' + esc(t("col.addManual")) + '</button></div>' +
+    '<div id="col-search-results" class="col-search-results" hidden></div>' +
+    '<small id="col-picked-label"></small><div id="col-picked" class="col-picked"></div>' +
+    '</form>',
+    '<button id="col-edit-save" type="submit" form="col-edit-form" class="primary">' + esc(t("col.save")) + '</button>');
+
+  const renderPicked = () => {
+    $("col-picked-label").textContent = t("col.selectedGames", picked.length);
+    $("col-picked").innerHTML = picked.map(tid => {
+      const name = titleIdToName.get(tid);
+      const displayName = name || tid;
+      return '<div class="col-picked-row">' +
+        '<div class="col-picked-head">' +
+        '<span class="col-picked-title" title="' + esc(name ? name + " (" + tid + ")" : tid) + '">' + esc(displayName) + '</span>' +
+        (name ? '<small>' + esc(tid) + '</small>' : "") +
+        '<button type="button" data-col-rm="' + esc(tid) + '" aria-label="' + esc(t("task.remove")) + '">×</button>' +
+        '</div>' +
+        '<input type="text" class="col-note-input" maxlength="120" data-col-note="' + esc(tid) + '" ' +
+        'placeholder="' + esc(t("col.notePlaceholder")) + '" aria-label="' + esc(t("col.note")) + '" ' +
+        'value="' + esc(notes[tid] || "") + '">' +
+        '</div>';
+    }).join("");
+  };
+  const addTid = raw => {
+    const tid = String(raw || "").trim().toLowerCase();
+    if (!/^[0-9a-f]{16}$/.test(tid)) { toast(t("col.invalidTitleId"), true); return; }
+    if (picked.includes(tid)) return;
+    if (picked.length >= 150) { toast(t("col.limitReached"), true); return; }
+    picked.push(tid);
+    renderPicked();
+  };
+  const renderSearch = () => {
+    const q = $("col-game-search").value.trim().toLowerCase();
+    const box = $("col-search-results");
+    if (!q || !catalog) { box.hidden = true; box.innerHTML = ""; return; }
+    const seen = new Set();
+    const matches = [];
+    for (const entry of catalog) {
+      const tid = String(entry.titleId || "").trim().toLowerCase();
+      if (!/^[0-9a-f]{16}$/.test(tid) || seen.has(tid) || picked.includes(tid)) continue;
+      if ((entry.title || "").toLowerCase().includes(q) || tid.includes(q)) {
+        seen.add(tid);
+        matches.push({ title: entry.title || tid, tid });
+        if (matches.length >= 20) break;
+      }
+    }
+    box.hidden = matches.length === 0;
+    box.innerHTML = matches.map(m =>
+      '<button type="button" class="col-search-item" data-col-add="' + esc(m.tid) + '"><span>' +
+      esc(m.title) + '</span><small>' + esc(m.tid) + "</small></button>").join("");
+  };
+  $("col-picked").oninput = event => {
+    const input = event.target.closest("[data-col-note]");
+    if (!input) return;
+    const tid = input.dataset.colNote;
+    if (input.value.trim()) notes[tid] = input.value;
+    else delete notes[tid];
+  };
+  $("col-picked").onclick = event => {
+    const btn = event.target.closest("[data-col-rm]");
+    if (!btn) return;
+    const tid = btn.dataset.colRm;
+    const idx = picked.indexOf(tid);
+    if (idx >= 0) {
+      picked.splice(idx, 1);
+      delete notes[tid];
+      renderPicked();
+      renderSearch();
+    }
+  };
+  $("col-search-results").onclick = event => {
+    const btn = event.target.closest("[data-col-add]");
+    if (!btn) return;
+    addTid(btn.dataset.colAdd);
+    renderSearch();
+  };
+  $("col-add-manual").onclick = () => {
+    addTid($("col-game-search").value);
+    $("col-game-search").value = "";
+    renderSearch();
+  };
+  $("col-game-search").oninput = renderSearch;
+  renderPicked();
+  if (!catalog) loadCatalog().then(() => { renderSearch(); renderPicked(); }).catch(() => {});
+
+  $("col-edit-form").onsubmit = event => {
+    event.preventDefault();
+    busy($("col-edit-save"), async () => {
+      const cleanNotes = {};
+      for (const tid of picked) {
+        const val = String(notes[tid] || "").trim();
+        if (val) cleanNotes[tid] = val;
+      }
+      const payload = {
+        title: $("col-edit-title").value.trim(),
+        description: $("col-edit-desc").value.trim(),
+        author: $("col-edit-author").value.trim(),
+        title_ids: picked,
+        notes: cleanNotes
+      };
+      if (existing) {
+        await api("/api/collections/" + encodeURIComponent(existing.id), {
+          method: "PUT", headers: { "Content-Type": "application/json" }, body: JSON.stringify(payload)
+        });
+      } else {
+        await post("/api/collections", payload);
+      }
+      $("modal").close();
+      toast(t("col.saved"));
+      collectionsTab = "mine";
+      await loadCollections(true);
+    });
+  };
+}
+function openImportCollectionModal() {
+  modal(t("col.import"),
+    '<p class="muted">' + esc(t("col.importHelp")) + '</p>' +
+    '<form id="col-import-form" class="col-form">' +
+    '<label class="file-field"><span>' + esc(t("col.importFile")) + '</span><input id="col-import-file" type="file" accept=".json,application/json"></label>' +
+    '<label><span>' + esc(t("col.importPaste")) + '</span><textarea id="col-import-text" rows="8" required spellcheck="false"></textarea></label>' +
+    '</form>',
+    '<button id="col-import-submit" type="submit" form="col-import-form" class="primary">' + esc(t("col.import")) + '</button>');
+  $("col-import-file").onchange = async () => {
+    const file = $("col-import-file").files[0];
+    if (file) $("col-import-text").value = await file.text();
+  };
+  $("col-import-form").onsubmit = event => {
+    event.preventDefault();
+    busy($("col-import-submit"), async () => {
+      await api("/api/collections/import", {
+        method: "POST", headers: { "Content-Type": "application/json" }, body: $("col-import-text").value
+      });
+      $("modal").close();
+      toast(t("col.imported"));
+      collectionsTab = "mine";
+      await loadCollections(true);
+    });
+  };
+}
+function openFromFavoritesModal() {
+  const defaultAuthor = collectionsData?.identity?.author || "";
+  modal(t("col.fromFavorites"),
+    '<form id="col-fav-form" class="col-form">' +
+    '<label><span>' + esc(t("col.title")) + '</span><input id="col-fav-title" type="text" required minlength="3" maxlength="64" value="' + esc(t("web.favorites")) + '"></label>' +
+    '<label><span>' + esc(t("col.description")) + '</span><textarea id="col-fav-desc" rows="2" maxlength="280"></textarea></label>' +
+    '<label><span>' + esc(t("col.author")) + '</span><input id="col-fav-author" type="text" maxlength="32" value="' + esc(defaultAuthor) + '"></label>' +
+    '</form>',
+    '<button id="col-fav-submit" type="submit" form="col-fav-form" class="primary">' + esc(t("col.create")) + '</button>');
+  $("col-fav-form").onsubmit = event => {
+    event.preventDefault();
+    busy($("col-fav-submit"), async () => {
+      await post("/api/collections/from-favorites", {
+        title: $("col-fav-title").value.trim(),
+        description: $("col-fav-desc").value.trim(),
+        author: $("col-fav-author").value.trim()
+      });
+      $("modal").close();
+      toast(t("col.saved"));
+      collectionsTab = "mine";
+      await loadCollections(true);
+    });
+  };
+}
+$("col-tab-mine").onclick = () => { collectionsTab = "mine"; renderCollections(); };
+$("col-tab-community").onclick = () => { collectionsTab = "community"; renderCollections(); };
+$("col-create").onclick = () => openCollectionEditor(null);
+$("col-from-favorites").onclick = () => openFromFavoritesModal();
+$("col-import").onclick = () => openImportCollectionModal();
+$("col-refresh").onclick = event => busy(event.currentTarget, async () => {
+  await post("/api/collections/refresh", {});
+  await loadCollections(true);
+}, $("col-status"));
+$("col-author-form").onsubmit = event => {
+  event.preventDefault();
+  busy($("col-author-save"), async () => {
+    const res = await api("/api/collections/author", {
+      method: "PUT", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ author: $("col-default-author").value.trim() })
+    });
+    if (collectionsData && res.identity) collectionsData.identity = res.identity;
+    toast(t("col.authorSaved"));
+    renderCollections();
+  });
+};
+$("col-list").addEventListener("toggle", event => {
+  const details = event.target;
+  if (details.tagName !== "DETAILS" || !details.dataset.colDetails) return;
+  const key = details.dataset.colDetails;
+  if (details.open) {
+    openCollectionDetails.add(key);
+    if (!catalog && !catalogBusy)
+      loadCatalog().then(() => { if (collectionsData) renderCollections(); }).catch(() => {});
+  } else {
+    openCollectionDetails.delete(key);
+  }
+}, true);
+$("col-list").onclick = event => {
+  const btn = event.target.closest("button");
+  if (!btn) return;
+  if (btn.dataset.colView) {
+    busy(btn, () => viewCollectionInCatalog(btn.dataset.colView, btn.dataset.colTitle || ""));
+  } else if (btn.dataset.colEdit) {
+    const existing = (collectionsData?.local || []).find(c => c.id === btn.dataset.colEdit);
+    if (existing) openCollectionEditor(existing);
+  } else if (btn.dataset.colPublish) {
+    busy(btn, async () => {
+      await post("/api/collections/" + encodeURIComponent(btn.dataset.colPublish) + "/publish", {});
+      toast(t("col.publishedMsg"));
+      await loadCollections(true);
+    });
+  } else if (btn.dataset.colUnpublish) {
+    const id = btn.dataset.colUnpublish;
+    const col = (collectionsData?.local || []).find(c => c.id === id);
+    busy(btn, async () => {
+      if (!await ask(t("col.unpublish"), t("col.unpublishAsk", col?.title || id))) return;
+      await api("/api/collections/" + encodeURIComponent(id) + "/remote", { method: "DELETE" });
+      toast(t("col.unpublishedMsg"));
+      await loadCollections(true);
+    });
+  } else if (btn.dataset.colExport) {
+    const id = btn.dataset.colExport;
+    const link = document.createElement("a");
+    link.href = "/api/collections/" + encodeURIComponent(id) + "/export";
+    link.download = id + ".json";
+    link.click();
+  } else if (btn.dataset.colDelete) {
+    const id = btn.dataset.colDelete;
+    const col = (collectionsData?.local || []).find(c => c.id === id);
+    busy(btn, async () => {
+      if (!await ask(t("task.remove"), t("col.deleteAsk", col?.title || id))) return;
+      await api("/api/collections/" + encodeURIComponent(id), { method: "DELETE" });
+      toast(t("col.deleted"));
+      await loadCollections(true);
+    });
+  } else if (btn.dataset.colLike) {
+    const id = btn.dataset.colLike;
+    const col = (collectionsData?.community || []).find(c => c.id === id);
+    busy(btn, async () => {
+      await post("/api/collections/" + encodeURIComponent(id) + "/like", { liked: !col?.liked });
+      await loadCollections(true);
+    });
+  } else if (btn.dataset.colCopy) {
+    const id = btn.dataset.colCopy;
+    busy(btn, async () => {
+      await post("/api/collections/" + encodeURIComponent(id) + "/copy", {});
+      toast(t("col.copied"));
+      collectionsTab = "mine";
+      await loadCollections(true);
+    });
+  }
+};
+
 const queryPin = new URLSearchParams(location.search).get("pin");
 if (queryPin) { localStorage.setItem("pipensxPin", queryPin); history.replaceState(null, "", location.pathname + location.hash); }
 translate(); applyTheme(); closeMenu(); showPage();
@@ -1104,8 +1493,12 @@ async function start() {
   $("storage-section").hidden = !features.maintenance;
   const libraryLink = document.querySelector('[data-page="library"]');
   libraryLink.hidden = !features.library;
+  const collectionsLink = document.querySelector('[data-page="collections"]');
+  collectionsLink.hidden = !features.collections;
+  $("col-from-favorites").hidden = !(features.collections && features.favorites);
   await reloadTasks();
   if (page() === "catalog") await loadCatalog(true);
+  if (page() === "collections") await loadCollections(true);
   if (page() === "maintenance") await loadUpdate();
 }
 busy(null, start, $("downloads-status"));

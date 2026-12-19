@@ -207,6 +207,18 @@ inline bool activityStackHasOverlay() {
     return brls::Application::getActivitiesStack().size() > 1;
 }
 
+inline bool activityStackHasOverlay(brls::View* view) {
+    const auto stack = brls::Application::getActivitiesStack();
+    if (stack.empty())
+        return false;
+    if (view) {
+        if (brls::Activity* parent = view->getParentActivity())
+            return stack.back() != parent;
+        return false;
+    }
+    return stack.size() > 1;
+}
+
 // The cells currently on screen — enough to repaint a row in place instead of
 // paying a full reloadData(), which recycles every cell, snaps the scroll to 0
 // and re-homes focus.
@@ -238,13 +250,20 @@ std::vector<Cell*> visibleCells(brls::RecyclerFrame* recycler) {
 // every tick. Label::setText always invalidates, which schedules a Yoga
 // re-layout plus a nanovg text re-measure — so compare first and skip the
 // no-op sets.
+inline void setVisibilityIfChanged(brls::View* view, brls::Visibility want) {
+    if (view && view->getVisibility() != want)
+        view->setVisibility(want);
+}
+
 inline void setTextIfChanged(brls::Label* label, const std::string& text) {
     if (!label)
         return;
     if (label->getFullText() != text)
         label->setText(text);
-    label->setVisibility(text.empty() ? brls::Visibility::GONE
-                                      : brls::Visibility::VISIBLE);
+    const brls::Visibility want = text.empty() ? brls::Visibility::GONE
+                                               : brls::Visibility::VISIBLE;
+    if (label->getVisibility() != want)
+        label->setVisibility(want);
 }
 
 inline void setTextIfChanged(brls::Button* button, const std::string& text) {

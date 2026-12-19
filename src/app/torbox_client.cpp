@@ -1,11 +1,13 @@
 #include "../core/client_identity.h"
 #include "torbox_client.hpp"
+#include "curl_handle_pool.hpp"
 #include "curl_https.hpp"
 
 #include <borealis/extern/nlohmann/json.hpp>
 
 #include <algorithm>
 #include <cctype>
+#include <memory>
 #include <tuple>
 
 #include <curl/curl.h>
@@ -27,7 +29,7 @@ size_t writeBody(char* data, size_t size, size_t count, void* user) {
     return size * count;
 }
 
-bool curlTransport(const TorboxHttpRequest& request,
+bool curlTransport(CurlHandlePool<2>& pool, const TorboxHttpRequest& request,
                    TorboxHttpResponse& response, std::string& error) {
     // requestdl authenticates via ?token= in the URL; never log that.
     std::string endpoint = request.url;
@@ -44,7 +46,8 @@ bool curlTransport(const TorboxHttpRequest& request,
                          "***");
     }
     log_msg("[torbox] %s %s\n", request.method.c_str(), endpoint.c_str());
-    CURL* curl = curl_easy_init();
+    auto lease = pool.acquire();
+    CURL* curl = lease.get();
     if (!curl) {
         error = "Unable to initialize HTTP.";
         return false;
@@ -70,12 +73,14 @@ bool curlTransport(const TorboxHttpRequest& request,
     } else if (request.method == "POST") {
         curl_easy_setopt(curl, CURLOPT_POSTFIELDS, "");
     }
+    curl_easy_setopt(curl, CURLOPT_MAXCONNECTS, 2L);
     curl_easy_setopt(curl, CURLOPT_URL, request.url.c_str());
     curl_easy_setopt(curl, CURLOPT_HTTPHEADER, headers);
     curl_easy_setopt(curl, CURLOPT_USERAGENT, PIPENSX_USER_AGENT);
     curl_easy_setopt(curl, CURLOPT_FOLLOWLOCATION, 1L);
     curlPinHttpsOnly(curl);
     curl_easy_setopt(curl, CURLOPT_NOSIGNAL, 1L);
+    curl_easy_setopt(curl, CURLOPT_IPRESOLVE, CURL_IPRESOLVE_V4);
     curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT, 10L);
     curl_easy_setopt(curl, CURLOPT_TIMEOUT, 60L);
     curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, writeBody);
@@ -90,8 +95,15 @@ bool curlTransport(const TorboxHttpRequest& request,
     if (result != CURLE_OK)
         error = std::string("TorBox request failed: ") +
                 curl_easy_strerror(result);
-    curl_easy_cleanup(curl);
     return result == CURLE_OK;
+}
+
+TorboxTransport makeCurlTransport() {
+    auto pool = std::make_shared<CurlHandlePool<2>>();
+    return [pool](const TorboxHttpRequest& request,
+                  TorboxHttpResponse& response, std::string& error) {
+        return curlTransport(*pool, request, response, error);
+    };
 }
 
 bool rootObject(const std::string& text, Json& root, std::string& error) {
@@ -220,7 +232,7 @@ bool sendRequest(const TorboxTransport& transport,
 
 TorboxClient::TorboxClient(std::string apiKey, TorboxTransport transport)
     : apiKey_(std::move(apiKey)),
-      transport_(transport ? std::move(transport) : curlTransport) {}
+      transport_(transport ? std::move(transport) : makeCurlTransport()) {}
 
 const std::string& TorboxClient::apiKey() const { return apiKey_; }
 

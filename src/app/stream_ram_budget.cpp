@@ -59,21 +59,28 @@ bool queryHeapAvailableBytes(uint64_t& availableBytes) {
 
 } // namespace
 
-StreamRamBudget calculateStreamRamBudget(uint64_t availableBytes,
-                                         uint64_t pieceLengthBytes) {
-    StreamRamBudget budget;
-    budget.availableBytes = availableBytes;
-    budget.reserveBytes = std::min(
+uint64_t calculateStreamRamReserve(uint64_t availableBytes) {
+    return std::min(
         availableBytes,
         std::min(kPreferredReserveBytes,
                  std::max(kMinimumReserveBytes, availableBytes / 2)));
+}
+
+StreamRamBudget calculateStreamRamBudgetForShare(
+    uint64_t usableBytes,
+    uint64_t pieceLengthBytes,
+    uint64_t poolAvailableBytes,
+    uint64_t appReserveBytes,
+    size_t shareCount) {
+    StreamRamBudget budget;
+    budget.availableBytes = poolAvailableBytes;
+    budget.reserveBytes = appReserveBytes;
     if (pieceLengthBytes == 0 ||
         pieceLengthBytes > kMaxPeakBytes / 2 ||
-        availableBytes <= budget.reserveBytes) {
+        usableBytes == 0) {
         return budget;
     }
 
-    const uint64_t usableBytes = availableBytes - budget.reserveBytes;
     const uint64_t peakCapacity = std::min(usableBytes, kMaxPeakBytes);
     if (pieceLengthBytes > peakCapacity ||
         pieceLengthBytes > peakCapacity - pieceLengthBytes) {
@@ -137,10 +144,29 @@ StreamRamBudget calculateStreamRamBudget(uint64_t availableBytes,
     budget.valid = true;
     budget.maxPieceBufferBytes = pieceBufPieces * pieceLengthBytes;
     budget.peakBytes = bufferedBytes + budget.maxPieceBufferBytes;
+
+    // BUG-074: cap total seed cache across leases (1.5 GiB in Title Mode,
+    // allocated lazily in 64 MiB slabs) while preserving 512-768 MiB total
+    // headroom (640 MiB target) for UI, catalog, Web Companion, and a 2nd task.
+    const size_t shares = std::max<size_t>(shareCount, 1);
     const uint64_t engineReserve = 64 * MiB;
-    if (usableBytes > budget.peakBytes + engineReserve)
+    const uint64_t minTotalHeadroom =
+        appReserveBytes + saturatedMultiply(engineReserve, shares);
+    const uint64_t totalHeadroom = std::max(
+        minTotalHeadroom,
+        std::min(kPreferredSeedHeadroomBytes, poolAvailableBytes / 2));
+    const uint64_t extraHeadroom = totalHeadroom > appReserveBytes
+        ? totalHeadroom - appReserveBytes : 0;
+    const uint64_t shareHeadroom = std::max(
+        engineReserve, (extraHeadroom + shares - 1) / shares);
+    if (usableBytes > budget.peakBytes + shareHeadroom) {
+        const uint64_t rawSeed =
+            usableBytes - budget.peakBytes - shareHeadroom;
+        const uint64_t perShareCap = kMaxSeedCacheBytes / shares;
         budget.seedCacheBytes = alignDown(
-            usableBytes - budget.peakBytes - engineReserve, pieceLengthBytes);
+            std::min(rawSeed, perShareCap), pieceLengthBytes);
+    }
+
     budget.maxQueuedBytes = static_cast<size_t>(queuedBytes);
     budget.maxBufferedBytes = static_cast<size_t>(bufferedBytes);
     budget.requestAheadBytes = bufferedBytes > queuedBytes
@@ -149,6 +175,15 @@ StreamRamBudget calculateStreamRamBudget(uint64_t availableBytes,
     budget.lookaheadMin = kPreferredLookaheadMin;
     budget.lookaheadStart = kPreferredLookaheadStart;
     return budget;
+}
+
+StreamRamBudget calculateStreamRamBudget(uint64_t availableBytes,
+                                         uint64_t pieceLengthBytes) {
+    const uint64_t reserveBytes = calculateStreamRamReserve(availableBytes);
+    const uint64_t usableBytes = availableBytes > reserveBytes
+        ? availableBytes - reserveBytes : 0;
+    return calculateStreamRamBudgetForShare(
+        usableBytes, pieceLengthBytes, availableBytes, reserveBytes, 1);
 }
 
 StreamRamBudget selectStreamRamBudget(

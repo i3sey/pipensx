@@ -85,6 +85,22 @@ public:
     // whether the target was running out of space. Declared last for the
     // same vtable reason as packageApplicationId().
     virtual uint64_t freeSpaceBytes() const { return 0; }
+
+    // Discard any on-disk/NCM artifacts owned by a saved checkpoint blob
+    // without requiring the checkpoint to still be resumable. Returns true if
+    // all owned artifacts are removed or were already absent (or if the blob
+    // is malformed and cannot identify any artifacts). Returns false only on a
+    // transient storage/service failure where owned artifacts may still exist
+    // and the caller must keep the journal to avoid leaking them.
+    virtual bool discardCheckpoint(const std::string& taskId,
+                                   const std::string& packageName,
+                                   const std::string& state) {
+        if (resumePackage(taskId, packageName, state)) {
+            rollbackPackage();
+            return true;
+        }
+        return false;
+    }
 };
 
 struct TitleStorageFootprint {

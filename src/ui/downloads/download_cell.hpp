@@ -114,10 +114,6 @@ public:
             return;
         }
 
-        const bool isRetro = retroPrep.active ||
-            (!appRoot.empty() && task.status == DownloadStatus::Completed &&
-             isRetroDownloadTask(appRoot, task.id));
-
         paintedId_ = task.id;
         paintedStatus_ = task.status;
         painted_ = nextPaint;
@@ -217,13 +213,17 @@ public:
                 setTextIfChanged(status_, tr("pipensx/deploy/cancelled"));
             }
         }
-        const bool retroPrepActive = isRetro && retroPrep.active;
+        const bool retroPrepActive = retroPrep.active;
+        const bool retroPrepProblem = !retroPrepActive &&
+            (retroPrep.failed || retroPrep.cancelled);
         if (retroPrepActive) {
-            const char* phaseKey = retroPrep.creatingForwarder
-                ? "pipensx/retro/home_working"
-                : retroPrep.installingEmulator
-                      ? "pipensx/retro/installing"
-                      : "pipensx/retro/preparing";
+            const char* phaseKey = retroPrep.cancelling
+                ? "pipensx/retro/prepare_cancelling"
+                : retroPrep.creatingForwarder
+                      ? "pipensx/retro/home_working"
+                      : retroPrep.installingEmulator
+                            ? "pipensx/retro/installing"
+                            : "pipensx/retro/preparing";
             setTextIfChanged(status_, tr(phaseKey));
             status_->setTextColor(theme::accent());
             const float prepRatio = retroPrep.totalBytes
@@ -238,6 +238,13 @@ public:
                           formatBytes(retroPrep.doneBytes),
                           formatBytes(retroPrep.totalBytes));
             }
+        } else if (retroPrep.cancelled) {
+            setTextIfChanged(status_, tr("pipensx/retro/prepare_cancelled"));
+            status_->setTextColor(theme::textSecondary());
+        } else if (retroPrep.failed) {
+            setTextIfChanged(status_, tr("pipensx/retro/preparation_failed",
+                                         retroPrep.error));
+            status_->setTextColor(theme::error());
         }
         const bool deployActive = (deploy && deploy->taskId == task.id &&
                                    deploy->active()) ||
@@ -246,9 +253,10 @@ public:
                               task.status == DownloadStatus::Installed;
         const bool deployed = deploy && deploy->taskId == task.id &&
                               deploy->phase == SwitchDeployPhase::Completed;
-        const bool deployProblem = deploy && deploy->taskId == task.id &&
+        const bool deployProblem = (deploy && deploy->taskId == task.id &&
             (deploy->phase == SwitchDeployPhase::Failed ||
-             deploy->phase == SwitchDeployPhase::Cancelled);
+             deploy->phase == SwitchDeployPhase::Cancelled)) ||
+            retroPrepProblem;
         if (!deployActive && finished && !deployProblem) {
             meta = tr(deployed || task.status == DownloadStatus::Installed
                 ? "pipensx/downloads/result_installed"

@@ -89,7 +89,7 @@ int metainfo_parse(const uint8_t *data, size_t len, metainfo_t *mi) {
 
     /* pieces */
     if (!be_dict_get(info_node.buf, info_node.buf + info_node.raw_len, "pieces", 6, &v) || v.type != BE_STR
-        || v.slen % 20 != 0) {
+        || v.slen == 0 || v.slen % 20 != 0 || (v.slen / 20) > UINT32_MAX) {
         log_msg("[meta] invalid pieces\n");
         return 0;
     }
@@ -111,16 +111,23 @@ int metainfo_parse(const uint8_t *data, size_t len, metainfo_t *mi) {
             const char *fp = files_node.buf + 1;
             const char *fe = files_node.buf + files_node.raw_len - 1;
             be_node_t item;
-            while (be_list_next(&fp, fe, &item)) fc++;
+            while (be_list_next(&fp, fe, &item)) {
+                if (fc >= MAX_FILES) {
+                    log_msg("[meta] too many files (>%u)\n", (unsigned)MAX_FILES);
+                    metainfo_free(mi);
+                    return 0;
+                }
+                fc++;
+            }
         }
-        if (fc > MAX_FILES) {
-            log_msg("[meta] too many files (%u)\n", fc);
-            free(mi->piece_hashes);
+        if (fc == 0) {
+            log_msg("[meta] empty files list\n");
+            metainfo_free(mi);
             return 0;
         }
         mi->num_files = fc;
         mi->files = (mi_file_t*)calloc(fc, sizeof(mi_file_t));
-        if (!mi->files) { free(mi->piece_hashes); return 0; }
+        if (!mi->files) { metainfo_free(mi); return 0; }
 
         int64_t offset = 0;
         uint32_t fi = 0;
@@ -128,18 +135,25 @@ int metainfo_parse(const uint8_t *data, size_t len, metainfo_t *mi) {
         const char *fe = files_node.buf + files_node.raw_len - 1;
         be_node_t item;
         while (fi < fc && be_list_next(&fp, fe, &item)) {
-            if (item.type != BE_DICT) { fi++; continue; }
+            if (item.type != BE_DICT) {
+                log_msg("[meta] non-dict file entry\n");
+                metainfo_free(mi);
+                return 0;
+            }
             mi_file_t *f = &mi->files[fi];
             /* length */
             be_node_t fv;
-            if (be_dict_get(item.buf, item.buf + item.raw_len, "length", 6, &fv) && fv.type == BE_INT) {
-                if (fv.ival < 0 || fv.ival > MAX_TOTAL_LENGTH) {
-                    log_msg("[meta] bad file length %lld\n", (long long)fv.ival);
-                    metainfo_free(mi);
-                    return 0;
-                }
-                f->length = fv.ival;
+            if (!be_dict_get(item.buf, item.buf + item.raw_len, "length", 6, &fv) || fv.type != BE_INT) {
+                log_msg("[meta] missing file length\n");
+                metainfo_free(mi);
+                return 0;
             }
+            if (fv.ival < 0 || fv.ival > MAX_TOTAL_LENGTH) {
+                log_msg("[meta] bad file length %lld\n", (long long)fv.ival);
+                metainfo_free(mi);
+                return 0;
+            }
+            f->length = fv.ival;
             /* path list */
             be_node_t path_node;
             if (be_dict_get(item.buf, item.buf + item.raw_len, "path", 4, &path_node)
@@ -171,6 +185,11 @@ int metainfo_parse(const uint8_t *data, size_t len, metainfo_t *mi) {
                 metainfo_free(mi);
                 return 0;
             }
+            if (f->length > MAX_TOTAL_LENGTH - mi->total_length) {
+                log_msg("[meta] total length overflow\n");
+                metainfo_free(mi);
+                return 0;
+            }
             f->offset = offset;
             offset += f->length;
             mi->total_length += f->length;
@@ -181,28 +200,39 @@ int metainfo_parse(const uint8_t *data, size_t len, metainfo_t *mi) {
         mi->is_multi = 0;
         mi->num_files = 1;
         mi->files = (mi_file_t*)calloc(1, sizeof(mi_file_t));
-        if (!mi->files) { free(mi->piece_hashes); return 0; }
+        if (!mi->files) { metainfo_free(mi); return 0; }
         be_node_t lv;
-        if (be_dict_get(info_node.buf, info_node.buf + info_node.raw_len, "length", 6, &lv) && lv.type == BE_INT) {
-            if (lv.ival < 0 || lv.ival > MAX_TOTAL_LENGTH) {
-                log_msg("[meta] bad file length %lld\n", (long long)lv.ival);
-                metainfo_free(mi);
-                return 0;
-            }
-            mi->files[0].length = lv.ival;
+        if (!be_dict_get(info_node.buf, info_node.buf + info_node.raw_len, "length", 6, &lv) || lv.type != BE_INT) {
+            log_msg("[meta] missing file length\n");
+            metainfo_free(mi);
+            return 0;
         }
+        if (lv.ival <= 0 || lv.ival > MAX_TOTAL_LENGTH) {
+            log_msg("[meta] bad file length %lld\n", (long long)lv.ival);
+            metainfo_free(mi);
+            return 0;
+        }
+        mi->files[0].length = lv.ival;
         strncpy_safe(mi->files[0].path, MAX_NAME_LEN, mi->name, strlen(mi->name));
         mi->files[0].offset = 0;
         mi->total_length = mi->files[0].length;
     }
 
-    /* The piece count comes from the "pieces" string, the byte count from
-       the file list — nothing tied them together, so a torrent could claim
-       one piece for a terabyte, or half a million pieces for one byte, and
-       every consumer of piece_len()/total_length inherited the mismatch. */
-    if (mi->num_pieces !=
-        (uint32_t)((mi->total_length + mi->piece_length - 1) /
-                   mi->piece_length)) {
+    if (mi->total_length <= 0 || mi->total_length > MAX_TOTAL_LENGTH ||
+        mi->num_pieces == 0) {
+        log_msg("[meta] invalid total length %lld or piece count %u\n",
+                (long long)mi->total_length, mi->num_pieces);
+        metainfo_free(mi);
+        return 0;
+    }
+
+    /* Compare in 64-bit: truncating the quotient to uint32_t let a crafted
+       total_length wrap past 2^32 pieces and match a small "pieces" string,
+       causing piece_mgr_got_block() to overflow its piece_length buffer. */
+    uint64_t expected_pieces =
+        ((uint64_t)mi->total_length + (uint64_t)mi->piece_length - 1u) /
+        (uint64_t)mi->piece_length;
+    if ((uint64_t)mi->num_pieces != expected_pieces) {
         log_msg("[meta] %u pieces does not match %lld bytes at %lld\n",
                 mi->num_pieces, (long long)mi->total_length,
                 (long long)mi->piece_length);
@@ -291,17 +321,23 @@ void metainfo_free(metainfo_t *mi) {
 }
 
 int metainfo_load(const char *path, metainfo_t *mi) {
+    if (mi) memset(mi, 0, sizeof(*mi));
     FILE *f = fopen(path, "rb");
     if (!f) { log_msg("[meta] cannot open '%s'\n", path); return 0; }
-    fseek(f, 0, SEEK_END);
+    if (fseek(f, 0, SEEK_END) != 0) { fclose(f); return 0; }
     long sz = ftell(f);
     rewind(f);
     if (sz <= 0 || sz > 10*1024*1024) { fclose(f); log_msg("[meta] file too large or empty\n"); return 0; }
-    uint8_t *buf = (uint8_t*)malloc(sz);
+    uint8_t *buf = (uint8_t*)malloc((size_t)sz);
     if (!buf) { fclose(f); return 0; }
-    fread(buf, 1, sz, f);
+    size_t nread = fread(buf, 1, (size_t)sz, f);
     fclose(f);
-    int r = metainfo_parse(buf, sz, mi);
+    if (nread != (size_t)sz) {
+        log_msg("[meta] short read on '%s' (%zu/%ld)\n", path, nread, sz);
+        free(buf);
+        return 0;
+    }
+    int r = metainfo_parse(buf, (size_t)sz, mi);
     free(buf);
     return r;
 }

@@ -2,6 +2,7 @@
 #include "update_service.hpp"
 #include "update_transaction.h"
 #include "curl_https.hpp"
+#include "../platform/thread_affinity.hpp"
 
 #include <curl/curl.h>
 #include <borealis/extern/nlohmann/json.hpp>
@@ -120,9 +121,10 @@ bool configureCurl(CURL* curl, const std::string& url, TransferKind kind,
         curl_easy_setopt(curl, CURLOPT_TIMEOUT, 120L);
         curl_easy_setopt(curl, CURLOPT_LOW_SPEED_LIMIT, 1L);
         curl_easy_setopt(curl, CURLOPT_LOW_SPEED_TIME, 30L);
+        curl_easy_setopt(curl, CURLOPT_IPRESOLVE, CURL_IPRESOLVE_V4);
     }
-    curl_easy_setopt(curl, CURLOPT_SSL_VERIFYPEER, 1L);
-    curl_easy_setopt(curl, CURLOPT_SSL_VERIFYHOST, 2L);
+    curlPinHttpsOnly(curl);
+    curlApplyTrustedSsl(curl);
     curl_easy_setopt(curl, CURLOPT_HTTP_VERSION, CURL_HTTP_VERSION_1_1);
     return true;
 }
@@ -796,6 +798,7 @@ void UpdateService::checkAsync(CheckCallback callback) {
     WorkerSlot slot;
     slot.done = done;
     slot.thread = std::thread([this, done, callback = std::move(callback)]() mutable {
+        configureBackgroundThread(1, 0x34);
         UpdateCheckResult result = check();
         checkCompleted_.store(true);
         callback(std::move(result));
@@ -812,6 +815,7 @@ void UpdateService::installAsync(ReleaseInfo release, InstallCallback callback) 
     slot.done = done;
     slot.thread = std::thread([this, done, release = std::move(release),
                                callback = std::move(callback)]() mutable {
+        configureBackgroundThread(1, 0x34);
         std::string error;
         const bool installed = install(release, error);
         callback(installed, std::move(error));

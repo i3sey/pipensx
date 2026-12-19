@@ -10,11 +10,14 @@
 #include <sys/socket.h>
 #include <unistd.h>
 
+#include <atomic>
 #include <cassert>
+#include <chrono>
 #include <csignal>
 #include <cstdio>
 #include <cstring>
 #include <string>
+#include <thread>
 
 using namespace pipensx;
 
@@ -114,8 +117,18 @@ void testParser() {
     assert(httpParseHeaders("garbage\r\n\r\n", 8192, r, err) == -1 &&
            err == 400);
     err = 0;
-    assert(httpParseHeaders("DELETE / HTTP/1.1\r\n\r\n", 8192, r, err) == -1 &&
+    assert(httpParseHeaders("TRACE / HTTP/1.1\r\n\r\n", 8192, r, err) == -1 &&
            err == 405);
+    err = 0;
+    assert(httpParseHeaders("PUT /api/collections/test HTTP/1.1\r\n\r\n", 8192, r,
+                            err) > 0);
+    assert(r.method == "PUT");
+    assert(r.path == "/api/collections/test");
+    err = 0;
+    assert(httpParseHeaders("DELETE /api/collections/test HTTP/1.1\r\n\r\n", 8192, r,
+                            err) > 0);
+    assert(r.method == "DELETE");
+    assert(r.path == "/api/collections/test");
     err = 0;
     assert(httpParseHeaders("PATCH /api/settings HTTP/1.1\r\n\r\n", 8192, r,
                             err) > 0);
@@ -143,7 +156,7 @@ void testServer() {
     std::string error;
     bool ok = server.start(0, [](const HttpRequest& req) -> HttpResponse {
         if (req.path == "/echo")
-            return HttpResponse::text(200, req.body, "text/plain");
+            return HttpResponse::text(200, req.method + ":" + req.body, "text/plain");
         if (req.path == "/big") {
             // multi-megabyte body: exercises chunked net_send + POLLOUT
             // resumption (the catalog blob path that truncated on-device)
@@ -175,7 +188,7 @@ void testServer() {
         std::string r1 = readResponse(fd, carry);
         assert(r1.find("200 OK") != std::string::npos);
         assert(r1.find("Connection: keep-alive") != std::string::npos);
-        assert(r1.substr(r1.size() - 5) == "hello");
+        assert(r1.substr(r1.size() - 10) == "POST:hello");
         std::string r2 = readResponse(fd, carry);
         assert(r2.find("204 No Content") != std::string::npos);
         close(fd);
@@ -208,6 +221,31 @@ void testServer() {
         assert(all.find("404 Not Found") != std::string::npos);
         assert(all.find("Content-Length: 21") != std::string::npos);
         assert(all.find("not found") == std::string::npos);
+        close(fd);
+    }
+
+    // PUT with body, PUT without Content-Length -> 411, DELETE without body -> 200
+    {
+        int fd = clientConnect(port);
+        std::string carry;
+        sendAll(fd, "PUT /echo HTTP/1.1\r\nContent-Length: 4\r\n\r\ntest");
+        std::string r = readResponse(fd, carry);
+        assert(r.find("200 OK") != std::string::npos);
+        assert(r.substr(r.size() - 8) == "PUT:test");
+        close(fd);
+
+        fd = clientConnect(port);
+        carry.clear();
+        sendAll(fd, "PUT /echo HTTP/1.1\r\n\r\n");
+        assert(readResponse(fd, carry).find("411") != std::string::npos);
+        close(fd);
+
+        fd = clientConnect(port);
+        carry.clear();
+        sendAll(fd, "DELETE /echo HTTP/1.1\r\n\r\n");
+        r = readResponse(fd, carry);
+        assert(r.find("200 OK") != std::string::npos);
+        assert(r.substr(r.size() - 7) == "DELETE:");
         close(fd);
     }
 
@@ -356,6 +394,69 @@ void testIdleKeepAliveReclaimed() {
     server.stop();
 }
 
+void testDeferredNonBlockingAndLargeUpload() {
+    HttpServer::Options opts;
+    opts.maxConnections = 4;
+    opts.bodyCap = 512 * 1024;
+    opts.tickMs = 50;
+    HttpServer server(opts);
+
+    std::atomic<bool> slowStarted{false};
+    std::atomic<bool> slowRelease{false};
+    std::string error;
+    assert(server.start(0, [&](const HttpRequest& req) -> HttpResponse {
+        if (req.path == "/slow") {
+            return HttpResponse::defer(
+                [&](std::string body, std::atomic<bool>& cancelled) -> HttpResponse {
+                    slowStarted.store(true);
+                    while (!slowRelease.load() && !cancelled.load())
+                        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+                    return HttpResponse::text(
+                        200, "done:" + std::to_string(body.size()), "text/plain");
+                });
+        }
+        if (req.path == "/fast")
+            return HttpResponse::text(200, "fast-ok", "text/plain");
+        return HttpResponse::text(404, "nope", "text/plain");
+    }, error));
+
+    const uint16_t port = server.boundPort();
+    // 128 KiB upload exercises multi-chunk 32 KiB reads + bodyExpected reserve
+    // and zero-copy handoff into the deferred worker.
+    const std::string payload(128 * 1024, 'Z');
+    int slowFd = clientConnect(port);
+    sendAll(slowFd,
+            "POST /slow HTTP/1.1\r\nContent-Length: " +
+                std::to_string(payload.size()) + "\r\n\r\n" + payload);
+
+    const auto deadline =
+        std::chrono::steady_clock::now() + std::chrono::seconds(3);
+    while (!slowStarted.load() && std::chrono::steady_clock::now() < deadline)
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    assert(slowStarted.load());
+
+    // While /slow is blocked on the background worker, /fast must respond
+    // immediately on the poll thread.
+    int fastFd = clientConnect(port);
+    std::string fastCarry;
+    sendAll(fastFd, "GET /fast HTTP/1.1\r\nConnection: close\r\n\r\n");
+    const std::string fastResp = readResponse(fastFd, fastCarry);
+    assert(fastResp.find("200 OK") != std::string::npos);
+    assert(fastResp.find("fast-ok") != std::string::npos);
+    close(fastFd);
+
+    // Release /slow and verify exact response and body length.
+    slowRelease.store(true);
+    std::string slowCarry;
+    const std::string slowResp = readResponse(slowFd, slowCarry);
+    assert(slowResp.find("200 OK") != std::string::npos);
+    assert(slowResp.find("done:131072") != std::string::npos);
+    close(slowFd);
+
+    server.stop();
+    printf("deferred + large upload ok\n");
+}
+
 }  // namespace
 
 int main() {
@@ -363,6 +464,7 @@ int main() {
     testParser();
     testServer();
     testIdleKeepAliveReclaimed();
+    testDeferredNonBlockingAndLargeUpload();
     printf("test_http_server: all ok\n");
     return 0;
 }

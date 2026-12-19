@@ -6,6 +6,7 @@
 #include <cstdio>
 #include <exception>
 #include <map>
+#include <mutex>
 #include <optional>
 #include <string>
 #include <vector>
@@ -60,14 +61,19 @@ int modulesFor(std::size_t bytes, qrcodegen::QrCode::Ecc ecc) {
 // capacity table: qrcodegen already knows the answer exactly, and a table
 // copied out of the spec is one more thing that can silently drift.
 std::size_t payloadForModules(int maxModules, qrcodegen::QrCode::Ecc ecc) {
+    static std::mutex cacheMutex;
     static std::map<std::pair<int, int>, std::size_t> cache;
     const auto key = std::make_pair(maxModules, static_cast<int>(ecc));
-    if (auto found = cache.find(key); found != cache.end())
-        return found->second;
+    {
+        std::lock_guard<std::mutex> lock(cacheMutex);
+        if (auto found = cache.find(key); found != cache.end())
+            return found->second;
+    }
 
     std::size_t lo = 0;                     // known to fit
     std::size_t hi = kBugReportMaxTailBytes; // known not to
     if (modulesFor(kBugReportHeaderSize + 1, ecc) > maxModules) {
+        std::lock_guard<std::mutex> lock(cacheMutex);
         cache[key] = 0;
         return 0;
     }
@@ -79,7 +85,10 @@ std::size_t payloadForModules(int maxModules, qrcodegen::QrCode::Ecc ecc) {
         else
             hi = mid;
     }
-    cache[key] = lo;
+    {
+        std::lock_guard<std::mutex> lock(cacheMutex);
+        cache[key] = lo;
+    }
     return lo;
 }
 
@@ -152,13 +161,8 @@ std::vector<GridPlan> planGrids(float width, float height, float minPixels,
 // inside nvgEndFrame.
 class ReportQrView : public brls::View {
   public:
-    ReportQrView(const std::vector<std::uint8_t>& data,
-                 qrcodegen::QrCode::Ecc ecc, float cell) {
-        try {
-            qr_.emplace(qrcodegen::QrCode::encodeBinary(data, ecc));
-        } catch (const std::exception&) {
-            qr_.reset();
-        }
+    ReportQrView(std::optional<qrcodegen::QrCode> qr, float cell)
+        : qr_(std::move(qr)) {
         cells_ = (qr_ ? qr_->getSize() : kMinModules) + kQuietZone * 2;
         const float pixelsPerModule =
             std::max(1.0f, std::floor(cell / static_cast<float>(cells_)));
@@ -392,61 +396,38 @@ void BugReportActivity::onContentAvailable() {
     brls::Application::giveFocus(gridHost_);
 }
 
-// Snapshot the device and read the log once, on entry. Re-reading per redraw
-// would append another snapshot line every time and shuffle the report id
-// under the reporter mid-photo.
-void BugReportActivity::captureReport() {
-    SystemSnapshot snapshot{};
-    if (fixture_) {
-        tail_ = fixture_->log;
-        snapshot = fixture_->snapshot;
-    } else {
-        snapshot = writeSystemSnapshot(manager_, catalog_, metadata_,
-                                       installed_, "report");
-        tail_ = readApplicationLogTail(kBugReportMaxTailBytes);
-    }
+struct BugReportActivity::RenderedReport {
+    bool valid = false;
+    GridPlan chosen;
+    BugReport report;
+    std::vector<std::optional<qrcodegen::QrCode>> codes;
+};
 
-    char freeBytes[16];
-    fmt_bytes(freeBytes, sizeof(freeBytes), snapshot.freeBytes);
-    summary_->setText(
-        tr("pipensx/settings/report_summary", PIPENSX_VERSION,
-           std::to_string(HOSVER_MAJOR(snapshot.hos)) + "." +
-               std::to_string(HOSVER_MINOR(snapshot.hos)) + "." +
-               std::to_string(HOSVER_MICRO(snapshot.hos)),
-           freeBytes, static_cast<int>(snapshot.installed),
-           static_cast<int>(snapshot.catalog),
-           static_cast<int>(snapshot.active),
-           static_cast<int>(snapshot.errors)));
-    sessionId_ = makeSessionId();
-}
-
-void BugReportActivity::renderReport() {
-    if (!gridHost_ || gridWidth_ <= 0.0f || gridHeight_ <= 0.0f)
-        return;
-
+BugReportActivity::RenderedReport BugReportActivity::buildRenderedReport(
+    const std::string& tail, std::uint16_t sessionId, float width,
+    float height, bool detailed) {
+    RenderedReport out;
     // Photographing a TV needs fat modules; a Capture-button screenshot is
     // pixel-exact, so it can afford thin ones and carry far more log.
-    const qrcodegen::QrCode::Ecc ecc = detailed_
+    const qrcodegen::QrCode::Ecc ecc = detailed
                                            ? qrcodegen::QrCode::Ecc::MEDIUM
                                            : qrcodegen::QrCode::Ecc::QUARTILE;
-    const float minPixels = detailed_ ? 2.0f : 4.0f;
+    const float minPixels = detailed ? 2.0f : 4.0f;
 
     // Pick the arrangement that loses the least log, and among equals the one
     // with the fewest codes: every extra code is one more the reporter has to
     // get in focus. Losing nothing beats dropping telemetry, which beats
     // cutting history.
     const std::vector<GridPlan> plans =
-        planGrids(gridWidth_, gridHeight_, minPixels, ecc);
-    BugReport report;
-    GridPlan chosen;
+        planGrids(width, height, minPixels, ecc);
     int bestFidelity = -1;
     std::size_t bestCapacity = 0;
     for (const GridPlan& plan : plans) {
         const BugReportConfig config{plan.count, plan.payloadBytes,
-                                     detailed_ ? QrEcc::Medium
-                                               : QrEcc::Quartile,
-                                     detailed_};
-        BugReport candidate = buildBugReport(tail_, config, sessionId_);
+                                     detailed ? QrEcc::Medium
+                                              : QrEcc::Quartile,
+                                     detailed};
+        BugReport candidate = buildBugReport(tail, config, sessionId);
         const int fidelity =
             (candidate.truncated ? 0 : 2) + (candidate.filtered ? 0 : 1);
         const std::size_t capacity = plan.count * plan.payloadBytes;
@@ -458,24 +439,149 @@ void BugReportActivity::renderReport() {
              capacity > bestCapacity);
         if (!better)
             continue;
-        report = std::move(candidate);
-        chosen = plan;
+        out.report = std::move(candidate);
+        out.chosen = plan;
         bestFidelity = fidelity;
         bestCapacity = capacity;
         if (bestFidelity == 3)
             break;
     }
     if (bestFidelity < 0)
+        return out;
+    out.valid = true;
+    out.codes.reserve(out.report.chunks.size());
+    for (const auto& chunk : out.report.chunks) {
+        try {
+            out.codes.emplace_back(
+                qrcodegen::QrCode::encodeBinary(chunk, ecc));
+        } catch (const std::exception&) {
+            out.codes.emplace_back(std::nullopt);
+        }
+    }
+    return out;
+}
+
+// Snapshot the device and read the log once, on entry. Re-reading per redraw
+// would append another snapshot line every time and shuffle the report id
+// under the reporter mid-photo.
+void BugReportActivity::captureReport() {
+    if (fixture_) {
+        tail_ = fixture_->log;
+        sessionId_ = makeSessionId();
+        captured_ = true;
+        applySummary(fixture_->snapshot);
+        return;
+    }
+
+    SystemSnapshot snapshot{};
+    if (manager_) {
+        for (const DownloadTask& task : manager_->snapshotUi()) {
+            if (task.status == DownloadStatus::Error)
+                ++snapshot.errors;
+            else if (task.status != DownloadStatus::Completed &&
+                     task.status != DownloadStatus::Installed &&
+                     task.status != DownloadStatus::Paused)
+                ++snapshot.active;
+        }
+    }
+    snapshot.hos = hosversionGet();
+    snapshot.operationMode = static_cast<int>(appletGetOperationMode());
+    snapshot.telemetry = telemetry_enabled() != 0;
+    snapshot.catalog = catalog_ ? catalog_->entries().size() : 0;
+    snapshot.metadata = metadata_ ? metadata_->size() : 0;
+    snapshot.installed = installed_ ? installed_->titles().size() : 0;
+
+    summary_->setText(tr("pipensx/settings/checking"));
+    caption_->setText(tr("pipensx/settings/checking"));
+    auto alive = alive_;
+    brls::async([this, alive, snapshot]() mutable {
+        struct statvfs storage {};
+        if (statvfs("sdmc:/", &storage) == 0)
+            snapshot.freeBytes = static_cast<uint64_t>(storage.f_bavail) *
+                                 static_cast<uint64_t>(storage.f_frsize);
+        diagnostic_snapshot(
+            "system", "report",
+            "version=%s hos=%u.%u.%u operation_mode=%d telemetry=%d "
+            "catalog=%zu metadata=%zu installed=%zu active=%zu errors=%zu "
+            "sd_free_bytes=%llu",
+            PIPENSX_VERSION, HOSVER_MAJOR(snapshot.hos),
+            HOSVER_MINOR(snapshot.hos), HOSVER_MICRO(snapshot.hos),
+            snapshot.operationMode, snapshot.telemetry ? 1 : 0,
+            snapshot.catalog, snapshot.metadata, snapshot.installed,
+            snapshot.active, snapshot.errors,
+            static_cast<unsigned long long>(snapshot.freeBytes));
+        std::string tail = readApplicationLogTail(kBugReportMaxTailBytes);
+        const std::uint16_t sid = makeSessionId();
+        brls::sync([this, alive, snapshot, tail = std::move(tail), sid]() mutable {
+            if (!alive->load())
+                return;
+            tail_ = std::move(tail);
+            sessionId_ = sid;
+            captured_ = true;
+            applySummary(snapshot);
+            renderReport();
+        });
+    });
+}
+
+void BugReportActivity::applySummary(const SystemSnapshot& snapshot) {
+    char freeBytes[16];
+    fmt_bytes(freeBytes, sizeof(freeBytes), snapshot.freeBytes);
+    summary_->setText(
+        tr("pipensx/settings/report_summary", PIPENSX_VERSION,
+           std::to_string(HOSVER_MAJOR(snapshot.hos)) + "." +
+               std::to_string(HOSVER_MINOR(snapshot.hos)) + "." +
+               std::to_string(HOSVER_MICRO(snapshot.hos)),
+           freeBytes, static_cast<int>(snapshot.installed),
+           static_cast<int>(snapshot.catalog),
+           static_cast<int>(snapshot.active),
+           static_cast<int>(snapshot.errors)));
+}
+
+void BugReportActivity::renderReport() {
+    if (!gridHost_ || !captured_ || gridWidth_ <= 0.0f || gridHeight_ <= 0.0f)
+        return;
+
+    if (fixture_) {
+        RenderedReport rendered = buildRenderedReport(
+            tail_, sessionId_, gridWidth_, gridHeight_, detailed_);
+        applyRenderedReport(rendered);
+        return;
+    }
+
+    const std::uint64_t gen = ++renderGen_;
+    caption_->setText(tr("pipensx/settings/checking"));
+    auto alive = alive_;
+    const std::string tail = tail_;
+    const std::uint16_t sessionId = sessionId_;
+    const float width = gridWidth_;
+    const float height = gridHeight_;
+    const bool detailed = detailed_;
+    brls::async([this, alive, gen, tail, sessionId, width, height, detailed] {
+        RenderedReport rendered =
+            buildRenderedReport(tail, sessionId, width, height, detailed);
+        brls::sync([this, alive, gen, rendered = std::move(rendered)]() mutable {
+            if (!alive->load() || gen != renderGen_)
+                return;
+            applyRenderedReport(rendered);
+        });
+    });
+}
+
+void BugReportActivity::applyRenderedReport(const RenderedReport& rendered) {
+    if (!rendered.valid)
         return;
 
     gridHost_->clearViews();
-    const std::size_t count = report.chunks.size();
+    const std::size_t count = rendered.codes.size();
     for (std::size_t i = 0; i < count;) {
         auto* row = new brls::Box(brls::Axis::ROW);
         row->setJustifyContent(brls::JustifyContent::CENTER);
         row->setAlignItems(brls::AlignItems::CENTER);
-        for (std::size_t c = 0; c < chosen.cols && i < count; ++c, ++i) {
-            auto* qr = new ReportQrView(report.chunks[i], ecc, chosen.cell);
+        for (std::size_t c = 0; c < rendered.chosen.cols && i < count;
+             ++c, ++i) {
+            auto* qr = new ReportQrView(rendered.codes[i],
+                                        rendered.chosen.cell);
             qr->setMargins(kCardGap * 0.5f, kCardGap * 0.5f, kCardGap * 0.5f,
                            kCardGap * 0.5f);
             row->addView(qr);
@@ -491,10 +597,10 @@ void BugReportActivity::renderReport() {
     std::string caption;
     if (tail_.empty())
         caption = tr("pipensx/settings/report_empty");
-    else if (report.truncated)
+    else if (rendered.report.truncated)
         caption = tr("pipensx/settings/report_id_truncated", id,
                      static_cast<int>(count));
-    else if (report.filtered)
+    else if (rendered.report.filtered)
         caption = tr("pipensx/settings/report_id_filtered", id,
                      static_cast<int>(count));
     else

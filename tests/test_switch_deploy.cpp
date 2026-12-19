@@ -2149,8 +2149,12 @@ int main() {
         assert(plan.plan.packages.size() == 1);
         assert(plan.plan.packages[0].sourceRelativePath == "Forwarder.nsp");
         deploy.scheduleDeployOfferPoll();
-        deploy.shutdown();
-        const auto offer = deploy.takePendingDeployOffer();
+        std::optional<SwitchDeployService::PendingOffer> offer;
+        for (int i = 0; i < 500 && !offer; ++i) {
+            offer = deploy.takePendingDeployOffer();
+            if (!offer)
+                std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        }
         assert(offer && offer->autoStart && offer->taskId == id);
         assert(deploy.start(id, error));
         for (int i = 0; i < 500 && deploy.snapshot().active(); ++i)
@@ -2593,6 +2597,54 @@ int main() {
         assert(snap.bytesCopied == nro.size() + extra.size());
         resDeploy.shutdown();
         resManager.shutdown();
+    }
+
+    // BUG-076: idle scheduleDeployOfferPoll() skips redundant worker spawns
+    // until queue/offer generation changes, and shutdown() rejects new starts.
+    {
+        const std::string idleRoot = root + "/idle-poll-and-shutdown";
+        const std::string idleTarget = idleRoot + "/sd/switch";
+        fs::create_directories(idleTarget);
+        DownloadManager idleManager(idleRoot, false);
+        SwitchDeployService idleDeploy(idleManager, idleRoot, idleTarget);
+
+        // First poll runs once.
+        idleDeploy.scheduleDeployOfferPoll();
+        assert(idleDeploy.deployOfferPollCount() == 1);
+        for (int i = 0; i < 200; ++i) {
+            // Repeated idle polls while generation is unchanged must not spawn
+            // another poll worker.
+            idleDeploy.scheduleDeployOfferPoll();
+            if (idleDeploy.deployOfferPollCount() > 1)
+                break;
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        assert(idleDeploy.deployOfferPollCount() == 1);
+
+        // Changing deploy offer state (armAutoCopy) advances offer generation
+        // so the next poll runs.
+        assert(idleDeploy.armAutoCopy("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"));
+        idleDeploy.scheduleDeployOfferPoll();
+        assert(idleDeploy.deployOfferPollCount() == 2);
+
+        // After shutdown(), start(), scheduleDeployOfferPoll(), and
+        // remotePortRequest() are rejected cleanly.
+        idleDeploy.shutdown();
+        assert(idleDeploy.armAutoCopy("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"));
+        idleDeploy.scheduleDeployOfferPoll();
+        assert(idleDeploy.deployOfferPollCount() == 2);
+
+        std::string shutdownErr;
+        assert(!idleDeploy.start("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                                 shutdownErr));
+        assert(!shutdownErr.empty());
+        std::string reply;
+        shutdownErr.clear();
+        assert(!idleDeploy.remotePortRequest("get",
+                                             "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                                             "", reply, shutdownErr));
+        assert(!shutdownErr.empty());
+        idleManager.shutdown();
     }
 
     storage.freeBytes = 1024 * 1024;

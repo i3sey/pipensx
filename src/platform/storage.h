@@ -91,4 +91,14 @@ void storage_set_error(storage_t *s, const char *msg);
 /* Last error from a failed storage_open/storage_open_ex (handle was freed). */
 const char *storage_open_error(void);
 
+/*
+ * Test hooks for deterministic FAT32/LRU verification on PC:
+ *   mode < 0: real >4 GiB filesystem probe (default)
+ *   mode == 0: simulate FAT32 (>4 GiB probe fails)
+ *   mode > 0: simulate exFAT/POSIX (>4 GiB probe succeeds)
+ */
+void storage_set_large_file_probe_for_test(int mode);
+uint32_t storage_large_file_probe_count_for_test(void);
+uint32_t storage_open_handle_count_for_test(const storage_t *s);
+
 void storage_close(storage_t *s);

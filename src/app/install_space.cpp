@@ -241,7 +241,7 @@ InstallSpaceEstimate estimateInstallSpace(
 InstallSpaceCheck assessInstallSpace(
     const InstallSpaceEstimate& estimate,
     const StorageSpaceSnapshot& storage) {
-    return assessTransferSpace(estimate, storage, storage);
+    return assessTransferSpace(estimate, storage, storage, 0, true);
 }
 
 InstallSpaceCheck assessTransferSpace(
@@ -249,6 +249,21 @@ InstallSpaceCheck assessTransferSpace(
     const StorageSpaceSnapshot& downloadStorage,
     const StorageSpaceSnapshot& packageStorage,
     uint64_t packageSafetyMarginBytes) {
+    const bool samePool =
+        (downloadStorage.pool != StoragePoolKind::Unknown &&
+         packageStorage.pool != StoragePoolKind::Unknown)
+            ? (downloadStorage.pool == packageStorage.pool)
+            : (&downloadStorage == &packageStorage);
+    return assessTransferSpace(estimate, downloadStorage, packageStorage,
+                               packageSafetyMarginBytes, samePool);
+}
+
+InstallSpaceCheck assessTransferSpace(
+    const InstallSpaceEstimate& estimate,
+    const StorageSpaceSnapshot& downloadStorage,
+    const StorageSpaceSnapshot& packageStorage,
+    uint64_t packageSafetyMarginBytes,
+    bool samePool) {
     InstallSpaceCheck result;
     if (estimate.overflow) {
         result.status = InstallSpaceCheckStatus::Insufficient;
@@ -257,11 +272,14 @@ InstallSpaceCheck assessTransferSpace(
     }
     uint64_t shortfall = 0;
     bool checked = false;
-    const bool sharedPool = downloadStorage.available &&
-        packageStorage.available &&
-        downloadStorage.totalBytes == packageStorage.totalBytes &&
-        downloadStorage.freeBytes == packageStorage.freeBytes;
+    const bool sharedPool = samePool &&
+        (downloadStorage.available || packageStorage.available);
     if (sharedPool) {
+        const uint64_t freeBytes =
+            (downloadStorage.available && packageStorage.available)
+                ? std::min(downloadStorage.freeBytes, packageStorage.freeBytes)
+                : (downloadStorage.available ? downloadStorage.freeBytes
+                                             : packageStorage.freeBytes);
         uint64_t combined = estimate.downloadBytes;
         if (combined > std::numeric_limits<uint64_t>::max() -
                            estimate.packageBytes)
@@ -273,9 +291,9 @@ InstallSpaceCheck assessTransferSpace(
             combined = std::numeric_limits<uint64_t>::max();
         else
             combined += packageSafetyMarginBytes;
-        if (combined > downloadStorage.freeBytes) {
+        if (combined > freeBytes) {
             result.status = InstallSpaceCheckStatus::Insufficient;
-            result.shortfallBytes = combined - downloadStorage.freeBytes;
+            result.shortfallBytes = combined - freeBytes;
             return result;
         }
         result.status = InstallSpaceCheckStatus::Enough;
@@ -345,9 +363,17 @@ StorageSpaceSnapshot queryStorageSpace(const std::string& path) {
 
 StorageSpaceSnapshot queryInstallStorageSpace(
     install::InstallStorageTarget target, const std::string& fallbackPath) {
-    if (gStorageOverrideSet)
-        return gStorageOverride;
+    const StoragePoolKind pool = target == install::InstallStorageTarget::Nand
+        ? StoragePoolKind::Nand
+        : StoragePoolKind::SdCard;
+    if (gStorageOverrideSet) {
+        StorageSpaceSnapshot result = gStorageOverride;
+        if (result.pool == StoragePoolKind::Unknown)
+            result.pool = pool;
+        return result;
+    }
     StorageSpaceSnapshot result;
+    result.pool = pool;
 #ifdef __SWITCH__
     (void)fallbackPath;
     s64 total = 0;

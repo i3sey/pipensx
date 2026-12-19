@@ -6,8 +6,10 @@
 #include "app/web_server.hpp"
 #include "app/app_settings.hpp"
 #include "app/companion_settings.hpp"
+#include "app/identity_service.hpp"
 #include "app/task_files.hpp"
 #include "app/game_metadata_service.hpp"
+#include "app/user_collections_service.hpp"
 #include "install/install_backend.hpp"
 #include <borealis/extern/nlohmann/json.hpp>
 
@@ -113,7 +115,7 @@ std::string request(uint16_t port, const std::string& method,
     int fd = clientConnect(port);
     std::string req = method + " " + target + " HTTP/1.1\r\n" + extraHeaders +
                       "Connection: close\r\n";
-    if (method == "POST" || method == "PATCH")
+    if (method == "POST" || method == "PATCH" || method == "PUT")
         req += "Content-Length: " + std::to_string(body.size()) + "\r\n";
     req += "\r\n" + body;
     size_t off = 0;
@@ -1107,6 +1109,332 @@ int main() {
         assert(request(preparedPort, "POST", "/api/preview/discard", discard, pinHeader).find("204") != std::string::npos);
         preparedServer.shutdown();
         preparedManager.shutdown();
+    }
+    // BUG-079: slow catalog/upload runs off the poll thread so concurrent
+    // /api/tasks requests remain unblocked, and streaming /api/catalog gzip
+    // encodes multiple entries cleanly.
+    {
+        DownloadManager offManager(rootStr + "/offload", false);
+        WebServer offServer(offManager, webRoot, "offload-test", fakeResolver);
+        offServer.setPin("1234");
+        std::atomic<bool> uploadEntered{false};
+        std::atomic<bool> uploadRelease{false};
+        offServer.setCatalogUploader([&](const std::string& body, std::string&) {
+            uploadEntered.store(true);
+            while (!uploadRelease.load())
+                std::this_thread::sleep_for(std::chrono::milliseconds(5));
+            return body == "[{\"title\":\"ok\"}]";
+        });
+        std::vector<CatalogEntry> multi;
+        for (int i = 0; i < 5; ++i) {
+            CatalogEntry e;
+            e.infoHash = std::string(39, 'a') + char('0' + i);
+            e.title = "Streamed Game " + std::to_string(i);
+            e.size = 1024u * (i + 1);
+            e.description = "Desc " + std::to_string(i);
+            multi.push_back(std::move(e));
+        }
+        offServer.updateCatalog(
+            std::make_shared<const std::vector<CatalogEntry>>(std::move(multi)));
+        assert(offServer.start(0));
+        const uint16_t offPort = offServer.boundPort();
+
+        std::string uploadResp;
+        std::thread uploaderThread([&] {
+            uploadResp = request(offPort, "POST", "/api/catalog/upload",
+                                 "[{\"title\":\"ok\"}]", pinHeader);
+        });
+        assert(waitFor([&] { return uploadEntered.load(); }));
+        // While catalog upload is blocked, /api/tasks and streaming /api/catalog
+        // must both respond immediately.
+        const std::string tasksWhileUploading =
+            request(offPort, "GET", "/api/tasks");
+        assert(tasksWhileUploading.find("200 OK") != std::string::npos);
+        const std::string catResp = request(offPort, "GET", "/api/catalog");
+        assert(catResp.find("200 OK") != std::string::npos);
+        assert(catResp.find("Content-Encoding: gzip") != std::string::npos);
+        const std::string catJsonText = gunzip(responseBody(catResp));
+        const auto catJson = nlohmann::json::parse(catJsonText);
+        assert(catJson.is_array() && catJson.size() == 5);
+        assert(catJson[0]["title"] == "Streamed Game 0");
+        assert(catJson[4]["title"] == "Streamed Game 4");
+
+        uploadRelease.store(true);
+        uploaderThread.join();
+        assert(uploadResp.find("200 OK") != std::string::npos);
+
+        offServer.shutdown();
+        offManager.shutdown();
+    }
+    // FEAT-004: User Collections REST API + filtered /api/catalog.
+    {
+        const std::string colRoot = rootStr + "/collections_test";
+        mkdir(colRoot.c_str(), 0755);
+        IdentityService identity(colRoot);
+        UserCollectionsService collections(colRoot, &identity);
+        collections.setEndpoints("https://worker.test", "https://mirror.test/index.json");
+
+        std::atomic<int> httpCalls{0};
+        collections.setHttpTransport([&](const UserCollectionsService::HttpRequest& r) {
+            httpCalls.fetch_add(1);
+            UserCollectionsService::HttpResult res;
+            if (r.method == "GET" && r.url == "https://worker.test/v1/index.json") {
+                res.status = 200;
+                res.etag = "\"etag-1\"";
+                res.body = R"({
+                  "schema_version": 1,
+                  "generated_at": 1766123456,
+                  "collections": [{
+                    "id": "community-hits-11223344",
+                    "title": "Community Hits",
+                    "description": "Top picks",
+                    "author": "Alice",
+                    "pubkey": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+                    "title_ids": ["0100000000010000"],
+                    "notes": {"0100000000010000": "Essential 3D platformer"},
+                    "likes": 7,
+                    "created_at": 1766120000,
+                    "updated_at": 1766123456
+                  }]
+                })";
+                return res;
+            }
+            if (r.method == "POST" && r.url == "https://worker.test/v1/collections") {
+                const auto j = nlohmann::json::parse(r.body);
+                res.status = 201;
+                res.body = nlohmann::json({
+                    {"id", j.value("id", "published-id-aabbccdd")},
+                    {"title", j["title"]},
+                    {"description", j.value("description", "")},
+                    {"author", j["author"]},
+                    {"pubkey", identity.pubkey()},
+                    {"title_ids", j["title_ids"]},
+                    {"notes", j.value("notes", nlohmann::json::object())},
+                    {"likes", 0},
+                    {"created_at", 1766123456},
+                    {"updated_at", 1766123456}
+                }).dump();
+                return res;
+            }
+            if (r.method == "DELETE" && r.url.find("https://worker.test/v1/collections/") == 0 &&
+                r.url.find("/like") == std::string::npos) {
+                res.status = 200;
+                res.body = R"({"ok":true,"deleted":true})";
+                return res;
+            }
+            if (r.method == "POST" && r.url == "https://worker.test/v1/collections/community-hits-11223344/like") {
+                res.status = 200;
+                res.body = R"({"id":"community-hits-11223344","likes":8,"liked":true})";
+                return res;
+            }
+            if (r.method == "DELETE" && r.url == "https://worker.test/v1/collections/community-hits-11223344/like") {
+                res.status = 200;
+                res.body = R"({"id":"community-hits-11223344","likes":7,"liked":false})";
+                return res;
+            }
+            res.status = 404;
+            res.body = R"({"error":"not_found"})";
+            return res;
+        });
+
+        DownloadManager colManager(colRoot + "/dm", false);
+        WebServer colServer(colManager, webRoot, "col-test", fakeResolver);
+        colServer.setPin("1234");
+        colServer.setCollectionsServices(
+            &identity, &collections,
+            [] { return std::vector<std::string>{"01006a800016e000"}; },
+            [] { return std::string(); });
+
+        CatalogEntry g1;
+        g1.infoHash = std::string(40, '1');
+        g1.title = "Odyssey";
+        g1.titleId = "0100000000010000";
+        CatalogEntry g2;
+        g2.infoHash = std::string(40, '2');
+        g2.title = "Smash";
+        g2.titleId = "01006A800016E000";
+        colServer.updateCatalog(std::make_shared<const std::vector<CatalogEntry>>(
+            std::vector<CatalogEntry>{g1, g2}));
+
+        assert(colServer.start(0));
+        const uint16_t colPort = colServer.boundPort();
+        const std::string badOrigin = "Host: 127.0.0.1:" + std::to_string(colPort) +
+                                      "\r\nOrigin: http://evil.example\r\n" + pinHeader;
+
+        // Feature flag advertised in /api/info
+        const auto infoJson = nlohmann::json::parse(responseBody(request(colPort, "GET", "/api/info")));
+        assert(infoJson["features"]["collections"] == true);
+
+        // Auth & same-origin guards on all mutations
+        assert(request(colPort, "POST", "/api/collections", R"({"title":"NoPin"})").find("401") != std::string::npos);
+        assert(request(colPort, "POST", "/api/collections", R"({"title":"BadOrigin"})", badOrigin).find("403") != std::string::npos);
+        assert(request(colPort, "PUT", "/api/collections/author", R"({"author":"Bob"})").find("401") != std::string::npos);
+        assert(request(colPort, "PUT", "/api/collections/does-not-exist/note", R"({"title_id":"0100000000010000","note":"Hi"})").find("401") != std::string::npos);
+        assert(request(colPort, "PUT", "/api/collections/does-not-exist/note", R"({"title_id":"0100000000010000","note":"Hi"})", badOrigin).find("403") != std::string::npos);
+        assert(request(colPort, "POST", "/api/collections/does-not-exist/copy", "{}").find("401") != std::string::npos);
+        assert(request(colPort, "DELETE", "/api/collections/does-not-exist").find("401") != std::string::npos);
+
+        // GET /api/collections initial state
+        const auto get0 = nlohmann::json::parse(responseBody(request(colPort, "GET", "/api/collections")));
+        assert(get0["ok"] == true && get0["local"].empty() && get0["community"].empty());
+
+        // PUT /api/collections/author
+        const auto authorResp = request(colPort, "PUT", "/api/collections/author", R"({"author":"SwitchFan"})", pinHeader);
+        assert(authorResp.find("200 OK") != std::string::npos);
+        assert(nlohmann::json::parse(responseBody(authorResp))["author"] == "SwitchFan");
+
+        // POST /api/collections (with notes)
+        const auto createResp = request(colPort, "POST", "/api/collections",
+            R"({"title":"Couch Co-op","description":"Local fun","title_ids":["0100000000010000"],"notes":{"0100000000010000":"Эталон открытого мира"}})", pinHeader);
+        assert(createResp.find("201") != std::string::npos);
+        const auto created = nlohmann::json::parse(responseBody(createResp))["collection"];
+        const std::string cid = created["id"].get<std::string>();
+        assert(created["author"] == "SwitchFan");
+        assert(created["notes"].is_object());
+        assert(created["notes"]["0100000000010000"] == "Эталон открытого мира");
+
+        // Invalid notes payload rejected with 400
+        assert(request(colPort, "POST", "/api/collections",
+            R"({"title":"Bad Notes","title_ids":["0100000000010000"],"notes":"oops"})", pinHeader).find("400") != std::string::npos);
+        assert(request(colPort, "POST", "/api/collections",
+            R"({"title":"Bad Note Val","title_ids":["0100000000010000"],"notes":{"0100000000010000":123}})", pinHeader).find("400") != std::string::npos);
+        assert(request(colPort, "PUT", "/api/collections/" + cid + "/note",
+            R"({"title_id":"0100000000010000","note":"See https://example.com"})", pinHeader).find("400") != std::string::npos);
+
+        // POST /api/collections/:id/toggle
+        const auto togResp = request(colPort, "POST", "/api/collections/" + cid + "/toggle",
+            R"({"title_id":"01006a800016e000"})", pinHeader);
+        assert(togResp.find("200 OK") != std::string::npos);
+        const auto togJson = nlohmann::json::parse(responseBody(togResp));
+        assert(togJson["added"] == true && togJson["collection"]["title_ids"].size() == 2);
+
+        // PUT /api/collections/:id/note
+        const auto noteResp = request(colPort, "PUT", "/api/collections/" + cid + "/note",
+            R"({"title_id":"01006A800016E000","note":"Best party fighter"})", pinHeader);
+        assert(noteResp.find("200 OK") != std::string::npos);
+        const auto noteJson = nlohmann::json::parse(responseBody(noteResp));
+        assert(noteJson["ok"] == true);
+        assert(noteJson["title_id"] == "01006a800016e000");
+        assert(noteJson["note"] == "Best party fighter");
+        assert(noteJson["collection"]["notes"]["01006a800016e000"] == "Best party fighter");
+        assert(noteJson["collection"]["notes"]["0100000000010000"] == "Эталон открытого мира");
+
+        // Clear note via PUT /api/collections/:id/note with empty string
+        const auto clearNoteResp = request(colPort, "PUT", "/api/collections/" + cid + "/note",
+            R"({"title_id":"01006a800016e000","note":""})", pinHeader);
+        assert(clearNoteResp.find("200 OK") != std::string::npos);
+        const auto clearNoteJson = nlohmann::json::parse(responseBody(clearNoteResp));
+        assert(!clearNoteJson["collection"]["notes"].contains("01006a800016e000"));
+        assert(clearNoteJson["collection"]["notes"]["0100000000010000"] == "Эталон открытого мира");
+
+        // POST /api/collections/:id/note also works
+        const auto postNoteResp = request(colPort, "POST", "/api/collections/" + cid + "/note",
+            R"({"title_id":"01006a800016e000","note":"Great couch game"})", pinHeader);
+        assert(postNoteResp.find("200 OK") != std::string::npos);
+        assert(nlohmann::json::parse(responseBody(postNoteResp))["collection"]["notes"]["01006a800016e000"] == "Great couch game");
+
+        // PUT /api/collections/:id without "notes" preserves existing notes
+        const auto updResp = request(colPort, "PUT", "/api/collections/" + cid,
+            R"({"title":"Couch Co-op Deluxe"})", pinHeader);
+        assert(updResp.find("200 OK") != std::string::npos);
+        const auto updJson = nlohmann::json::parse(responseBody(updResp))["collection"];
+        assert(updJson["title"] == "Couch Co-op Deluxe");
+        assert(updJson["notes"]["0100000000010000"] == "Эталон открытого мира");
+        assert(updJson["notes"]["01006a800016e000"] == "Great couch game");
+
+        // PUT /api/collections/:id with "notes" replaces notes
+        const auto updNotesResp = request(colPort, "PUT", "/api/collections/" + cid,
+            R"({"notes":{"0100000000010000":"Must play"}})", pinHeader);
+        assert(updNotesResp.find("200 OK") != std::string::npos);
+        const auto updNotesJson = nlohmann::json::parse(responseBody(updNotesResp))["collection"];
+        assert(updNotesJson["notes"].size() == 1);
+        assert(updNotesJson["notes"]["0100000000010000"] == "Must play");
+
+        // GET /api/collections emits notes on local items
+        const auto get1 = nlohmann::json::parse(responseBody(request(colPort, "GET", "/api/collections")));
+        assert(get1["local"].size() == 1);
+        assert(get1["local"][0]["notes"]["0100000000010000"] == "Must play");
+
+        // GET /api/catalog?collection=user:<id> and ?title_ids=...
+        const auto catFiltered = nlohmann::json::parse(responseBody(
+            request(colPort, "GET", "/api/catalog?collection=user:" + cid)));
+        assert(catFiltered.size() == 2);
+        const auto catByTid = nlohmann::json::parse(responseBody(
+            request(colPort, "GET", "/api/catalog?title_ids=0100000000010000")));
+        assert(catByTid.size() == 1 && catByTid[0]["title"] == "Odyssey");
+
+        // GET /api/collections/:id/export includes notes
+        const auto expResp = request(colPort, "GET", "/api/collections/" + cid + "/export");
+        assert(expResp.find("200 OK") != std::string::npos);
+        assert(expResp.find("Content-Disposition: attachment; filename=\"" + cid + ".json\"") != std::string::npos);
+        const auto expJson = nlohmann::json::parse(responseBody(expResp));
+        assert(expJson["title"] == "Couch Co-op Deluxe");
+        assert(expJson["notes"]["0100000000010000"] == "Must play");
+
+        // POST /api/collections/from-favorites emits empty notes object
+        const auto favResp = request(colPort, "POST", "/api/collections/from-favorites",
+            R"({"title":"My Favs"})", pinHeader);
+        assert(favResp.find("201") != std::string::npos);
+        const auto favCol = nlohmann::json::parse(responseBody(favResp))["collection"];
+        assert(favCol["title_ids"].size() == 1 && favCol["title_ids"][0] == "01006a800016e000");
+        assert(favCol["notes"].is_object() && favCol["notes"].empty());
+
+        // POST /api/collections/refresh (async) emits notes on community items
+        const auto refResp = request(colPort, "POST", "/api/collections/refresh", "{}", pinHeader);
+        assert(refResp.find("200 OK") != std::string::npos);
+        const auto refJson = nlohmann::json::parse(responseBody(refResp));
+        assert(refJson["community"].size() == 1);
+        assert(refJson["community"][0]["notes"]["0100000000010000"] == "Essential 3D platformer");
+
+        // POST /api/collections/:id/copy preserves notes
+        const auto copyResp = request(colPort, "POST", "/api/collections/community-hits-11223344/copy", "{}", pinHeader);
+        assert(copyResp.find("201") != std::string::npos);
+        const auto copyCol = nlohmann::json::parse(responseBody(copyResp))["collection"];
+        assert(copyCol["title"] == "Community Hits");
+        assert(copyCol["notes"]["0100000000010000"] == "Essential 3D platformer");
+
+        // GET /api/collections emits community notes too
+        const auto get2 = nlohmann::json::parse(responseBody(request(colPort, "GET", "/api/collections")));
+        assert(get2["community"][0]["notes"]["0100000000010000"] == "Essential 3D platformer");
+
+        // GET /api/catalog?collection=comm:<id>
+        const auto catComm = nlohmann::json::parse(responseBody(
+            request(colPort, "GET", "/api/catalog?collection=comm:community-hits-11223344")));
+        assert(catComm.size() == 1 && catComm[0]["title"] == "Odyssey");
+
+        // POST /api/collections/:id/like (async)
+        const auto likeResp = request(colPort, "POST", "/api/collections/community-hits-11223344/like",
+            R"({"liked":true})", pinHeader);
+        assert(likeResp.find("200 OK") != std::string::npos);
+        assert(nlohmann::json::parse(responseBody(likeResp))["likes"] == 8);
+
+        // POST /api/collections/:id/publish (async)
+        const auto pubResp = request(colPort, "POST", "/api/collections/" + cid + "/publish", "{}", pinHeader);
+        assert(pubResp.find("200 OK") != std::string::npos);
+        assert(nlohmann::json::parse(responseBody(pubResp))["collection"]["published"] == true);
+
+        // DELETE /api/collections/:id/remote (async)
+        const auto unpubResp = request(colPort, "DELETE", "/api/collections/" + cid + "/remote", "", pinHeader);
+        assert(unpubResp.find("200 OK") != std::string::npos);
+        assert(nlohmann::json::parse(responseBody(unpubResp))["collection"]["published"] == false);
+
+        // POST /api/collections/import round-trips notes
+        const auto impResp = request(colPort, "POST", "/api/collections/import",
+            R"({"schema_version":1,"id":"imported-set-1234","title":"Imported Set","description":"From JSON","author":"Tester","title_ids":["0100000000010000"],"notes":{"0100000000010000":"Imported tip"}})",
+            pinHeader);
+        assert(impResp.find("200 OK") != std::string::npos);
+        const auto impCol = nlohmann::json::parse(responseBody(impResp))["collection"];
+        assert(impCol["id"] == "imported-set-1234");
+        assert(impCol["notes"]["0100000000010000"] == "Imported tip");
+
+        // DELETE /api/collections/:id
+        const auto delResp = request(colPort, "DELETE", "/api/collections/" + cid, "", pinHeader);
+        assert(delResp.find("200 OK") != std::string::npos);
+        assert(nlohmann::json::parse(responseBody(delResp))["deleted"] == true);
+        assert(httpCalls.load() >= 4);
+
+        colServer.shutdown();
+        colManager.shutdown();
     }
     manager.shutdown();
     log_close();

@@ -184,6 +184,13 @@ static int g_idle_grace_ms = 90000;
 static int g_idle_grace_ms = 0;
 #endif
 static atomic_uint g_idle_stoppers;
+static void (*g_shutdown_hook)(void);
+
+void dht_engine_set_shutdown_hook(void (*hook)(void)) {
+    pthread_mutex_lock(&g_dht.lifecycle_mu);
+    g_shutdown_hook = hook;
+    pthread_mutex_unlock(&g_dht.lifecycle_mu);
+}
 
 void dht_engine_set_idle_grace_ms(int ms) {
     if (ms < 0)
@@ -234,13 +241,18 @@ static const struct { const char *host; uint16_t port; } BOOTSTRAP[] = {
 static void dht_bootstrap_ping(void) {
     struct sockaddr_in addrs[BOOTSTRAP_COUNT];
     int resolved[BOOTSTRAP_COUNT];
+    memset(resolved, 0, sizeof(resolved));
     for (size_t i = 0; i < BOOTSTRAP_COUNT; i++) {
+        if (atomic_load(&g_dht.stop))
+            return;
         resolved[i] = net_resolve(BOOTSTRAP[i].host, BOOTSTRAP[i].port,
                                   &addrs[i]);
         if (resolved[i])
             log_msg("[dht] bootstrap -> %s:%u\n",
                     BOOTSTRAP[i].host, BOOTSTRAP[i].port);
     }
+    if (atomic_load(&g_dht.stop))
+        return;
     pthread_mutex_lock(&g_dht.jech_mu);
     for (size_t i = 0; i < BOOTSTRAP_COUNT; i++)
         if (resolved[i])
@@ -250,11 +262,14 @@ static void dht_bootstrap_ping(void) {
 
 static void *dht_thread_main(void *arg) {
     (void)arg;
+    thread_pin_background(2, 0x36);
     time_t tosleep = 0;
     while (!atomic_load(&g_dht.stop)) {
         if (!g_dht.bootstrapped) {
             /* DNS resolves live here so attach never blocks on them. */
             dht_bootstrap_ping();
+            if (atomic_load(&g_dht.stop))
+                break;
             g_dht.bootstrapped = 1;
             g_dht.last_bootstrap = now_sec();
         }
@@ -327,7 +342,7 @@ static void *dht_thread_main(void *arg) {
         }
         pthread_mutex_unlock(&g_dht.jech_mu);
 
-        if (rebootstrap) {
+        if (rebootstrap && !atomic_load(&g_dht.stop)) {
             log_msg("[dht] no good nodes, re-bootstrapping\n");
             dht_bootstrap_ping();
             g_dht.last_bootstrap = now;
@@ -449,6 +464,12 @@ int dht_engine_shutdown(void) {
         struct timespec ts = {0, 1000000L};
         nanosleep(&ts, NULL);
     }
+    void (*hook)(void) = NULL;
+    pthread_mutex_lock(&g_dht.lifecycle_mu);
+    hook = g_shutdown_hook;
+    pthread_mutex_unlock(&g_dht.lifecycle_mu);
+    if (hook)
+        hook();
     return 1;
 }
 

@@ -185,13 +185,50 @@ void test_heap_availability_wins_over_post_allocation_kernel_headroom() {
     assert(budget.kernelHeadroomBytes == 4145152);
 }
 
+void test_title_mode_seed_cache_caps_and_keeps_headroom() {
+    // 3200 MiB Title Mode: seedCacheBytes caps at 1.5 GiB and preserves
+    // generous (>= 640 MiB) headroom for UI/catalog/Web Companion/2nd task.
+    const auto titleBudget =
+        pipensx::calculateStreamRamBudget(3200 * MiB, 4 * MiB);
+    assert(titleBudget.valid);
+    assert(titleBudget.seedCacheBytes == pipensx::kMaxSeedCacheBytes);
+    assert(titleBudget.seedCacheBytes == 1536 * MiB);
+    assert(titleBudget.availableBytes - titleBudget.peakBytes -
+               titleBudget.seedCacheBytes >=
+           pipensx::kPreferredSeedHeadroomBytes);
+
+    // 2048 MiB: seedCacheBytes grows to 1 GiB while keeping 640 MiB headroom.
+    const auto midBudget =
+        pipensx::calculateStreamRamBudget(2048 * MiB, 4 * MiB);
+    assert(midBudget.valid);
+    assert(midBudget.seedCacheBytes == 1024 * MiB);
+    assert(midBudget.availableBytes - midBudget.peakBytes -
+               midBudget.seedCacheBytes ==
+           640 * MiB);
+
+    // Sweep across Title Mode and constrained heaps: headroom invariant holds
+    // everywhere and seedCacheBytes never exceeds kMaxSeedCacheBytes.
+    const uint64_t heaps[] = {
+        384 * MiB, 512 * MiB, 1024 * MiB, 1536 * MiB,
+        2048 * MiB, 2560 * MiB, 3072 * MiB, 3200 * MiB, 4096 * MiB,
+    };
+    for (uint64_t avail : heaps) {
+        const auto b = pipensx::calculateStreamRamBudget(avail, 4 * MiB);
+        assert(b.valid);
+        assert(b.seedCacheBytes <= pipensx::kMaxSeedCacheBytes);
+        const uint64_t headroom = avail - b.peakBytes - b.seedCacheBytes;
+        assert(headroom >= b.reserveBytes + 64 * MiB);
+        if (avail >= 1024 * MiB)
+            assert(headroom >= 512 * MiB);
+        if (avail >= 1536 * MiB)
+            assert(headroom >= 640 * MiB);
+    }
+}
+
 } // namespace
 
 int main() {
-    const auto titleBudget = pipensx::calculateStreamRamBudget(3200 * MiB, 4 * MiB);
-    assert(titleBudget.valid && titleBudget.seedCacheBytes > 2048 * MiB);
-    assert(titleBudget.seedCacheBytes + titleBudget.peakBytes +
-           titleBudget.reserveBytes + 64 * MiB <= titleBudget.availableBytes);
+    test_title_mode_seed_cache_caps_and_keeps_headroom();
     test_full_budget_matches_existing_fast_path();
     test_constrained_memory_reduces_both_windows();
     test_low_memory_scales_reserve_instead_of_rejecting_install();

@@ -809,6 +809,13 @@ public:
         content_->addView(downloadSource_);
         addNote(content_, tr("pipensx/settings/source_hint"));
 
+        torrserverUrl_ = actionCell(tr("pipensx/settings/torrserver_url"), "",
+            [this] { editTorrserverUrl(); });
+        torrserverUrl_->setId("settings-torrserver-url");
+        content_->addView(torrserverUrl_);
+        torrserverUrlHint_ =
+            addNote(content_, tr("pipensx/settings/torrserver_url_hint"));
+
         keepUncached_ = new brls::BooleanCell();
         keepUncached_->setId("settings-keep-uncached-debrid");
         keepUncached_->init(tr("pipensx/settings/keep_uncached_debrid"),
@@ -863,11 +870,16 @@ public:
                                 settings_, manager_, ultraNxIndex_,
                                 [this] { applyValues(); }));
                     } else if (ultraNxIndex_->count() == 0) {
-                        std::string loadErr;
-                        if (!ultraNxIndex_->load(loadErr)) {
-                            refreshUltraNxIndexAsync(
-                                settings_, ultraNxIndex_, alive_,
+                        if (!ultraNxRefreshing_) {
+                            ultraNxRefreshing_ = true;
+                            if (ultraNxIndexCell_)
+                                ultraNxIndexCell_->setDetailText(
+                                    tr("pipensx/ultranx/index_refreshing"));
+                            loadOrRefreshUltraNxIndexAsync(
+                                settings_, ultraNxIndex_, /*refreshOnMiss=*/true,
+                                alive_,
                                 [this](bool, const std::string&) {
+                                    ultraNxRefreshing_ = false;
                                     refreshDetail();
                                 });
                         }
@@ -943,6 +955,8 @@ public:
     ~SourcePanel() override {
         if (alive_)
             alive_->store(false);
+        if (torrserverValidationGen_)
+            torrserverValidationGen_->fetch_add(1);
     }
 
     void onShown() override {
@@ -973,6 +987,24 @@ public:
                     ? tr("pipensx/settings/debrid_not_linked", provider)
                     : tr("pipensx/settings/debrid_linked", provider));
         }
+        const bool showTorrServer = torrserverModeActive(settings_);
+        const brls::Visibility torrserverVis =
+            showTorrServer ? brls::Visibility::VISIBLE : brls::Visibility::GONE;
+        if (torrserverUrl_) {
+            if (!showTorrServer &&
+                viewContains(torrserverUrl_,
+                             brls::Application::getCurrentFocus()))
+                brls::Application::giveFocus(downloadSource_);
+            torrserverUrl_->setVisibility(torrserverVis);
+            if (showTorrServer && !torrserverValidating_) {
+                torrserverUrl_->setDetailText(
+                    values.torrserverUrl.empty()
+                        ? tr("pipensx/settings/torrserver_url_empty")
+                        : formatUrlDetail(values.torrserverUrl));
+            }
+        }
+        if (torrserverUrlHint_)
+            torrserverUrlHint_->setVisibility(torrserverVis);
         const bool showCloudDebrid = cloudDebridModeActive(settings_);
         const brls::Visibility debridVis =
             showCloudDebrid ? brls::Visibility::VISIBLE : brls::Visibility::GONE;
@@ -1048,13 +1080,76 @@ private:
         return value;
     }
 
+    void editTorrserverUrl() {
+        openDebridKeyboard(
+            tr("pipensx/debrid/keyboard_prompt_url"),
+            settings_->get().torrserverUrl, alive_,
+            [this](std::string text) {
+                const std::string key = trimDebridInput(text);
+                if (key.empty()) {
+                    brls::Application::notify(tr("pipensx/debrid/no_key"));
+                    return;
+                }
+                torrserverValidating_ = true;
+                if (torrserverUrl_)
+                    torrserverUrl_->setDetailText(
+                        tr("pipensx/debrid/validating"));
+                auto alive = alive_;
+                auto generation = torrserverValidationGen_;
+                const uint64_t attempt = generation->fetch_add(1) + 1;
+                brls::async([this, alive, generation, attempt, key] {
+                    std::string error;
+                    bool ok = false;
+                    try {
+                        ok = makeDebridProvider(DebridProviderKind::TorrServer,
+                                                key)
+                                 ->validate(error);
+                    } catch (const std::exception& e) {
+                        error = e.what();
+                    } catch (...) {
+                        error = "Validation failed.";
+                    }
+                    if (!ok)
+                        error = formatDebridValidateError(error);
+                    brls::sync([this, alive, generation, attempt, ok, key,
+                                error = std::move(error)] {
+                        if (!alive->load() || generation->load() != attempt)
+                            return;
+                        torrserverValidating_ = false;
+                        if (!ok) {
+                            brls::Application::notify(error);
+                            refreshDetail();
+                            return;
+                        }
+                        const std::string normalized =
+                            TorrserverProvider::normalizeBaseUrl(key);
+                        AppSettingsData values = settings_->get();
+                        values.torrserverUrl = normalized;
+                        if (persistSettings(settings_, values,
+                                            "torrserver_url")) {
+                            if (manager_)
+                                manager_->setTorrserverUrl(normalized);
+                            brls::Application::notify(
+                                tr("pipensx/debrid/linked_notify"));
+                        }
+                        refreshDetail();
+                    });
+                });
+            });
+    }
+
     AppSettings* settings_;
     DownloadManager* manager_ = nullptr;
     std::function<void()> onChangeSource_;
     UltraNxIndexService* ultraNxIndex_ = nullptr;
     std::shared_ptr<std::atomic<bool>> alive_;
+    std::shared_ptr<std::atomic<uint64_t>> torrserverValidationGen_ =
+        std::make_shared<std::atomic<uint64_t>>(0);
+    bool torrserverValidating_ = false;
     bool ultraNxRefreshing_ = false;
     brls::DetailCell* downloadSource_ = nullptr;
+    brls::DetailCell* torrserverUrl_ = nullptr;
+    brls::Label* torrserverUrlHint_ = nullptr;
     brls::BooleanCell* keepUncached_ = nullptr;
     brls::Label* keepUncachedHint_ = nullptr;
     brls::BooleanCell* ultraNxToggle_ = nullptr;
@@ -1349,6 +1444,25 @@ class CatalogMirrorCell : public brls::SelectorCell {
 public:
     CatalogMirrorCell() = default;
 
+    void init(std::string cellTitle, std::vector<std::string> values,
+              int selected, brls::Event<int>::Callback callback,
+              brls::Event<int>::Callback dismissCb = [](int) {}) {
+        brls::SelectorCell::init(
+            std::move(cellTitle), std::move(values), selected,
+            [this, cb = std::move(callback)](int sel) {
+                updateFlagMargin();
+                if (cb)
+                    cb(sel);
+            },
+            std::move(dismissCb));
+        updateFlagMargin();
+    }
+
+    void setSelection(int sel, bool silent = false) {
+        brls::SelectorCell::setSelection(sel, silent);
+        updateFlagMargin();
+    }
+
     void updateFlagMargin() {
         const float margin = getSelection() == 2 ? 34.0f : 0.0f;
         if (lastFlagMargin_ != margin) {
@@ -1359,7 +1473,6 @@ public:
 
     void draw(NVGcontext* vg, float x, float y, float width, float height,
               brls::Style style, brls::FrameContext* ctx) override {
-        updateFlagMargin();
         brls::SelectorCell::draw(vg, x, y, width, height, style, ctx);
         if (getSelection() != 2) return;
         for (int stripe = 0; stripe < 3; ++stripe) {
@@ -1384,10 +1497,13 @@ public:
     CatalogPanel(AppSettings* settings, CatalogService* catalog,
                  GameMetadataService* metadata,
                  std::shared_ptr<std::atomic<bool>> alive,
-                 std::function<void()> onMetadataRefreshed)
+                 std::function<void()> onMetadataRefreshed,
+                 std::function<void(bool)> onCatalogUltraNxOnlyChanged = {})
         : settings_(settings), catalog_(catalog), metadata_(metadata),
           alive_(std::move(alive)),
-          onMetadataRefreshed_(std::move(onMetadataRefreshed)) {
+          onMetadataRefreshed_(std::move(onMetadataRefreshed)),
+          onCatalogUltraNxOnlyChanged_(
+              std::move(onCatalogUltraNxOnlyChanged)) {
         addSection(content_, tr("pipensx/settings/section_catalog"));
         refreshCatalog_ = new brls::BooleanCell();
         refreshCatalog_->init(tr("pipensx/settings/auto_refresh"),
@@ -1411,8 +1527,12 @@ public:
                 values.catalogUltraNxOnly = enabled;
                 if (enabled)
                     values.ultraNxEnabled = true;
-                if (!persistSettings(settings_, values, "catalog_ultranx_only"))
+                if (!persistSettings(settings_, values, "catalog_ultranx_only")) {
                     catalogUltraNxOnly_->setOn(previous, false);
+                    return;
+                }
+                if (onCatalogUltraNxOnlyChanged_)
+                    onCatalogUltraNxOnlyChanged_(enabled);
             });
         content_->addView(catalogUltraNxOnly_);
         addNote(content_, tr("pipensx/settings/catalog_ultranx_only_hint"));
@@ -1583,9 +1703,10 @@ private:
     GameMetadataService* metadata_;
     std::shared_ptr<std::atomic<bool>> alive_;
     std::function<void()> onMetadataRefreshed_;
+    std::function<void(bool)> onCatalogUltraNxOnlyChanged_;
     brls::BooleanCell* refreshCatalog_ = nullptr;
     brls::BooleanCell* catalogUltraNxOnly_ = nullptr;
-    brls::SelectorCell* catalogPreset_ = nullptr;
+    CatalogMirrorCell* catalogPreset_ = nullptr;
     brls::DetailCell* catalogSource_ = nullptr;
     bool refreshInFlight_ = false;
 };
@@ -2009,54 +2130,103 @@ private:
 
     void confirm(const std::string& message,
                  const std::function<void()>& action) {
+        auto alive = alive_;
         auto* dialog = new brls::Dialog(message);
-        dialog->addButton(tr("pipensx/common/clear"), [action] { action(); });
+        dialog->addButton(tr("pipensx/common/clear"), [alive, action] {
+            if (alive->load())
+                action();
+        });
         dialog->addButton(tr("pipensx/common/cancel"), [] {});
         dialog->open();
     }
 
     void clearCompleted() {
-        std::string error;
-        ClearCompletedResult result;
-        if (!manager_->clearCompleted(true, error, &result)) {
-            diagnostic_error("storage", "completed", "error=%s",
-                             error.c_str());
-            if (!error.empty())
-                brls::Application::notify(error);
+        if (refreshInFlight_)
             return;
-        }
-        brls::Application::notify(tr("pipensx/storage/clear_completed_done",
-                                     result.cleared, result.skippedBusy));
-        refresh();
+        refreshInFlight_ = true;
+        setLoading(true);
+        auto alive = alive_;
+        DownloadManager* manager = manager_;
+        brls::async([this, alive, manager] {
+            std::string error;
+            ClearCompletedResult result;
+            const bool ok = manager->clearCompleted(true, error, &result);
+            brls::sync([this, alive, ok, result, error = std::move(error)] {
+                if (!alive->load())
+                    return;
+                refreshInFlight_ = false;
+                if (!ok) {
+                    diagnostic_error("storage", "completed", "error=%s",
+                                     error.c_str());
+                    if (!error.empty())
+                        brls::Application::notify(error);
+                } else {
+                    brls::Application::notify(
+                        tr("pipensx/storage/clear_completed_done",
+                           result.cleared, result.skippedBusy));
+                }
+                refresh();
+            });
+        });
     }
 
     void clearImages() {
-        std::string error;
-        if (!metadata_->clearImageCache(error)) {
-            diagnostic_error("storage", "images", "error=%s", error.c_str());
-            brls::Application::notify(error);
+        if (refreshInFlight_)
             return;
-        }
-        brls::Application::notify(tr("pipensx/storage/cleared"));
-        refresh();
+        refreshInFlight_ = true;
+        setLoading(true);
+        auto alive = alive_;
+        GameMetadataService* metadata = metadata_;
+        brls::async([this, alive, metadata] {
+            std::string error;
+            const bool ok = metadata->clearImageCache(error);
+            brls::sync([this, alive, ok, error = std::move(error)] {
+                if (!alive->load())
+                    return;
+                refreshInFlight_ = false;
+                if (!ok) {
+                    diagnostic_error("storage", "images", "error=%s",
+                                     error.c_str());
+                    brls::Application::notify(error);
+                } else {
+                    brls::Application::notify(tr("pipensx/storage/cleared"));
+                }
+                refresh();
+            });
+        });
     }
 
     void clearTorrents() {
+        if (refreshInFlight_)
+            return;
+        refreshInFlight_ = true;
+        setLoading(true);
         std::vector<DownloadTask> tasks = manager_->snapshot();
         std::vector<std::string> active;
         active.reserve(tasks.size());
         for (const DownloadTask& task : tasks)
             active.push_back(task.id);
-        std::string error;
-        uint64_t recovered = 0;
-        if (!clearOrphanTorrents(manager_->torrentRoot(), active, error,
-                                 recovered)) {
-            diagnostic_error("storage", "torrents", "error=%s", error.c_str());
-            brls::Application::notify(error);
-            return;
-        }
-        brls::Application::notify(tr("pipensx/storage/cleared"));
-        refresh();
+        const std::string torrentRoot = manager_->torrentRoot();
+        auto alive = alive_;
+        brls::async([this, alive, torrentRoot, active = std::move(active)] {
+            std::string error;
+            uint64_t recovered = 0;
+            const bool ok = clearOrphanTorrents(torrentRoot, active, error,
+                                                recovered);
+            brls::sync([this, alive, ok, error = std::move(error)] {
+                if (!alive->load())
+                    return;
+                refreshInFlight_ = false;
+                if (!ok) {
+                    diagnostic_error("storage", "torrents", "error=%s",
+                                     error.c_str());
+                    brls::Application::notify(error);
+                } else {
+                    brls::Application::notify(tr("pipensx/storage/cleared"));
+                }
+                refresh();
+            });
+        });
     }
 
     void clearOrphanDownloads() {
@@ -2148,20 +2318,34 @@ private:
     }
 
     void clearTemporary() {
+        if (refreshInFlight_)
+            return;
         if (manager_->hasActiveTransfer()) {
             brls::Application::notify(tr("pipensx/storage/busy_transfer"));
             return;
         }
-        std::string error;
-        uint64_t recovered = 0;
-        if (!clearTemporaryFiles(manager_->rootPath(), error, recovered)) {
-            diagnostic_error("storage", "temporary", "error=%s",
-                             error.c_str());
-            brls::Application::notify(error);
-            return;
-        }
-        brls::Application::notify(tr("pipensx/storage/cleared"));
-        refresh();
+        refreshInFlight_ = true;
+        setLoading(true);
+        const std::string rootPath = manager_->rootPath();
+        auto alive = alive_;
+        brls::async([this, alive, rootPath] {
+            std::string error;
+            uint64_t recovered = 0;
+            const bool ok = clearTemporaryFiles(rootPath, error, recovered);
+            brls::sync([this, alive, ok, error = std::move(error)] {
+                if (!alive->load())
+                    return;
+                refreshInFlight_ = false;
+                if (!ok) {
+                    diagnostic_error("storage", "temporary", "error=%s",
+                                     error.c_str());
+                    brls::Application::notify(error);
+                } else {
+                    brls::Application::notify(tr("pipensx/storage/cleared"));
+                }
+                refresh();
+            });
+        });
     }
 
     DownloadManager* manager_;

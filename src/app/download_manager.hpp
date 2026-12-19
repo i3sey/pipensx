@@ -13,6 +13,7 @@
 #include <optional>
 #include <string>
 #include <thread>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -438,9 +439,9 @@ public:
     bool torrentingEnabled() const;
     void setLiveSeedingEnabled(bool enabled) { liveSeedingEnabled_ = enabled; }
     void setAutorunWineRoot(std::string root);
-    const std::string& autorunWineRoot() const;
+    std::string autorunWineRoot() const;
     void setAutorunGamesRoot(std::string root);
-    const std::string& autorunGamesRoot() const;
+    std::string autorunGamesRoot() const;
     // Which debrid account the saved source uses when torrenting is off.
     // The keys themselves stay on the setters above.
     void setActiveDebridProvider(DebridProviderKind kind);
@@ -554,6 +555,20 @@ public:
     // Returns each asynchronous queue-write failure once. UI pollers use this
     // to surface an SD-card error without making button handlers wait for I/O.
     bool takePersistenceError(std::string& error) const;
+    uint64_t queueGeneration() const {
+        return queueGeneration_.load(std::memory_order_acquire);
+    }
+    static constexpr uint64_t kDefaultPeriodicCheckpointMs = 25000;
+    uint64_t periodicCheckpointIntervalMs() const {
+        return periodicCheckpointIntervalMs_.load(std::memory_order_relaxed);
+    }
+    void setPeriodicCheckpointIntervalMs(uint64_t ms) {
+        periodicCheckpointIntervalMs_.store(ms, std::memory_order_relaxed);
+    }
+    uint64_t persistenceFsyncCount() const {
+        return persistenceFsyncCount_.load(std::memory_order_relaxed);
+    }
+
     bool save(std::string& error) const;
     void shutdown();
 
@@ -615,7 +630,8 @@ private:
     bool mergeImportSelection(DownloadTask& task,
                               const TorrentPreview* preview,
                               const std::vector<uint8_t>& incomingActions,
-                              TransferMode incomingMode, std::string& error);
+                              TransferMode incomingMode, std::string& error,
+                              std::vector<uint8_t>* outMergedSelection = nullptr);
     // True when an (unfinished) runner thread currently owns the task.
     bool runnerActiveLocked(const std::string& id) const;
     void runTask(RunnerSlot* slot, ClaimedTask claim);
@@ -625,11 +641,13 @@ private:
     DownloadTask* claimableLocked();
     void reapRunnersLocked(std::unique_lock<std::mutex>& lock);
     std::string serializeStateLocked() const;
-    bool writeStateFile(const std::string& payload, std::string& error) const;
-    void requestStateSaveLocked() const;
+    bool writeStateFile(const std::string& payload, std::string& error,
+                        bool syncFile = true) const;
+    void requestStateSaveLocked(bool durable = true) const;
     bool persistState(std::unique_lock<std::mutex>& lock,
                       std::string& error) const;
-    void persistState(std::unique_lock<std::mutex>& lock) const;
+    void persistState(std::unique_lock<std::mutex>& lock,
+                      bool durable = true) const;
     void persistPackageCheckpoint(std::unique_lock<std::mutex>& lock,
                                   const std::string& taskId,
                                   uint32_t completed);
@@ -705,7 +723,9 @@ private:
     bool installTokenHeld_ = false;   // guarded by mutex_
     bool systemCleanupActive_ = false; // guarded by mutex_
     std::string externalDeployTaskId_; // guarded by mutex_
+    std::unordered_set<std::string> pendingImports_; // guarded by mutex_
     uint32_t slotBitmap_ = 0;         // guarded by mutex_
+    mutable std::atomic<uint64_t> queueGeneration_{1};
     std::atomic<bool> stopping_{false};
     std::atomic<install::InstallStorageTarget> installTarget_{
         install::InstallStorageTarget::SdCard};
@@ -718,11 +738,15 @@ private:
     mutable std::condition_variable persistenceCondition_;
     std::thread persistenceWorker_;
     mutable uint64_t persistenceRequested_ = 0;
+    mutable uint64_t persistenceDurableRequested_ = 0;
     mutable uint64_t persistenceCompleted_ = 0;
+    mutable uint64_t persistenceDurableCompleted_ = 0;
     mutable uint64_t persistenceSuccessful_ = 0;
     mutable uint64_t persistenceFailed_ = 0;
     mutable uint64_t persistenceErrorReported_ = 0;
     mutable std::string persistenceError_;
+    mutable std::atomic<uint64_t> persistenceFsyncCount_{0};
+    std::atomic<uint64_t> periodicCheckpointIntervalMs_{kDefaultPeriodicCheckpointMs};
     bool persistenceStopping_ = false;
     bool persistenceWorkerStarted_ = false;
 };

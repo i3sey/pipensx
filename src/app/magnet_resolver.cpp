@@ -1,5 +1,6 @@
 #include "../core/client_identity.h"
 #include "magnet_resolver.hpp"
+#include "../platform/thread_affinity.hpp"
 #include "torrent_metainfo_fetch.hpp"
 
 extern "C" {
@@ -1107,6 +1108,7 @@ bool MagnetResolver::resolveToFile(const std::string& uri,
     std::string cacheError;
     const uint64_t raceStartedMs = now_ms();
     std::thread cacheThread([&, cachePath] {
+        configureBackgroundThread(1, 0x34);
         CancelCheck stop = [&] {
             return cancelled.load(std::memory_order_relaxed) ||
                    stopWorkers.load(std::memory_order_relaxed);
@@ -1157,6 +1159,7 @@ bool MagnetResolver::resolveToFile(const std::string& uri,
     std::atomic<bool> dhtStop{false};
     std::thread dhtThread([&spec, &cancelled, &dhtStop, &stopWorkers,
                            &dhtSearch] {
+        configureBackgroundThread(1, 0x34);
         runDhtSearch(spec.infoHash, cancelled, dhtStop, stopWorkers,
                      dhtSearch);
     });
@@ -1360,6 +1363,7 @@ bool MagnetResolver::resolveToFile(const std::string& uri,
         uint32_t workerCount = std::min(pending, kMaxConcurrentPeers);
         for (uint32_t worker = 0; worker < workerCount; ++worker) {
             workers.emplace_back([&, roundEnd] {
+                configureBackgroundThread(1, 0x34);
                 while (!raceStop.requested() && !peerAbort.load() &&
                        now_ms() < deadline) {
                     uint32_t peerIndex = 0;

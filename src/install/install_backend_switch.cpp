@@ -14,14 +14,11 @@ extern "C" {
 
 #include <algorithm>
 #include <array>
-#include <cerrno>
 #include <cstdlib>
 #include <cstdio>
 #include <cstring>
-#include <dirent.h>
-#include <sys/stat.h>
+#include <limits>
 #include <type_traits>
-#include <unistd.h>
 #include <utility>
 #include <vector>
 
@@ -35,8 +32,6 @@ static_assert(static_cast<int>(kMetaTypeApplication) == NcmContentMetaType_Appli
                   static_cast<int>(kMetaTypeAddOnContent) == NcmContentMetaType_AddOnContent,
               "content_meta.hpp meta type constants drifted from libnx");
 
-constexpr const char* TempRoot = "sdmc:/switch/pipensx/install-temp";
-
 // PERF_PLAN 7.4: install target is selectable so NAND (eMMC) can be measured
 // against the ~16 MB/s SD write ceiling. NcmContentStorage APIs act on the
 // opened handle, so free-space and placeholder writes follow the target with
@@ -49,55 +44,6 @@ NcmStorageId ncmStorageId(InstallStorageTarget target) {
 
 const char* targetName(InstallStorageTarget target) {
     return target == InstallStorageTarget::Nand ? "nand" : "sd";
-}
-
-bool makeDirectories(const std::string& path) {
-    char buffer[FS_MAX_PATH];
-    if (path.empty() || path.size() >= sizeof(buffer))
-        return false;
-    std::snprintf(buffer, sizeof(buffer), "%s", path.c_str());
-    char* start = buffer + 1;
-    char* colon = std::strchr(buffer, ':');
-    if (colon && colon[1] == '/')
-        start = colon + 2;
-    if (*start == '\0') {
-        struct stat st {};
-        return stat(buffer, &st) == 0 && S_ISDIR(st.st_mode);
-    }
-    size_t len = path.size();
-    while (len > 1 && buffer[len - 1] == '/' && (len < 2 || buffer[len - 2] != ':')) {
-        buffer[--len] = '\0';
-    }
-    for (char* p = start; *p; ++p) {
-        if (*p != '/')
-            continue;
-        *p = '\0';
-        if (mkdir(buffer, 0755) != 0 && errno != EEXIST)
-            return false;
-        *p = '/';
-    }
-    return mkdir(buffer, 0755) == 0 || errno == EEXIST;
-}
-
-bool removeTree(const std::string& path) {
-    struct stat st {};
-    if (lstat(path.c_str(), &st) != 0)
-        return errno == ENOENT;
-    if (!S_ISDIR(st.st_mode))
-        return unlink(path.c_str()) == 0;
-    DIR* dir = opendir(path.c_str());
-    if (!dir)
-        return false;
-    bool ok = true;
-    while (dirent* entry = readdir(dir)) {
-        if (!std::strcmp(entry->d_name, ".") ||
-            !std::strcmp(entry->d_name, ".."))
-            continue;
-        if (!removeTree(path + "/" + entry->d_name))
-            ok = false;
-    }
-    closedir(dir);
-    return ok && rmdir(path.c_str()) == 0;
 }
 
 bool parseContentId(const std::string& name, NcmContentId& id,
@@ -501,13 +447,22 @@ bool readPackagedMeta(const std::string& ncaPath, ParsedMeta& out,
     // A patch meta carries delta history as extended data after the records.
     // The installed meta reserves the same space (zero-filled) so ns accepts
     // it, even though we drop the deltas themselves.
-    if (type == NcmContentMetaType_Patch &&
+    const bool isPatch = (type == NcmContentMetaType_Patch);
+    uint32_t patchExtendedDataSize = 0;
+    if (isPatch &&
         out.extendedHeader.size() >= sizeof(NcmPatchMetaExtendedHeader)) {
         NcmPatchMetaExtendedHeader patchHeader {};
         std::memcpy(&patchHeader, out.extendedHeader.data(),
                     sizeof(patchHeader));
-        out.extendedDataSize = patchHeader.extended_data_size;
+        patchExtendedDataSize = patchHeader.extended_data_size;
     }
+    const uint64_t remaining = data.size() - required;
+    if (!validateCnmtInstallMetaBounds(out.contents.size(), isPatch,
+                                       patchExtendedDataSize, remaining,
+                                       error)) {
+        return false;
+    }
+    out.extendedDataSize = patchExtendedDataSize;
     return true;
 }
 
@@ -531,12 +486,6 @@ public:
         error_.clear();
         taskId_ = taskId;
         packageStartedMs_ = now_ms();
-        tempDirectory_ = std::string(TempRoot) + "/" + taskId;
-        removeTree(tempDirectory_);
-        if (!makeDirectories(tempDirectory_)) {
-            error_ = "Unable to create installation workspace.";
-            return false;
-        }
         Result rc = ncmOpenContentStorage(&storage_, storageId_);
         if (R_SUCCEEDED(rc))
             rc = ncmOpenContentMetaDatabase(&database_, storageId_);
@@ -636,13 +585,17 @@ public:
                 storageId_ == NcmStorageId_BuiltInUser
                     ? kNandSafetyMarginBytes
                     : 0;
+            // Every prior placeholder was already pre-allocated at its full
+            // size by ncmContentStorageCreatePlaceHolder(), so freeSpace
+            // already reflects all earlier placeholders.
+            const uint64_t totalNeed =
+                size > std::numeric_limits<uint64_t>::max() - safetyMargin
+                    ? std::numeric_limits<uint64_t>::max()
+                    : size + safetyMargin;
             if (freeSpace < 0 ||
-                static_cast<uint64_t>(freeSpace) <
-                    size + pendingPlaceholderBytes_ + safetyMargin) {
+                static_cast<uint64_t>(freeSpace) < totalNeed) {
                 char required[32];
                 char available[32];
-                const uint64_t totalNeed =
-                    size + pendingPlaceholderBytes_ + safetyMargin;
                 fmt_bytes(required, sizeof(required), totalNeed);
                 fmt_bytes(available, sizeof(available),
                           freeSpace > 0 ? static_cast<uint64_t>(freeSpace) : 0);
@@ -658,11 +611,9 @@ public:
                              available + ".";
                 }
                 log_msg("[install] insufficient space name='%s' need=%llu "
-                        "pending=%llu margin=%llu free=%lld\n",
+                        "margin=%llu free=%lld\n",
                         current_->name.c_str(),
                         static_cast<unsigned long long>(size),
-                        static_cast<unsigned long long>(
-                            pendingPlaceholderBytes_),
                         static_cast<unsigned long long>(safetyMargin),
                         static_cast<long long>(freeSpace));
                 return false;
@@ -679,7 +630,6 @@ public:
                 return false;
             }
             current_->allocated = size;
-            pendingPlaceholderBytes_ += size;
         } else {
             current_->allocated = size;
         }
@@ -722,49 +672,27 @@ public:
         }
         prepareFileTelemetry();
         bool track = telemetry_enabled();
-        uint64_t ncmUs = 0;
         if (!current_->existing) {
-            uint64_t ncmStartedUs = track ? now_us() : 0;
-            Result rc = ncmContentStorageWritePlaceHolder(
-                &storage_, &current_->placeholder, current_->written,
-                data, size);
-            if (ncmStartedUs)
-                ncmUs = now_us() - ncmStartedUs;
-            if (R_FAILED(rc)) {
-                placeholderErrorResult("Unable to write content placeholder", rc,
-                                       current_->written, size);
+            if (!stageAndWritePlaceHolder(current_->written, data, size))
                 return false;
-            }
         }
         uint64_t shaStartedUs = track ? now_us() : 0;
         sha256ContextUpdate(&sha_, data, size);
         uint64_t shaUs = shaStartedUs ? now_us() - shaStartedUs : 0;
         current_->written += size;
         installed_ += size;
+        if (!current_->existing && current_->written == current_->size) {
+            if (!flushWriteStage())
+                return false;
+        }
         if (track) {
             telemetryWriteBytes_ += size;
-            telemetryNcmUs_ += ncmUs;
             telemetryShaUs_ += shaUs;
-            telemetryWriteCalls_++;
-            telemetryNcmMaxUs_ = std::max(telemetryNcmMaxUs_, ncmUs);
             telemetryTotalWriteBytes_ += size;
-            telemetryTotalNcmUs_ += ncmUs;
             telemetryTotalShaUs_ += shaUs;
-            telemetryTotalWriteCalls_++;
-            telemetryTotalNcmMaxUs_ = std::max(
-                telemetryTotalNcmMaxUs_, ncmUs);
             if (current_->existing)
                 telemetryTotalExistingBytes_ += size;
-            uint64_t now = now_ms();
-            if (ncmUs >= 100000 && now - telemetryLastStallLogMs_ >= 1000) {
-                telemetry_log("ncm_stall", taskId_.c_str(),
-                    "target=%s write_us=%llu bytes=%zu offset=%llu existing=%d",
-                    targetName_, (unsigned long long)ncmUs, size,
-                    (unsigned long long)(current_->written - size),
-                    current_->existing ? 1 : 0);
-                telemetryLastStallLogMs_ = now;
-            }
-            emitFileTelemetry(now, false, false);
+            emitFileTelemetry(now_ms(), false, false);
         }
         return true;
     }
@@ -795,6 +723,8 @@ public:
             currentName_.clear();
             return true;
         }
+        if (!flushWriteStage())
+            return false;
         if (current_->written != current_->size) {
             error_ = "NCA file is truncated.";
             return false;
@@ -1226,19 +1156,42 @@ public:
             }
         }
 
-        if (!displacedContentIds.empty()) {
-            std::string cleanErr;
-            if (!deleteOrphanedContents(database_, storage_,
-                                        displacedContentIds, nullptr, cleanErr)) {
-                log_msg("[install] warning removing displaced NCAs: %s\n",
-                        cleanErr.c_str());
-            }
-        }
+        bool sameStorageMetaRemoved = false;
         for (const auto& prev : previousRecords_) {
             if (prev.meta_key.id != key.id ||
-                prev.meta_key.version != key.version ||
-                prev.meta_key.type != key.type ||
-                prev.storage_id == static_cast<uint8_t>(storageId_)) {
+                prev.meta_key.type != key.type) {
+                continue;
+            }
+            if (prev.storage_id == static_cast<uint8_t>(storageId_)) {
+                if (prev.meta_key.version == key.version)
+                    continue; // Same-key overwrite already collected above.
+                bool hasOld = false;
+                if (R_SUCCEEDED(ncmContentMetaDatabaseHas(
+                        &database_, &hasOld, &prev.meta_key)) &&
+                    hasOld) {
+                    std::vector<NcmContentInfo> oldInfos;
+                    std::string cleanErr;
+                    if (listMetaContentInfos(database_, prev.meta_key, oldInfos,
+                                             cleanErr)) {
+                        for (const auto& info : oldInfos)
+                            displacedContentIds.push_back(info.content_id);
+                    }
+                    const Result rmRc = ncmContentMetaDatabaseRemove(
+                        &database_, &prev.meta_key);
+                    if (R_SUCCEEDED(rmRc)) {
+                        sameStorageMetaRemoved = true;
+                        log_msg("[install] removed superseded meta id=%016llx "
+                                "type=%u version=%u storage=%u\n",
+                                static_cast<unsigned long long>(prev.meta_key.id),
+                                prev.meta_key.type, prev.meta_key.version,
+                                prev.storage_id);
+                    } else {
+                        log_msg("[install] warning removing superseded meta "
+                                "id=%016llx version=%u: 0x%08x\n",
+                                static_cast<unsigned long long>(prev.meta_key.id),
+                                prev.meta_key.version, rmRc);
+                    }
+                }
                 continue;
             }
             NcmStoragePair other;
@@ -1248,23 +1201,46 @@ public:
                         prev.storage_id, cleanErr.c_str());
                 continue;
             }
-            std::vector<NcmContentInfo> oldInfos;
-            if (listMetaContentInfos(other.database, prev.meta_key, oldInfos, cleanErr)) {
+            bool hasOld = false;
+            if (R_SUCCEEDED(ncmContentMetaDatabaseHas(
+                    &other.database, &hasOld, &prev.meta_key)) &&
+                hasOld) {
+                std::vector<NcmContentInfo> oldInfos;
                 std::vector<NcmContentId> oldIds;
-                oldIds.reserve(oldInfos.size());
-                for (const auto& info : oldInfos)
-                    oldIds.push_back(info.content_id);
-                bool hasOld = false;
-                if (R_SUCCEEDED(ncmContentMetaDatabaseHas(
-                        &other.database, &hasOld, &prev.meta_key)) &&
-                    hasOld) {
-                    if (R_SUCCEEDED(ncmContentMetaDatabaseRemove(
-                            &other.database, &prev.meta_key)) &&
-                        R_SUCCEEDED(ncmContentMetaDatabaseCommit(&other.database))) {
+                if (listMetaContentInfos(other.database, prev.meta_key,
+                                         oldInfos, cleanErr)) {
+                    oldIds.reserve(oldInfos.size());
+                    for (const auto& info : oldInfos)
+                        oldIds.push_back(info.content_id);
+                }
+                if (R_SUCCEEDED(ncmContentMetaDatabaseRemove(
+                        &other.database, &prev.meta_key)) &&
+                    R_SUCCEEDED(ncmContentMetaDatabaseCommit(&other.database))) {
+                    log_msg("[install] removed superseded meta id=%016llx "
+                            "type=%u version=%u storage=%u\n",
+                            static_cast<unsigned long long>(prev.meta_key.id),
+                            prev.meta_key.type, prev.meta_key.version,
+                            prev.storage_id);
+                    if (!oldIds.empty()) {
                         deleteOrphanedContents(other.database, other.storage,
                                                oldIds, nullptr, cleanErr);
                     }
                 }
+            }
+        }
+        if (sameStorageMetaRemoved) {
+            const Result commitRc = ncmContentMetaDatabaseCommit(&database_);
+            if (R_FAILED(commitRc)) {
+                log_msg("[install] warning committing superseded meta cleanup: 0x%08x\n",
+                        commitRc);
+            }
+        }
+        if (!displacedContentIds.empty()) {
+            std::string cleanErr;
+            if (!deleteOrphanedContents(database_, storage_,
+                                        displacedContentIds, nullptr, cleanErr)) {
+                log_msg("[install] warning removing displaced NCAs: %s\n",
+                        cleanErr.c_str());
             }
         }
 
@@ -1310,18 +1286,19 @@ public:
             }
         }
         closeServices();
-        if (!tempDirectory_.empty())
-            removeTree(tempDirectory_);
         resetState();
     }
 
     // F-B: opaque snapshot of the ncm bookkeeping at a stream safe point.
-    // Placeholder writes are synchronous IPC, so no flush is needed: every
-    // acknowledged writeFile() byte is already inside the placeholder.
+    // Flush any coalesced staging bytes before snapshotting so every
+    // acknowledged writeFile() byte up to current_->written is persisted in
+    // the NCM placeholder on disk.
     std::string checkpointPackage() override {
         static_assert(std::is_trivially_copyable<Sha256Context>::value,
                       "Sha256Context must be raw-serializable");
         if (!active_)
+            return {};
+        if (!flushWriteStage())
             return {};
         std::string blob("NXB1");
         putU64(blob, static_cast<uint64_t>(storageId_));
@@ -1380,12 +1357,9 @@ public:
         log_msg("[install] package suspended '%s' installed=%llu\n",
                 packageName_.c_str(),
                 static_cast<unsigned long long>(installed_));
+        flushWriteStage();
         hashActive_ = false;
         closeServices();
-        // The workspace is recreated on resume; placeholders live in ncm,
-        // not here.
-        if (!tempDirectory_.empty())
-            removeTree(tempDirectory_);
         resetState();
     }
 
@@ -1394,79 +1368,16 @@ public:
                        const std::string& state) override {
         rollbackPackage();
         error_.clear();
-        BlobReader in { state.data(), state.size(), 0 };
-        char magic[4] = {};
-        uint64_t storageId = 0;
-        std::string blobTaskId;
-        std::string blobPackage;
-        uint64_t expected = 0;
-        uint64_t installed = 0;
-        uint64_t ignoredRemaining = 0;
-        std::string auxiliaryKind;
-        uint64_t auxiliaryExpected = 0;
-        std::vector<uint8_t> auxiliary;
-        std::vector<uint8_t> ticket;
-        std::vector<uint8_t> certificate;
-        std::string currentName;
-        uint64_t contentCount = 0;
-        bool parsed =
-            in.raw(magic, sizeof(magic)) &&
-            std::memcmp(magic, "NXB1", sizeof(magic)) == 0 &&
-            in.u64(storageId) && in.str(blobTaskId) &&
-            in.str(blobPackage) && in.u64(expected) && in.u64(installed) &&
-            in.u64(ignoredRemaining) && in.str(auxiliaryKind) &&
-            in.u64(auxiliaryExpected) && in.bytes(auxiliary) &&
-            in.bytes(ticket) && in.bytes(certificate) &&
-            in.str(currentName) && in.u64(contentCount) &&
-            contentCount <= 4096;
-        std::vector<Content> contents;
-        for (uint64_t i = 0; parsed && i < contentCount; ++i) {
-            Content content;
-            uint8_t flags = 0;
-            parsed = in.str(content.name) &&
-                     in.raw(content.id.c, sizeof(content.id.c)) &&
-                     in.raw(&content.placeholder,
-                            sizeof(content.placeholder)) &&
-                     in.u64(content.size) && in.u64(content.written) &&
-                     in.u8(flags) && content.written <= content.size;
-            if (parsed) {
-                content.existing = flags & 1;
-                content.registered = flags & 2;
-                content.meta = flags & 4;
-                contents.push_back(std::move(content));
-            }
-        }
-        uint64_t currentIndexPlusOne = 0;
-        uint8_t hashActive = 0;
-        Sha256Context sha {};
-        if (parsed)
-            parsed = in.u64(currentIndexPlusOne) &&
-                     currentIndexPlusOne <= contents.size() &&
-                     in.u8(hashActive) && hashActive <= 1;
-        if (parsed && hashActive) {
-            uint64_t shaSize = 0;
-            parsed = in.u64(shaSize) && shaSize == sizeof(sha) &&
-                     in.raw(&sha, sizeof(sha)) && currentIndexPlusOne != 0;
-        }
-        uint64_t skippedCount = 0;
-        std::vector<NcmContentId> skipped;
-        if (parsed)
-            parsed = in.u64(skippedCount) && skippedCount <= 4096;
-        for (uint64_t i = 0; parsed && i < skippedCount; ++i) {
-            NcmContentId id {};
-            parsed = in.raw(id.c, sizeof(id.c));
-            if (parsed)
-                skipped.push_back(id);
-        }
-        if (!parsed || !in.done()) {
+        ParsedCheckpoint parsed;
+        if (!parseCheckpointBlob(state, parsed)) {
             error_ = "Install journal backend state is malformed.";
             return false;
         }
-        if (storageId != static_cast<uint64_t>(storageId_)) {
+        if (parsed.storageId != static_cast<uint64_t>(storageId_)) {
             error_ = "Install journal targets a different storage.";
             return false;
         }
-        if (blobPackage != packageName) {
+        if (parsed.packageName != packageName) {
             error_ = "Install journal does not match this package.";
             return false;
         }
@@ -1482,7 +1393,7 @@ public:
         // Every checkpointed content must still be present on this console;
         // otherwise discard the leftovers and let the caller start fresh.
         bool valid = true;
-        for (auto& content : contents) {
+        for (auto& content : parsed.contents) {
             bool has = false;
             if (content.existing || content.registered) {
                 valid = R_SUCCEEDED(ncmContentStorageHas(
@@ -1503,7 +1414,7 @@ public:
             }
         }
         if (!valid) {
-            for (const auto& content : contents) {
+            for (const auto& content : parsed.contents) {
                 if (content.registered && !content.existing)
                     ncmContentStorageDelete(&storage_, &content.id);
                 else if (!content.existing && content.size)
@@ -1517,28 +1428,21 @@ public:
 
         taskId_ = taskId;
         packageName_ = packageName;
-        tempDirectory_ = std::string(TempRoot) + "/" + taskId;
-        if (!makeDirectories(tempDirectory_)) {
-            closeServices();
-            resetState();
-            error_ = "Unable to create installation workspace.";
-            return false;
-        }
-        contents_ = std::move(contents);
-        ticket_ = std::move(ticket);
-        certificate_ = std::move(certificate);
-        auxiliary_ = std::move(auxiliary);
-        auxiliaryKind_ = std::move(auxiliaryKind);
-        auxiliaryExpected_ = auxiliaryExpected;
-        currentName_ = std::move(currentName);
-        ignoredRemaining_ = ignoredRemaining;
-        expected_ = expected;
-        installed_ = installed;
-        skippedDeltaIds_ = std::move(skipped);
-        current_ = currentIndexPlusOne
-                       ? &contents_[currentIndexPlusOne - 1] : nullptr;
-        if (hashActive) {
-            std::memcpy(&sha_, &sha, sizeof(sha_));
+        contents_ = std::move(parsed.contents);
+        ticket_ = std::move(parsed.ticket);
+        certificate_ = std::move(parsed.certificate);
+        auxiliary_ = std::move(parsed.auxiliary);
+        auxiliaryKind_ = std::move(parsed.auxiliaryKind);
+        auxiliaryExpected_ = parsed.auxiliaryExpected;
+        currentName_ = std::move(parsed.currentName);
+        ignoredRemaining_ = parsed.ignoredRemaining;
+        expected_ = parsed.expected;
+        installed_ = parsed.installed;
+        skippedDeltaIds_ = std::move(parsed.skipped);
+        current_ = parsed.currentIndexPlusOne
+                       ? &contents_[parsed.currentIndexPlusOne - 1] : nullptr;
+        if (parsed.hashActive) {
+            std::memcpy(&sha_, &parsed.sha, sizeof(sha_));
             hashActive_ = true;
         }
         active_ = true;
@@ -1578,7 +1482,194 @@ public:
         return static_cast<uint64_t>(freeSpace);
     }
 
+    bool discardCheckpoint(const std::string& taskId,
+                           const std::string& packageName,
+                           const std::string& state) override {
+        rollbackPackage();
+        error_.clear();
+        ParsedCheckpoint parsed;
+        if (!parseCheckpointBlob(state, parsed) ||
+            parsed.storageId != static_cast<uint64_t>(storageId_) ||
+            parsed.packageName != packageName) {
+            log_msg("[install] discard checkpoint ignored malformed/mismatched "
+                    "state for '%s'\n", packageName.c_str());
+            return true;
+        }
+
+        bool hasOwnedArtifacts = false;
+        for (const auto& content : parsed.contents) {
+            if (!content.existing && (content.registered || content.size)) {
+                hasOwnedArtifacts = true;
+                break;
+            }
+        }
+        if (!hasOwnedArtifacts)
+            return true;
+
+        Result rc = ncmOpenContentStorage(&storage_, storageId_);
+        if (R_FAILED(rc)) {
+            errorResult("Unable to open content storage", rc);
+            closeServices();
+            return false;
+        }
+
+        bool allCleaned = true;
+        size_t purged = 0;
+        size_t alreadyGone = 0;
+        for (const auto& content : parsed.contents) {
+            if (content.existing)
+                continue;
+            if (content.registered) {
+                bool has = false;
+                Result hasRc = ncmContentStorageHas(
+                    &storage_, &has, &content.id);
+                if (R_FAILED(hasRc)) {
+                    if (allCleaned)
+                        errorResult("Unable to check staged install content",
+                                    hasRc);
+                    allCleaned = false;
+                    continue;
+                }
+                if (!has) {
+                    ++alreadyGone;
+                    continue;
+                }
+                Result delRc = ncmContentStorageDelete(&storage_, &content.id);
+                if (R_FAILED(delRc)) {
+                    bool stillHas = true;
+                    if (R_SUCCEEDED(ncmContentStorageHas(
+                            &storage_, &stillHas, &content.id)) && !stillHas) {
+                        ++alreadyGone;
+                        continue;
+                    }
+                    if (allCleaned)
+                        errorResult("Unable to delete staged install content",
+                                    delRc);
+                    allCleaned = false;
+                    continue;
+                }
+                ++purged;
+            } else if (content.size) {
+                bool has = false;
+                Result hasRc = ncmContentStorageHasPlaceHolder(
+                    &storage_, &has, &content.placeholder);
+                if (R_FAILED(hasRc)) {
+                    if (allCleaned)
+                        errorResult("Unable to check install placeholder",
+                                    hasRc);
+                    allCleaned = false;
+                    continue;
+                }
+                if (!has) {
+                    ++alreadyGone;
+                    continue;
+                }
+                Result delRc = ncmContentStorageDeletePlaceHolder(
+                    &storage_, &content.placeholder);
+                if (R_FAILED(delRc)) {
+                    bool stillHas = true;
+                    if (R_SUCCEEDED(ncmContentStorageHasPlaceHolder(
+                            &storage_, &stillHas, &content.placeholder)) &&
+                        !stillHas) {
+                        ++alreadyGone;
+                        continue;
+                    }
+                    if (allCleaned)
+                        errorResult("Unable to delete install placeholder",
+                                    delRc);
+                    allCleaned = false;
+                    continue;
+                }
+                ++purged;
+            }
+        }
+        closeServices();
+        resetState();
+        if (!allCleaned)
+            return false;
+
+        log_msg("[install] checkpoint discarded '%s' purged=%zu missing=%zu\n",
+                packageName.c_str(), purged, alreadyGone);
+        telemetry_log("ncm", taskId.c_str(),
+                      "event=checkpoint_discard target=%s purged=%zu "
+                      "missing=%zu",
+                      targetName_, purged, alreadyGone);
+        return true;
+    }
+
 private:
+    struct ParsedCheckpoint {
+        uint64_t storageId = 0;
+        std::string taskId;
+        std::string packageName;
+        uint64_t expected = 0;
+        uint64_t installed = 0;
+        uint64_t ignoredRemaining = 0;
+        std::string auxiliaryKind;
+        uint64_t auxiliaryExpected = 0;
+        std::vector<uint8_t> auxiliary;
+        std::vector<uint8_t> ticket;
+        std::vector<uint8_t> certificate;
+        std::string currentName;
+        std::vector<Content> contents;
+        uint64_t currentIndexPlusOne = 0;
+        uint8_t hashActive = 0;
+        Sha256Context sha {};
+        std::vector<NcmContentId> skipped;
+    };
+
+    static bool parseCheckpointBlob(const std::string& state,
+                                    ParsedCheckpoint& out) {
+        BlobReader in { state.data(), state.size(), 0 };
+        char magic[4] = {};
+        uint64_t contentCount = 0;
+        bool parsed =
+            in.raw(magic, sizeof(magic)) &&
+            std::memcmp(magic, "NXB1", sizeof(magic)) == 0 &&
+            in.u64(out.storageId) && in.str(out.taskId) &&
+            in.str(out.packageName) && in.u64(out.expected) &&
+            in.u64(out.installed) && in.u64(out.ignoredRemaining) &&
+            in.str(out.auxiliaryKind) && in.u64(out.auxiliaryExpected) &&
+            in.bytes(out.auxiliary) && in.bytes(out.ticket) &&
+            in.bytes(out.certificate) && in.str(out.currentName) &&
+            in.u64(contentCount) && contentCount <= 4096;
+        for (uint64_t i = 0; parsed && i < contentCount; ++i) {
+            Content content;
+            uint8_t flags = 0;
+            parsed = in.str(content.name) &&
+                     in.raw(content.id.c, sizeof(content.id.c)) &&
+                     in.raw(&content.placeholder,
+                            sizeof(content.placeholder)) &&
+                     in.u64(content.size) && in.u64(content.written) &&
+                     in.u8(flags) && content.written <= content.size;
+            if (parsed) {
+                content.existing = flags & 1;
+                content.registered = flags & 2;
+                content.meta = flags & 4;
+                out.contents.push_back(std::move(content));
+            }
+        }
+        if (parsed)
+            parsed = in.u64(out.currentIndexPlusOne) &&
+                     out.currentIndexPlusOne <= out.contents.size() &&
+                     in.u8(out.hashActive) && out.hashActive <= 1;
+        if (parsed && out.hashActive) {
+            uint64_t shaSize = 0;
+            parsed = in.u64(shaSize) && shaSize == sizeof(out.sha) &&
+                     in.raw(&out.sha, sizeof(out.sha)) &&
+                     out.currentIndexPlusOne != 0;
+        }
+        uint64_t skippedCount = 0;
+        if (parsed)
+            parsed = in.u64(skippedCount) && skippedCount <= 4096;
+        for (uint64_t i = 0; parsed && i < skippedCount; ++i) {
+            NcmContentId id {};
+            parsed = in.raw(id.c, sizeof(id.c));
+            if (parsed)
+                out.skipped.push_back(id);
+        }
+        return parsed && in.done();
+    }
     Result registerContent(Content& content) {
         return registerContentWithDirectoryRecovery(
             [&]() -> uint32_t {
@@ -1826,14 +1917,101 @@ private:
         std::memset(&storage_, 0, sizeof(storage_));
     }
 
+    static constexpr size_t kNcmWriteChunkBytes = 4 * 1024 * 1024;
+
+    bool writePlaceHolderDirect(uint64_t offset, const uint8_t* data,
+                                size_t size) {
+        if (!size || !current_ || current_->existing)
+            return true;
+        const bool track = telemetry_enabled();
+        const uint64_t ncmStartedUs = track ? now_us() : 0;
+        const Result rc = ncmContentStorageWritePlaceHolder(
+            &storage_, &current_->placeholder, offset, data, size);
+        const uint64_t ncmUs = ncmStartedUs ? now_us() - ncmStartedUs : 0;
+        if (R_FAILED(rc)) {
+            placeholderErrorResult("Unable to write content placeholder", rc,
+                                   offset, size);
+            return false;
+        }
+        if (track) {
+            telemetryNcmUs_ += ncmUs;
+            telemetryWriteCalls_++;
+            telemetryNcmMaxUs_ = std::max(telemetryNcmMaxUs_, ncmUs);
+            telemetryTotalNcmUs_ += ncmUs;
+            telemetryTotalWriteCalls_++;
+            telemetryTotalNcmMaxUs_ = std::max(telemetryTotalNcmMaxUs_, ncmUs);
+            const uint64_t now = now_ms();
+            if (ncmUs >= 100000 && now - telemetryLastStallLogMs_ >= 1000) {
+                telemetry_log("ncm_stall", taskId_.c_str(),
+                    "target=%s write_us=%llu bytes=%zu offset=%llu existing=%d",
+                    targetName_, (unsigned long long)ncmUs, size,
+                    (unsigned long long)offset,
+                    current_->existing ? 1 : 0);
+                telemetryLastStallLogMs_ = now;
+            }
+        }
+        return true;
+    }
+
+    bool flushWriteStage() {
+        if (writeStage_.empty())
+            return true;
+        if (!current_ || current_->existing) {
+            writeStage_.clear();
+            writeStageOffset_ = 0;
+            return true;
+        }
+        const bool ok = writePlaceHolderDirect(
+            writeStageOffset_, writeStage_.data(), writeStage_.size());
+        if (!ok)
+            return false;
+        writeStage_.clear();
+        writeStageOffset_ = 0;
+        return true;
+    }
+
+    bool stageAndWritePlaceHolder(uint64_t baseOffset,
+                                  const uint8_t* data,
+                                  size_t size) {
+        if (!size || !current_ || current_->existing)
+            return true;
+        size_t pos = 0;
+        if (!writeStage_.empty()) {
+            const size_t need = kNcmWriteChunkBytes - writeStage_.size();
+            const size_t take = std::min(need, size);
+            writeStage_.insert(writeStage_.end(), data, data + take);
+            pos += take;
+            if (writeStage_.size() == kNcmWriteChunkBytes) {
+                if (!flushWriteStage())
+                    return false;
+            }
+        }
+        while (size - pos >= kNcmWriteChunkBytes) {
+            if (!writePlaceHolderDirect(baseOffset + pos, data + pos,
+                                        kNcmWriteChunkBytes))
+                return false;
+            pos += kNcmWriteChunkBytes;
+        }
+        if (pos < size) {
+            if (writeStage_.empty()) {
+                writeStageOffset_ = baseOffset + pos;
+                if (writeStage_.capacity() < kNcmWriteChunkBytes)
+                    writeStage_.reserve(kNcmWriteChunkBytes);
+            }
+            writeStage_.insert(writeStage_.end(), data + pos, data + size);
+        }
+        return true;
+    }
+
     void finishSuccess() {
         closeServices();
-        removeTree(tempDirectory_);
         active_ = false;
-        tempDirectory_.clear();
         contents_.clear();
         ticket_.clear();
         certificate_.clear();
+        writeStage_.clear();
+        writeStage_.shrink_to_fit();
+        writeStageOffset_ = 0;
         current_ = nullptr;
         earlyMeta_ = ParsedMeta {};
         earlyMetaValid_ = false;
@@ -1848,11 +2026,12 @@ private:
         certificate_.clear();
         auxiliary_.clear();
         auxiliaryKind_.clear();
-        tempDirectory_.clear();
+        writeStage_.clear();
+        writeStage_.shrink_to_fit();
+        writeStageOffset_ = 0;
         expected_ = 0;
         installed_ = 0;
         ignoredRemaining_ = 0;
-        pendingPlaceholderBytes_ = 0;
         earlyMeta_ = ParsedMeta {};
         earlyMetaValid_ = false;
         skippedDeltaIds_.clear();
@@ -1868,7 +2047,6 @@ private:
     const char* targetName_;
     std::string taskId_;
     std::string packageName_;
-    std::string tempDirectory_;
     std::string currentName_;
     std::string auxiliaryKind_;
     std::string error_;
@@ -1891,7 +2069,8 @@ private:
     mutable std::vector<NcmContentId> skippedDeltaIds_;
     uint64_t auxiliaryExpected_ = 0;
     uint64_t ignoredRemaining_ = 0;
-    uint64_t pendingPlaceholderBytes_ = 0;
+    std::vector<uint8_t> writeStage_;
+    uint64_t writeStageOffset_ = 0;
     uint64_t expected_ = 0;
     uint64_t installed_ = 0;
     uint64_t applicationId_ = 0;

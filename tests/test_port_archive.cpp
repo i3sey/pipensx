@@ -193,6 +193,91 @@ int main() {
                              cancelled, nullptr, nullptr, error, {}, "/ports/manual"));
     assert(readFile(manualRoot / "ports/manual/skip.bin") == readFile(root / "src/other/skip.bin"));
     assert(!probePortArchive(manualSeven.string(), manual, "/switch/pipensx"));
+
+    // BUG-078: streaming ZIP extraction (>256 KiB multi-chunk stored +
+    // deflated payloads, skipped entries seeked past, 0-byte entries, and
+    // mid-stream cancellation cleanup).
+    {
+        const fs::path zipRoot = root / "zip-stream";
+        fs::create_directories(zipRoot / "src/game");
+        fs::create_directories(zipRoot / "src/other");
+
+        // Build >1 MiB non-trivial patterned data so both stored and deflated
+        // paths exercise multiple 256 KiB streaming buffer refills/flushes.
+        std::string largeData(1100 * 1024 + 37, '\0');
+        uint32_t rng = 0x12345678u;
+        for (size_t i = 0; i < largeData.size(); ++i) {
+            rng = rng * 1664525u + 1013904223u;
+            largeData[i] = static_cast<char>((i & 3) == 0 ? (rng >> 24) : (i & 0x7f));
+        }
+        std::string skippedData(600 * 1024, 'S');
+
+        writeFile(zipRoot / "src/game/game.nro", nro);
+        writeFile(zipRoot / "src/game/large.pak", largeData);
+        writeFile(zipRoot / "src/game/empty.dat", "");
+        writeFile(zipRoot / "src/other/ignored.bin", skippedData);
+
+        const fs::path storedZip = zipRoot / "stored.zip";
+        assert(run("cd '" + (zipRoot / "src").string() +
+                   "' && 7z a -tzip -mx=0 '" + storedZip.string() +
+                   "' other game >/dev/null"));
+        const fs::path deflatedZip = zipRoot / "deflated.zip";
+        assert(run("cd '" + (zipRoot / "src").string() +
+                   "' && 7z a -tzip -mx=5 '" + deflatedZip.string() +
+                   "' other game >/dev/null"));
+
+        for (const auto& item :
+             std::vector<std::pair<fs::path, std::string>>{
+                 {storedZip, "out-stored"},
+                 {deflatedZip, "out-deflated"},
+             }) {
+            const fs::path outDir = zipRoot / item.second;
+            fs::create_directories(outDir);
+            PortArchiveProbe zipProbe;
+            assert(probePortArchive(item.first.string(), zipProbe));
+            assert(zipProbe.ok && zipProbe.kind == PortArchiveKind::PortNro);
+            assert(zipProbe.switchFiles == 3);
+
+            uint64_t streamedBytes = 0;
+            size_t progressCalls = 0;
+            error.clear();
+            cancelled.store(false);
+            assert(extractPortArchive(
+                item.first.string(), outDir.string(), cancelled,
+                [&](uint64_t n) {
+                    streamedBytes += n;
+                    ++progressCalls;
+                },
+                nullptr, error));
+            assert(error.empty());
+            assert(streamedBytes == nro.size() + largeData.size());
+            assert(progressCalls >= 4); // Multiple <=256 KiB chunks streamed.
+            assert(readFile(outDir / "game/game.nro") == nro);
+            assert(readFile(outDir / "game/large.pak") == largeData);
+            assert(fs::exists(outDir / "game/empty.dat"));
+            assert(readFile(outDir / "game/empty.dat").empty());
+            assert(!fs::exists(outDir / "other/ignored.bin"));
+        }
+
+        // Mid-stream cancellation must abort cleanly and remove temp files.
+        const fs::path cancelDir = zipRoot / "out-cancel";
+        fs::create_directories(cancelDir);
+        std::atomic<bool> cancelMid{false};
+        uint64_t cancelBytes = 0;
+        error.clear();
+        assert(!extractPortArchive(
+            deflatedZip.string(), cancelDir.string(), cancelMid,
+            [&](uint64_t n) {
+                cancelBytes += n;
+                if (cancelBytes >= 256 * 1024)
+                    cancelMid.store(true);
+            },
+            nullptr, error));
+        assert(error == "Cancelled.");
+        assert(!fs::exists(cancelDir / "game/large.pak"));
+        assert(!fs::exists(cancelDir / "game/large.pak.pipensx-part"));
+    }
+
     fs::remove_all(root);
     std::cout << "port archive tests passed\n";
     return 0;

@@ -63,6 +63,19 @@ int main() {
     assert(urlHostForDisplay("http://[2001:db8::1]:8090/echo") ==
            "[2001:db8::1]:8090");
 
+    // Per-handle proxy helper: thread-safe store applied via CURLOPT_PROXY /
+    // CURLOPT_NOPROXY without touching process environment variables.
+    pipensx::curlSetProxy("socks5://192.168.1.2:10808");
+    assert(pipensx::curlGetProxy() == "socks5://192.168.1.2:10808");
+    CURL* curl = curl_easy_init();
+    assert(curl != nullptr);
+    pipensx::curlApplyTrustedSsl(curl);
+    pipensx::curlTuneDownloadSocket(curl);
+    pipensx::curlSetProxy("");
+    assert(pipensx::curlGetProxy().empty());
+    pipensx::curlApplyProxy(curl);
+    curl_easy_cleanup(curl);
+
     std::puts("test_ssl_cacert ok");
     return 0;
 }

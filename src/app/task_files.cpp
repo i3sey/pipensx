@@ -902,6 +902,7 @@ bool refreshTorrentManifestLocalPaths(const std::string& appRoot,
 namespace {
 std::mutex gRetroAutoPrepStateMutex;
 std::map<std::string, RetroAutoPrepareSnapshot> gRetroAutoPrepSnapshots;
+std::map<std::string, std::shared_ptr<std::atomic<bool>>> gRetroAutoPrepCancels;
 uint64_t gRetroAutoPrepGeneration = 0;
 } // namespace
 
@@ -928,11 +929,27 @@ void setRetroAutoPrepareProgress(const std::string& taskId,
     std::lock_guard<std::mutex> lock(gRetroAutoPrepStateMutex);
     ++gRetroAutoPrepGeneration;
     if (!active) {
-        gRetroAutoPrepSnapshots.erase(taskId);
+        const auto it = gRetroAutoPrepSnapshots.find(taskId);
+        if (it == gRetroAutoPrepSnapshots.end())
+            return;
+        if (it->second.failed || it->second.cancelled) {
+            it->second.active = false;
+            it->second.cancelling = false;
+            it->second.generation = gRetroAutoPrepGeneration;
+        } else {
+            gRetroAutoPrepSnapshots.erase(it);
+        }
         return;
     }
     auto& s = gRetroAutoPrepSnapshots[taskId];
+    const bool wasActive = s.active;
     s.active = true;
+    if (!wasActive) {
+        s.cancelling = false;
+    }
+    s.cancelled = false;
+    s.failed = false;
+    s.error.clear();
     s.taskId = taskId;
     s.doneBytes = doneBytes;
     s.totalBytes = totalBytes;
@@ -941,6 +958,80 @@ void setRetroAutoPrepareProgress(const std::string& taskId,
     s.installingEmulator = installingEmulator;
     s.creatingForwarder = creatingForwarder;
     s.generation = gRetroAutoPrepGeneration;
+}
+
+void setRetroAutoPrepareResult(const std::string& taskId,
+                               bool failed,
+                               bool cancelled,
+                               const std::string& error) {
+    if (taskId.empty())
+        return;
+    std::lock_guard<std::mutex> lock(gRetroAutoPrepStateMutex);
+    ++gRetroAutoPrepGeneration;
+    if (!failed && !cancelled) {
+        gRetroAutoPrepSnapshots.erase(taskId);
+        return;
+    }
+    auto& s = gRetroAutoPrepSnapshots[taskId];
+    s.taskId = taskId;
+    s.cancelling = false;
+    s.failed = failed;
+    s.cancelled = cancelled;
+    s.error = error;
+    s.generation = gRetroAutoPrepGeneration;
+}
+
+std::shared_ptr<std::atomic<bool>> beginRetroAutoPrepareCancel(const std::string& taskId) {
+    auto flag = std::make_shared<std::atomic<bool>>(false);
+    if (taskId.empty())
+        return flag;
+    std::lock_guard<std::mutex> lock(gRetroAutoPrepStateMutex);
+    gRetroAutoPrepCancels[taskId] = flag;
+    return flag;
+}
+
+bool requestRetroAutoPrepareCancel(const std::string& taskId) {
+    if (taskId.empty())
+        return false;
+    std::lock_guard<std::mutex> lock(gRetroAutoPrepStateMutex);
+    bool found = false;
+    if (const auto cancelIt = gRetroAutoPrepCancels.find(taskId);
+        cancelIt != gRetroAutoPrepCancels.end() && cancelIt->second) {
+        cancelIt->second->store(true, std::memory_order_relaxed);
+        found = true;
+    }
+    if (const auto snapIt = gRetroAutoPrepSnapshots.find(taskId);
+        snapIt != gRetroAutoPrepSnapshots.end() && snapIt->second.active) {
+        ++gRetroAutoPrepGeneration;
+        snapIt->second.cancelling = true;
+        snapIt->second.generation = gRetroAutoPrepGeneration;
+        found = true;
+    }
+    return found;
+}
+
+void cancelAllRetroAutoPrepares() {
+    std::lock_guard<std::mutex> lock(gRetroAutoPrepStateMutex);
+    for (auto& [id, flag] : gRetroAutoPrepCancels) {
+        (void)id;
+        if (flag)
+            flag->store(true, std::memory_order_relaxed);
+    }
+    for (auto& [id, snap] : gRetroAutoPrepSnapshots) {
+        (void)id;
+        if (snap.active) {
+            ++gRetroAutoPrepGeneration;
+            snap.cancelling = true;
+            snap.generation = gRetroAutoPrepGeneration;
+        }
+    }
+}
+
+void finishRetroAutoPrepareCancel(const std::string& taskId) {
+    if (taskId.empty())
+        return;
+    std::lock_guard<std::mutex> lock(gRetroAutoPrepStateMutex);
+    gRetroAutoPrepCancels.erase(taskId);
 }
 
 } // namespace pipensx

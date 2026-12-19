@@ -50,6 +50,13 @@ project(pipensx VERSION ${PIPENSX_NUMERIC_VERSION} LANGUAGES C CXX ASM)
 # NRO anyway. Keep Release lean. LTO is optional to avoid OOM on memory-constrained CI.
 option(PIPENSX_ENABLE_LTO "Enable Link-Time Optimization" OFF)
 if (PLATFORM_SWITCH)
+    # vendor/borealis/library/cmake/toolchain.cmake sets normal-scope
+    # CMAKE_C_FLAGS / CMAKE_CXX_FLAGS before Switch.cmake runs, shadowing the
+    # devkitA64 cache flags populated by NintendoSwitch.cmake during project().
+    # Merge the cache flags back into directory scope so all targets and LTO
+    # link receive -march=armv8-a+crc+crypto, -mtune=cortex-a57, -mtp=soft, etc.
+    set(CMAKE_C_FLAGS "$CACHE{CMAKE_C_FLAGS} ${CMAKE_C_FLAGS}")
+    set(CMAKE_CXX_FLAGS "$CACHE{CMAKE_CXX_FLAGS} ${CMAKE_CXX_FLAGS}")
     set(CMAKE_C_FLAGS_RELEASE "-O2 -DNDEBUG")
     set(CMAKE_CXX_FLAGS_RELEASE "-O2 -DNDEBUG")
     if (PIPENSX_ENABLE_LTO)
@@ -141,6 +148,7 @@ target_compile_options(pipensx_utp PRIVATE
 set(CORE_SOURCES
     src/core/sha1.c
     src/core/sha256.c
+    src/core/ed25519.c
     src/core/mse.c
     src/core/bencode.c
     src/core/metainfo.c
@@ -163,6 +171,8 @@ set(APP_SERVICE_SOURCES
     src/app/app_settings.cpp
     src/app/autorun_service.cpp
     src/app/favorites_service.cpp
+    src/app/identity_service.cpp
+    src/app/user_collections_service.cpp
     src/app/update_service.cpp
     src/app/catalog_batch_installer.cpp
     src/app/catalog_refresh.cpp

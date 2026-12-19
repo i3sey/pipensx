@@ -146,6 +146,39 @@ dialog::backdrop { background: #0009; }
 .port-members { display: grid; gap: 8px; font-size: .85rem; padding-top: 12px; }
 .port-members > div { display: grid; gap: 4px; }
 .port-folders { display: grid; gap: 8px; }
+.collection-filter-bar { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-top: 12px; padding: 10px 14px; border: 1px solid var(--accent); border-radius: 6px; background: var(--surface); }
+.collection-filter-bar span { overflow-wrap: anywhere; font-weight: 600; }
+.col-author-bar { display: flex; align-items: end; flex-wrap: wrap; gap: 12px; margin-bottom: 20px; }
+.col-author-bar label { flex: 0 1 260px; }
+.col-author-bar small { align-self: center; font-family: ui-monospace, monospace; font-size: .8rem; overflow-wrap: anywhere; }
+.col-badges { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+.col-badge { display: inline-flex; align-items: center; padding: 2px 8px; border-radius: 4px; border: 1px solid var(--line); font-size: .8rem; color: var(--muted); }
+.col-badge.published { border-color: var(--ok); color: var(--ok); }
+.col-share { display: block; margin-top: 8px; font-size: .85rem; word-break: break-all; }
+.col-form { display: grid; gap: 14px; margin-top: 16px; }
+.col-search-row { display: flex; gap: 8px; align-items: end; }
+.col-search-row label { flex: 1; }
+.col-search-results { max-height: 220px; overflow: auto; border: 1px solid var(--line); border-radius: 5px; background: var(--bg); }
+.col-search-item { width: 100%; justify-content: space-between; border: 0; border-bottom: 1px solid var(--line); border-radius: 0; background: transparent; text-align: left; }
+.col-search-item:last-child { border-bottom: 0; }
+.col-search-item small { font-family: ui-monospace, monospace; flex-shrink: 0; }
+.col-picked { display: grid; gap: 8px; max-height: 280px; overflow: auto; }
+.col-picked-row { display: grid; gap: 6px; padding: 8px 10px; border: 1px solid var(--line); border-radius: 5px; background: var(--raised); }
+.col-picked-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; min-width: 0; }
+.col-picked-title { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: .9rem; font-weight: 500; min-width: 0; }
+.col-picked-head small { font-family: ui-monospace, monospace; font-size: .78rem; color: var(--muted); flex-shrink: 0; }
+.col-picked-head button { min-height: 28px; min-width: 28px; padding: 0 6px; border: 0; background: transparent; color: var(--muted); flex-shrink: 0; }
+.col-picked-head button:hover { color: var(--error); background: transparent; }
+.col-picked-row .col-note-input { min-height: 36px; padding: 6px 10px; font-size: .85rem; }
+.col-games-details { margin-top: 10px; border-top: 1px dashed var(--line); padding-top: 6px; }
+.col-games-details summary { font-size: .85rem; color: var(--muted); padding: 4px 0; user-select: none; }
+.col-games-details summary:hover { color: var(--text); }
+.col-games-list { list-style: none; margin: 8px 0 0; padding: 0; display: grid; gap: 8px; }
+.col-games-list li { display: grid; gap: 3px; padding: 6px 10px; border-radius: 5px; background: var(--surface); border: 1px solid var(--line); }
+.col-game-row { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; flex-wrap: wrap; font-size: .9rem; }
+.col-game-row span { font-weight: 500; overflow-wrap: anywhere; }
+.col-game-row small { font-family: ui-monospace, monospace; font-size: .78rem; color: var(--muted); }
+.col-game-note { margin: 2px 0 0; padding-left: 10px; border-left: 2px solid var(--accent); color: var(--muted); font-size: .85rem; font-style: italic; overflow-wrap: anywhere; }
 #toast { position: fixed; bottom: 24px; left: calc(var(--sidebar) + 24px); right: 24px; width: fit-content; max-width: calc(100vw - var(--sidebar) - 48px); padding: 14px 18px; border: 1px solid var(--line); border-radius: 6px; background: var(--surface); color: var(--text); z-index: 80; box-shadow: 0 4px 20px #0004; }
 #toast.error { color: var(--error); }
 #scrim { position: fixed; inset: 0; width: 100%; height: 100%; border: 0; background: #0008; z-index: 25; border-radius: 0; }

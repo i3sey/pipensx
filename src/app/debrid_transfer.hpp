@@ -64,6 +64,10 @@ struct DebridTaskSpec {
     uint32_t reconnectTimeoutMs = 15 * 60 * 1000;
     // Test seam: exercise FAT32 split caching with small PC fixtures.
     bool forceSplitDownloads = false;
+    // Optional shared stream-RAM arbiter. When non-null, stream installs and
+    // buffered HTTP fetches acquire a lease so concurrent torrent/debrid tasks
+    // divide the heap safely and shrink live seed caches (BUG-074).
+    StreamBudgetArbiter* budgetArbiter = nullptr;
     struct ResolvedFile {
         std::string path;
         std::string localPath;

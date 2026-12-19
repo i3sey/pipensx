@@ -10,6 +10,7 @@
 #include <cstdint>
 #include <cstring>
 #include <algorithm>
+#include <limits>
 #include <string>
 #include <vector>
 
@@ -59,6 +60,45 @@ inline bool loadApplicationRecordPages(std::vector<Record>& records,
             return true;
         }
     }
+}
+
+// Remove entries matching shouldRemove from an NS application record after
+// enumerating all pages. Skips delete+push when nothing changed, and restores
+// the original snapshot if pushing the filtered record fails.
+template <typename Record, typename Reader, typename Predicate,
+          typename Deleter, typename Pusher>
+inline bool pruneApplicationRecordMeta(Reader readPage,
+                                       Predicate shouldRemove,
+                                       Deleter deleteRecord,
+                                       Pusher pushRecord,
+                                       bool* changed = nullptr,
+                                       bool* restored = nullptr) {
+    if (changed)
+        *changed = false;
+    if (restored)
+        *restored = false;
+    std::vector<Record> original;
+    if (!loadApplicationRecordPages(original, readPage))
+        return false;
+    if (original.empty())
+        return true;
+    std::vector<Record> filtered = original;
+    const auto newEnd = std::remove_if(
+        filtered.begin(), filtered.end(), shouldRemove);
+    if (newEnd == filtered.end())
+        return true;
+    filtered.erase(newEnd, filtered.end());
+    if (!deleteRecord())
+        return false;
+    if (!filtered.empty() && !pushRecord(filtered)) {
+        const bool restoreOk = pushRecord(original);
+        if (restored)
+            *restored = restoreOk;
+        return false;
+    }
+    if (changed)
+        *changed = true;
+    return true;
 }
 
 // Zeroes required_system_version (u32 at offset 8 of the extended header,
@@ -225,6 +265,25 @@ inline CnmtContentCheck verifyCnmtContentEntry(
     }
     result.status = CnmtContentStatus::Missing;
     return result;
+}
+
+// Validates CNMT content count (+1 for self meta fits in uint16_t) and
+// optional Patch CNMT extended_data_size against the remaining CNMT bytes so a
+// corrupt/malformed CNMT cannot wrap content_count or trigger a 4 GiB alloc.
+inline bool validateCnmtInstallMetaBounds(size_t nonMetaContentCount,
+                                          bool isPatch,
+                                          uint32_t patchExtendedDataSize,
+                                          uint64_t remainingBytes,
+                                          std::string& error) {
+    if (nonMetaContentCount >= std::numeric_limits<uint16_t>::max()) {
+        error = "CNMT content count exceeds maximum.";
+        return false;
+    }
+    if (isPatch && patchExtendedDataSize > remainingBytes) {
+        error = "Patch CNMT extended data size exceeds file size.";
+        return false;
+    }
+    return true;
 }
 
 } // namespace pipensx::install

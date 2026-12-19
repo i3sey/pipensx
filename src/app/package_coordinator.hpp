@@ -556,7 +556,7 @@ private:
             telemetryHighBufferedBytes_, bufferedBytesLocked());
         enqueueReadyLocked();
         uint64_t now = now_ms();
-        pacer_.setBufferedBytes(pendingBytes_ + queuedBytes_);
+        syncPacerBufferedLocked();
         updateRequestGateLocked(now);
         maybeEmitTelemetryLocked(now, false);
         return true;
@@ -564,6 +564,15 @@ private:
 
     size_t bufferedBytesLocked() const {
         return pendingBytes_ + queuedBytes_ + processingBytes_;
+    }
+
+    // BUG-074: the pacer and the request gate must see the same occupancy.
+    // The gate pauses on pending + queued + processing; if the pacer only
+    // saw pending + queued it would find an "empty" buffer while the chunk
+    // being written held the gate paused, and wait for bytes that can never
+    // be requested.
+    void syncPacerBufferedLocked() {
+        pacer_.setBufferedBytes(bufferedBytesLocked());
     }
 
     // Backpressure without blocking the event loop (PERF_PLAN 5.3 + 7.1):
@@ -636,11 +645,18 @@ private:
         std::lock_guard<std::mutex> lock(queueMutex_);
         if (!error_.empty() || stopping_)
             return false;
-        if (requestGate_.paused())
-            return false;
         if (piece >= pieceGates_.size())
-            return true;
+            return !requestGate_.paused();
         const PieceGate& gate = pieceGates_[piece];
+        if (requestGate_.paused()) {
+            // BUG-074: the piece holding the drain head stays requestable
+            // during the emergency pause. If its request was lost (choke,
+            // peer drop) while later pieces fill the reorder buffer, the
+            // pause could otherwise never release.
+            return gate.package && gate.ordinal <= producerOrdinal_ &&
+                   (gate.ordinal < producerOrdinal_ ||
+                    gate.offset <= producerOffset_);
+        }
         if (!gate.package)
             return producerOrdinal_ >= packageCount_;
         if (gate.ordinal < producerOrdinal_)
@@ -655,6 +671,7 @@ private:
         callbacks.skipFile = [this](const std::string& name) {
             return backend_->shouldSkipFile(name);
         };
+        callbacks.cancelled = [this] { return cancelRequested_.load(); };
         callbacks.beginFile = [this](const std::string& name,
                                      uint64_t fileSize) {
             bool ok = backend_->beginFile(name, fileSize);
@@ -920,7 +937,7 @@ private:
         {
             std::lock_guard<std::mutex> lock(queueMutex_);
             const uint32_t ordinal = packageOrdinals_.at(chunk.fileIndex);
-            pacer_.setBufferedBytes(pendingBytes_ + queuedBytes_);
+            syncPacerBufferedLocked();
             pacer_.setSourceComplete(producerOrdinal_ > ordinal);
         }
         if (!stream_->write(chunk.data.data(), chunk.data.size())) {
@@ -1039,7 +1056,7 @@ private:
                 queuedBytes_ -= chunk.data.size();
                 processingBytes_ = chunk.data.size();
                 processing_ = true;
-                pacer_.setBufferedBytes(pendingBytes_ + queuedBytes_);
+                syncPacerBufferedLocked();
             }
 
             uint64_t processStartedUs = telemetry_enabled() ? now_us() : 0;
@@ -1065,7 +1082,7 @@ private:
                 } else {
                     enqueueReadyLocked();
                 }
-                pacer_.setBufferedBytes(pendingBytes_ + queuedBytes_);
+                syncPacerBufferedLocked();
                 uint64_t now = now_ms();
                 updateRequestGateLocked(now);
                 if (pending_.empty() && queue_.empty())

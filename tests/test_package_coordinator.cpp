@@ -79,9 +79,9 @@ bool feedRange(pipensx::PackageCoordinator& coordinator,
 } // namespace
 
 int main() {
-    const std::string root = "/tmp/pipensx-package-coordinator-test";
-    std::filesystem::remove_all(root);
-    std::filesystem::create_directories(root);
+    char rootTemplate[] = "/tmp/pipensx-package-coordinator-test-XXXXXX";
+    assert(mkdtemp(rootTemplate) != nullptr);
+    const std::string root(rootTemplate);
 
     std::vector<uint8_t> nca(40 * 1024 * 1024, 0x5a);
     for (size_t i = 0; i < nca.size(); ++i)
@@ -413,6 +413,79 @@ int main() {
 
         metainfo_free(&clampMi);
         std::filesystem::remove_all(clampRoot);
+    }
+
+    {
+        // Regression (BUG-074): tight budget where maxBufferedBytes ==
+        // pieceLengthBytes (e.g. low remaining heap or tight split across
+        // concurrent tasks). Previously, RequestGate paused on
+        // processingBytes_ while InstallPacer saw pending+queued == 0 and
+        // slept forever in waitForWrite() — a circular deadlock.
+        const std::string tightRoot = root + "-tight-budget";
+        std::filesystem::remove_all(tightRoot);
+        std::filesystem::create_directories(tightRoot);
+        const std::string tightTaskId =
+            "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee";
+
+        // 16 MiB NSP with 4 MiB pieces (4 pieces + small header -> 5 pieces).
+        std::vector<uint8_t> tightNca(16 * 1024 * 1024, 0x3c);
+        for (size_t i = 0; i < tightNca.size(); ++i)
+            tightNca[i] = static_cast<uint8_t>((i * 31) ^ (i >> 7));
+        std::vector<uint8_t> tightNsp = makePfs0(
+            "11223344556677889900aabbccddeeff.nca", tightNca);
+        metainfo_t tightMi =
+            makeSingleFileMetainfo("tight.nsp", tightNsp.size());
+        const uint64_t pieceLen =
+            static_cast<uint64_t>(tightMi.piece_length);
+        assert(pieceLen == 4ull * 1024 * 1024);
+
+        // 72 MiB available -> 64 MiB reserve + 8 MiB usable -> 4 MiB
+        // maxBufferedBytes == pieceLengthBytes and 4 MiB maxPieceBufferBytes.
+        pipensx::StreamBudgetArbiter tightArbiter([] {
+            pipensx::StreamRamMemorySnapshot mem;
+            mem.heapDetected = true;
+            mem.heapAvailableBytes = 72ull * 1024 * 1024;
+            return mem;
+        });
+        pipensx::PackageCoordinator tightCoord(
+            tightMi, tightTaskId, tightRoot, true, {}, 0,
+            pipensx::install::InstallStorageTarget::SdCard,
+            tightArbiter, nullptr);
+        assert(tightCoord.error().empty());
+
+        // Deliver one piece at a time ONLY when canRequestPiece(p) allows it,
+        // mirroring the real torrent engine loop. If RequestGate and
+        // InstallPacer deadlock, this loop times out and asserts.
+        const auto& cfg = tightCoord.configs()[0];
+        const auto deadline =
+            std::chrono::steady_clock::now() + std::chrono::seconds(15);
+        for (uint32_t p = 0; p < tightMi.num_pieces; ++p) {
+            while (!pipensx::PackageCoordinator::requestAllowedThunk(
+                       &tightCoord, p)) {
+                tightCoord.adaptiveLookahead(4);
+                assert(tightCoord.error().empty());
+                assert(std::chrono::steady_clock::now() < deadline &&
+                       "InstallPacer/RequestGate deadlocked on tight budget");
+                std::this_thread::sleep_for(std::chrono::milliseconds(5));
+            }
+            const uint64_t off = static_cast<uint64_t>(p) * pieceLen;
+            const size_t len = static_cast<size_t>(
+                std::min<uint64_t>(pieceLen, tightNsp.size() - off));
+            assert(cfg.sink(cfg.user, 0, static_cast<int64_t>(off),
+                            tightNsp.data() + off, len));
+        }
+        tightCoord.finishBegin();
+        auto drain = tightCoord.finishPoll();
+        while (drain == pipensx::PackageCoordinator::DrainState::Running &&
+               std::chrono::steady_clock::now() < deadline) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+            drain = tightCoord.finishPoll();
+        }
+        assert(drain == pipensx::PackageCoordinator::DrainState::Done);
+        assert(tightCoord.error().empty());
+
+        metainfo_free(&tightMi);
+        std::filesystem::remove_all(tightRoot);
     }
 
     struct stat st{};

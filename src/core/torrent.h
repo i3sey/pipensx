@@ -77,6 +77,9 @@ torrent_t *torrent_create_ex(const metainfo_t *mi,
                              const char *outdir,
                              const torrent_options_t *options);
 void        torrent_destroy(torrent_t *t);
+/* Cancel and wait for all in-flight asynchronous event=stopped tracker
+ * announces to finish before curl/socket teardown. */
+void        torrent_wait_stopped_announces(void);
 
 /* Queue compact IPv4 endpoints (4-byte address + 2-byte port, network order)
  * before the first tick. Returns the number accepted after validation and

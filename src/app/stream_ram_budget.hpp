@@ -37,10 +37,22 @@ struct StreamRamBudget {
 
 // Assumed free RAM when heap detection is unavailable (PC builds).
 inline constexpr uint64_t kFallbackStreamRamBytes = 384ull * 1024 * 1024;
+// Total seed cache ceiling across concurrent stream-install leases in Title
+// Mode (1.5 GiB, allocated lazily in 64 MiB slabs) and preferred total heap
+// headroom kept free for UI, catalog, Web Companion, and a 2nd task.
+inline constexpr uint64_t kMaxSeedCacheBytes = 1536ull * 1024 * 1024;
+inline constexpr uint64_t kPreferredSeedHeadroomBytes = 640ull * 1024 * 1024;
 
 StreamRamMemorySnapshot detectStreamRamMemorySnapshot();
+uint64_t calculateStreamRamReserve(uint64_t availableBytes);
 StreamRamBudget calculateStreamRamBudget(uint64_t availableBytes,
                                          uint64_t pieceLengthBytes);
+StreamRamBudget calculateStreamRamBudgetForShare(
+    uint64_t usableBytes,
+    uint64_t pieceLengthBytes,
+    uint64_t poolAvailableBytes,
+    uint64_t appReserveBytes,
+    size_t shareCount);
 StreamRamBudget selectStreamRamBudget(
     const StreamRamMemorySnapshot& memory,
     uint64_t pieceLengthBytes);

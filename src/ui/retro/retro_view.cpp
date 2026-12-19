@@ -23,7 +23,7 @@ const RetroConsoleDef& resolveConsoleDef(const std::string& id) {
 class RetroDataSource : public brls::RecyclerDataSource {
 public:
     std::vector<RetroRelease> releases;
-    std::map<std::string, RetroStats> stats;
+    std::shared_ptr<const RetroCatalogSnapshot> snapshot;
     std::string message;
     bool loading = true;
     GameMetadataService* metadata = nullptr;
@@ -66,9 +66,11 @@ public:
             if (!release.size.empty())
                 sub += (sub.empty() ? "" : " · ") + release.size;
             card.sub = std::move(sub);
-            const auto peers = stats.find(release.topicId);
-            if (peers != stats.end())
-                card.peers = std::to_string(peers->second.seeds) + " ↑";
+            if (snapshot) {
+                const auto peers = snapshot->stats.find(release.topicId);
+                if (peers != snapshot->stats.end())
+                    card.peers = std::to_string(peers->second.seeds) + " ↑";
+            }
             card.iconUrl = release.coverUrl;
             card.iconPreserveAspect = false;
             if (release.romset)
@@ -217,9 +219,11 @@ RetroView::RetroView(std::string appRoot, std::string sdRoot, AppSettings* setti
         pickRandomRelease();
         return true;
     });
+    pendingTimer_.setCallback([this] { flushPendingReload(); });
 }
 
 RetroView::~RetroView() {
+    pendingTimer_.stop();
     *alive_ = false;
     *cancelled_ = true;
     ++filterGeneration_;
@@ -227,10 +231,20 @@ RetroView::~RetroView() {
 
 void RetroView::willAppear(bool resetState) {
     brls::Box::willAppear(resetState);
+    flushPendingReload();
+    if (pendingReload_) {
+        pendingTimer_.stop();
+        pendingTimer_.start(100);
+    }
     if (!initialized_) {
         initialized_ = true;
         update(true, false);
     }
+}
+
+void RetroView::willDisappear(bool resetState) {
+    pendingTimer_.stop();
+    brls::Box::willDisappear(resetState);
 }
 
 std::string RetroView::consoleId() const {
@@ -250,8 +264,9 @@ void RetroView::update(bool forceShared, bool forceNetwork) {
 
     cached_ = false;
     failure_.clear();
-    snapshot_ = RetroCatalogSnapshot{};
-    snapshot_.platform = plat;
+    auto emptySnap = std::make_shared<RetroCatalogSnapshot>();
+    emptySnap->platform = plat;
+    snapshot_ = std::move(emptySnap);
     if (viewContains(refresh_, brls::Application::getCurrentFocus()))
         brls::Application::giveFocus(consoleBtn_);
     refresh_->setState(brls::ButtonState::DISABLED);
@@ -262,16 +277,21 @@ void RetroView::update(bool forceShared, bool forceNetwork) {
     const std::string source = settings_ ? settings_->get().catalogSourceUrl : std::string();
 
     brls::async([this, alive, cancelled, gen, plat, wantShared, forceNetwork, catalog = catalog_, source] {
-        RetroCatalogSnapshot snapshot;
+        auto loaded = std::make_shared<RetroCatalogSnapshot>();
         std::string error;
-        const bool cached = catalog->load(plat, snapshot, error);
+        const bool cached = catalog->load(plat, *loaded, error);
         if (cached) {
-            brls::sync([this, alive, gen, forceNetwork, snapshot] {
+            std::shared_ptr<const RetroCatalogSnapshot> publishedCached =
+                forceNetwork ? std::make_shared<RetroCatalogSnapshot>(*loaded)
+                             : std::shared_ptr<const RetroCatalogSnapshot>(loaded);
+            brls::sync([this, alive, gen, forceNetwork,
+                        snapshot = std::move(publishedCached)]() mutable {
                 if (!*alive || gen != fetchGeneration_)
                     return;
-                snapshot_ = snapshot;
+                snapshot_ = std::move(snapshot);
                 cached_ = true;
-                sharedLoaded_ = !snapshot_.stats.empty() || !snapshot_.emulators.empty();
+                sharedLoaded_ = snapshot_ &&
+                    (!snapshot_->stats.empty() || !snapshot_->emulators.empty());
                 if (!forceNetwork) {
                     busy_ = false;
                     refresh_->setState(brls::ButtonState::ENABLED);
@@ -281,8 +301,9 @@ void RetroView::update(bool forceShared, bool forceNetwork) {
             if (!forceNetwork)
                 return;
         }
-        const bool ok = catalog->refresh(plat, snapshot, source, wantShared, *cancelled, error);
-        brls::sync([this, alive, gen, cached, ok, snapshot = std::move(snapshot),
+        const bool ok = catalog->refresh(plat, *loaded, source, wantShared, *cancelled, error);
+        std::shared_ptr<const RetroCatalogSnapshot> finalSnap = std::move(loaded);
+        brls::sync([this, alive, gen, cached, ok, snapshot = std::move(finalSnap),
                     error = std::move(error)]() mutable {
             if (!*alive || gen != fetchGeneration_)
                 return;
@@ -292,7 +313,7 @@ void RetroView::update(bool forceShared, bool forceNetwork) {
                 snapshot_ = std::move(snapshot);
             if (ok)
                 sharedLoaded_ = true;
-            cached_ = !ok && (cached || !snapshot_.releases.empty());
+            cached_ = !ok && (cached || (snapshot_ && !snapshot_->releases.empty()));
             failure_ = ok ? "" : std::move(error);
             rebuild();
         });
@@ -320,7 +341,7 @@ void RetroView::rebuild(bool scheduleOnly) {
     reset_->setVisibility(hasActiveFilter ? brls::Visibility::VISIBLE : brls::Visibility::GONE);
 
     const uint64_t filterGen = ++filterGeneration_;
-    if (scheduleOnly || snapshot_.releases.empty()) {
+    if (scheduleOnly || !snapshot_ || snapshot_->releases.empty()) {
         filtering_ = false;
         applyFiltered({}, filterGen);
         return;
@@ -329,20 +350,28 @@ void RetroView::rebuild(bool scheduleOnly) {
     filtering_ = true;
     if (data_->releases.empty()) {
         data_->loading = true;
-        recycler_->reloadData();
+        if (activityStackHasOverlay(this) &&
+            !viewContains(this, brls::Application::getCurrentFocus())) {
+            pendingReload_ = true;
+            pendingTimer_.stop();
+            pendingTimer_.start(100);
+        } else {
+            recycler_->reloadData();
+        }
         status_->setText(tr("pipensx/retro/loading"));
     }
 
     const auto alive = alive_;
-    const auto releases = snapshot_.releases;
-    const auto stats = snapshot_.stats;
+    const auto snapshot = snapshot_;
     const auto queryRaw = query_;
     const auto sortMode = sortMode_;
     const bool sortReversed = sortReversed_;
     const auto typeFilter = typeFilter_;
 
-    brls::async([this, alive, filterGen, releases, stats, queryRaw, sortMode, sortReversed,
+    brls::async([this, alive, filterGen, snapshot, queryRaw, sortMode, sortReversed,
                  typeFilter]() {
+        const auto& releases = snapshot->releases;
+        const auto& stats = snapshot->stats;
         std::vector<RetroRelease> filtered;
         filtered.reserve(releases.size());
         const auto query = catalogFoldForSearch(queryRaw);
@@ -410,12 +439,28 @@ void RetroView::rebuild(bool scheduleOnly) {
 void RetroView::applyFiltered(std::vector<RetroRelease> filtered, uint64_t gen) {
     if (gen != filterGeneration_)
         return;
-    if (viewContains(recyclerHost_, brls::Application::getCurrentFocus()))
+    brls::View* focused = brls::Application::getCurrentFocus();
+    const bool ownsFocus = viewContains(this, focused);
+    if (activityStackHasOverlay(this) && !ownsFocus) {
+        pendingFiltered_ = std::move(filtered);
+        pendingFilteredGen_ = gen;
+        pendingHasFiltered_ = true;
+        pendingReload_ = true;
+        pendingTimer_.stop();
+        pendingTimer_.start(100);
+        return;
+    }
+    pendingReload_ = false;
+    pendingHasFiltered_ = false;
+    pendingFiltered_.clear();
+    pendingTimer_.stop();
+
+    if (viewContains(recyclerHost_, focused))
         brls::Application::giveFocus(consoleBtn_);
 
-    const bool emptySnapshot = snapshot_.releases.empty();
+    const bool emptySnapshot = !snapshot_ || snapshot_->releases.empty();
     data_->releases = std::move(filtered);
-    data_->stats = snapshot_.stats;
+    data_->snapshot = snapshot_;
     data_->loading = (busy_ || filtering_) && emptySnapshot;
     data_->message = tr((busy_ || filtering_) && emptySnapshot
                             ? "pipensx/retro/loading"
@@ -436,6 +481,35 @@ void RetroView::applyFiltered(std::vector<RetroRelease> filtered, uint64_t gen) 
     status_->setText(statusText);
 }
 
+void RetroView::flushPendingReload() {
+    if (!pendingReload_) {
+        pendingTimer_.stop();
+        return;
+    }
+    if (activityStackHasOverlay(this))
+        return;
+    pendingTimer_.stop();
+    pendingReload_ = false;
+    if (pendingHasFiltered_) {
+        auto filtered = std::move(pendingFiltered_);
+        const uint64_t gen = pendingFilteredGen_;
+        pendingHasFiltered_ = false;
+        pendingFiltered_.clear();
+        if (gen == filterGeneration_) {
+            applyFiltered(std::move(filtered), gen);
+            return;
+        }
+    }
+    if (filtering_) {
+        if (data_->releases.empty()) {
+            data_->loading = true;
+            recycler_->reloadData();
+        }
+    } else {
+        rebuild();
+    }
+}
+
 void RetroView::pickConsole() {
     const auto& consoles = retroConsoles();
     std::vector<std::string> labels;
@@ -450,7 +524,7 @@ void RetroView::pickConsole() {
     }
     const auto alive = alive_;
     auto* menu = new brls::Dropdown(
-        tr("pipensx/retro/select_console"), labels,
+        tr("pipensx/retro/select_console"), labels, [](int) {}, selectedIdx,
         [this, alive, consoles](int index) {
             if (!*alive || index < 0 || static_cast<size_t>(index) >= consoles.size())
                 return;
@@ -463,8 +537,7 @@ void RetroView::pickConsole() {
             std::string err;
             roms_->saveSettings(retroSettings_, err);
             update(false);
-        },
-        selectedIdx);
+        });
     brls::Application::pushActivity(new brls::Activity(menu));
 }
 
@@ -565,11 +638,16 @@ void RetroView::search() {
 }
 
 void RetroView::openEmulators() {
-    openRetroEmulatorsView(activeConsole_, snapshot_.emulators, installer_, roms_, [this] {
-        if (*alive_) {
-            std::string err;
-            roms_->loadSettings(retroSettings_, err);
-        }
+    const auto alive = alive_;
+    const std::vector<RetroEmulatorPackage> emptyEmulators;
+    openRetroEmulatorsView(activeConsole_,
+                           snapshot_ ? snapshot_->emulators : emptyEmulators,
+                           installer_, roms_,
+                           [this, alive] {
+        if (!alive->load())
+            return;
+        std::string err;
+        roms_->loadSettings(retroSettings_, err);
     });
 }
 
@@ -607,10 +685,16 @@ void RetroView::pickRandomRelease() {
 }
 
 void RetroView::openRelease(const RetroRelease& release) {
-    const auto it = snapshot_.stats.find(release.topicId);
-    const RetroStats* stats = it != snapshot_.stats.end() ? &it->second : nullptr;
-    openRetroReleaseDetail(release, stats, snapshot_.emulators, manager_, settings_, roms_,
-                           installer_, metadata_);
+    const RetroStats* stats = nullptr;
+    if (snapshot_) {
+        const auto it = snapshot_->stats.find(release.topicId);
+        if (it != snapshot_->stats.end())
+            stats = &it->second;
+    }
+    const std::vector<RetroEmulatorPackage> emptyEmulators;
+    openRetroReleaseDetail(release, stats,
+                           snapshot_ ? snapshot_->emulators : emptyEmulators,
+                           manager_, settings_, roms_, installer_, metadata_);
 }
 
 } // namespace pipensx::ui

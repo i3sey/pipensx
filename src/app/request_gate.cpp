@@ -62,7 +62,11 @@ void RequestGate::update(size_t bufferedBytes, uint32_t producerOrdinal,
     State previous = state_;
     switch (state_) {
         case State::Paused:
-            if (bufferedBytes + pieceLengthBytes_ <= bufferLimitBytes_)
+            // An empty buffer always resumes: with bufferLimit <= one piece
+            // the hysteresis below could otherwise never be satisfied and
+            // the pause would latch forever (BUG-074).
+            if (bufferedBytes == 0 ||
+                bufferedBytes + pieceLengthBytes_ <= bufferLimitBytes_)
                 state_ = bufferedBytes >= throttleEnterBytes_
                        ? State::Throttled : State::Free;
             break;

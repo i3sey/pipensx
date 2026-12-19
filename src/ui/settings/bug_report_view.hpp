@@ -48,11 +48,18 @@ class BugReportActivity : public brls::Activity {
     std::string renderedState();
 
   private:
+    struct RenderedReport;
+    static RenderedReport buildRenderedReport(const std::string& tail,
+                                              std::uint16_t sessionId,
+                                              float width, float height,
+                                              bool detailed);
+
     // Read the device state and the log once, on entry.
     void captureReport();
-    // Re-encode the captured log for the current mode and grid size. Cheap
-    // enough to redo on a Y press or a relayout; touches no I/O.
+    void applySummary(const SystemSnapshot& snapshot);
+    // Re-encode the captured log for the current mode and grid size.
     void renderReport();
+    void applyRenderedReport(const RenderedReport& rendered);
 
     DownloadManager* manager_;
     CatalogService* catalog_;
@@ -60,6 +67,8 @@ class BugReportActivity : public brls::Activity {
     InstalledTitleService* installed_;
     std::optional<BugReportFixture> fixture_;
     bool detailed_ = false;
+    bool captured_ = false;
+    std::uint64_t renderGen_ = 0;
 
     std::shared_ptr<std::atomic<bool>> alive_ =
         std::make_shared<std::atomic<bool>>(true);
