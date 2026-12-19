@@ -49,6 +49,9 @@ project(pipensx VERSION ${PIPENSX_NUMERIC_VERSION} LANGUAGES C CXX ASM)
 # ~90 MB and slows every compile and link, while elf2nro strips it from the
 # NRO anyway. Keep Release lean. LTO is optional to avoid OOM on memory-constrained CI.
 option(PIPENSX_ENABLE_LTO "Enable Link-Time Optimization" OFF)
+option(PIPENSX_ENABLE_TEST_API
+    "Enable /api/test/* E2E control endpoints (dev/test builds only)"
+    OFF)
 if (PLATFORM_SWITCH)
     # vendor/borealis/library/cmake/toolchain.cmake sets normal-scope
     # CMAKE_C_FLAGS / CMAKE_CXX_FLAGS before Switch.cmake runs, shadowing the
@@ -358,6 +361,9 @@ target_compile_definitions(pipensx PRIVATE
     USE_MBEDTLS
     PIPENSX_VERSION="${PIPENSX_VERSION}"
 )
+if (PIPENSX_ENABLE_TEST_API)
+    target_compile_definitions(pipensx PRIVATE PIPENSX_ENABLE_TEST_API)
+endif ()
 target_compile_options(pipensx PRIVATE
     -Wall
     -Wextra

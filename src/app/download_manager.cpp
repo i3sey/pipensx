@@ -1981,6 +1981,20 @@ bool DownloadManager::remove(const std::string& taskId, bool deleteData,
         return false;
     }
 
+#ifdef PIPENSX_ENABLE_TEST_API
+    if (syntheticTestTaskIds_.count(taskId) != 0) {
+        for (auto it = tasks_.begin(); it != tasks_.end(); ++it) {
+            if (it->id == taskId) {
+                tasks_.erase(it);
+                break;
+            }
+        }
+        syntheticTestTaskIds_.erase(taskId);
+        queueGeneration_.fetch_add(1, std::memory_order_release);
+        return true;
+    }
+#endif
+
     if (task->seeding || task->status == DownloadStatus::Checking ||
         task->status == DownloadStatus::Fetching ||
         task->status == DownloadStatus::Downloading ||
@@ -2227,6 +2241,122 @@ bool DownloadManager::hasTask(const std::string& id) const {
             return true;
     return false;
 }
+
+#ifdef PIPENSX_ENABLE_TEST_API
+namespace {
+
+bool isSafeSyntheticTaskId(const std::string& id) {
+    if (id.empty() || id.size() > 64)
+        return false;
+    for (unsigned char c : id) {
+        if (!std::isalnum(c) && c != '-' && c != '_')
+            return false;
+    }
+    return true;
+}
+
+}  // namespace
+
+bool DownloadManager::injectSyntheticTaskForTest(const DownloadTask& task,
+                                                 std::string& error) {
+    if (!isSafeSyntheticTaskId(task.id)) {
+        error = "Synthetic task id must be 1-64 chars of [a-zA-Z0-9_-].";
+        return false;
+    }
+    if (task.totalBytes > 0 && task.completedBytes > task.totalBytes) {
+        error = "completedBytes exceeds totalBytes.";
+        return false;
+    }
+    if (task.wantedTotalBytes > 0 &&
+        task.wantedCompletedBytes > task.wantedTotalBytes) {
+        error = "wantedCompletedBytes exceeds wantedTotalBytes.";
+        return false;
+    }
+
+    std::unique_lock<std::mutex> lock(mutex_);
+    if (findLocked(task.id) != nullptr) {
+        error = "Task id already exists.";
+        return false;
+    }
+    DownloadTask copy = task;
+    copy.metainfoPath.clear();
+    copy.dataPath = downloadRoot_ + "/" + copy.id;
+    copy.initialPeers.clear();
+    copy.resumeBitfield.clear();
+    tasks_.push_back(std::move(copy));
+    syntheticTestTaskIds_.insert(task.id);
+    queueGeneration_.fetch_add(1, std::memory_order_release);
+    return true;
+}
+
+bool DownloadManager::resetForTest(size_t& clearedTasks,
+                                   size_t& pendingRemoval,
+                                   std::string& error) {
+    clearedTasks = 0;
+    pendingRemoval = 0;
+    std::unique_lock<std::mutex> lock(mutex_);
+    if (systemCleanupActive_) {
+        error = "System installation storage is being cleaned.";
+        return false;
+    }
+    if (!externalDeployTaskId_.empty()) {
+        error = "Task files are being copied to /switch.";
+        return false;
+    }
+    std::vector<std::string> ids;
+    ids.reserve(tasks_.size());
+    for (const DownloadTask& task : tasks_)
+        ids.push_back(task.id);
+
+    size_t clearedReal = 0;
+    bool ok = true;
+    for (const std::string& id : ids) {
+        DownloadTask* task = findLocked(id);
+        if (!task)
+            continue;
+        if (syntheticTestTaskIds_.count(id) != 0) {
+            for (auto it = tasks_.begin(); it != tasks_.end(); ++it) {
+                if (it->id == id) {
+                    tasks_.erase(it);
+                    break;
+                }
+            }
+            syntheticTestTaskIds_.erase(id);
+            queueGeneration_.fetch_add(1, std::memory_order_release);
+            ++clearedTasks;
+            continue;
+        }
+        if (runnerActiveLocked(id) || task->seeding) {
+            task->status = DownloadStatus::Removing;
+            task->error = "keep-data";
+            ++pendingRemoval;
+            continue;
+        }
+        if (!removeLocked(lock, id, /*deleteData=*/false, error,
+                          /*persist=*/false)) {
+            ok = false;
+            break;
+        }
+        ++clearedTasks;
+        ++clearedReal;
+    }
+    if (clearedReal > 0) {
+        std::string persistError;
+        if (!persistState(lock, persistError) && ok) {
+            error = persistError;
+            ok = false;
+        }
+    }
+    if (pendingRemoval > 0)
+        condition_.notify_all();
+    return ok;
+}
+
+bool DownloadManager::isSyntheticTestTask(const std::string& id) const {
+    std::unique_lock<std::mutex> lock(mutex_);
+    return syntheticTestTaskIds_.count(id) != 0;
+}
+#endif
 
 bool DownloadManager::hasActiveTransfer() const {
     std::unique_lock<std::mutex> lock(mutex_);
@@ -2906,6 +3036,9 @@ bool DownloadManager::removeLocked(std::unique_lock<std::mutex>& lock,
             install::installJournalPath(rootPath_, it->id));
         removeTaskFileManifest(rootPath_, it->id);
         unlink((rootPath_ + "/autorun-" + it->id + ".json").c_str());
+#ifdef PIPENSX_ENABLE_TEST_API
+        syntheticTestTaskIds_.erase(it->id);
+#endif
         tasks_.erase(it);
         queueGeneration_.fetch_add(1, std::memory_order_release);
         return persist ? persistState(lock, error) : true;
@@ -2997,6 +3130,10 @@ DownloadTask* DownloadManager::claimableLocked() {
     for (DownloadTask& task : tasks_) {
         if (pendingImports_.count(task.id) != 0)
             continue;
+#ifdef PIPENSX_ENABLE_TEST_API
+        if (syntheticTestTaskIds_.count(task.id) != 0)
+            continue;
+#endif
         if (!taskClaimableUnderInstallToken(
                 task, installTokenHeld_ || !externalDeployTaskId_.empty()))
             continue;

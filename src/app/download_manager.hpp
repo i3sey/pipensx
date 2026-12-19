@@ -600,6 +600,17 @@ public:
     const std::string& downloadRoot() const { return downloadRoot_; }
     const std::string& torrentRoot() const { return torrentRoot_; }
 
+#ifdef PIPENSX_ENABLE_TEST_API
+    // E2E Test & Control API hooks (compiled out when PIPENSX_ENABLE_TEST_API
+    // is disabled). Synthetic tasks live strictly in memory, never enter
+    // claimableLocked(), and never touch external trackers or debrid APIs.
+    bool injectSyntheticTaskForTest(const DownloadTask& task,
+                                    std::string& error);
+    bool resetForTest(size_t& clearedTasks, size_t& pendingRemoval,
+                      std::string& error);
+    bool isSyntheticTestTask(const std::string& id) const;
+#endif
+
 private:
     // Everything the worker copies out of a task under mutex_ when it claims
     // it; runTask then runs lock-free against these until it re-locks to
@@ -742,6 +753,9 @@ private:
     bool systemCleanupActive_ = false; // guarded by mutex_
     std::string externalDeployTaskId_; // guarded by mutex_
     std::unordered_set<std::string> pendingImports_; // guarded by mutex_
+#ifdef PIPENSX_ENABLE_TEST_API
+    std::unordered_set<std::string> syntheticTestTaskIds_; // guarded by mutex_
+#endif
     uint32_t slotBitmap_ = 0;         // guarded by mutex_
     mutable std::atomic<uint64_t> queueGeneration_{1};
     std::atomic<bool> stopping_{false};

@@ -162,6 +162,11 @@ private:
     bool authorized(const HttpRequest& req) const;
     // False when the request names an origin other than the host it reached.
     static bool sameOrigin(const HttpRequest& req);
+#ifdef PIPENSX_ENABLE_TEST_API
+    HttpResponse handleTestState(const HttpRequest& req);
+    HttpResponse handleTestReset(const HttpRequest& req);
+    HttpResponse handleTestInjectTask(const HttpRequest& req);
+#endif
     std::string buildStateJson();
     void onTick();
 

@@ -12,6 +12,9 @@
 #include "task_actions.hpp"
 #include "task_files.hpp"
 #include "port_selection.hpp"
+#ifdef PIPENSX_ENABLE_TEST_API
+#include "stream_ram_budget.hpp"
+#endif
 
 extern "C" {
 #include "../core/util.h"
@@ -36,6 +39,9 @@ using Json = nlohmann::json;
 namespace {
 
 std::atomic<uint64_t> gUploadSerial{1};
+#ifdef PIPENSX_ENABLE_TEST_API
+std::atomic<uint64_t> gSyntheticTaskSerial{1};
+#endif
 
 constexpr uint64_t kStorageCacheTtlMs = 10 * 1000;
 constexpr size_t kWebLogTailBytes = 512 * 1024;
@@ -1110,6 +1116,10 @@ HttpResponse WebServer::routeApi(const HttpRequest& req) {
         }
         if (parts[0] == "update" && parts.size() == 1)
             return handleUpdateStatus(req);
+#ifdef PIPENSX_ENABLE_TEST_API
+        if (parts[0] == "test" && parts.size() == 2 && parts[1] == "state")
+            return handleTestState(req);
+#endif
         return jsonError(404, "not found");
     }
 
@@ -1267,6 +1277,14 @@ HttpResponse WebServer::routeApi(const HttpRequest& req) {
         if (parts[1] == "upload") return handleUpdateUpload(req);
         if (parts[1] == "apply") return handleUpdateApply(req);
     }
+#ifdef PIPENSX_ENABLE_TEST_API
+    if (req.method == "POST" && parts[0] == "test") {
+        if (parts.size() == 2 && parts[1] == "reset")
+            return handleTestReset(req);
+        if (parts.size() == 3 && parts[1] == "tasks" && parts[2] == "inject")
+            return handleTestInjectTask(req);
+    }
+#endif
     return jsonError(404, "not found");
 }
 
@@ -2246,5 +2264,302 @@ HttpResponse WebServer::handleAddTorrent(const HttpRequest& req) {
             return HttpResponse::text(200, dumpJson(j));
         });
 }
+
+#ifdef PIPENSX_ENABLE_TEST_API
+namespace {
+
+const char* recoveryPhaseName(RecoveryPhase phase) {
+    switch (phase) {
+        case RecoveryPhase::Preparing: return "Preparing";
+        case RecoveryPhase::Downloading: return "Downloading";
+        case RecoveryPhase::Installing: return "Installing";
+    }
+    return "Preparing";
+}
+
+bool parseTestStatus(const std::string& raw, DownloadStatus& out) {
+    const std::string s = lowerAscii(raw);
+    if (s == "queued") { out = DownloadStatus::Queued; return true; }
+    if (s == "checking") { out = DownloadStatus::Checking; return true; }
+    if (s == "fetching") { out = DownloadStatus::Fetching; return true; }
+    if (s == "downloading") { out = DownloadStatus::Downloading; return true; }
+    if (s == "paused") { out = DownloadStatus::Paused; return true; }
+    if (s == "verifying") { out = DownloadStatus::Verifying; return true; }
+    if (s == "completed") { out = DownloadStatus::Completed; return true; }
+    if (s == "installing") { out = DownloadStatus::Installing; return true; }
+    if (s == "committing") { out = DownloadStatus::Committing; return true; }
+    if (s == "installed") { out = DownloadStatus::Installed; return true; }
+    if (s == "error") { out = DownloadStatus::Error; return true; }
+    if (s == "removing") { out = DownloadStatus::Removing; return true; }
+    return false;
+}
+
+bool readOptionalU64(const Json& body, const char* key, uint64_t& out,
+                     std::string& error) {
+    if (!body.contains(key)) return true;
+    const auto& v = body[key];
+    if (!v.is_number_unsigned()) {
+        error = std::string(key) + " must be an unsigned integer";
+        return false;
+    }
+    out = v.get<uint64_t>();
+    return true;
+}
+
+bool readOptionalU32(const Json& body, const char* key, uint32_t& out,
+                     std::string& error) {
+    uint64_t tmp = 0;
+    if (!body.contains(key)) return true;
+    if (!readOptionalU64(body, key, tmp, error)) return false;
+    if (tmp > UINT32_MAX) {
+        error = std::string(key) + " exceeds uint32 range";
+        return false;
+    }
+    out = static_cast<uint32_t>(tmp);
+    return true;
+}
+
+bool readOptionalString(const Json& body, const char* key, std::string& out,
+                        size_t maxLen, std::string& error) {
+    if (!body.contains(key)) return true;
+    const auto& v = body[key];
+    if (!v.is_string()) {
+        error = std::string(key) + " must be a string";
+        return false;
+    }
+    std::string s = v.get<std::string>();
+    if (s.size() > maxLen) {
+        error = std::string(key) + " exceeds max length";
+        return false;
+    }
+    out = std::move(s);
+    return true;
+}
+
+}  // namespace
+
+HttpResponse WebServer::handleTestState(const HttpRequest& req) {
+    if (!sameOrigin(req)) return jsonError(403, "cross-origin");
+    if (!authorized(req)) return jsonError(401, "pin");
+
+    const uint64_t now = nowMs();
+    const std::vector<DownloadTask> snapshot = manager_.snapshotUi();
+    Json tasks = Json::array();
+    for (const DownloadTask& t : snapshot) {
+        const auto wanted = downloadProgressBytes(t);
+        const auto eta = taskEtaSeconds(t, now);
+        Json item;
+        item["id"] = t.id;
+        item["name"] = t.name;
+        item["state"] = statusName(t.status);
+        item["phase"] = recoveryPhaseName(recoveryPhaseOf(t));
+        item["mode"] = modeName(t.mode);
+        item["source"] = t.source == TaskSource::Debrid ? "debrid" : "torrent";
+        item["synthetic"] = manager_.isSyntheticTestTask(t.id);
+        item["progress"] = streamInstallProgressOf(t);
+        item["completedBytes"] = t.completedBytes;
+        item["totalBytes"] = t.totalBytes;
+        item["wantedCompletedBytes"] = wanted.first;
+        item["wantedTotalBytes"] = wanted.second;
+        item["speedBps"] = t.speedBytesPerSecond;
+        item["uploadedBytes"] = t.uploadedBytes;
+        item["uploadSpeedBps"] = t.uploadSpeedBytesPerSecond;
+        item["seedCacheBytes"] = t.seedCacheBytes;
+        item["seeding"] = t.seeding;
+        item["peers"] = t.peers;
+        item["dhtGood"] = t.dhtGood;
+        item["dhtDubious"] = t.dhtDubious;
+        item["piecesDone"] = t.piecesDone;
+        item["piecesTotal"] = t.piecesTotal;
+        item["piecesVerified"] = t.piecesVerified;
+        item["packageCount"] = t.packageCount;
+        item["packagesInstalled"] = t.packagesInstalled;
+        item["installedBytes"] = t.installedBytes;
+        item["installTotalBytes"] = t.installTotalBytes;
+        item["installSpeedBps"] = currentInstallSpeed(t, now);
+        item["etaSeconds"] = eta ? *eta : 0;
+        item["currentPackage"] = t.currentPackage;
+        item["error"] = t.error;
+        tasks.push_back(std::move(item));
+    }
+
+    const StorageSpaceSnapshot storageSnap =
+        queryStorageSpace(manager_.downloadRoot());
+    const StreamRamMemorySnapshot memSnap = detectStreamRamMemorySnapshot();
+
+    Json storage;
+    storage["available"] = storageSnap.available;
+    storage["totalBytes"] = storageSnap.totalBytes;
+    storage["freeBytes"] = storageSnap.freeBytes;
+
+    Json memory;
+    memory["heapDetected"] = memSnap.heapDetected;
+    memory["heapAvailableBytes"] = memSnap.heapAvailableBytes;
+    memory["kernelHeadroomDetected"] = memSnap.kernelHeadroomDetected;
+    memory["kernelHeadroomBytes"] = memSnap.kernelHeadroomBytes;
+    memory["fallbackBytes"] = kFallbackStreamRamBytes;
+
+    Json system;
+    system["uptimeMs"] = now >= instanceId_ ? now - instanceId_ : 0;
+    system["storage"] = std::move(storage);
+    system["memory"] = std::move(memory);
+    system["persistenceFsyncCount"] = manager_.persistenceFsyncCount();
+    system["activeTransfer"] = manager_.hasActiveTransfer();
+    system["activeInstallation"] = manager_.hasActiveInstallation();
+    system["externalDeployActive"] = manager_.externalDeployActive();
+
+    Json out;
+    out["version"] = version_;
+    out["instanceId"] = instanceId_;
+    out["queueGeneration"] = manager_.queueGeneration();
+    out["tasks"] = std::move(tasks);
+    out["system"] = std::move(system);
+    // Reserved for Phase 2 UI introspection.
+    out["ui"] = nullptr;
+
+    HttpResponse resp = HttpResponse::text(200, dumpJson(out));
+    resp.extraHeaders.push_back({"Cache-Control", "no-store"});
+    return resp;
+}
+
+HttpResponse WebServer::handleTestReset(const HttpRequest& req) {
+    bool clearLogs = true;
+    if (!req.body.empty()) {
+        const Json body = Json::parse(req.body, nullptr, false);
+        if (body.is_discarded() || !body.is_object())
+            return jsonError(400, "invalid JSON body");
+        if (body.contains("clearLogs")) {
+            if (!body["clearLogs"].is_boolean())
+                return jsonError(400, "clearLogs must be a boolean");
+            clearLogs = body["clearLogs"].get<bool>();
+        }
+    }
+
+    benchmark_.stop();
+
+    size_t cancelledJobs = 0;
+    for (const WebAddJob& job : addQueue_.snapshot()) {
+        if (addQueue_.cancel(job.jobId))
+            ++cancelledJobs;
+    }
+
+    const size_t clearedPrepared = preparedTorrents_.size();
+    for (const auto& item : preparedTorrents_)
+        ::unlink(item.second.path.c_str());
+    preparedTorrents_.clear();
+
+    staticCache_.clear();
+    lastStateJson_.clear();
+    lastSseSentMs_ = 0;
+    storageCacheAtMs_ = 0;
+
+    size_t clearedTasks = 0;
+    size_t pendingRemoval = 0;
+    std::string error;
+    if (!manager_.resetForTest(clearedTasks, pendingRemoval, error))
+        return jsonError(409, error.empty() ? "reset rejected" : error);
+
+    const bool logsCleared = clearLogs ? (log_clear() != 0) : false;
+
+    Json out;
+    out["ok"] = true;
+    out["clearedTasks"] = clearedTasks;
+    out["pendingRemoval"] = pendingRemoval;
+    out["cancelledJobs"] = cancelledJobs;
+    out["clearedPreparedPreviews"] = clearedPrepared;
+    out["logsCleared"] = logsCleared;
+    out["queueGeneration"] = manager_.queueGeneration();
+    return HttpResponse::text(200, dumpJson(out));
+}
+
+HttpResponse WebServer::handleTestInjectTask(const HttpRequest& req) {
+    const Json body = Json::parse(req.body, nullptr, false);
+    if (body.is_discarded() || !body.is_object())
+        return jsonError(400, "invalid JSON body");
+
+    DownloadTask task;
+    task.status = DownloadStatus::Paused;
+    task.mode = TransferMode::DownloadOnly;
+    task.source = TaskSource::Torrent;
+
+    std::string error;
+    if (body.contains("id")) {
+        if (!readOptionalString(body, "id", task.id, 64, error))
+            return jsonError(400, error);
+    } else {
+        task.id = "test-task-" + std::to_string(gSyntheticTaskSerial.fetch_add(1));
+    }
+    if (!readOptionalString(body, "name", task.name, 256, error))
+        return jsonError(400, error);
+    if (task.name.empty())
+        task.name = task.id;
+
+    if (body.contains("source")) {
+        std::string source;
+        if (!readOptionalString(body, "source", source, 32, error))
+            return jsonError(400, error);
+        source = lowerAscii(source);
+        if (source == "torrent")
+            task.source = TaskSource::Torrent;
+        else if (source == "debrid")
+            task.source = TaskSource::Debrid;
+        else
+            return jsonError(400, "source must be \"torrent\" or \"debrid\"");
+    }
+
+    if (body.contains("mode")) {
+        std::string mode;
+        if (!readOptionalString(body, "mode", mode, 32, error))
+            return jsonError(400, error);
+        if (!parseMode(lowerAscii(mode), task.mode))
+            return jsonError(400, "invalid mode");
+    }
+
+    if (body.contains("status")) {
+        std::string status;
+        if (!readOptionalString(body, "status", status, 32, error))
+            return jsonError(400, error);
+        if (!parseTestStatus(status, task.status))
+            return jsonError(400, "invalid status");
+    }
+
+    if (!readOptionalU64(body, "totalBytes", task.totalBytes, error) ||
+        !readOptionalU64(body, "completedBytes", task.completedBytes, error) ||
+        !readOptionalU64(body, "wantedTotalBytes", task.wantedTotalBytes, error) ||
+        !readOptionalU64(body, "wantedCompletedBytes", task.wantedCompletedBytes, error) ||
+        !readOptionalU64(body, "speedBps", task.speedBytesPerSecond, error) ||
+        !readOptionalU64(body, "uploadedBytes", task.uploadedBytes, error) ||
+        !readOptionalU64(body, "uploadSpeedBps", task.uploadSpeedBytesPerSecond, error) ||
+        !readOptionalU64(body, "seedCacheBytes", task.seedCacheBytes, error) ||
+        !readOptionalU32(body, "packageCount", task.packageCount, error) ||
+        !readOptionalU32(body, "packagesInstalled", task.packagesInstalled, error) ||
+        !readOptionalU64(body, "installedBytes", task.installedBytes, error) ||
+        !readOptionalU64(body, "installTotalBytes", task.installTotalBytes, error) ||
+        !readOptionalString(body, "currentPackage", task.currentPackage, 256, error) ||
+        !readOptionalString(body, "error", task.error, 512, error)) {
+        return jsonError(400, error);
+    }
+
+    if (body.contains("fetchProgress")) {
+        if (!body["fetchProgress"].is_number())
+            return jsonError(400, "fetchProgress must be a number");
+        const double fp = body["fetchProgress"].get<double>();
+        if (fp < 0.0 || fp > 1.0)
+            return jsonError(400, "fetchProgress must be between 0.0 and 1.0");
+        task.fetchProgress = fp;
+    }
+
+    if (!manager_.injectSyntheticTaskForTest(task, error))
+        return jsonError(error.find("exists") != std::string::npos ? 409 : 400,
+                         error);
+
+    Json out;
+    out["taskId"] = task.id;
+    out["synthetic"] = true;
+    out["state"] = statusName(task.status);
+    out["phase"] = recoveryPhaseName(recoveryPhaseOf(task));
+    return HttpResponse::text(200, dumpJson(out));
+}
+#endif
 
 }  // namespace pipensx
