@@ -28,6 +28,9 @@ extern "C" {
 #include <atomic>
 #include <cctype>
 #include <chrono>
+#ifdef PIPENSX_ENABLE_TEST_API
+#include <cmath>
+#endif
 #include <cstdio>
 #include <unordered_set>
 #include <unistd.h>
@@ -2544,7 +2547,7 @@ HttpResponse WebServer::handleTestInjectTask(const HttpRequest& req) {
         if (!body["fetchProgress"].is_number())
             return jsonError(400, "fetchProgress must be a number");
         const double fp = body["fetchProgress"].get<double>();
-        if (fp < 0.0 || fp > 1.0)
+        if (!std::isfinite(fp) || fp < 0.0 || fp > 1.0)
             return jsonError(400, "fetchProgress must be between 0.0 and 1.0");
         task.fetchProgress = fp;
     }

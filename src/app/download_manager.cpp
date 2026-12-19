@@ -2464,6 +2464,10 @@ std::string DownloadManager::serializeStateLocked() const {
     for (const DownloadTask& task : tasks_) {
         if (task.status == DownloadStatus::Removing)
             continue;
+#ifdef PIPENSX_ENABLE_TEST_API
+        if (syntheticTestTaskIds_.count(task.id) != 0)
+            continue;
+#endif
         // Bencode dict keys must stay in lexicographic order.
         state << "d";
         state << "9:completed" << bint(task.completedBytes);

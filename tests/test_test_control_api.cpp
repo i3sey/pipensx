@@ -193,6 +193,7 @@ int main() {
         "{\"id\":\"ok4\",\"totalBytes\":100,\"completedBytes\":101}",
         "{\"id\":\"ok5\",\"wantedTotalBytes\":50,\"wantedCompletedBytes\":60}",
         "{\"id\":\"ok6\",\"fetchProgress\":1.5}",
+        "{\"id\":\"ok6b\",\"fetchProgress\":1e400}",
         "{\"id\":\"ok7\",\"totalBytes\":\"100\"}",
         "{\"id\":\"ok8\",\"packageCount\":-1}",
     };
@@ -314,6 +315,13 @@ int main() {
     assert(manager.importTorrent(realTorrentPath, TransferMode::DownloadOnly,
                                  realTaskId, importError));
     assert(manager.pause(realTaskId));
+
+    // Real task mutations persist queue.bencode, which must contain the real
+    // task but never leak in-memory synthetic test tasks.
+    const std::string queueState = readAll(rootStr + "/queue.bencode");
+    assert(queueState.find(realTaskId) != std::string::npos);
+    assert(queueState.find("synth-queued") == std::string::npos);
+    assert(queueState.find(synth2Id) == std::string::npos);
 
     // Reset validation.
     assert(statusCode(request(port, "POST", "/api/test/reset", "{bad",
