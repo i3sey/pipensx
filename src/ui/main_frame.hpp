@@ -30,13 +30,14 @@
 namespace pipensx::ui {
 
 enum class NavIconType {
-    Home, Catalog, Ports, AutoRun, Downloads, Installed, Settings, Help, About, Homebrew, Retro
+    Home, Catalog, Collections, Ports, AutoRun, Downloads, Installed, Settings, Help, About, Homebrew, Retro
 };
 
 inline const char* navTabTag(NavIconType icon) {
     switch (icon) {
         case NavIconType::Home: return "home";
         case NavIconType::Catalog: return "games";
+        case NavIconType::Collections: return "collections";
         case NavIconType::Ports: return "ports";
         case NavIconType::AutoRun: return "autorun";
         case NavIconType::Downloads: return "downloads";
@@ -50,7 +51,7 @@ inline const char* navTabTag(NavIconType icon) {
     return "unknown";
 }
 
-inline constexpr int kNavTabCount = 11;
+inline constexpr int kNavTabCount = 12;
 inline constexpr float kTopbarHeight = 72.0f;
 
 inline int navTabIndex(NavIconType icon) {
@@ -78,6 +79,7 @@ public:
 private:
     static void drawHome(NVGcontext* vg, float gx, float gy, float s);
     static void drawCatalog(NVGcontext* vg, float gx, float gy, float s);
+    static void drawCollections(NVGcontext* vg, float gx, float gy, float s);
     static void drawPorts(NVGcontext* vg, float gx, float gy, float s);
     static void drawRetro(NVGcontext* vg, float gx, float gy, float s);
     static void drawHomebrew(NVGcontext* vg, float gx, float gy, float s);
@@ -210,6 +212,7 @@ inline void NavIcon::draw(NVGcontext* vg, float x, float y, float width,
     switch (type_) {
         case NavIconType::Home:      drawHome(vg, gx, gy, s); break;
         case NavIconType::Catalog:   drawCatalog(vg, gx, gy, s); break;
+        case NavIconType::Collections: drawCollections(vg, gx, gy, s); break;
         case NavIconType::Ports:     drawPorts(vg, gx, gy, s); break;
         case NavIconType::Retro:     drawRetro(vg, gx, gy, s); break;
         case NavIconType::Homebrew:  drawHomebrew(vg, gx, gy, s); break;
@@ -251,6 +254,28 @@ inline void NavIcon::drawCatalog(NVGcontext* vg, float gx, float gy, float s) {
                        cell, 2.0f);
         nvgStroke(vg);
     }
+}
+
+inline void NavIcon::drawCollections(NVGcontext* vg, float gx, float gy, float s) {
+    // Stacked collection cards with a bookmark notch on the front card.
+    nvgBeginPath(vg);
+    nvgMoveTo(vg, gx + 5.0f, gy + 3.0f);
+    nvgLineTo(vg, gx + s - 5.0f, gy + 3.0f);
+    nvgStroke(vg);
+    nvgBeginPath(vg);
+    nvgMoveTo(vg, gx + 3.5f, gy + 6.5f);
+    nvgLineTo(vg, gx + s - 3.5f, gy + 6.5f);
+    nvgStroke(vg);
+    nvgBeginPath(vg);
+    nvgRoundedRect(vg, gx + 2.0f, gy + 10.0f, s - 4.0f, s - 12.0f, 2.5f);
+    nvgStroke(vg);
+    nvgBeginPath(vg);
+    nvgMoveTo(vg, gx + 10.0f, gy + 10.0f);
+    nvgLineTo(vg, gx + 10.0f, gy + 17.5f);
+    nvgLineTo(vg, gx + 12.0f, gy + 15.5f);
+    nvgLineTo(vg, gx + 14.0f, gy + 17.5f);
+    nvgLineTo(vg, gx + 14.0f, gy + 10.0f);
+    nvgStroke(vg);
 }
 
 inline void NavIcon::drawPorts(NVGcontext* vg, float gx, float gy, float s) {

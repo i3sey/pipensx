@@ -5,6 +5,8 @@
 #include "app/catalog_refresh.hpp"
 #include "app/companion_settings.hpp"
 #include "app/download_manager.hpp"
+#include "app/identity_service.hpp"
+#include "app/user_collections_service.hpp"
 #include "app/game_metadata_service.hpp"
 #include "app/game_update_install.hpp"
 #include "app/game_update_service.hpp"
@@ -59,6 +61,7 @@ extern "C" {
 #include <unistd.h>
 
 #include "ui/catalog/catalog_view.hpp"
+#include "ui/catalog/collections_tab.hpp"
 #include "ui/homebrew/homebrew_view.hpp"
 #include "ui/retro/retro_view.hpp"
 #include "ui/common/async_image.hpp"
@@ -101,6 +104,8 @@ using pipensx::MetadataSnapshot;
 using pipensx::GameUpdateService;
 using pipensx::InstalledTitleService;
 using pipensx::FavoritesService;
+using pipensx::IdentityService;
+using pipensx::UserCollectionsService;
 using pipensx::SwitchPerformanceController;
 using pipensx::UpdateService;
 using pipensx::WebServer;
@@ -195,13 +200,16 @@ public:
                  AutorunService* autorun = nullptr,
                  ArchiveService* archive = nullptr,
                  InstalledView::RestoreStartedCallback onRestoreStarted = {},
-                 pipensx::UltraNxIndexService* ultraNxIndex = nullptr)
+                 pipensx::UltraNxIndexService* ultraNxIndex = nullptr,
+                 IdentityService* identity = nullptr,
+                 UserCollectionsService* userCollections = nullptr)
         : manager_(manager), catalog_(catalog), metadata_(metadata),
           installed_(installed), settings_(settings), updater_(updater),
           favorites_(favorites), webServer_(webServer),
           deploy_(deploy), gameUpdates_(gameUpdates),
           portUninstall_(portUninstall), autorun_(autorun),
           archive_(archive), ultraNxIndex_(ultraNxIndex),
+          identity_(identity), userCollections_(userCollections),
           onRestoreStarted_(std::move(onRestoreStarted)) {
         auto* tabs = new pipensx::ui::MainFrame();
         using pipensx::ui::NavIconType;
@@ -221,7 +229,9 @@ public:
         tabs->addNavTab(tr("pipensx/nav/games"), NavIconType::Catalog,
                         [this, manager, catalog, metadata, installed,
                          settings, favorites, deploy, portUninstall,
-                         ultraNxIndex = ultraNxIndex_, tabs] {
+                         ultraNxIndex = ultraNxIndex_,
+                         identity = identity_,
+                         userCollections = userCollections_, tabs] {
             return new CatalogView(manager, catalog, metadata, installed,
                                    settings,
                                    [tabs] {
@@ -229,11 +239,35 @@ public:
                                    },
                                    favorites, deploy, CatalogSection::Games, {},
                                    [this] { refreshUpdateBadge(); },
-                                   nullptr, portUninstall, ultraNxIndex);
+                                   nullptr, portUninstall, ultraNxIndex,
+                                   identity, userCollections);
+        });
+        tabs->addNavTab(tr("pipensx/nav/collections"), NavIconType::Collections,
+                        [manager, catalog, metadata, installed, settings,
+                         favorites, deploy, autorun = autorun_, portUninstall,
+                         ultraNxIndex = ultraNxIndex_,
+                         identity = identity_,
+                         userCollections = userCollections_] {
+            CollectionUiContext ctx;
+            ctx.manager = manager;
+            ctx.catalog = catalog;
+            ctx.metadata = metadata;
+            ctx.installed = installed;
+            ctx.settings = settings;
+            ctx.favorites = favorites;
+            ctx.deploy = deploy;
+            ctx.autorun = autorun;
+            ctx.portUninstall = portUninstall;
+            ctx.ultraNxIndex = ultraNxIndex;
+            ctx.identity = identity;
+            ctx.userCollections = userCollections;
+            return new pipensx::ui::CollectionsTabView(std::move(ctx));
         });
         tabs->addNavTab(tr("pipensx/nav/ports"), NavIconType::Ports,
                         [this, manager, catalog, metadata, installed,
-                         settings, favorites, deploy, portUninstall, tabs] {
+                         settings, favorites, deploy, portUninstall,
+                         identity = identity_,
+                         userCollections = userCollections_, tabs] {
             return new CatalogView(manager, catalog, metadata, installed,
                                    settings,
                                    [tabs] {
@@ -244,7 +278,8 @@ public:
                                        tabs->focusTab(NavIconType::Catalog);
                                    },
                                    [this] { refreshUpdateBadge(); },
-                                   nullptr, portUninstall);
+                                   nullptr, portUninstall, nullptr,
+                                   identity, userCollections);
         });
         tabs->addNavTab(tr("pipensx/nav/retro"), NavIconType::Retro,
                         [manager, settings, metadata] {
@@ -256,7 +291,9 @@ public:
         });
         tabs->addNavTab(tr("pipensx/nav/autorun"), NavIconType::AutoRun,
                         [this, manager, catalog, metadata, installed,
-                         settings, favorites, deploy, autorun = autorun_, portUninstall, tabs] {
+                         settings, favorites, deploy, autorun = autorun_,
+                         portUninstall, identity = identity_,
+                         userCollections = userCollections_, tabs] {
             return new CatalogView(manager, catalog, metadata, installed,
                                    settings,
                                    [tabs] {
@@ -267,7 +304,8 @@ public:
                                        tabs->focusTab(NavIconType::Catalog);
                                    },
                                    [this] { refreshUpdateBadge(); },
-                                   autorun, portUninstall);
+                                   autorun, portUninstall, nullptr,
+                                   identity, userCollections);
         });
         tabs->addSeparator();
         tabs->addNavTab(tr("pipensx/nav/downloads"), NavIconType::Downloads,
@@ -377,6 +415,9 @@ public:
         if (auto* games = dynamic_cast<pipensx::ui::CatalogView*>(
                 tabs_->tabView(pipensx::ui::NavIconType::Catalog)))
             games->onSourcesPublished();
+        if (auto* cols = dynamic_cast<pipensx::ui::CollectionsTabView*>(
+                tabs_->tabView(pipensx::ui::NavIconType::Collections)))
+            cols->refreshIfStale();
         if (auto* ports = dynamic_cast<pipensx::ui::CatalogView*>(
                 tabs_->tabView(pipensx::ui::NavIconType::Ports)))
             ports->onSourcesPublished();
@@ -573,6 +614,8 @@ private:
     AutorunService* autorun_ = nullptr;
     ArchiveService* archive_ = nullptr;
     pipensx::UltraNxIndexService* ultraNxIndex_ = nullptr;
+    IdentityService* identity_ = nullptr;
+    UserCollectionsService* userCollections_ = nullptr;
     InstalledView::RestoreStartedCallback onRestoreStarted_;
     pipensx::ui::MainFrame* tabs_ = nullptr;
     brls::AppletFrame* frame_;
@@ -899,6 +942,11 @@ int main(int argc, char** argv) {
             log_msg("[favorites] initial load skipped: %s\n",
                     favoritesError.c_str());
 
+        startupStage("IdentityService & UserCollectionsService construction");
+        IdentityService identityService("sdmc:/switch/pipensx");
+        UserCollectionsService userCollectionsService(
+            "sdmc:/switch/pipensx", &identityService);
+
         // The installed-title scan does one full control-data IPC read (NACP +
         // up to 128 KB icon) per installed title — on a full console this was
         // the single largest startup cost, all before the first frame. The
@@ -1035,6 +1083,35 @@ int main(int argc, char** argv) {
                 })) { error = "favorites timed out"; return false; }
             return ok;
         });
+        webServer.setCollectionsServices(
+            &identityService,
+            &userCollectionsService,
+            [&favorites, &catalog]() -> std::vector<std::string> {
+                std::vector<std::string> ids;
+                runOnUiThread([&] {
+                    std::unordered_set<std::string> seen;
+                    for (const auto& item : favorites.items()) {
+                        const auto* entry = catalog.findByInfoHash(item.infoHash);
+                        if (!entry)
+                            continue;
+                        auto pushId = [&](const std::string& raw) {
+                            const std::string norm =
+                                UserCollectionsService::normalizeTitleId(raw);
+                            if (!norm.empty() && seen.insert(norm).second)
+                                ids.push_back(norm);
+                        };
+                        pushId(entry->titleId);
+                        for (const auto& t : entry->titles)
+                            pushId(t.titleId);
+                    }
+                });
+                return ids;
+            },
+            [&settings]() -> std::string {
+                std::string proxy;
+                runOnUiThread([&] { proxy = settings.get().proxyUrl; });
+                return proxy;
+            });
         webServer.setPortHandler([&deploy](const std::string& action, const std::string& taskId,
                                            const std::string& body, std::string& json, std::string& error) {
             return deploy.remotePortRequest(action, taskId, body, json, error);
@@ -1576,7 +1653,8 @@ int main(int argc, char** argv) {
                                     &favorites, &webServer,
                                     &deploy, &gameUpdates,
                                     &portUninstall, &autorun, &archive,
-                                    startUiArchiveRestore, &ultraNxIndex);
+                                    startUiArchiveRestore, &ultraNxIndex,
+                                    &identityService, &userCollectionsService);
 
         startupStage("push MainActivity");
         brls::Application::pushActivity(activity);

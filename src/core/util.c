@@ -8,6 +8,13 @@
 #include <pthread.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#if !defined(__SWITCH__)
+#include <errno.h>
+#include <fcntl.h>
+#if defined(__linux__)
+#include <sys/random.h>
+#endif
+#endif
 
 #ifdef __SWITCH__
 #  include <switch.h>
@@ -404,5 +411,62 @@ void rand_bytes(uint8_t *buf, size_t n) {
     FILE *f = fopen("/dev/urandom", "rb");
     if (f) { fread(buf, 1, n, f); fclose(f); }
     else { for (size_t i = 0; i < n; i++) buf[i] = (uint8_t)(rand() >> 3); }
+#endif
+}
+
+int crypto_random_bytes(uint8_t *out, size_t len) {
+    if (len == 0)
+        return 1;
+    if (!out)
+        return 0;
+#ifdef __SWITCH__
+    extern void randomGet(void *buf, size_t len);
+    randomGet(out, len);
+    return 1;
+#else
+    size_t offset = 0;
+#if defined(__linux__)
+    while (offset < len) {
+        ssize_t got = getrandom(out + offset, len - offset, 0);
+        if (got < 0) {
+            if (errno == EINTR)
+                continue;
+            if (errno == ENOSYS)
+                break; /* fall through to verified /dev/urandom read */
+            memset(out, 0, len);
+            return 0;
+        }
+        if (got == 0) {
+            memset(out, 0, len);
+            return 0;
+        }
+        offset += (size_t)got;
+    }
+    if (offset == len)
+        return 1;
+#endif
+    int fd = open("/dev/urandom", O_RDONLY);
+    if (fd < 0) {
+        memset(out, 0, len);
+        return 0;
+    }
+    while (offset < len) {
+        ssize_t got = read(fd, out + offset, len - offset);
+        if (got < 0) {
+            if (errno == EINTR)
+                continue;
+            close(fd);
+            memset(out, 0, len);
+            return 0;
+        }
+        if (got == 0) {
+            close(fd);
+            memset(out, 0, len);
+            return 0;
+        }
+        offset += (size_t)got;
+    }
+    close(fd);
+    return 1;
 #endif
 }

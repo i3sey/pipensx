@@ -148,6 +148,7 @@ target_compile_options(pipensx_utp PRIVATE
 set(CORE_SOURCES
     src/core/sha1.c
     src/core/sha256.c
+    src/core/ed25519.c
     src/core/mse.c
     src/core/bencode.c
     src/core/metainfo.c
@@ -170,6 +171,8 @@ set(APP_SERVICE_SOURCES
     src/app/app_settings.cpp
     src/app/autorun_service.cpp
     src/app/favorites_service.cpp
+    src/app/identity_service.cpp
+    src/app/user_collections_service.cpp
     src/app/update_service.cpp
     src/app/catalog_batch_installer.cpp
     src/app/catalog_refresh.cpp

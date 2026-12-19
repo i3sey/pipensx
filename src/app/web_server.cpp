@@ -1,9 +1,12 @@
 #include "web_server.hpp"
 #include "../platform/thread_affinity.hpp"
 #include "catalog_descriptions.hpp"
+#include "catalog_presentation.hpp"
 #include "catalog_section.hpp"
+#include "identity_service.hpp"
 #include "installed_title_service.hpp"
 #include "game_metadata_service.hpp"
+#include "user_collections_service.hpp"
 #include "add_release.hpp"
 #include "companion_settings.hpp"
 #include "task_actions.hpp"
@@ -23,6 +26,7 @@ extern "C" {
 #include <cctype>
 #include <chrono>
 #include <cstdio>
+#include <unordered_set>
 #include <unistd.h>
 
 namespace pipensx {
@@ -73,6 +77,147 @@ HttpResponse jsonError(int status, const std::string& message) {
     return HttpResponse::text(status, dumpJson(j));
 }
 
+int collectionsErrorStatus(const std::string& err) {
+    if (err.find("not found") != std::string::npos) return 404;
+    if (err.find("not configured") != std::string::npos) return 501;
+    if (err.find("limit") != std::string::npos || err.find("forbidden") != std::string::npos) return 403;
+    if (err.find("exceeds") != std::string::npos) return 413;
+    if (err.find("Primary failed") != std::string::npos ||
+        err.find("timeout") != std::string::npos ||
+        err.find("network") != std::string::npos ||
+        err.find("Server returned invalid JSON") != std::string::npos) return 502;
+    return 400;
+}
+
+Json notesJson(const std::unordered_map<std::string, std::string>& notes) {
+    Json obj = Json::object();
+    for (const auto& [tid, text] : notes) {
+        if (!text.empty()) obj[tid] = text;
+    }
+    return obj;
+}
+
+Json userCollectionJson(const UserCollection& c,
+                        const UserCollectionsService& svc) {
+    return {
+        {"id", c.id},
+        {"title", c.title},
+        {"description", c.description},
+        {"author", c.author},
+        {"title_ids", c.titleIds},
+        {"notes", notesJson(c.notes)},
+        {"created_at", c.createdAt},
+        {"updated_at", c.updatedAt},
+        {"published", c.published},
+        {"remote_id", c.remoteId},
+        {"remote_updated_at", c.remoteUpdatedAt},
+        {"remote_likes", c.remoteLikes},
+        {"share_url", svc.buildShareUrl(c.id)},
+    };
+}
+
+Json communityCollectionJson(const CommunityCollection& c,
+                             const UserCollectionsService& svc) {
+    return {
+        {"id", c.id},
+        {"title", c.title},
+        {"description", c.description},
+        {"author", c.author},
+        {"pubkey", c.pubkey},
+        {"title_ids", c.titleIds},
+        {"notes", notesJson(c.notes)},
+        {"likes", c.likes},
+        {"created_at", c.createdAt},
+        {"updated_at", c.updatedAt},
+        {"liked", svc.isLiked(c.id)},
+        {"share_url", svc.buildShareUrl(c.id)},
+    };
+}
+
+Json communityListJson(const UserCollectionsService& svc) {
+    Json arr = Json::array();
+    for (const auto& c : svc.listCommunity())
+        arr.push_back(communityCollectionJson(c, svc));
+    return arr;
+}
+
+Json identityStateJson(const IdentityService* identity) {
+    if (!identity)
+        return {{"has_identity", false}, {"pubkey", ""}, {"author", "Player"}};
+    return {
+        {"has_identity", identity->hasIdentity()},
+        {"pubkey", identity->pubkey()},
+        {"author", identity->author()},
+    };
+}
+
+bool parseStringListField(const Json& body, const char* key, bool required,
+                          std::vector<std::string>& out, std::string& error) {
+    out.clear();
+    if (!body.contains(key)) {
+        if (required) {
+            error = std::string(key) + " required";
+            return false;
+        }
+        return true;
+    }
+    if (!body[key].is_array()) {
+        error = std::string(key) + " must be an array";
+        return false;
+    }
+    for (const auto& item : body[key]) {
+        if (!item.is_string()) {
+            error = std::string(key) + " must contain only strings";
+            return false;
+        }
+        out.push_back(item.get<std::string>());
+    }
+    return true;
+}
+
+bool parseNotesField(const Json& body, const char* key,
+                     std::unordered_map<std::string, std::string>& out,
+                     std::string& error) {
+    out.clear();
+    if (!body.contains(key) || body[key].is_null()) return true;
+    if (!body[key].is_object()) {
+        error = std::string(key) + " must be an object";
+        return false;
+    }
+    for (const auto& item : body[key].items()) {
+        if (!item.value().is_string()) {
+            error = std::string(key) + " values must be strings";
+            return false;
+        }
+        out[item.key()] = item.value().get<std::string>();
+    }
+    return true;
+}
+
+HttpResponse handleCollectionNoteMutation(UserCollectionsService* collections,
+                                          const std::string& id,
+                                          const std::string& rawBody) {
+    const Json body = Json::parse(rawBody, nullptr, false);
+    if (body.is_discarded() || !body.is_object() ||
+        !body.contains("title_id") || !body["title_id"].is_string())
+        return jsonError(400, "title_id required");
+    if (!body.contains("note") || !body["note"].is_string())
+        return jsonError(400, "note string required");
+    const std::string titleId = body["title_id"].get<std::string>();
+    const std::string note = body["note"].get<std::string>();
+    std::string error;
+    if (!collections->setTitleNote(id, titleId, note, error))
+        return jsonError(collectionsErrorStatus(error), error);
+    const auto updated = collections->findLocal(id);
+    Json resp = {
+        {"ok", true},
+        {"title_id", UserCollectionsService::normalizeTitleId(titleId)},
+        {"note", collections->getTitleNote(id, titleId)},
+    };
+    if (updated) resp["collection"] = userCollectionJson(*updated, *collections);
+    return HttpResponse::text(200, dumpJson(resp));
+}
+
 const char* catalogHealthName(CatalogHealth health) {
     switch (health) {
         case CatalogHealth::Ok: return "ok";
@@ -84,6 +229,46 @@ const char* catalogHealthName(CatalogHealth health) {
         case CatalogHealth::Unknown: return "unknown";
     }
     return "unknown";
+}
+
+Json catalogEntryToJson(const CatalogEntry& e, const std::string& lowerHash,
+                        const GameMetadataIndexSnapshot* metadata) {
+    Json j;
+    j["infoHash"] = lowerHash;
+    j["title"] = e.title;
+    j["size"] = e.size;
+    j["year"] = e.year;
+    j["genre"] = e.genre;
+    j["developer"] = e.developer;
+    j["publisher"] = e.publisher;
+    j["posterUrl"] = e.posterUrl;
+    j["description"] = e.description;
+    // Rich detail-card fields for the game-store UI. All optional
+    // on the client — old cached app.js simply ignores the extras.
+    j["titleId"] = e.titleId;
+    std::string metadataId;
+    if (metadata) {
+        const auto found = metadata->byInfoHash.find(lowerHash);
+        if (found != metadata->byInfoHash.end() && found->second < metadata->items.size())
+            metadataId = metadata->items[found->second].titleId;
+    }
+    j["section"] = catalogTitleIsGame(e.title, e.titleId, metadataId, e.packageType) ? "games" : "ports";
+    j["performance"] = e.performance;
+    j["multiplayer"] = e.multiplayer;
+    j["interfaceLang"] = e.interfaceLang;
+    j["voiceLang"] = e.voiceLang;
+    j["languagesInterface"] = e.languagesInterface;
+    j["languagesVoice"] = e.languagesVoice;
+    j["topicId"] = e.topicId;
+    j["publishedAt"] = e.publishedAt;
+    j["peerCount"] = e.peerCount;
+    j["health"] = catalogHealthName(e.health);
+    j["trackerUrl"] = e.trackerUrl;
+    Json shots = Json::array();
+    for (size_t i = 0; i < e.screenshots.size() && i < 6; ++i)
+        shots.push_back(e.screenshots[i]);
+    j["screenshots"] = std::move(shots);
+    return j;
 }
 
 const char* modeName(TransferMode mode) {
@@ -842,6 +1027,10 @@ HttpResponse WebServer::routeApi(const HttpRequest& req) {
         }
         if (parts[0] == "favorites" && parts.size() == 1)
             return handleFavorites(req, false);
+        if (parts[0] == "collections" && parts.size() == 1)
+            return handleCollectionsGet(req);
+        if (parts[0] == "collections" && parts.size() == 3 && parts[2] == "export")
+            return handleCollectionsExport(req, parts[1]);
         if (parts[0] == "tasks" && parts.size() == 3 && parts[2] == "files")
             return handleTaskFiles(req, parts[1]);
         if (parts[0] == "ports" && parts.size() == 2) {
@@ -865,7 +1054,8 @@ HttpResponse WebServer::routeApi(const HttpRequest& req) {
                 j["features"] = {{"favorites", bool(favoritesHandler_)},
                     {"library", bool(libraryGetter_)}, {"ports", bool(portHandler_)},
                     {"update", bool(updateUploader_)}, {"catalogRefresh", bool(libraryAction_)},
-                    {"maintenance", bool(maintenanceHandler_)}, {"catalogUpload", bool(catalogUploader_)}};
+                    {"maintenance", bool(maintenanceHandler_)}, {"catalogUpload", bool(catalogUploader_)},
+                    {"collections", bool(collections_)}};
             }
             return HttpResponse::text(200, dumpJson(j));
         }
@@ -939,6 +1129,12 @@ HttpResponse WebServer::routeApi(const HttpRequest& req) {
     // PIN check (auth/check exists so the UI can validate a remembered PIN
     // explicitly).
     if (!authorized(req)) return jsonError(401, "pin");
+    if (parts[0] == "collections") {
+        if (req.method == "POST") return handleCollectionsPost(req, parts);
+        if (req.method == "PUT") return handleCollectionsPut(req, parts);
+        if (req.method == "DELETE") return handleCollectionsDelete(req, parts);
+        return jsonError(405, "method not allowed");
+    }
     if (req.method == "POST" && req.path == "/api/catalog/upload") {
         if (req.body.empty() || req.body.size() > 48 * 1024 * 1024)
             return jsonError(413, "catalog must be between 1 byte and 48 MiB");
@@ -1203,6 +1399,385 @@ void WebServer::setMaintenanceHandler(MaintenanceHandler handler) {
     maintenanceHandler_ = std::move(handler);
 }
 
+void WebServer::setCollectionsServices(
+    IdentityService* identity,
+    UserCollectionsService* collections,
+    std::function<std::vector<std::string>()> favoritesTitleIdsGetter,
+    std::function<std::string()> proxyUrlGetter) {
+    std::lock_guard<std::mutex> lock(configMutex_);
+    identity_ = identity;
+    collections_ = collections;
+    favoritesTitleIdsGetter_ = std::move(favoritesTitleIdsGetter);
+    proxyUrlGetter_ = std::move(proxyUrlGetter);
+    collectionsLoaded_ = false;
+}
+
+void WebServer::ensureCollectionsLoaded(IdentityService* identity,
+                                        UserCollectionsService* collections) {
+    bool needLoad = false;
+    {
+        std::lock_guard<std::mutex> lock(configMutex_);
+        if (!collectionsLoaded_) {
+            needLoad = true;
+            collectionsLoaded_ = true;
+        }
+    }
+    if (!needLoad) return;
+    std::string err;
+    if (identity) identity->load(err);
+    if (collections) {
+        collections->load(err);
+        collections->loadCachedCommunityIndex(err);
+    }
+}
+
+HttpResponse WebServer::handleCollectionsGet(const HttpRequest&) {
+    IdentityService* identity = nullptr;
+    UserCollectionsService* collections = nullptr;
+    {
+        std::lock_guard<std::mutex> lock(configMutex_);
+        identity = identity_;
+        collections = collections_;
+    }
+    if (!collections) return jsonError(501, "collections unavailable");
+    ensureCollectionsLoaded(identity, collections);
+    Json local = Json::array();
+    for (const auto& c : collections->listLocal())
+        local.push_back(userCollectionJson(c, *collections));
+    Json j = {
+        {"ok", true},
+        {"identity", identityStateJson(identity)},
+        {"local", std::move(local)},
+        {"community", communityListJson(*collections)},
+        {"liked_ids", collections->likedIds()},
+        {"community_generated_at", collections->communityGeneratedAt()},
+    };
+    HttpResponse resp = HttpResponse::text(200, dumpJson(j));
+    resp.extraHeaders.push_back({"Cache-Control", "no-store"});
+    return resp;
+}
+
+HttpResponse WebServer::handleCollectionsExport(const HttpRequest&,
+                                                const std::string& id) {
+    IdentityService* identity = nullptr;
+    UserCollectionsService* collections = nullptr;
+    {
+        std::lock_guard<std::mutex> lock(configMutex_);
+        identity = identity_;
+        collections = collections_;
+    }
+    if (!collections) return jsonError(501, "collections unavailable");
+    if (!UserCollectionsService::isValidCollectionId(id))
+        return jsonError(400, "invalid collection id");
+    ensureCollectionsLoaded(identity, collections);
+    std::string error;
+    std::string exported = collections->exportCollectionJson(id, error);
+    if (exported.empty())
+        return jsonError(collectionsErrorStatus(error), error);
+    HttpResponse resp = HttpResponse::text(200, std::move(exported));
+    resp.extraHeaders.push_back(
+        {"Content-Disposition", "attachment; filename=\"" + id + ".json\""});
+    resp.extraHeaders.push_back({"Cache-Control", "no-store"});
+    return resp;
+}
+
+HttpResponse WebServer::handleCollectionsPost(
+    const HttpRequest& req, const std::vector<std::string>& parts) {
+    IdentityService* identity = nullptr;
+    UserCollectionsService* collections = nullptr;
+    std::function<std::vector<std::string>()> favoritesGetter;
+    std::function<std::string()> proxyGetter;
+    {
+        std::lock_guard<std::mutex> lock(configMutex_);
+        identity = identity_;
+        collections = collections_;
+        favoritesGetter = favoritesTitleIdsGetter_;
+        proxyGetter = proxyUrlGetter_;
+    }
+    if (!collections) return jsonError(501, "collections unavailable");
+    ensureCollectionsLoaded(identity, collections);
+
+    if (parts.size() == 1) {
+        const Json body = Json::parse(req.body, nullptr, false);
+        if (body.is_discarded() || !body.is_object())
+            return jsonError(400, "invalid JSON body");
+        if (!body.contains("title") || !body["title"].is_string())
+            return jsonError(400, "title required");
+        const std::string title = body["title"].get<std::string>();
+        const std::string description = body.value("description", std::string());
+        std::string author = body.value("author", std::string());
+        if (author.empty() && identity) author = identity->author();
+        std::vector<std::string> titleIds;
+        std::unordered_map<std::string, std::string> notes;
+        std::string error;
+        if (!parseStringListField(body, "title_ids", false, titleIds, error))
+            return jsonError(400, error);
+        if (!parseNotesField(body, "notes", notes, error))
+            return jsonError(400, error);
+        const auto created =
+            collections->createLocal(title, description, author, titleIds, notes, error);
+        if (!created)
+            return jsonError(collectionsErrorStatus(error), error);
+        return HttpResponse::text(
+            201, dumpJson({{"ok", true},
+                           {"collection", userCollectionJson(*created, *collections)}}));
+    }
+
+    if (parts.size() == 2 && parts[1] == "from-favorites") {
+        if (!favoritesGetter)
+            return jsonError(501, "favorites unavailable");
+        const Json body = req.body.empty()
+                              ? Json::object()
+                              : Json::parse(req.body, nullptr, false);
+        if (body.is_discarded() || !body.is_object())
+            return jsonError(400, "invalid JSON body");
+        std::string title = body.value("title", std::string("Favorites"));
+        if (title.empty()) title = "Favorites";
+        const std::string description = body.value("description", std::string());
+        std::string author = body.value("author", std::string());
+        if (author.empty() && identity) author = identity->author();
+        const std::vector<std::string> titleIds = favoritesGetter();
+        std::string error;
+        const auto created =
+            collections->createLocal(title, description, author, titleIds, error);
+        if (!created)
+            return jsonError(collectionsErrorStatus(error), error);
+        return HttpResponse::text(
+            201, dumpJson({{"ok", true},
+                           {"collection", userCollectionJson(*created, *collections)}}));
+    }
+
+    if (parts.size() == 2 && parts[1] == "import") {
+        if (req.body.empty()) return jsonError(400, "empty body");
+        if (req.body.size() > 64 * 1024)
+            return jsonError(413, "collection JSON too large");
+        std::string error;
+        const auto imported = collections->importCollectionJson(req.body, error);
+        if (!imported)
+            return jsonError(collectionsErrorStatus(error), error);
+        return HttpResponse::text(
+            200, dumpJson({{"ok", true},
+                           {"collection", userCollectionJson(*imported, *collections)}}));
+    }
+
+    if (parts.size() == 2 && parts[1] == "refresh") {
+        const std::string proxyUrl = proxyGetter ? proxyGetter() : std::string();
+        return HttpResponse::defer(
+            [collections, proxyUrl](std::string, std::atomic<bool>&) -> HttpResponse {
+                std::string error;
+                if (!collections->refreshCommunityIndex(proxyUrl, error))
+                    return jsonError(collectionsErrorStatus(error), error);
+                Json j = {
+                    {"ok", true},
+                    {"community", communityListJson(*collections)},
+                    {"liked_ids", collections->likedIds()},
+                    {"community_generated_at", collections->communityGeneratedAt()},
+                };
+                return HttpResponse::text(200, dumpJson(j));
+            });
+    }
+
+    if (parts.size() == 3 && parts[2] == "toggle") {
+        const std::string id = parts[1];
+        const Json body = Json::parse(req.body, nullptr, false);
+        if (body.is_discarded() || !body.is_object() ||
+            !body.contains("title_id") || !body["title_id"].is_string())
+            return jsonError(400, "title_id required");
+        bool added = false;
+        std::string error;
+        if (!collections->toggleTitle(id, body["title_id"].get<std::string>(),
+                                      error, &added))
+            return jsonError(collectionsErrorStatus(error), error);
+        const auto updated = collections->findLocal(id);
+        Json resp = {{"ok", true}, {"added", added}};
+        if (updated) resp["collection"] = userCollectionJson(*updated, *collections);
+        return HttpResponse::text(200, dumpJson(resp));
+    }
+
+    if (parts.size() == 3 && parts[2] == "note") {
+        return handleCollectionNoteMutation(collections, parts[1], req.body);
+    }
+
+    if (parts.size() == 3 && parts[2] == "copy") {
+        std::string error;
+        const auto copied = collections->copyCommunityToLocal(parts[1], error);
+        if (!copied)
+            return jsonError(collectionsErrorStatus(error), error);
+        return HttpResponse::text(
+            201, dumpJson({{"ok", true},
+                           {"collection", userCollectionJson(*copied, *collections)}}));
+    }
+
+    if (parts.size() == 3 && parts[2] == "publish") {
+        const std::string id = parts[1];
+        const std::string proxyUrl = proxyGetter ? proxyGetter() : std::string();
+        return HttpResponse::defer(
+            [identity, collections, id, proxyUrl](
+                std::string, std::atomic<bool>&) -> HttpResponse {
+                std::string error;
+                if (!collections->publishCollection(id, proxyUrl, error))
+                    return jsonError(collectionsErrorStatus(error), error);
+                const auto updated = collections->findLocal(id);
+                Json resp = {{"ok", true},
+                             {"identity", identityStateJson(identity)},
+                             {"community", communityListJson(*collections)}};
+                if (updated)
+                    resp["collection"] = userCollectionJson(*updated, *collections);
+                return HttpResponse::text(200, dumpJson(resp));
+            });
+    }
+
+    if (parts.size() == 3 && parts[2] == "like") {
+        const std::string id = parts[1];
+        const Json body = Json::parse(req.body, nullptr, false);
+        if (body.is_discarded() || !body.is_object() ||
+            !body.contains("liked") || !body["liked"].is_boolean())
+            return jsonError(400, "liked boolean required");
+        const bool liked = body["liked"].get<bool>();
+        const std::string proxyUrl = proxyGetter ? proxyGetter() : std::string();
+        return HttpResponse::defer(
+            [identity, collections, id, liked, proxyUrl](
+                std::string, std::atomic<bool>&) -> HttpResponse {
+                std::string error;
+                if (!collections->setCommunityLike(id, liked, proxyUrl, error))
+                    return jsonError(collectionsErrorStatus(error), error);
+                const auto col = collections->findCommunity(id);
+                Json resp = {
+                    {"ok", true},
+                    {"id", id},
+                    {"liked", collections->isLiked(id)},
+                    {"likes", col ? col->likes : 0},
+                    {"liked_ids", collections->likedIds()},
+                    {"identity", identityStateJson(identity)},
+                };
+                return HttpResponse::text(200, dumpJson(resp));
+            });
+    }
+
+    return jsonError(404, "not found");
+}
+
+HttpResponse WebServer::handleCollectionsPut(
+    const HttpRequest& req, const std::vector<std::string>& parts) {
+    IdentityService* identity = nullptr;
+    UserCollectionsService* collections = nullptr;
+    {
+        std::lock_guard<std::mutex> lock(configMutex_);
+        identity = identity_;
+        collections = collections_;
+    }
+    if (!collections) return jsonError(501, "collections unavailable");
+    ensureCollectionsLoaded(identity, collections);
+
+    if (parts.size() == 2 && parts[1] == "author") {
+        if (!identity) return jsonError(501, "identity unavailable");
+        const Json body = Json::parse(req.body, nullptr, false);
+        if (body.is_discarded() || !body.is_object() ||
+            !body.contains("author") || !body["author"].is_string())
+            return jsonError(400, "author required");
+        std::string error;
+        if (!identity->setAuthor(body["author"].get<std::string>(), error))
+            return jsonError(400, error);
+        return HttpResponse::text(
+            200, dumpJson({{"ok", true},
+                           {"author", identity->author()},
+                           {"identity", identityStateJson(identity)}}));
+    }
+
+    if (parts.size() == 2) {
+        const std::string id = parts[1];
+        const auto existing = collections->findLocal(id);
+        if (!existing) return jsonError(404, "Collection not found.");
+        const Json body = Json::parse(req.body, nullptr, false);
+        if (body.is_discarded() || !body.is_object())
+            return jsonError(400, "invalid JSON body");
+        const std::string title =
+            body.contains("title") && body["title"].is_string()
+                ? body["title"].get<std::string>()
+                : existing->title;
+        const std::string description =
+            body.contains("description") && body["description"].is_string()
+                ? body["description"].get<std::string>()
+                : existing->description;
+        const std::string author =
+            body.contains("author") && body["author"].is_string()
+                ? body["author"].get<std::string>()
+                : existing->author;
+        std::vector<std::string> titleIds = existing->titleIds;
+        if (body.contains("title_ids")) {
+            std::string parseErr;
+            if (!parseStringListField(body, "title_ids", false, titleIds, parseErr))
+                return jsonError(400, parseErr);
+        }
+        std::string error;
+        bool ok = false;
+        if (body.contains("notes") && !body["notes"].is_null()) {
+            std::unordered_map<std::string, std::string> notes;
+            if (!parseNotesField(body, "notes", notes, error))
+                return jsonError(400, error);
+            ok = collections->updateLocal(id, title, description, author, titleIds, notes, error);
+        } else {
+            ok = collections->updateLocal(id, title, description, author, titleIds, error);
+        }
+        if (!ok)
+            return jsonError(collectionsErrorStatus(error), error);
+        const auto updated = collections->findLocal(id);
+        return HttpResponse::text(
+            200, dumpJson({{"ok", true},
+                           {"collection", userCollectionJson(*updated, *collections)}}));
+    }
+
+    if (parts.size() == 3 && parts[2] == "note") {
+        return handleCollectionNoteMutation(collections, parts[1], req.body);
+    }
+
+    return jsonError(404, "not found");
+}
+
+HttpResponse WebServer::handleCollectionsDelete(
+    const HttpRequest&, const std::vector<std::string>& parts) {
+    IdentityService* identity = nullptr;
+    UserCollectionsService* collections = nullptr;
+    std::function<std::string()> proxyGetter;
+    {
+        std::lock_guard<std::mutex> lock(configMutex_);
+        identity = identity_;
+        collections = collections_;
+        proxyGetter = proxyUrlGetter_;
+    }
+    if (!collections) return jsonError(501, "collections unavailable");
+    ensureCollectionsLoaded(identity, collections);
+
+    if (parts.size() == 2) {
+        const std::string id = parts[1];
+        std::string error;
+        if (!collections->deleteLocal(id, error))
+            return jsonError(collectionsErrorStatus(error), error);
+        return HttpResponse::text(
+            200, dumpJson({{"ok", true}, {"deleted", true}, {"id", id}}));
+    }
+
+    if (parts.size() == 3 && parts[2] == "remote") {
+        const std::string id = parts[1];
+        const std::string proxyUrl = proxyGetter ? proxyGetter() : std::string();
+        return HttpResponse::defer(
+            [collections, id, proxyUrl](std::string, std::atomic<bool>&) -> HttpResponse {
+                std::string error;
+                if (!collections->unpublishCollection(id, proxyUrl, error))
+                    return jsonError(collectionsErrorStatus(error), error);
+                const auto updated = collections->findLocal(id);
+                Json resp = {{"ok", true},
+                             {"id", id},
+                             {"community", communityListJson(*collections)}};
+                if (updated)
+                    resp["collection"] = userCollectionJson(*updated, *collections);
+                return HttpResponse::text(200, dumpJson(resp));
+            });
+    }
+
+    return jsonError(404, "not found");
+}
+
 HttpResponse WebServer::handleFavorites(const HttpRequest& req, bool toggle) {
     if (!sameOrigin(req)) return jsonError(403, "cross-origin");
     if (!authorized(req)) return jsonError(401, "pin");
@@ -1369,6 +1944,59 @@ HttpResponse WebServer::handleCatalogDescription(const HttpRequest& req) {
 }
 
 HttpResponse WebServer::handleCatalog(const HttpRequest& req) {
+    const std::string collectionKey = req.queryParam("collection");
+    const std::string titleIdsParam = req.queryParam("title_ids");
+    if (!collectionKey.empty() || !titleIdsParam.empty()) {
+        std::unordered_set<std::string> filterIds;
+        if (!collectionKey.empty()) {
+            IdentityService* identity = nullptr;
+            UserCollectionsService* collections = nullptr;
+            {
+                std::lock_guard<std::mutex> lock(configMutex_);
+                identity = identity_;
+                collections = collections_;
+            }
+            if (!collections)
+                return jsonError(501, "collections unavailable");
+            ensureCollectionsLoaded(identity, collections);
+            const auto resolved = collections->resolveTitleIds(collectionKey);
+            if (resolved) {
+                for (const auto& id : *resolved) filterIds.insert(id);
+            }
+        }
+        if (!titleIdsParam.empty()) {
+            size_t pos = 0;
+            while (pos <= titleIdsParam.size()) {
+                size_t comma = titleIdsParam.find(',', pos);
+                if (comma == std::string::npos) comma = titleIdsParam.size();
+                std::string norm = UserCollectionsService::normalizeTitleId(
+                    titleIdsParam.substr(pos, comma - pos));
+                if (!norm.empty()) filterIds.insert(std::move(norm));
+                pos = comma + 1;
+            }
+        }
+        std::shared_ptr<const std::vector<CatalogEntry>> snapshot;
+        std::shared_ptr<const GameMetadataIndexSnapshot> metadata;
+        {
+            std::lock_guard<std::mutex> lock(catalogMutex_);
+            snapshot = catalog_;
+            metadata = metadata_;
+        }
+        Json filtered = Json::array();
+        if (!filterIds.empty()) {
+            std::unordered_set<std::string> seenHashes;
+            for (const auto& e : *snapshot) {
+                if (!catalogEntryMatchesTitleIds(e, filterIds)) continue;
+                const std::string lowerHash = lowerAscii(e.infoHash);
+                if (!seenHashes.insert(lowerHash).second) continue;
+                filtered.push_back(catalogEntryToJson(e, lowerHash, metadata.get()));
+            }
+        }
+        HttpResponse resp = HttpResponse::text(200, dumpJson(filtered));
+        resp.extraHeaders.push_back({"Cache-Control", "no-store"});
+        return resp;
+    }
+
     std::shared_ptr<const GameMetadataIndexSnapshot> metadata;
     // Grab the state under the lock, but do the expensive JSON build + gzip
     // outside it: holding catalogMutex_ for the multi-MB encode blocked the
@@ -1402,42 +2030,7 @@ HttpResponse WebServer::handleCatalog(const HttpRequest& req) {
             if (!writeOk) break;
             const CatalogEntry& e = (*snapshot)[idx];
             const std::string lowerHash = lowerAscii(e.infoHash);
-            Json j;
-            j["infoHash"] = lowerHash;
-            j["title"] = e.title;
-            j["size"] = e.size;
-            j["year"] = e.year;
-            j["genre"] = e.genre;
-            j["developer"] = e.developer;
-            j["publisher"] = e.publisher;
-            j["posterUrl"] = e.posterUrl;
-            j["description"] = e.description;
-            // Rich detail-card fields for the game-store UI. All optional
-            // on the client — old cached app.js simply ignores the extras.
-            j["titleId"] = e.titleId;
-            std::string metadataId;
-            if (metadata) {
-                const auto found = metadata->byInfoHash.find(lowerHash);
-                if (found != metadata->byInfoHash.end() && found->second < metadata->items.size())
-                    metadataId = metadata->items[found->second].titleId;
-            }
-            j["section"] = catalogTitleIsGame(e.title, e.titleId, metadataId, e.packageType) ? "games" : "ports";
-            j["performance"] = e.performance;
-            j["multiplayer"] = e.multiplayer;
-            j["interfaceLang"] = e.interfaceLang;
-            j["voiceLang"] = e.voiceLang;
-            j["languagesInterface"] = e.languagesInterface;
-            j["languagesVoice"] = e.languagesVoice;
-            j["topicId"] = e.topicId;
-            j["publishedAt"] = e.publishedAt;
-            j["peerCount"] = e.peerCount;
-            j["health"] = catalogHealthName(e.health);
-            j["trackerUrl"] = e.trackerUrl;
-            Json shots = Json::array();
-            for (size_t i = 0; i < e.screenshots.size() && i < 6; ++i)
-                shots.push_back(e.screenshots[i]);
-            j["screenshots"] = std::move(shots);
-            const std::string itemJson = dumpJson(j);
+            const std::string itemJson = dumpJson(catalogEntryToJson(e, lowerHash, metadata.get()));
             writeOk = writer.write(itemJson.data(), itemJson.size());
         }
         std::string compressed;

@@ -117,8 +117,18 @@ void testParser() {
     assert(httpParseHeaders("garbage\r\n\r\n", 8192, r, err) == -1 &&
            err == 400);
     err = 0;
-    assert(httpParseHeaders("DELETE / HTTP/1.1\r\n\r\n", 8192, r, err) == -1 &&
+    assert(httpParseHeaders("TRACE / HTTP/1.1\r\n\r\n", 8192, r, err) == -1 &&
            err == 405);
+    err = 0;
+    assert(httpParseHeaders("PUT /api/collections/test HTTP/1.1\r\n\r\n", 8192, r,
+                            err) > 0);
+    assert(r.method == "PUT");
+    assert(r.path == "/api/collections/test");
+    err = 0;
+    assert(httpParseHeaders("DELETE /api/collections/test HTTP/1.1\r\n\r\n", 8192, r,
+                            err) > 0);
+    assert(r.method == "DELETE");
+    assert(r.path == "/api/collections/test");
     err = 0;
     assert(httpParseHeaders("PATCH /api/settings HTTP/1.1\r\n\r\n", 8192, r,
                             err) > 0);
@@ -146,7 +156,7 @@ void testServer() {
     std::string error;
     bool ok = server.start(0, [](const HttpRequest& req) -> HttpResponse {
         if (req.path == "/echo")
-            return HttpResponse::text(200, req.body, "text/plain");
+            return HttpResponse::text(200, req.method + ":" + req.body, "text/plain");
         if (req.path == "/big") {
             // multi-megabyte body: exercises chunked net_send + POLLOUT
             // resumption (the catalog blob path that truncated on-device)
@@ -178,7 +188,7 @@ void testServer() {
         std::string r1 = readResponse(fd, carry);
         assert(r1.find("200 OK") != std::string::npos);
         assert(r1.find("Connection: keep-alive") != std::string::npos);
-        assert(r1.substr(r1.size() - 5) == "hello");
+        assert(r1.substr(r1.size() - 10) == "POST:hello");
         std::string r2 = readResponse(fd, carry);
         assert(r2.find("204 No Content") != std::string::npos);
         close(fd);
@@ -211,6 +221,31 @@ void testServer() {
         assert(all.find("404 Not Found") != std::string::npos);
         assert(all.find("Content-Length: 21") != std::string::npos);
         assert(all.find("not found") == std::string::npos);
+        close(fd);
+    }
+
+    // PUT with body, PUT without Content-Length -> 411, DELETE without body -> 200
+    {
+        int fd = clientConnect(port);
+        std::string carry;
+        sendAll(fd, "PUT /echo HTTP/1.1\r\nContent-Length: 4\r\n\r\ntest");
+        std::string r = readResponse(fd, carry);
+        assert(r.find("200 OK") != std::string::npos);
+        assert(r.substr(r.size() - 8) == "PUT:test");
+        close(fd);
+
+        fd = clientConnect(port);
+        carry.clear();
+        sendAll(fd, "PUT /echo HTTP/1.1\r\n\r\n");
+        assert(readResponse(fd, carry).find("411") != std::string::npos);
+        close(fd);
+
+        fd = clientConnect(port);
+        carry.clear();
+        sendAll(fd, "DELETE /echo HTTP/1.1\r\n\r\n");
+        r = readResponse(fd, carry);
+        assert(r.find("200 OK") != std::string::npos);
+        assert(r.substr(r.size() - 7) == "DELETE:");
         close(fd);
     }
 

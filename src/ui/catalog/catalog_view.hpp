@@ -22,11 +22,15 @@
 #include "app/switch_deploy.hpp"
 #include "app/download_manager.hpp"
 #include "app/favorites_service.hpp"
+#include "app/identity_service.hpp"
+#include "app/user_collections_service.hpp"
 #include "app/game_metadata_service.hpp"
 #include "app/install_space.hpp"
 #include "app/installed_title_service.hpp"
 #include "ui/catalog/catalog_grid.hpp"
 #include "ui/catalog/catalog_helpers.hpp"
+#include "ui/catalog/collections_sheet.hpp"
+#include "ui/catalog/collections_tab.hpp"
 #include "ui/catalog/catalog_randomizer.hpp"
 #include "ui/debrid_ui.hpp"
 #include "ui/i18n.hpp"
@@ -200,11 +204,14 @@ public:
                 std::function<void()> onSourcesRefreshed = {},
                 AutorunService* autorun = nullptr,
                 PortUninstallService* portUninstall = nullptr,
-                UltraNxIndexService* ultraNxIndex = nullptr)
+                UltraNxIndexService* ultraNxIndex = nullptr,
+                IdentityService* identity = nullptr,
+                UserCollectionsService* userCollections = nullptr)
         : brls::Box(brls::Axis::COLUMN), manager_(manager), catalog_(catalog),
           metadata_(metadata), installed_(installed), settings_(settings),
           favorites_(favorites), deploy_(deploy), autorun_(autorun),
           portUninstall_(portUninstall), ultraNxIndex_(ultraNxIndex),
+          identity_(identity), userCollections_(userCollections),
           openDownloads_(std::move(openDownloads)),
           openGames_(std::move(openGames)),
           onSourcesRefreshed_(std::move(onSourcesRefreshed)), section_(section),
@@ -352,6 +359,38 @@ public:
         autorunBanner_->addView(autorunInstallButton_);
         autorunBanner_->setVisibility(brls::Visibility::GONE);
         addView(autorunBanner_);
+
+        collectionBanner_ = new brls::Box(brls::Axis::ROW);
+        collectionBanner_->setAlignItems(brls::AlignItems::CENTER);
+        collectionBanner_->setPadding(8, 16, 8, 16);
+        collectionBanner_->setMarginTop(0);
+        collectionBanner_->setMarginBottom(8);
+        collectionBanner_->setMarginLeft(28);
+        collectionBanner_->setMarginRight(28);
+        collectionBanner_->setCornerRadius(12);
+        collectionBanner_->setBackgroundColor(theme::panel());
+
+        collectionBannerLabel_ = new brls::Label();
+        collectionBannerLabel_->setFontSize(theme::kFontSmall);
+        collectionBannerLabel_->setTextColor(theme::accent());
+        collectionBannerLabel_->setSingleLine(true);
+        collectionBannerLabel_->setGrow(1.0f);
+        collectionBanner_->addView(collectionBannerLabel_);
+
+        collectionActionBtn_ = makeChip(
+            tr("pipensx/collections/banner_actions"),
+            [this] { openActiveCollectionActions(); });
+        collectionActionBtn_->setMarginLeft(12);
+        collectionBanner_->addView(collectionActionBtn_);
+
+        collectionClearBtn_ = makeChip(
+            tr("pipensx/collections/banner_clear"),
+            [this] { clearUserCollectionFilter(); });
+        collectionClearBtn_->setMarginLeft(8);
+        collectionBanner_->addView(collectionClearBtn_);
+
+        collectionBanner_->setVisibility(brls::Visibility::GONE);
+        addView(collectionBanner_);
 
         recyclerHost_ = recyclerHost(recycler_);
         addView(recyclerHost_);
@@ -561,7 +600,8 @@ public:
             std::move(onFailure), std::move(onChange), std::move(onClose),
             favorites_, deploy_, false,
             section_ == CatalogSection::Ports,
-            autorun_, portUninstall_, false, ultraNxIndex_));
+            autorun_, portUninstall_, false, ultraNxIndex_,
+            userCollections_, identity_));
     }
 
 private:
@@ -662,6 +702,21 @@ private:
         job.request.sortReversed = sortReversed_;
         job.request.query = query_;
         job.request.collection = collection_;
+        if (!userCollectionKey_.empty() && userCollections_) {
+            ensureCollectionsLoadedLazy(userCollections_, userCollectionsLoaded_);
+            auto ids = userCollections_->resolveTitleIds(userCollectionKey_);
+            if (ids) {
+                job.request.titleIdsFilterActive = true;
+                job.request.titleIdsFilter.insert(ids->begin(), ids->end());
+            } else {
+                userCollectionKey_.clear();
+                userCollectionTitle_.clear();
+            }
+            observedUserCollectionsGeneration_ = userCollections_->generation();
+        } else {
+            observedUserCollectionsGeneration_ =
+                userCollections_ ? userCollections_->generation() : 0;
+        }
         job.request.favoritesOnly = favoritesOnly_ && favorites_;
         job.request.fitsOnly = fitsOnly_;
         const bool settingsUltraNxEnabled =
@@ -971,7 +1026,9 @@ private:
         styleChip(filterPlayers_, playerFilter_ != PlayerFilter::Any);
         filterGenres_->setText(genreFilterLabel());
         styleChip(filterGenres_, !genreFilters_.empty() || !collection_.empty() ||
+                                     !userCollectionKey_.empty() ||
                                      languageFilter_ != LanguageFilter::Any);
+        updateCollectionBanner();
         updateUltraNxChipVisibility();
         if (filterUltraNx_)
             styleChip(filterUltraNx_, ultraNxOnly_);
@@ -1036,7 +1093,8 @@ private:
         return !query_.empty() || favoritesOnly_ || fitsOnly_ ||
                ultraNxOnly_ || playerFilter_ != PlayerFilter::Any ||
                languageFilter_ != LanguageFilter::Any ||
-               !genreFilters_.empty() || !collection_.empty();
+               !genreFilters_.empty() || !collection_.empty() ||
+               !userCollectionKey_.empty();
     }
 
     void resetFilters() {
@@ -1048,6 +1106,8 @@ private:
         languageFilter_ = LanguageFilter::Any;
         genreFilters_.clear();
         collection_.clear();
+        userCollectionKey_.clear();
+        userCollectionTitle_.clear();
         rebuildEntries();
     }
 
@@ -1171,10 +1231,262 @@ private:
         return cachedAvailableCollections_;
     }
 
+    CollectionUiContext buildCollectionUiContext() const {
+        CollectionUiContext ctx;
+        ctx.manager = manager_;
+        ctx.catalog = catalog_;
+        ctx.metadata = metadata_;
+        ctx.installed = installed_;
+        ctx.settings = settings_;
+        ctx.favorites = favorites_;
+        ctx.deploy = deploy_;
+        ctx.autorun = autorun_;
+        ctx.portUninstall = portUninstall_;
+        ctx.ultraNxIndex = ultraNxIndex_;
+        ctx.identity = identity_;
+        ctx.userCollections = userCollections_;
+        return ctx;
+    }
+
+    void openCollectionDetailActivity(bool isCommunity, const std::string& id) {
+        if (!userCollections_)
+            return;
+        auto alive = alive_;
+        brls::Application::pushActivity(new CollectionDetailActivity(
+            buildCollectionUiContext(), isCommunity, id, [this, alive] {
+                if (!alive->load())
+                    return;
+                updateCollectionBanner();
+                rebuildEntries();
+            }));
+    }
+
+    void openCollectionsManager() {
+        if (!userCollections_)
+            return;
+        auto alive = alive_;
+        brls::Application::pushActivity(new CollectionsManagerActivity(
+            identity_, userCollections_, favorites_, catalog_, settings_,
+            [this, alive](const std::string& key, const std::string& title) {
+                if (!alive->load())
+                    return;
+                applyUserCollectionFilter(key, title);
+            }));
+    }
+
+    void applyUserCollectionFilter(const std::string& key,
+                                   const std::string& title = {}) {
+        collection_.clear();
+        userCollectionKey_ = key;
+        userCollectionTitle_ = title;
+        rebuildEntries();
+    }
+
+    void clearUserCollectionFilter() {
+        if (collectionBanner_ &&
+            viewContains(collectionBanner_, brls::Application::getCurrentFocus())) {
+            brls::Application::giveFocus(searchField_ ? static_cast<brls::View*>(searchField_)
+                                                      : static_cast<brls::View*>(sortButton_));
+        }
+        userCollectionKey_.clear();
+        userCollectionTitle_.clear();
+        rebuildEntries();
+    }
+
+    void updateCollectionBanner() {
+        if (!collectionBanner_ || !collectionBannerLabel_)
+            return;
+        if (userCollectionKey_.empty() || !userCollections_) {
+            if (viewContains(collectionBanner_, brls::Application::getCurrentFocus())) {
+                brls::Application::giveFocus(searchField_ ? static_cast<brls::View*>(searchField_)
+                                                          : static_cast<brls::View*>(sortButton_));
+            }
+            setVisibilityIfChanged(collectionBanner_, brls::Visibility::GONE);
+            return;
+        }
+        const std::string rawId = stripCollectionKeyPrefix(userCollectionKey_);
+        std::string text;
+        if (isCommunityCollectionKey(userCollectionKey_)) {
+            if (auto col = userCollections_->findCommunity(rawId)) {
+                userCollectionTitle_ = col->title;
+                const bool liked = userCollections_->isLiked(col->id);
+                text = col->title + " — " + col->author +
+                       " · ♥ " + std::to_string(col->likes) +
+                       (liked ? " ★" : "") +
+                       " (" + std::to_string(col->titleIds.size()) + ")";
+            } else {
+                text = userCollectionTitle_.empty() ? rawId : userCollectionTitle_;
+            }
+        } else {
+            if (auto col = userCollections_->findLocal(rawId)) {
+                userCollectionTitle_ = col->title;
+                text = std::string("★ ") + col->title +
+                       " (" + std::to_string(col->titleIds.size()) + ")";
+                if (col->published)
+                    text += " · " + tr("pipensx/collections/badge_published");
+            } else {
+                text = userCollectionTitle_.empty() ? rawId : userCollectionTitle_;
+            }
+        }
+        setTextIfChanged(collectionBannerLabel_, text);
+        setVisibilityIfChanged(collectionBanner_, brls::Visibility::VISIBLE);
+    }
+
+    void openActiveCollectionActions() {
+        if (!userCollections_ || userCollectionKey_.empty())
+            return;
+        const std::string rawId = stripCollectionKeyPrefix(userCollectionKey_);
+        const bool isComm = isCommunityCollectionKey(userCollectionKey_);
+        if (isComm) {
+            auto colOpt = userCollections_->findCommunity(rawId);
+            if (!colOpt)
+                return;
+            const CommunityCollection col = *colOpt;
+            const bool liked = userCollections_->isLiked(col.id);
+            std::vector<std::string> labels = {
+                tr("pipensx/collections/action_open_detail"),
+                tr(liked ? "pipensx/collections/action_unlike"
+                         : "pipensx/collections/action_like"),
+                tr("pipensx/collections/action_save_local"),
+                tr("pipensx/collections/action_share_qr"),
+                tr("pipensx/collections/manage_action"),
+            };
+            auto* menu = new brls::Dropdown(
+                col.title + " — " + col.author, labels, [](int) {}, 0,
+                [this, alive = alive_, col, liked](int index) {
+                    if (!alive->load() || !userCollections_)
+                        return;
+                    if (index == 0) {
+                        openCollectionDetailActivity(true, col.id);
+                    } else if (index == 1) {
+                        if (collectionBannerBusy_)
+                            return;
+                        collectionBannerBusy_ = true;
+                        const std::string proxy = settings_ ? settings_->get().proxyUrl : std::string();
+                        UserCollectionsService* cols = userCollections_;
+                        const std::string id = col.id;
+                        const bool nextLike = !liked;
+                        brls::async([this, alive, cols, id, nextLike, proxy] {
+                            std::string err;
+                            const bool ok = cols->setCommunityLike(id, nextLike, proxy, err);
+                            brls::sync([this, alive, ok, nextLike, err] {
+                                if (!alive->load())
+                                    return;
+                                collectionBannerBusy_ = false;
+                                brls::Application::notify(
+                                    ok ? tr(nextLike ? "pipensx/collections/liked"
+                                                     : "pipensx/collections/unliked")
+                                       : tr("pipensx/collections/action_failed",
+                                            formatCollectionError(err)));
+                                updateCollectionBanner();
+                            });
+                        });
+                    } else if (index == 2) {
+                        std::string err;
+                        auto created = userCollections_->copyCommunityToLocal(col.id, err);
+                        brls::Application::notify(
+                            created ? tr("pipensx/collections/saved_local", created->title)
+                                    : tr("pipensx/collections/action_failed",
+                                         formatCollectionError(err)));
+                    } else if (index == 3) {
+                        showCollectionQrDialog(
+                            col.title, userCollections_->buildShareUrl(col.id),
+                            tr("pipensx/collections/share_hint_remote", col.id));
+                    } else if (index == 4) {
+                        openCollectionsManager();
+                    }
+                });
+            brls::Application::pushActivity(new brls::Activity(menu));
+            return;
+        }
+
+        auto colOpt = userCollections_->findLocal(rawId);
+        if (!colOpt)
+            return;
+        const UserCollection col = *colOpt;
+        std::vector<std::string> labels = {
+            tr("pipensx/collections/action_open_detail"),
+            tr(col.published ? "pipensx/collections/action_update_remote"
+                             : "pipensx/collections/action_publish"),
+            tr("pipensx/collections/action_share_qr"),
+            tr("pipensx/collections/manage_action"),
+        };
+        auto* menu = new brls::Dropdown(
+            col.title, labels, [](int) {}, 0,
+            [this, alive = alive_, col](int index) {
+                if (!alive->load() || !userCollections_)
+                    return;
+                if (index == 0) {
+                    openCollectionDetailActivity(false, col.id);
+                } else if (index == 1) {
+                    if (collectionBannerBusy_)
+                        return;
+                    collectionBannerBusy_ = true;
+                    const std::string proxy = settings_ ? settings_->get().proxyUrl : std::string();
+                    UserCollectionsService* cols = userCollections_;
+                    const std::string id = col.id;
+                    brls::async([this, alive, cols, id, proxy] {
+                        std::string err;
+                        const bool ok = cols->publishCollection(id, proxy, err);
+                        brls::sync([this, alive, ok, err] {
+                            if (!alive->load())
+                                return;
+                            collectionBannerBusy_ = false;
+                            brls::Application::notify(
+                                ok ? tr("pipensx/collections/published_ok")
+                                   : tr("pipensx/collections/action_failed",
+                                        formatCollectionError(err)));
+                            updateCollectionBanner();
+                        });
+                    });
+                } else if (index == 2) {
+                    showCollectionQrDialog(
+                        col.title, userCollections_->buildShareUrl(col.id),
+                        tr(col.published ? "pipensx/collections/share_hint_remote"
+                                         : "pipensx/collections/share_hint_local",
+                           col.id));
+                } else if (index == 3) {
+                    openCollectionsManager();
+                }
+            });
+        brls::Application::pushActivity(new brls::Activity(menu));
+    }
+
     void openCollectionSheet() {
+        ensureCollectionsLoadedLazy(userCollections_, userCollectionsLoaded_);
+
         std::vector<std::string> names = {""};
         std::vector<std::string> labels = {tr("pipensx/catalog/collections_all")};
+        int selected = 0;
+
+        if (userCollections_) {
+            names.push_back("__manage__");
+            labels.push_back(tr("pipensx/collections/manage_action"));
+
+            for (const auto& col : userCollections_->listLocal()) {
+                const std::string key = collectionFilterKeyUser(col.id);
+                if (userCollectionKey_ == key)
+                    selected = static_cast<int>(names.size());
+                names.push_back(key);
+                labels.push_back(
+                    std::string("★ ") + col.title +
+                    " (" + std::to_string(col.titleIds.size()) + ")");
+            }
+
+            for (const auto& col : userCollections_->listCommunity()) {
+                const std::string key = collectionFilterKeyCommunity(col.id);
+                if (userCollectionKey_ == key)
+                    selected = static_cast<int>(names.size());
+                names.push_back(key);
+                labels.push_back(
+                    std::string("♥ ") + std::to_string(col.likes) +
+                    " · " + col.title + " — " + col.author);
+            }
+        }
+
         for (const auto& name : availableCollections()) {
+            if (userCollectionKey_.empty() && names.size() > 0 && name == collection_)
+                selected = static_cast<int>(names.size());
             names.push_back(name);
             const std::string key = "pipensx/catalog/collection_" + name;
             labels.push_back(tr(key.c_str()));
@@ -1183,21 +1495,31 @@ private:
             brls::Application::notify(tr("pipensx/catalog/collections_empty"));
             return;
         }
-        int selected = 0;
-        for (size_t i = 0; i < names.size(); ++i)
-            if (names[i] == collection_) selected = static_cast<int>(i);
         auto* menu = new brls::Dropdown(tr("pipensx/catalog/collections_title"), labels,
-            [](int) {}, selected, [this, names](int index) {
-                if (index < 0 || static_cast<size_t>(index) >= names.size()) return;
-                collection_ = names[index];
-                rebuildEntries();
+            [](int) {}, selected, [this, alive = alive_, names](int index) {
+                if (!alive->load() || index < 0 ||
+                    static_cast<size_t>(index) >= names.size())
+                    return;
+                const std::string& choice = names[static_cast<size_t>(index)];
+                if (choice == "__manage__") {
+                    openCollectionsManager();
+                } else if (isUserCollectionKey(choice) ||
+                           isCommunityCollectionKey(choice)) {
+                    applyUserCollectionFilter(choice);
+                } else {
+                    userCollectionKey_.clear();
+                    userCollectionTitle_.clear();
+                    collection_ = choice;
+                    rebuildEntries();
+                }
             });
         brls::Application::pushActivity(new brls::Activity(menu));
     }
 
     std::string genreFilterLabel() const {
+        const bool hasCol = !collection_.empty() || !userCollectionKey_.empty();
         const int activeKinds =
-            (!genreFilters_.empty() ? 1 : 0) + (!collection_.empty() ? 1 : 0) +
+            (!genreFilters_.empty() ? 1 : 0) + (hasCol ? 1 : 0) +
             (languageFilter_ != LanguageFilter::Any ? 1 : 0);
         if (activeKinds == 0)
             return tr("pipensx/catalog/filter_title");
@@ -1206,7 +1528,7 @@ private:
                    std::to_string(activeKinds);
         if (languageFilter_ != LanguageFilter::Any)
             return ui::languageFilterChipLabel(languageFilter_);
-        if (!collection_.empty()) return tr("pipensx/catalog/collections_title");
+        if (hasCol) return tr("pipensx/catalog/collections_title");
         if (genreFilters_.size() == 1)
             return ui::catalogGenreLabel(*genreFilters_.begin());
         return tr("pipensx/catalog/filter_genres") + " · " +
@@ -1670,6 +1992,11 @@ private:
         }
         if (syncSettingsAndUltraNx())
             return;
+        if (userCollections_ && !userCollectionKey_.empty() &&
+            userCollections_->generation() != observedUserCollectionsGeneration_) {
+            rebuildEntries(true);
+            return;
+        }
         syncFavoriteChanges();
         syncPendingDebridChanges();
         const auto tasks = manager_->snapshotUi();
@@ -2179,6 +2506,8 @@ private:
     AutorunService* autorun_ = nullptr;
     PortUninstallService* portUninstall_ = nullptr;
     UltraNxIndexService* ultraNxIndex_ = nullptr;
+    IdentityService* identity_ = nullptr;
+    UserCollectionsService* userCollections_ = nullptr;
     std::function<void()> openDownloads_;
     std::function<void()> openGames_;
     std::function<void()> onSourcesRefreshed_;
@@ -2192,6 +2521,10 @@ private:
     brls::Box* autorunBanner_ = nullptr;
     brls::Label* autorunBannerLabel_ = nullptr;
     InstallButton* autorunInstallButton_ = nullptr;
+    brls::Box* collectionBanner_ = nullptr;
+    brls::Label* collectionBannerLabel_ = nullptr;
+    brls::Button* collectionActionBtn_ = nullptr;
+    brls::Button* collectionClearBtn_ = nullptr;
     std::shared_ptr<std::atomic<bool>> runtimeInstallInFlight_ =
         std::make_shared<std::atomic<bool>>(false);
     brls::Button* clearSearch_ = nullptr;
@@ -2220,6 +2553,11 @@ private:
     std::string query_;
     std::string countText_;
     std::string collection_;
+    std::string userCollectionKey_;
+    std::string userCollectionTitle_;
+    bool userCollectionsLoaded_ = false;
+    bool collectionBannerBusy_ = false;
+    uint64_t observedUserCollectionsGeneration_ = 0;
     SortMode sort_ = SortMode::Popular;
     // Flips the active sort's natural direction (see naturalDescending).
     // Session-only, like the view filters: a relaunch comes back to the

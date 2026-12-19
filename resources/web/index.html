@@ -17,6 +17,7 @@
     <nav aria-label="pipensx">
       <a href="#downloads" data-page="downloads"><span data-i18n="tabs.downloads">Downloads</span><span id="dl-count" class="count" hidden></span></a>
       <a href="#catalog" data-page="catalog" data-i18n="tabs.catalog">Catalog</a>
+      <a href="#collections" data-page="collections" hidden data-i18n="tabs.collections">Collections</a>
       <a href="#library" data-page="library" data-i18n="tabs.library">Installed</a>
       <a href="#settings" data-page="settings" data-i18n="tabs.settings">Settings</a>
       <a href="#maintenance" data-page="maintenance" data-i18n="web.maintenance">Maintenance</a>
@@ -47,6 +48,7 @@
         <div class="page-heading"><h1 data-i18n="tabs.catalog">Catalog</h1><div class="toolbar"><button id="catalog-fetch" hidden data-i18n="web.fetchCatalog">Download catalog</button><button id="catalog-refresh" data-i18n="logs.refresh">Refresh</button></div></div>
         <details id="catalog-transfer" hidden><summary data-i18n="web.phoneCatalog">Update through this device</summary><p data-i18n="web.phoneHelp">Downloads use this device's connection. Allow local addresses in your VPN. If downloading fails, save the file in your browser and upload it here.</p><div class="toolbar"><button id="catalog-phone" data-i18n="web.phoneDownload">Download through this device</button><label class="file-field"><span data-i18n="web.catalogFile">Catalog JSON file</span><input id="catalog-file" type="file" accept=".json,application/json"></label><button id="catalog-upload" data-i18n="web.catalogUpload">Upload catalog</button></div><p id="catalog-transfer-status" role="status"></p></details>
         <div class="catalog-sections" role="group" aria-label="Catalog"><button id="catalog-games" aria-pressed="true" data-i18n="catalog.games">Games</button><button id="catalog-ports" aria-pressed="false" data-i18n="catalog.ports">Ports</button><button id="catalog-favorites" aria-pressed="false" hidden data-i18n="web.favorites">Favorites</button></div>
+        <div id="catalog-collection-bar" class="collection-filter-bar" hidden><span id="catalog-collection-label"></span><button id="catalog-collection-clear" type="button" data-i18n="col.clearFilter">Clear</button></div>
         <div class="filters">
           <label class="search-field"><span data-i18n="web.search">Search</span><input id="catalog-search" type="search" autocomplete="off"></label>
           <label><span data-i18n="game.genre">Genre</span><select id="flt-genre"><option value="" data-i18n="catalog.allGenres">All genres</option></select></label>
@@ -59,6 +61,28 @@
         <div class="selection-bar"><span id="catalog-count" role="status"></span><label><input id="catalog-select-mode" type="checkbox"><span data-i18n="web.select">Select several</span></label></div>
         <div id="catalog-batch" class="toolbar" hidden><span id="selected-count"></span><button id="batch-install" class="primary" data-i18n="game.install">Install</button><button id="batch-download" data-i18n="game.download">Download</button><button id="batch-clear" data-i18n="control.cancel">Cancel</button></div>
         <p id="catalog-status" class="empty" role="status" hidden></p><div id="catalog-grid" class="catalog-grid"></div><button id="catalog-more" class="load-more" hidden data-i18n="web.more">Load more</button>
+      </section>
+      <section id="view-collections" hidden>
+        <div class="page-heading">
+          <h1 data-i18n="tabs.collections">Collections</h1>
+          <div class="toolbar">
+            <button id="col-create" class="primary" type="button" data-i18n="col.create">New collection</button>
+            <button id="col-from-favorites" type="button" hidden data-i18n="col.fromFavorites">From favorites</button>
+            <button id="col-import" type="button" data-i18n="col.import">Import JSON</button>
+            <button id="col-refresh" type="button" data-i18n="logs.refresh">Refresh</button>
+          </div>
+        </div>
+        <form id="col-author-form" class="col-author-bar">
+          <label><span data-i18n="col.author">Author</span><input id="col-default-author" type="text" maxlength="32" autocomplete="off"></label>
+          <button id="col-author-save" type="submit" data-i18n="col.saveAuthor">Save author</button>
+          <small id="col-pubkey" class="muted"></small>
+        </form>
+        <div class="catalog-sections" role="group" aria-label="Collections">
+          <button id="col-tab-mine" type="button" aria-pressed="true" data-i18n="col.mine">My collections</button>
+          <button id="col-tab-community" type="button" aria-pressed="false" data-i18n="col.community">Community</button>
+        </div>
+        <p id="col-status" class="empty" role="status" hidden></p>
+        <div id="col-list" class="task-list"></div>
       </section>
       <section id="view-library" hidden>
         <div class="page-heading"><h1 data-i18n="tabs.library">Installed</h1><button id="library-refresh" data-i18n="library.refresh">Check updates</button></div>

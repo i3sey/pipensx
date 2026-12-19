@@ -61,6 +61,10 @@ void hex20(char buf[41], const uint8_t hash[20]);
 /* Random bytes — implemented differently per platform */
 void rand_bytes(uint8_t *buf, size_t n);
 
+/* Cryptographically secure random bytes — returns 1 on success, or 0 instead
+ * of falling back to a weak PRNG. Use for keys/nonces. */
+int crypto_random_bytes(uint8_t *out, size_t len);
+
 /* Pin the calling background worker off Core 0 on Switch (no-op on PC). */
 void thread_pin_background(int preferred_core_ordinal, uint32_t priority);
 

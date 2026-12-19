@@ -21,6 +21,8 @@
 #include "app/catalog_service.hpp"
 #include "app/download_manager.hpp"
 #include "app/favorites_service.hpp"
+#include "app/identity_service.hpp"
+#include "app/user_collections_service.hpp"
 #include "app/game_update_install.hpp"
 #include "app/game_metadata_service.hpp"
 #include "app/install_space.hpp"
@@ -31,6 +33,7 @@
 #include "app/nx_file_types.hpp"
 #include "app/port_selection.hpp"
 #include "ui/catalog/catalog_helpers.hpp"
+#include "ui/catalog/collections_sheet.hpp"
 #include "ui/common/async_image.hpp"
 #include "ui/common/busy_pulse.hpp"
 #include "ui/common/storage_meter.hpp"
@@ -125,12 +128,16 @@ public:
                         AutorunService* autorun = nullptr,
                         PortUninstallService* portUninstall = nullptr,
                         bool allowUninstall = false,
-                        UltraNxIndexService* ultraNxIndex = nullptr)
+                        UltraNxIndexService* ultraNxIndex = nullptr,
+                        UserCollectionsService* userCollections = nullptr,
+                        IdentityService* identity = nullptr)
         : entry_(std::move(entry)), lastFailure_(std::move(lastFailure)),
           manager_(manager), metadata_(metadata), installed_(installed),
           settings_(settings), favorites_(favorites),
           deploy_(deploy), autorun_(autorun), portUninstall_(portUninstall),
           ultraNxIndex_(ultraNxIndex),
+          userCollections_(userCollections),
+          identity_(identity),
           onFailure_(std::move(onFailure)), onChange_(std::move(onChange)),
           onClose_(std::move(onClose)),
           alive_(std::make_shared<std::atomic<bool>>(true)),
@@ -215,10 +222,18 @@ public:
                 return true;
             });
         }
+        if (userCollections_ && !primaryCatalogTitleId(entry_).empty()) {
+            registerAction(tr("pipensx/collections/add_to_short"),
+                           brls::BUTTON_LT, [this](brls::View*) {
+                onAddToCollection();
+                return true;
+            }, /*hidden=*/true);
+        }
         observedPendingGeneration_ =
             manager_ ? manager_->pendingDebrid().generation() : 0;
         lastTimerTickMs_ = now_ms();
         refreshButtons();
+        refreshCollectionButton();
         if (!currentTask() && currentPendingDebrid().has_value())
             refreshPendingDebridStatus(false);
         timer_.setCallback([this] {
@@ -424,6 +439,31 @@ private:
 
         buildFactsTable(right);
 
+        if (userCollections_ && !primaryCatalogTitleId(entry_).empty()) {
+            auto* colRow = new brls::Box(brls::Axis::ROW);
+            colRow->setMarginTop(14);
+            colRow->setAlignItems(brls::AlignItems::CENTER);
+            collectionBtn_ = new brls::Button();
+            collectionBtn_->setStyle(&brls::BUTTONSTYLE_DEFAULT);
+            collectionBtn_->setFontSize(theme::kFontSmall);
+            collectionBtn_->setHeight(42);
+            collectionBtn_->setPadding(0, 16, 0, 16);
+            collectionBtn_->setShrink(0.0f);
+            collectionBtn_->setText(tr("pipensx/collections/add_to_title"));
+            collectionBtn_->setCustomNavigationRoute(
+                brls::FocusDirection::UP, primary_);
+            collectionBtn_->setCustomNavigationRoute(
+                brls::FocusDirection::LEFT,
+                favorite_ ? static_cast<brls::View*>(favorite_)
+                          : static_cast<brls::View*>(primary_));
+            collectionBtn_->registerClickAction([this](brls::View*) {
+                onAddToCollection();
+                return true;
+            });
+            colRow->addView(collectionBtn_);
+            right->addView(colRow);
+        }
+
         const std::vector<std::string>& screenshots = presentation_.screenshots;
         if (!screenshots.empty()) {
             auto* shots = new brls::Label();
@@ -460,8 +500,10 @@ private:
                 // left to the normal walk, which reaches "show more" when the
                 // description has one; a dead end at a column's bottom is what
                 // anyone expects anyway.
-                image->setCustomNavigationRoute(brls::FocusDirection::UP,
-                                                primary_);
+                image->setCustomNavigationRoute(
+                    brls::FocusDirection::UP,
+                    collectionBtn_ ? static_cast<brls::View*>(collectionBtn_)
+                                   : static_cast<brls::View*>(primary_));
                 // O6: A opens the fullscreen pager at this shot.
                 image->registerClickAction(
                     [this, i](brls::View*) {
@@ -962,6 +1004,42 @@ private:
         // filter) on this notification.
         if (onChange_)
             onChange_();
+    }
+
+    void onAddToCollection() {
+        if (!userCollections_)
+            return;
+        auto alive = alive_;
+        openAddToCollectionSheet(
+            entry_, presentation_.title, userCollections_, identity_,
+            [this, alive] {
+                if (!alive->load())
+                    return;
+                refreshCollectionButton();
+                if (onChange_)
+                    onChange_();
+            });
+    }
+
+    void refreshCollectionButton() {
+        if (!collectionBtn_ || !userCollections_)
+            return;
+        const std::string primaryId = primaryCatalogTitleId(entry_);
+        if (primaryId.empty())
+            return;
+        const auto memberIds =
+            userCollections_->collectionsContainingTitle(primaryId);
+        if (memberIds.empty()) {
+            setTextIfChanged(collectionBtn_,
+                             tr("pipensx/collections/add_to_title"));
+            collectionBtn_->setStyle(&brls::BUTTONSTYLE_DEFAULT);
+        } else {
+            setTextIfChanged(
+                collectionBtn_,
+                tr("pipensx/collections/in_collections_count",
+                   memberIds.size()));
+            collectionBtn_->setStyle(&brls::BUTTONSTYLE_PRIMARY);
+        }
     }
 
     // The glyph never changes \u2014 an outline star (U+2606) is not exercised by
@@ -2528,6 +2606,8 @@ private:
     AutorunService* autorun_ = nullptr;
     PortUninstallService* portUninstall_ = nullptr;
     UltraNxIndexService* ultraNxIndex_ = nullptr;
+    UserCollectionsService* userCollections_ = nullptr;
+    IdentityService* identity_ = nullptr;
     std::string titleId_;
     std::string playersFact_;
     std::string operationMessage_;
@@ -2541,6 +2621,7 @@ private:
     brls::Button* secondary_ = nullptr;
     brls::Button* uninstallBtn_ = nullptr;
     brls::Button* favorite_ = nullptr;
+    brls::Button* collectionBtn_ = nullptr;
     StorageMeter* sizeMeter_ = nullptr;
     brls::Label* statusLabel_ = nullptr;
     int storageTick_ = 0;
