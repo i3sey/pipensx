@@ -62,13 +62,35 @@ inline bool isCompressedName(const std::string& name) {
     return hasFileExtension(name, ".nsz") || hasFileExtension(name, ".xcz");
 }
 
+// Multi-volume RAR parts (e.g. mod.part1.rar, mod.part02.rar) cannot be
+// extracted standalone by libarchive and stay Download-only.
+inline bool isMultiVolumeRarName(const std::string& path) {
+    if (!hasFileExtension(path, ".rar"))
+        return false;
+    const size_t slash = path.find_last_of("/\\");
+    std::string base = path.substr(slash == std::string::npos ? 0 : slash + 1);
+    for (char& ch : base)
+        if (ch >= 'A' && ch <= 'Z')
+            ch = static_cast<char>(ch - 'A' + 'a');
+    const size_t part = base.rfind(".part");
+    if (part == std::string::npos || base.size() <= part + 9)
+        return false;
+    for (size_t i = part + 5; i + 4 < base.size(); ++i)
+        if (base[i] < '0' || base[i] > '9')
+            return false;
+    return true;
+}
+
 // Supported port payload archives. Releases use both the conventional
-// switch.zip/switch.7z names and game-specific names, so classification is by
-// supported extension; the post-download probe confirms an NRO payload, an
-// Atmosphere LayeredFS tree, or both before anything is deployed.
+// switch.zip/switch.7z/switch.rar names and game-specific names, so
+// classification is by supported extension; the post-download probe confirms
+// an NRO payload, an Atmosphere LayeredFS/cheats tree, or both before anything
+// is deployed.
 inline bool isPortArchiveName(const std::string& path) {
     if (hasFileExtension(path, ".zip"))
         return true;
+    if (hasFileExtension(path, ".rar"))
+        return !isMultiVolumeRarName(path);
     if (path.size() < 3)
         return false;
     const size_t base = path.size() - 3;
@@ -79,6 +101,23 @@ inline bool isPortArchiveName(const std::string& path) {
 
 inline bool hasNroExtension(const std::string& path) {
     return hasFileExtension(path, ".nro");
+}
+
+// Well-known installer/menu homebrew NROs occasionally bundled alongside retail
+// NSP/XCI dumps (e.g. switch/Goldleaf.nro). When a torrent already contains
+// installable packages, these should not flip the release into port mode.
+inline bool isBundledInstallerNro(const std::string& path) {
+    if (!hasNroExtension(path))
+        return false;
+    const size_t slash = path.find_last_of("/\\");
+    std::string base = path.substr(slash == std::string::npos ? 0 : slash + 1);
+    for (char& ch : base)
+        if (ch >= 'A' && ch <= 'Z')
+            ch = static_cast<char>(ch - 'A' + 'a');
+    return base == "goldleaf.nro" || base == "dbi.nro" ||
+           base == "tinfoil.nro" || base == "awoo.nro" ||
+           base == "tinwoo.nro" || base == "atinwoo.nro" ||
+           base == "sphaira.nro" || base == "hbmenu.nro";
 }
 
 inline bool isSwitchPathComponent(const std::string& value) {
@@ -189,7 +228,8 @@ inline bool locateLayeredFsMember(const std::string& path, const char* leaf,
                 slash != std::string::npos && slash + 1 < path.size())
                 return publish(0, 2, slash + 1);
             if ((layeredFsComponentEqual(parts[0], "contents") ||
-                 layeredFsComponentEqual(parts[0], "titles")) &&
+                 layeredFsComponentEqual(parts[0], "titles") ||
+                 layeredFsComponentEqual(parts[0], "atmosphere")) &&
                 isHexTitleId(parts[1]) &&
                 layeredFsComponentEqual(parts[2], leaf))
                 return publish(0, 1, partStarts[3]);
@@ -201,16 +241,89 @@ inline bool locateLayeredFsMember(const std::string& path, const char* leaf,
     return false;
 }
 
+// Packed LayeredFS root files directly under
+//   [prefix/]atmosphere/contents/<16-hex>/(romfs.bin|config.ini)
+//   [prefix/](contents|titles)/<16-hex>/(romfs.bin|config.ini)
+inline bool locateLayeredFsRootFile(const std::string& path,
+                                    size_t* sourceOffset,
+                                    std::string* titleId,
+                                    std::string* destination) {
+    size_t start = 0;
+    std::string parts[4];
+    size_t partStarts[4] {};
+    size_t count = 0;
+    while (start < path.size()) {
+        const size_t slash = path.find_first_of("/\\", start);
+        const std::string component = path.substr(
+            start, slash == std::string::npos ? std::string::npos
+                                               : slash - start);
+        if (component.empty())
+            return false;
+        if (count < 4) {
+            parts[count] = component;
+            partStarts[count] = start;
+            ++count;
+        } else {
+            parts[0] = std::move(parts[1]);
+            parts[1] = std::move(parts[2]);
+            parts[2] = std::move(parts[3]);
+            parts[3] = component;
+            partStarts[0] = partStarts[1];
+            partStarts[1] = partStarts[2];
+            partStarts[2] = partStarts[3];
+            partStarts[3] = start;
+        }
+        if (slash == std::string::npos) {
+            auto isRootLeaf = [](const std::string& name) {
+                return layeredFsComponentEqual(name, "romfs.bin") ||
+                       layeredFsComponentEqual(name, "romfs_metadata.bin") ||
+                       layeredFsComponentEqual(name, "config.ini");
+            };
+            if (count == 4 &&
+                layeredFsComponentEqual(parts[0], "atmosphere") &&
+                layeredFsComponentEqual(parts[1], "contents") &&
+                isHexTitleId(parts[2]) && isRootLeaf(parts[3])) {
+                if (sourceOffset) *sourceOffset = partStarts[0];
+                if (titleId) *titleId = parts[2];
+                if (destination)
+                    *destination = "atmosphere/contents/" + parts[2] + "/" + parts[3];
+                return true;
+            }
+            if (count >= 3) {
+                const size_t base = count - 3;
+                if ((layeredFsComponentEqual(parts[base], "contents") ||
+                     layeredFsComponentEqual(parts[base], "titles") ||
+                     layeredFsComponentEqual(parts[base], "atmosphere")) &&
+                    isHexTitleId(parts[base + 1]) && isRootLeaf(parts[base + 2])) {
+                    if (sourceOffset) *sourceOffset = partStarts[base];
+                    if (titleId) *titleId = parts[base + 1];
+                    if (destination)
+                        *destination = "atmosphere/contents/" + parts[base + 1] + "/" + parts[base + 2];
+                    return true;
+                }
+            }
+            break;
+        }
+        start = slash + 1;
+    }
+    return false;
+}
+
 // RomFS game data. Also accepts a release that omitted atmosphere/ or used
-// the old titles/<tid>/ root; the SD destination is still
-// atmosphere/contents/<tid>/romfs/<member>. Executable exefs patches are not
-// romfs: they stay out of one-tap and are opted in from the file picker.
+// the old titles/<tid>/ root, as well as packed romfs.bin and mod config.ini;
+// the SD destination is still atmosphere/contents/<tid>/... Executable exefs
+// patches are not romfs: they stay out of one-tap and are opted in from the
+// file picker.
 inline bool isLayeredFsRomfsPath(const std::string& path,
                                  size_t* atmosphereOffset = nullptr,
                                  std::string* titleId = nullptr,
                                  std::string* destination = nullptr) {
     return locateLayeredFsMember(path, "romfs", atmosphereOffset, titleId,
-                                 destination);
+                                 destination) ||
+           locateLayeredFsMember(path, "manual_html", atmosphereOffset, titleId,
+                                 destination) ||
+           locateLayeredFsRootFile(path, atmosphereOffset, titleId,
+                                   destination);
 }
 
 // Code patch under exefs. Same roots as romfs, canonical destination
@@ -274,7 +387,11 @@ inline bool isLayeredFsCheatsPath(const std::string& path,
     return false;
 }
 
-// Atmosphere IPS/PCHTXT code patches under [prefix/]atmosphere/exefs_patches/<name>/<file>.
+// Atmosphere IPS/PCHTXT code patches under:
+//   [prefix/]atmosphere/exefs_patches/<name>/<file>
+//   [prefix/]sxos/exefs_patches/<name>/<file>
+//   [prefix/]exefs_patches/<name>/<file>
+// Canonical destination is always atmosphere/exefs_patches/<name>/<file>.
 inline bool isAtmosphereExefsPatchesPath(const std::string& path,
                                          std::string* destination = nullptr) {
     size_t start = 0;
@@ -301,14 +418,27 @@ inline bool isAtmosphereExefsPatchesPath(const std::string& path,
             partStarts[2] = start;
         }
         if (count == 3 &&
-            layeredFsComponentEqual(parts[0], "atmosphere") &&
-            layeredFsComponentEqual(parts[1], "exefs_patches")) {
+            (layeredFsComponentEqual(parts[0], "atmosphere") ||
+             layeredFsComponentEqual(parts[0], "sxos")) &&
+            layeredFsComponentEqual(parts[1], "exefs_patches") &&
+            slash != std::string::npos && slash + 1 < path.size()) {
             if (destination) {
-                std::string rel = path.substr(partStarts[0]);
-                for (char& ch : rel)
+                std::string tail = path.substr(partStarts[1]);
+                for (char& ch : tail)
                     if (ch == '\\')
                         ch = '/';
-                *destination = std::move(rel);
+                *destination = "atmosphere/" + tail;
+            }
+            return true;
+        }
+        if (count == 3 &&
+            layeredFsComponentEqual(parts[0], "exefs_patches")) {
+            if (destination) {
+                std::string tail = path.substr(partStarts[0]);
+                for (char& ch : tail)
+                    if (ch == '\\')
+                        ch = '/';
+                *destination = "atmosphere/" + tail;
             }
             return true;
         }
@@ -321,7 +451,7 @@ inline bool isAtmosphereExefsPatchesPath(const std::string& path,
 
 inline bool isPortPayloadName(const std::string& path) {
     return isPortArchiveName(path) || pathContainsSwitchComponent(path) ||
-           isLayeredFsRomfsPath(path);
+           isLayeredFsRomfsPath(path) || isLayeredFsCheatsPath(path);
 }
 
 // Name-only extra classification. Zip/7z still need a post-download probe to
@@ -352,7 +482,8 @@ inline SwitchPathKind classifySwitchPath(const std::string& path) {
 inline bool isDeployableExtraPath(const std::string& path) {
     const SwitchPathKind kind = classifySwitchPath(path);
     return kind == SwitchPathKind::LayeredFsRomfs ||
-           kind == SwitchPathKind::Archive;
+           kind == SwitchPathKind::Archive ||
+           isLayeredFsCheatsPath(path);
 }
 
 // Extras the picker can mark Install: unpack/copy after the download,
@@ -363,7 +494,9 @@ inline bool extraAcceptsInstallAction(const std::string& path) {
     return kind == SwitchPathKind::Nro ||
            kind == SwitchPathKind::LayeredFsRomfs ||
            kind == SwitchPathKind::Archive ||
-           isLayeredFsExefsPath(path);
+           isLayeredFsCheatsPath(path) ||
+           isLayeredFsExefsPath(path) ||
+           isAtmosphereExefsPatchesPath(path);
 }
 
 inline bool isRarName(const std::string& name) {
@@ -439,7 +572,12 @@ inline bool extractSwitchTitleId(const std::string& path, uint64_t* outId) {
             }
             id = (id << 4) | digit;
         }
-        if (hex && (id >> 48) == 0x0100ULL) {
+        const uint64_t highByte = (id >> 56) & 0xFFULL;
+        const bool retailId = (id >> 48) == 0x0100ULL;
+        const bool forwarderBaseId =
+            highByte >= 0x01ULL && highByte <= 0x05ULL &&
+            (id & 0xFFFULL) == 0x000ULL;
+        if (hex && (retailId || forwarderBaseId)) {
             if (outId)
                 *outId = id;
             return true;
@@ -544,10 +682,10 @@ inline SwitchDetailedPathKind classifySwitchPathDetailed(const std::string& path
         return SwitchDetailedPathKind::ExefsPatches;
     if (isLayeredFsCheatsPath(path))
         return SwitchDetailedPathKind::Cheats;
-    if (isPortArchiveName(path))
-        return SwitchDetailedPathKind::ArchiveZip7z;
     if (isRarName(path))
         return SwitchDetailedPathKind::ArchiveRar;
+    if (isPortArchiveName(path))
+        return SwitchDetailedPathKind::ArchiveZip7z;
     return SwitchDetailedPathKind::Junk;
 }
 

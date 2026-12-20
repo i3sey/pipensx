@@ -569,10 +569,10 @@ void testSkippedExtraNotice() {
            pipensx::SkippedExtraNotice::Installable);
     assert(pipensx::selectionSkipsExtraFiles(
         preview, {install, skip, skip, skip, skip, skip, skip, skip}));
-    // Notes, rar, and a loose translation folder are not installed.
+    // Notes and a loose translation folder are not installed (rar is now installable).
     assert(pipensx::skippedExtraNotice(
                preview,
-               {install, skip, download, download, download, skip, skip,
+               {install, skip, download, download, download, download, skip,
                 download}) == pipensx::SkippedExtraNotice::NotInstalled);
     assert(pipensx::skippedExtraNotice(
                preview,

@@ -44,7 +44,11 @@ inline std::vector<std::string> candidatePortPayloadRoots(
     for (const auto& file : preview.files) packaged = packaged || file.package;
     for (const TorrentPreview::File& file : preview.files) {
         if (file.package || file.cartridge || isPortArchiveName(file.path) ||
-            isLayeredFsRomfsPath(file.path) || isLayeredFsExefsPath(file.path))
+            isLayeredFsRomfsPath(file.path) || isLayeredFsExefsPath(file.path) ||
+            isLayeredFsCheatsPath(file.path) ||
+            isAtmosphereExefsPatchesPath(file.path))
+            continue;
+        if (packaged && isBundledInstallerNro(file.path))
             continue;
         const std::string logical = torrentLogicalPath(preview, file);
         std::string relative, root;
@@ -115,7 +119,8 @@ inline bool torrentHasPortArchive(const TorrentPreview& preview) {
 inline bool torrentHasLayeredFsPayload(const TorrentPreview& preview) {
     for (const TorrentPreview::File& file : preview.files)
         if (!file.package && !file.cartridge &&
-            isLayeredFsRomfsPath(torrentLogicalPath(preview, file)))
+            (isLayeredFsRomfsPath(torrentLogicalPath(preview, file)) ||
+             isLayeredFsCheatsPath(torrentLogicalPath(preview, file))))
             return true;
     return false;
 }
@@ -125,6 +130,63 @@ inline bool torrentHasInstallableExtras(const TorrentPreview& preview) {
         if (!file.package && !file.cartridge &&
             extraAcceptsInstallAction(torrentLogicalPath(preview, file)))
             return true;
+    return false;
+}
+
+// True when a Switch torrent contains conflicting variants that one-tap cannot
+// pick safely on its own:
+//  1) Multiple base packages (e.g. dual EN/RU NSP variants or multi-game packs).
+//  2) Multiple update packages for the same base Title ID (e.g. latest update
+//     alongside an older update required for a Russian translation mod).
+//  3) XCI/XCZ cartridge base paired with NSP/NSZ update/DLC (no NSP base).
+//  4) Multiple LayeredFS files mapping to the same canonical SD path (e.g.
+//     ENG/atmosphere/... vs RUS/atmosphere/...).
+inline bool torrentHasAmbiguousLayout(const TorrentPreview& preview) {
+    size_t basePackageCount = 0;
+    size_t nonBasePackageCount = 0;
+    bool hasCartridge = false;
+    std::vector<uint64_t> updateBaseIds;
+    std::vector<std::string> layeredDests;
+    for (const TorrentPreview::File& file : preview.files) {
+        const std::string logical = torrentLogicalPath(preview, file);
+        if (file.cartridge) {
+            hasCartridge = true;
+            continue;
+        }
+        if (file.package) {
+            const SwitchPackageRole role = classifySwitchPackageRole(logical);
+            if (role == SwitchPackageRole::Base) {
+                if (++basePackageCount > 1)
+                    return true;
+            } else {
+                ++nonBasePackageCount;
+                if (role == SwitchPackageRole::Update) {
+                    uint64_t tid = 0;
+                    if (extractSwitchTitleId(logical, &tid)) {
+                        const uint64_t baseId = tid & ~0xFFFULL;
+                        if (std::find(updateBaseIds.begin(), updateBaseIds.end(), baseId) !=
+                            updateBaseIds.end()) {
+                            return true;
+                        }
+                        updateBaseIds.push_back(baseId);
+                    }
+                }
+            }
+            continue;
+        }
+        std::string dest;
+        if (isLayeredFsRomfsPath(logical, nullptr, nullptr, &dest) ||
+            isLayeredFsCheatsPath(logical, &dest)) {
+            const std::string folded = portSelectionLower(dest);
+            if (std::find(layeredDests.begin(), layeredDests.end(), folded) !=
+                layeredDests.end()) {
+                return true;
+            }
+            layeredDests.push_back(folded);
+        }
+    }
+    if (hasCartridge && basePackageCount == 0 && nonBasePackageCount > 0)
+        return true;
     return false;
 }
 
@@ -201,8 +263,11 @@ inline bool pathIsExefsPatch(const TorrentPreview& preview,
                             const TorrentPreview::File& file) {
     if (file.package || file.cartridge)
         return false;
+    const std::string logical = torrentLogicalPath(preview, file);
     return isLayeredFsExefsPath(file.path) ||
-           isLayeredFsExefsPath(torrentLogicalPath(preview, file));
+           isLayeredFsExefsPath(logical) ||
+           isAtmosphereExefsPatchesPath(file.path) ||
+           isAtmosphereExefsPatchesPath(logical);
 }
 
 inline bool torrentHasExefsPatches(const TorrentPreview& preview) {
@@ -254,7 +319,8 @@ inline std::vector<uint8_t> selectPortPayloadActions(
             continue;
         const std::string logical = torrentLogicalPath(preview, file);
         bool selected = isPortArchiveName(logical) ||
-                        isLayeredFsRomfsPath(logical);
+                        isLayeredFsRomfsPath(logical) ||
+                        isLayeredFsCheatsPath(logical);
         for (const std::string& root : roots)
             selected = selected || pathUnderPortRoot(logical, root);
         if (selected)
@@ -288,7 +354,9 @@ inline void installPortApplication(const TorrentPreview& preview, size_t index,
         const auto& file = preview.files[i];
         const auto path = torrentLogicalPath(preview, file);
         if (!file.package && !file.cartridge && !isLayeredFsRomfsPath(path) &&
-            !isLayeredFsExefsPath(path) && pathUnderPortRoot(path, portSelectionLower(root)))
+            !isLayeredFsExefsPath(path) && !isLayeredFsCheatsPath(path) &&
+            !isAtmosphereExefsPatchesPath(path) &&
+            pathUnderPortRoot(path, portSelectionLower(root)))
             actions[i] = static_cast<uint8_t>(FileAction::Install);
     }
 }
@@ -384,14 +452,18 @@ inline bool selectionIsPortTransaction(const TorrentPreview& preview,
         if (file.cartridge)
             continue;
         std::string switchRelative;
-        const bool switchPayload = portBundle &&
-            !isLayeredFsRomfsPath(file.path) && !isLayeredFsExefsPath(file.path) &&
+        const bool isAtmoExtra =
+            isLayeredFsRomfsPath(file.path) || isLayeredFsExefsPath(file.path) ||
+            isLayeredFsCheatsPath(file.path) ||
+            isAtmosphereExefsPatchesPath(file.path);
+        const bool switchPayload = portBundle && !isAtmoExtra &&
             switchPayloadRelativePath(file.path, switchRelative);
         if (hasNroExtension(file.path) || switchPayload ||
             (!selectedPackages && (isDeployableExtraPath(file.path) ||
-                                   isLayeredFsExefsPath(file.path))))
+                                   isLayeredFsExefsPath(file.path) ||
+                                   isAtmosphereExefsPatchesPath(file.path))))
             payload = true;
-        if (!isLayeredFsRomfsPath(file.path) && !isLayeredFsExefsPath(file.path))
+        if (!isAtmoExtra)
             for (const auto& root : roots)
                 if (pathUnderPortRoot(torrentLogicalPath(preview, file), root))
                     payload = true;

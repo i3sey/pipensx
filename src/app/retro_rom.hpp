@@ -146,6 +146,31 @@ class RetroRomStore {
 // Recognizes single-game retro torrent layouts (single ROM/archive, ROM + metadata/readme,
 // disc sets .cue/.bin/.gdi/.m3u/multi-disc, Wii U code+content+meta, PS Vita eboot.bin+sce_sys).
 // Populates actionsOut with 0 (Skip) or 1 (Download) when safe for one-tap install.
+enum class RetroReleaseLayout {
+    SingleGame,
+    MultiDisc,
+    UnpackedDump,
+    Romset,
+    MultiVolumeUnsupported,
+    UnsupportedFormat,
+    Ambiguous,
+};
+
+struct RetroReleaseClassification {
+    RetroReleaseLayout layout = RetroReleaseLayout::Ambiguous;
+    size_t romCount = 0;
+    size_t archiveCount = 0;
+    size_t companionCount = 0;
+    size_t biosCount = 0;
+    size_t junkCount = 0;
+    size_t multiVolumeCount = 0;
+    std::vector<uint8_t> autoActions;
+};
+
+RetroReleaseClassification classifyRetroRelease(
+    const std::string& platform, bool isRomset,
+    const std::vector<std::string>& filePaths);
+
 bool planRetroAutoSelection(const std::string& platform, bool isRomset,
                             const std::vector<std::string>& filePaths,
                             std::vector<uint8_t>& actionsOut);

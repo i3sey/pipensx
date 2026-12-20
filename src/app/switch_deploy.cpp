@@ -1287,7 +1287,9 @@ SwitchDeployInspection inspectSwitchDeploy(TaskFileInventory inventory,
             if (!extraCopies(file) || file.state != TaskFileState::Present ||
                 isPortArchiveName(file.logicalPath) ||
                 isLayeredFsRomfsPath(file.logicalPath) ||
-                isLayeredFsExefsPath(file.logicalPath)) continue;
+                isLayeredFsExefsPath(file.logicalPath) ||
+                isLayeredFsCheatsPath(file.logicalPath) ||
+                isAtmosphereExefsPatchesPath(file.logicalPath)) continue;
             std::string relative, root;
             if (switchPayloadRelativePath(file.logicalPath, relative, &root))
                 roots.emplace(lowerAscii(root), root);
@@ -1346,18 +1348,29 @@ SwitchDeployInspection inspectSwitchDeploy(TaskFileInventory inventory,
     std::set<std::string> layeredExpected;
     std::map<std::string, std::string> layeredRomfsRoots;
     std::set<std::string> layeredIds;
+    bool hasLayeredFiles = false;
     for (const TaskFileInfo& file : result.inventory.files) {
         std::string destinationRelative;
         std::string titleId;
         const bool romfsMember =
             isLayeredFsRomfsPath(file.logicalPath, nullptr, &titleId,
                                  &destinationRelative);
+        bool cheatsMember = false;
+        bool exefsPatchMember = false;
         if (!romfsMember) {
             titleId.clear();
             destinationRelative.clear();
+            cheatsMember = isLayeredFsCheatsPath(
+                file.logicalPath, &destinationRelative, &titleId);
+        }
+        if (!romfsMember && !cheatsMember) {
+            titleId.clear();
+            destinationRelative.clear();
+            exefsPatchMember = isAtmosphereExefsPatchesPath(
+                file.logicalPath, &destinationRelative);
         }
         if (file.package || file.cartridge ||
-            (!romfsMember &&
+            (!romfsMember && !cheatsMember && !exefsPatchMember &&
              !isLayeredFsExefsPath(file.logicalPath, &destinationRelative,
                                    &titleId)))
             continue;
@@ -1378,18 +1391,25 @@ SwitchDeployInspection inspectSwitchDeploy(TaskFileInventory inventory,
                        file.logicalPath, SwitchDeployUnsafeReason::NameCollision);
             return result;
         }
-        for (char& ch : titleId)
-            if (ch >= 'a' && ch <= 'f')
-                ch = static_cast<char>(ch - 'a' + 'A');
-        layeredIds.insert(titleId);
+        if (!titleId.empty()) {
+            for (char& ch : titleId)
+                if (ch >= 'a' && ch <= 'f')
+                    ch = static_cast<char>(ch - 'a' + 'A');
+            layeredIds.insert(titleId);
+        }
         const std::vector<std::string> destinationParts =
             splitPath(destinationRelative);
-        if (destinationParts.size() < 5) {
+        const bool isLayeredRootFile =
+            romfsMember && destinationParts.size() == 4;
+        const size_t minParts = (exefsPatchMember || isLayeredRootFile) ? 4 : 5;
+        if (destinationParts.size() < minParts) {
             setProblem(result, SwitchDeployProblem::UnsafePath,
                        file.logicalPath);
             return result;
         }
-        const std::string romfsRoot = joinPath(destinationParts, 0, 4);
+        const std::string romfsRoot =
+            joinPath(destinationParts, 0,
+                     (exefsPatchMember || isLayeredRootFile) ? 3 : 4);
         layeredRomfsRoots.emplace(lowerAscii(romfsRoot), romfsRoot);
         const std::string foldedDestination = lowerAscii(destinationRelative);
         const std::string plannedKey = "sd:" + foldedDestination;
@@ -1450,8 +1470,9 @@ SwitchDeployInspection inspectSwitchDeploy(TaskFileInventory inventory,
             }
         }
         result.plan.files.push_back(std::move(entry));
+        hasLayeredFiles = true;
     }
-    if (!layeredIds.empty()) {
+    if (hasLayeredFiles || !layeredIds.empty()) {
         result.plan.layeredFs = true;
         result.plan.layeredTitleIds.assign(layeredIds.begin(),
                                            layeredIds.end());
@@ -1468,9 +1489,10 @@ SwitchDeployInspection inspectSwitchDeploy(TaskFileInventory inventory,
                     ++result.plan.layeredForeignFiles;
             }
         }
-        detectPerformanceState(sdRoot, result.plan.layeredTitleIds,
-                               result.plan.performanceToolDetected,
-                               result.plan.performanceProfileDetected);
+        if (!result.plan.layeredTitleIds.empty())
+            detectPerformanceState(sdRoot, result.plan.layeredTitleIds,
+                                   result.plan.performanceToolDetected,
+                                   result.plan.performanceProfileDetected);
     }
     // Reserve loose payload destinations before probing archives. A loose
     // file is authoritative only at the exact same destination spelling;
@@ -1483,7 +1505,7 @@ SwitchDeployInspection inspectSwitchDeploy(TaskFileInventory inventory,
             !isPortArchiveName(file.logicalPath)) continue;
         const auto parts = splitPath(file.logicalPath);
         const std::string name = parts.empty() ? std::string() : lowerAscii(parts.back());
-        if (name == "switch.zip" || name == "switch.7z") continue;
+        if (name == "switch.zip" || name == "switch.7z" || name == "switch.rar") continue;
         const std::string folded = lowerAscii(file.logicalPath);
         for (const auto& root : roots)
             if (root.first.empty() || folded.rfind(root.first + "/", 0) == 0)
@@ -1499,7 +1521,9 @@ SwitchDeployInspection inspectSwitchDeploy(TaskFileInventory inventory,
         if (!extraCopies(file) || file.state != TaskFileState::Present ||
             (isPortArchiveName(file.logicalPath) && !assetArchives.count(file.logicalPath)) ||
             isLayeredFsRomfsPath(file.logicalPath) ||
-            isLayeredFsExefsPath(file.logicalPath)) continue;
+            isLayeredFsExefsPath(file.logicalPath) ||
+            isLayeredFsCheatsPath(file.logicalPath) ||
+            isAtmosphereExefsPatchesPath(file.logicalPath)) continue;
         const std::pair<const std::string, std::string>* selected = nullptr;
         const std::string folded = lowerAscii(file.logicalPath);
         for (const auto& root : roots)
@@ -1806,13 +1830,17 @@ SwitchDeployInspection inspectSwitchDeploy(TaskFileInventory inventory,
             if (extraCopies(file) &&
                 !isPortArchiveName(file.logicalPath) &&
                 !isLayeredFsRomfsPath(file.logicalPath) &&
-                !isLayeredFsExefsPath(file.logicalPath))
+                !isLayeredFsExefsPath(file.logicalPath) &&
+                !isLayeredFsCheatsPath(file.logicalPath) &&
+                !isAtmosphereExefsPatchesPath(file.logicalPath))
                 ++result.plan.ignoredFiles;
             continue;
         }
         if ((isPortArchiveName(file.logicalPath) && !assetArchives.count(file.logicalPath)) ||
             isLayeredFsRomfsPath(file.logicalPath) ||
-            isLayeredFsExefsPath(file.logicalPath))
+            isLayeredFsExefsPath(file.logicalPath) ||
+            isLayeredFsCheatsPath(file.logicalPath) ||
+            isAtmosphereExefsPatchesPath(file.logicalPath))
             continue;
         if (!extraCopies(file)) {
             ++result.plan.ignoredFiles;

@@ -3083,10 +3083,12 @@ private:
                 previewPaths.reserve(preview.files.size());
                 for (const auto& f : preview.files)
                     previewPaths.push_back(f.path);
-                std::vector<uint8_t> autoActions;
+                const RetroReleaseClassification classification =
+                    classifyRetroRelease(release.platform, release.romset, previewPaths);
                 if (!forcePicker &&
-                    planRetroAutoSelection(release.platform, release.romset, previewPaths, autoActions) &&
-                    autoActions.size() == preview.files.size()) {
+                    !classification.autoActions.empty() &&
+                    classification.autoActions.size() == preview.files.size()) {
+                    const std::vector<uint8_t>& autoActions = classification.autoActions;
                     uint64_t selectedBytes = 0;
                     for (size_t i = 0; i < preview.files.size(); ++i) {
                         if (autoActions[i] == static_cast<uint8_t>(FileAction::Download))
@@ -3126,6 +3128,60 @@ private:
                 if (stats_.has_value()) {
                     retroMeta.hasPeerCount = true;
                     retroMeta.peerCount = static_cast<int>(stats_->seeds);
+                }
+                if (classification.layout == RetroReleaseLayout::MultiVolumeUnsupported ||
+                    classification.layout == RetroReleaseLayout::UnsupportedFormat) {
+                    struct PendingPickerState {
+                        std::string path;
+                        TorrentPreview preview;
+                        std::vector<uint8_t> peers;
+                        DebridImport debrid;
+                        std::function<void()> abandon;
+                        CatalogEntry meta;
+                        std::function<bool(const std::vector<uint8_t>&, std::string&)> submit;
+                        bool transferred = false;
+                        ~PendingPickerState() {
+                            if (transferred)
+                                return;
+                            if (!path.empty())
+                                unlink(path.c_str());
+                            if (abandon)
+                                abandon();
+                        }
+                    };
+                    auto pending = std::make_shared<PendingPickerState>();
+                    pending->path = path;
+                    pending->preview = std::move(preview);
+                    pending->peers = std::move(peers);
+                    pending->debrid = std::move(debrid);
+                    pending->abandon = std::move(abandon);
+                    pending->meta = std::move(retroMeta);
+                    pending->submit = std::move(submit);
+
+                    std::string warning;
+                    if (classification.layout == RetroReleaseLayout::MultiVolumeUnsupported) {
+                        warning = tr("pipensx/retro/warn_multi_volume");
+                    } else if (release.platform == "wiiu") {
+                        warning = tr("pipensx/retro/warn_unsupported_wiiu");
+                    } else {
+                        warning = tr("pipensx/retro/warn_unsupported_format");
+                    }
+                    auto* dialog = new brls::Dialog(warning);
+                    dialog->addButton(tr("pipensx/common/cancel"), [pending] {});
+                    dialog->addButton(tr("pipensx/retro/open_files_anyway"),
+                                      [this, job, pending] {
+                        if (!job->alive || pending->transferred)
+                            return;
+                        pending->transferred = true;
+                        brls::Application::pushActivity(new TorrentSelectionActivity(
+                            manager_, pending->path, std::move(pending->preview),
+                            TransferMode::DownloadOnly, StreamSelection::AllFiles,
+                            std::move(pending->peers), std::move(pending->debrid),
+                            std::move(pending->abandon), nullptr,
+                            std::move(pending->meta), std::move(pending->submit)));
+                    });
+                    dialog->open();
+                    return;
                 }
                 brls::Application::pushActivity(new TorrentSelectionActivity(
                     manager_, path, std::move(preview), TransferMode::DownloadOnly,

@@ -663,15 +663,20 @@ public:
         portRoot_ = pipensx::candidatePortRoot(preview_);
         const bool portLayout =
             !downloadOnlySubmit_ && pipensx::torrentPortLayoutDetected(preview_);
+        const bool ambiguousLayout =
+            !downloadOnlySubmit_ && pipensx::torrentHasAmbiguousLayout(preview_);
         const bool extraLayout =
-            !downloadOnlySubmit_ && (portLayout || pipensx::torrentHasInstallableExtras(preview_));
+            !downloadOnlySubmit_ && (portLayout || ambiguousLayout ||
+                                     pipensx::torrentHasInstallableExtras(preview_));
         if (extraLayout) {
             portHint_ = new brls::Label();
             portHint_->setFontSize(theme::kFontCaption);
             portHint_->setTextColor(theme::accent());
             portHint_->setMarginBottom(8);
             portHint_->setSingleLine(false);
-            portHint_->setText(tr("pipensx/torrent/port_detected"));
+            portHint_->setText(tr(ambiguousLayout
+                ? "pipensx/torrent/ambiguous_layout"
+                : "pipensx/torrent/port_detected"));
             files->addView(portHint_);
         }
 
@@ -883,8 +888,13 @@ public:
     }
 
     void populateEntries() {
+        const bool ambiguousLayeredOnly =
+            !downloadOnlySubmit_ &&
+            !torrentHasPackageFiles(preview_) &&
+            torrentHasAmbiguousLayout(preview_);
         std::vector<uint8_t> portDefaults;
-        if (preferred_ == TransferMode::StreamInstall &&
+        if (!ambiguousLayeredOnly &&
+            preferred_ == TransferMode::StreamInstall &&
             initialSelection_ == StreamSelection::PackagesOnly &&
             torrentPortLayoutDetected(preview_))
             portDefaults = selectPortInstallActions(preview_);
@@ -916,6 +926,8 @@ public:
                 entry.action = FileAction::Download;
             } else if (!existingSelection.empty()) {
                 entry.action = static_cast<FileAction>(existingSelection[i]);
+            } else if (ambiguousLayeredOnly) {
+                entry.action = FileAction::Skip;
             } else if (!portDefaults.empty()) {
                 entry.action = (portDefaults[i] != static_cast<uint8_t>(FileAction::Skip) && entry.installable)
                     ? FileAction::Install

@@ -208,7 +208,110 @@ int main() {
     assert(isPortArchiveName("path/to/switch.7z"));
     assert(isPortArchiveName("SWITCH.ZIP"));
     assert(isPortArchiveName("myswitch.7z"));
-    assert(!isPortArchiveName("switch.rar"));
+    assert(isPortArchiveName("switch.rar"));
+    assert(!isPortArchiveName("mod.part1.rar"));
+    assert(!isPortArchiveName("mod.part02.rar"));
+    assert(isMultiVolumeRarName("dir/Game.Part1.RAR"));
+    assert(!isMultiVolumeRarName("dir/switch.rar"));
+    assert(!isPortArchiveName("switch.tar"));
+
+    // Real-world pilot regressions: bundled installer NRO, forwarder Title IDs,
+    // ambiguous multi-update & conflicting LayeredFS variants, exefs_patches & cheats.
+    {
+        assert(isBundledInstallerNro("switch/Goldleaf.nro"));
+        assert(isBundledInstallerNro("DBI.nro"));
+        assert(!isBundledInstallerNro("switch/ducktales_nx/ducktales_nx.nro"));
+
+        uint64_t tid = 0;
+        assert(extractSwitchTitleId("DuckTales Remastered [05EED4706F38A000][v0].nsp", &tid));
+        assert(tid == 0x05EED4706F38A000ULL);
+        assert(extractSwitchTitleId("Bloody Roar Extreme [03DB100E7D5E6000][v0].nsp", &tid));
+        assert(tid == 0x03DB100E7D5E6000ULL);
+
+        TorrentPreview helltaker;
+        helltaker.multi = true;
+        helltaker.name = "Helltaker";
+        helltaker.files = {
+            {"Helltaker [010048454C4C1000][v0].nsp", 50 * 1024 * 1024, true, false, false},
+            {"switch/Goldleaf.nro", 2 * 1024 * 1024, false, false, false},
+            {"xci/Helltaker.xci", 50 * 1024 * 1024, false, false, true},
+        };
+        assert(!torrentPortLayoutDetected(helltaker));
+        assert(!cardOneTapUsesPortInstall(helltaker));
+
+        TorrentPreview dualUpd;
+        dualUpd.multi = true;
+        dualUpd.name = "Lunar";
+        dualUpd.files = {
+            {"Lunar [0100DCD01E9EE000][v0].nsz", 100, true, true, false},
+            {"Lunar [0100DCD01E9EE800][v196608].nsz", 50, true, true, false},
+            {"Russian Mod/Lunar [0100DCD01E9EE800][v131072].nsz", 50, true, true, false},
+        };
+        assert(torrentHasAmbiguousLayout(dualUpd));
+
+        TorrentPreview dualLang;
+        dualLang.multi = true;
+        dualLang.name = "NSO";
+        dualLang.files = {
+            {"ENG/atmosphere/contents/0100B3C014BDA000/romfs/a.bin", 10, false, false, false},
+            {"RUS/atmosphere/contents/0100B3C014BDA000/romfs/a.bin", 10, false, false, false},
+        };
+        assert(torrentHasAmbiguousLayout(dualLang));
+
+        TorrentPreview exefsPatch;
+        exefsPatch.multi = true;
+        exefsPatch.name = "Taiko";
+        exefsPatch.files = {
+            {"Taiko [0100BCA0135A0000][v0].nsp", 100, true, false, false},
+            {"Mod/atmosphere/exefs_patches/60fps/1234.pchtxt", 10, false, false, false},
+            {"Mod/atmosphere/contents/0100BCA0135A0000/cheats/1234.txt", 10, false, false, false},
+        };
+        assert(torrentHasExefsPatches(exefsPatch));
+        assert(torrentHasInstallableExtras(exefsPatch));
+        assert(isDeployableExtraPath("Mod/atmosphere/contents/0100BCA0135A0000/cheats/1234.txt"));
+        std::vector<uint8_t> actions(3, static_cast<uint8_t>(FileAction::Skip));
+        toggleExefsPatchActions(exefsPatch, actions);
+        assert(actions[1] == static_cast<uint8_t>(FileAction::Install));
+        assert(actions[2] == static_cast<uint8_t>(FileAction::Skip));
+
+        // 1,247-corpus audit regressions: romfs.bin, config.ini, sxos/exefs_patches,
+        // atmosphere/<tid>/romfs, and multiple base packages.
+        std::string dest;
+        assert(isLayeredFsRomfsPath("Mod/atmosphere/contents/0100D850131B0000/config.ini", nullptr, nullptr, &dest));
+        assert(dest == "atmosphere/contents/0100D850131B0000/config.ini");
+        assert(isLayeredFsRomfsPath("atmosphere/contents/0100123456789ABC/romfs.bin", nullptr, nullptr, &dest));
+        assert(dest == "atmosphere/contents/0100123456789ABC/romfs.bin");
+        assert(isLayeredFsRomfsPath("titles/0100123456789ABC/romfs_metadata.bin", nullptr, nullptr, &dest));
+        assert(dest == "atmosphere/contents/0100123456789ABC/romfs_metadata.bin");
+        assert(isLayeredFsRomfsPath("atmosphere/contents/010049900F546001/manual_html/html-document/index.html", nullptr, nullptr, &dest));
+        assert(dest == "atmosphere/contents/010049900F546001/manual_html/html-document/index.html");
+
+        TorrentPreview xciWithUpd;
+        xciWithUpd.multi = true;
+        xciWithUpd.name = "Cat";
+        xciWithUpd.files = {
+            {"Cat [0100778022442000][v0].xci", 1000, false, false, true},
+            {"Cat [0100778022442800][v65536].nsp", 100, true, false, false},
+        };
+        assert(torrentHasAmbiguousLayout(xciWithUpd));
+        assert(isLayeredFsRomfsPath("atmosphere/0100123456789ABC/romfs/data.bin", nullptr, nullptr, &dest));
+        assert(dest == "atmosphere/contents/0100123456789ABC/romfs/data.bin");
+        assert(isLayeredFsRomfsPath("atmosphere/0100123456789ABC/romfs.bin", nullptr, nullptr, &dest));
+        assert(dest == "atmosphere/contents/0100123456789ABC/romfs.bin");
+        assert(isAtmosphereExefsPatchesPath("sxos/exefs_patches/60fps/1234.ips", &dest));
+        assert(dest == "atmosphere/exefs_patches/60fps/1234.ips");
+        assert(isAtmosphereExefsPatchesPath("exefs_patches/60fps/1234.pchtxt", &dest));
+        assert(dest == "atmosphere/exefs_patches/60fps/1234.pchtxt");
+
+        TorrentPreview dualBase;
+        dualBase.multi = true;
+        dualBase.name = "Dual";
+        dualBase.files = {
+            {"Game EN [0100111122220000][v0].nsp", 100, true, false, false},
+            {"Game RU [0100111122220000][v0].nsp", 100, true, false, false},
+        };
+        assert(torrentHasAmbiguousLayout(dualBase));
+    }
 
     {
         TorrentPreview preview;
@@ -2645,6 +2748,37 @@ int main() {
                                              "", reply, shutdownErr));
         assert(!shutdownErr.empty());
         idleManager.shutdown();
+    }
+
+    // Standalone atmosphere/exefs_patches/<name>/<file> (no titleId/romfs)
+    // must still mark plan.layeredFs = true so StreamInstall auto-deploy fires.
+    {
+        const std::string epRoot = root + "/exefs-patches-only";
+        const std::string epTarget = epRoot + "/sd/switch";
+        const std::string srcFile = epRoot + "/dl/Mod/atmosphere/exefs_patches/60fps/1234.pchtxt";
+        fs::create_directories(epTarget);
+        writeFile(srcFile, "@enabled\n00123456 00000001\n");
+
+        TaskFileInventory inv;
+        inv.taskId = "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee";
+        inv.rootPath = epRoot + "/dl";
+        inv.settled = true;
+        inv.completeManifest = true;
+        TaskFileInfo f;
+        f.logicalPath = "Mod/atmosphere/exefs_patches/60fps/1234.pchtxt";
+        f.absolutePath = srcFile;
+        f.size = fs::file_size(srcFile);
+        f.action = TaskFileAction::Install;
+        f.state = TaskFileState::Present;
+        inv.files.push_back(std::move(f));
+
+        const SwitchDeployInspection insp =
+            inspectSwitchDeploy(std::move(inv), epTarget, true);
+        assert(insp.canStart());
+        assert(insp.plan.layeredFs);
+        assert(insp.plan.files.size() == 1);
+        assert(insp.plan.files[0].destinationRelativePath ==
+               "atmosphere/exefs_patches/60fps/1234.pchtxt");
     }
 
     storage.freeBytes = 1024 * 1024;

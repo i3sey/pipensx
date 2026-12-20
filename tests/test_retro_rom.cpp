@@ -654,6 +654,67 @@ int main(int argc, char **argv) {
                                       actions));
         assert((actions == std::vector<uint8_t>{1, 1, 1, 1, 1, 1, 0, 0, 0}));
 
+        // classifyRetroRelease distinguishes single/multi-disc/unpacked/romset/multi-volume/junk
+        {
+            const auto c1 = classifyRetroRelease("snes", false, {"Breath_of_Fire_II.smc", "preview.mp4", "box.cfg", "meta.xml", "emu.exe"});
+            assert(c1.layout == RetroReleaseLayout::SingleGame);
+            assert(c1.romCount == 1 && c1.junkCount == 4);
+            assert((c1.autoActions == std::vector<uint8_t>{1, 0, 0, 0, 0}));
+
+            const auto c2 = classifyRetroRelease("ps1", false, {"FF7 (Disc 1).chd", "FF7 (Disc 2).chd", "readme.nfo"});
+            assert(c2.layout == RetroReleaseLayout::MultiDisc);
+            assert(c2.romCount == 2 && c2.junkCount == 1);
+
+            const auto c3 = classifyRetroRelease("psp", false, {"game.rar", "game.r00", "game.r01", "info.sfv"});
+            assert(c3.layout == RetroReleaseLayout::MultiVolumeUnsupported);
+            assert(c3.multiVolumeCount == 2);
+
+            const auto c4 = classifyRetroRelease("gba", false,
+                {"[BIOS] GBA.zip", "007.zip", "Mario.zip", "Zelda.zip", "Metroid.zip"});
+            assert(c4.layout == RetroReleaseLayout::Romset);
+            assert(c4.biosCount == 1 && c4.archiveCount == 4);
+
+            const auto c5 = classifyRetroRelease("psvita", false,
+                {"app/PCSE01033/eboot.bin", "app/PCSE01033/sce_sys/param.sfo", "app/PCSE01033/data.na"});
+            assert(c5.layout == RetroReleaseLayout::UnpackedDump);
+
+            const auto c6 = classifyRetroRelease("gamecube", false, {"RE4_disc1.iso", "RE4_disc2.iso"});
+            assert(c6.layout == RetroReleaseLayout::MultiDisc);
+
+            const auto c7 = classifyRetroRelease("ps1", false, {"CD1.zip", "CD2.zip", "CD3.zip"});
+            assert(c7.layout == RetroReleaseLayout::MultiDisc);
+
+            const auto c8 = classifyRetroRelease("wiiu", false, {"00000000.app", "00000000.h3", "title.tmd"});
+            assert(c8.layout == RetroReleaseLayout::UnsupportedFormat);
+
+            const auto c9 = classifyRetroRelease("3ds", false, {"Game_Rus.cia", "Game_DLC.cia"});
+            assert(c9.layout == RetroReleaseLayout::SingleGame);
+            assert((c9.autoActions == std::vector<uint8_t>{1, 1}));
+
+            // Full-catalog audit regressions: CD-DA .mp3 preserved with .cue, BitComet padding ignored,
+            // and .exe-only PC emulator packs marked UnsupportedFormat.
+            const auto c10 = classifyRetroRelease("sega_cd", false,
+                {"Sonic CD.cue", "Sonic CD 01.iso", "Sonic CD 02.mp3", "Sonic CD 03.mp3", "cover.jpg"});
+            assert(c10.layout == RetroReleaseLayout::SingleGame);
+            assert((c10.autoActions == std::vector<uint8_t>{1, 1, 1, 1, 0}));
+
+            const auto c11 = classifyRetroRelease("ps1", false,
+                {"Game.chd", "_____padding_file_0_if you see this file, please update to BitComet 0.85 or above____"});
+            assert(c11.layout == RetroReleaseLayout::SingleGame);
+            assert((c11.autoActions == std::vector<uint8_t>{1, 0}));
+
+            const auto c12 = classifyRetroRelease("ps1", false, {"KingStation.exe", "readme.txt"});
+            assert(c12.layout == RetroReleaseLayout::UnsupportedFormat);
+
+            // Hardware regression: PC emulator .exe + Windows patch .zip must not
+            // auto-select the .zip as a SingleGame ROM archive.
+            const auto c13 = classifyRetroRelease("gba", false, {
+                "RetroArchHard.exe", "Readme.txt", "RetroArch patch.zip",
+                "dxwebsetup.exe"});
+            assert(c13.layout == RetroReleaseLayout::UnsupportedFormat);
+            assert(c13.autoActions.empty());
+        }
+
         // PS Vita NoNpDrm with app/ + patch/ collapses to 1 game (app/) rather than 2
         RetroRelease vitaRel;
         vitaRel.platform = "psvita";

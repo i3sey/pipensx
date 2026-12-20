@@ -332,7 +332,8 @@
     "preset_download_all": "모두 다운로드",
     "folders": "폴더",
     "expand": "펼치기",
-    "folder_files": "파일 {}개"
+    "folder_files": "파일 {}개",
+    "ambiguous_layout": "여러 게임 또는 모드 버전이 포함되어 있습니다. 설치할 파일을 직접 선택하세요."
   },
   "port_install": {
     "try_automatic": "자동 설치 시도",
@@ -1395,7 +1396,11 @@
     "vita_install_prompt": "이 PS Vita 게임을 Vita3K에 한 번 설치하면 복호화되어 HOME 바로가기에서 바로 실행할 수 있습니다.",
     "prepare_cancel": "준비 취소",
     "prepare_cancelling": "준비 취소 중…",
-    "prepare_cancelled": "ROM 준비가 취소되었습니다."
+    "prepare_cancelled": "ROM 준비가 취소되었습니다.",
+    "warn_multi_volume": "이 배포본은 분할 압축(.r00 / .part2.rar)으로 되어 있어 Switch에서 자동으로 압축 해제할 수 없습니다.",
+    "warn_unsupported_wiiu": "이 배포본은 암호화된 Wii U WUP 패키지(.app / .h3)로 Switch 에뮬레이터에서 직접 실행할 수 없습니다.",
+    "warn_unsupported_format": "지원되는 ROM이 없는 배포본(예: PC 에뮬레이터 .exe 패키지)이므로 Switch에서 실행할 수 없습니다.",
+    "open_files_anyway": "그래도 파일 선택"
   },
   "archive": {
     "main_menu": "메인 메뉴",

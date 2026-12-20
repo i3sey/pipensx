@@ -332,7 +332,8 @@
     "preset_download_all": "全部下载",
     "folders": "文件夹",
     "expand": "展开",
-    "folder_files": "{} 个文件"
+    "folder_files": "{} 个文件",
+    "ambiguous_layout": "检测到多个游戏或模组版本，请手动选择要安装的文件。"
   },
   "port_install": {
     "try_automatic": "尝试自动安装",
@@ -1395,7 +1396,11 @@
     "vita_install_prompt": "请先在 Vita3K 中安装一次此 PS Vita 游戏以完成解密，之后即可从 HOME 快捷方式直接启动。",
     "prepare_cancel": "取消准备",
     "prepare_cancelling": "正在取消准备…",
-    "prepare_cancelled": "已取消 ROM 准备。"
+    "prepare_cancelled": "已取消 ROM 准备。",
+    "warn_multi_volume": "此资源为分卷压缩包（.r00 / .part2.rar），无法在 Switch 上自动解压。",
+    "warn_unsupported_wiiu": "此资源为加密的 Wii U WUP 安装包（.app / .h3），Switch 模拟器无法直接启动。",
+    "warn_unsupported_format": "此资源不包含受支持的 ROM（例如 PC 模拟器 .exe 整合包），无法在 Switch 上运行。",
+    "open_files_anyway": "仍然选择文件"
   },
   "archive": {
     "main_menu": "主菜单",

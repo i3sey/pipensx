@@ -17,6 +17,8 @@ extern "C" {
 }
 
 #include <algorithm>
+#include <archive.h>
+#include <archive_entry.h>
 #include <cctype>
 #include <cerrno>
 #include <cstdio>
@@ -186,7 +188,8 @@ bool buildArchiveMapping(const std::vector<RawArchiveFile>& raw,
                 destination.erase(0, 7);
                 sdRoot = false;
             }
-        } else if (isLayeredFsRomfsPath(source, nullptr, nullptr, &destination)) {
+        } else if (isLayeredFsRomfsPath(source, nullptr, nullptr, &destination) ||
+                   isLayeredFsCheatsPath(source, &destination)) {
             sdRoot = true;
         } else if (switchPayloadRelativePath(source, destination)) {
             // Explicit SD layout wins over NRO-parent inference.
@@ -273,7 +276,7 @@ bool archiveDestinationSdRoot(const PortArchiveProbe& probe,
         return i < probe.destinationSdRoot.size() &&
                probe.destinationSdRoot[i] != 0;
     }
-    return isLayeredFsRomfsPath(relative);
+    return isLayeredFsRomfsPath(relative) || isLayeredFsCheatsPath(relative);
 }
 
 std::string extractAbsolutePath(const PortArchiveProbe& probe,
@@ -1552,6 +1555,143 @@ bool probe7z(const std::string& archivePath, PortArchiveProbe& out) {
     return mapped;
 }
 
+bool probeRar(const std::string& archivePath, PortArchiveProbe& out) {
+    archive* reader = archive_read_new();
+    if (!reader) {
+        out.error = "Out of memory opening RAR archive.";
+        return false;
+    }
+    struct Guard {
+        archive* a;
+        ~Guard() { archive_read_free(a); }
+    } guard{reader};
+    archive_read_support_format_rar(reader);
+    archive_read_support_format_rar5(reader);
+    if (archive_read_open_filename(reader, archivePath.c_str(), 64 * 1024) != ARCHIVE_OK) {
+        const char* msg = archive_error_string(reader);
+        out.error = msg ? std::string("Unable to open RAR archive: ") + msg
+                        : "Unable to open RAR archive.";
+        return false;
+    }
+    std::vector<RawArchiveFile> raw;
+    archive_entry* entry = nullptr;
+    int status = ARCHIVE_OK;
+    while ((status = archive_read_next_header(reader, &entry)) == ARCHIVE_OK) {
+        if (archive_entry_is_encrypted(entry)) {
+            out.error = "Password-protected RAR archives are not supported.";
+            return false;
+        }
+        if (archive_entry_filetype(entry) == AE_IFREG) {
+            const char* name = archive_entry_pathname_utf8(entry);
+            if (!name) name = archive_entry_pathname(entry);
+            const la_int64_t sz = archive_entry_size(entry);
+            if (name && sz >= 0) {
+                raw.push_back({name, static_cast<uint64_t>(sz)});
+            }
+        }
+        if (archive_read_data_skip(reader) != ARCHIVE_OK) {
+            const char* msg = archive_error_string(reader);
+            out.error = msg ? std::string("Unable to inspect RAR archive: ") + msg
+                            : "Unable to inspect RAR archive.";
+            return false;
+        }
+    }
+    if (status != ARCHIVE_EOF) {
+        const char* msg = archive_error_string(reader);
+        out.error = msg ? std::string("Unable to parse RAR archive: ") + msg
+                        : "Unable to parse RAR archive.";
+        return false;
+    }
+    return buildArchiveMapping(raw, out);
+}
+
+bool extractRar(const std::string& archivePath,
+                const std::string& targetRoot,
+                const std::string& sdRoot,
+                const PortArchiveProbe& probe,
+                const std::atomic<bool>& cancelled,
+                const std::function<void(uint64_t)>& progress,
+                const std::function<void(const std::string&)>& currentFile,
+                std::string& error) {
+    archive* reader = archive_read_new();
+    if (!reader) {
+        error = "Out of memory opening RAR archive.";
+        return false;
+    }
+    struct Guard {
+        archive* a;
+        ~Guard() { archive_read_free(a); }
+    } guard{reader};
+    archive_read_support_format_rar(reader);
+    archive_read_support_format_rar5(reader);
+    if (archive_read_open_filename(reader, archivePath.c_str(), 64 * 1024) != ARCHIVE_OK) {
+        const char* msg = archive_error_string(reader);
+        error = msg ? std::string("Unable to open RAR archive: ") + msg
+                    : "Unable to open RAR archive.";
+        return false;
+    }
+
+    archive_entry* entry = nullptr;
+    int status = ARCHIVE_OK;
+    while ((status = archive_read_next_header(reader, &entry)) == ARCHIVE_OK) {
+        if (cancelled.load()) {
+            error = "Cancelled.";
+            return false;
+        }
+        if (archive_entry_is_encrypted(entry)) {
+            error = "Password-protected RAR archives are not supported.";
+            return false;
+        }
+        if (archive_entry_filetype(entry) != AE_IFREG) {
+            archive_read_data_skip(reader);
+            continue;
+        }
+        const char* rawName = archive_entry_pathname_utf8(entry);
+        if (!rawName) rawName = archive_entry_pathname(entry);
+        if (!rawName) {
+            archive_read_data_skip(reader);
+            continue;
+        }
+        const std::string destRel = archiveDestination(probe, rawName);
+        if (destRel.empty()) {
+            archive_read_data_skip(reader);
+            continue;
+        }
+        const std::string destAbs =
+            extractAbsolutePath(probe, destRel, targetRoot, sdRoot);
+        if (currentFile)
+            currentFile(destRel);
+        ExtractedFileWriter writer;
+        if (!writer.open(destAbs, error))
+            return false;
+        const void* buff = nullptr;
+        size_t size = 0;
+        la_int64_t offset = 0;
+        int r = ARCHIVE_OK;
+        while ((r = archive_read_data_block(reader, &buff, &size, &offset)) == ARCHIVE_OK) {
+            if (!writer.write(static_cast<const uint8_t*>(buff), size,
+                              cancelled, progress, error))
+                return false;
+        }
+        if (r != ARCHIVE_EOF) {
+            writer.abort();
+            const char* msg = archive_error_string(reader);
+            error = msg ? std::string("RAR extraction failed: ") + msg
+                        : "RAR extraction failed: " + destRel;
+            return false;
+        }
+        if (!writer.commit(error))
+            return false;
+    }
+    if (status != ARCHIVE_EOF) {
+        const char* msg = archive_error_string(reader);
+        error = msg ? std::string("RAR extraction failed: ") + msg
+                    : "RAR extraction failed.";
+        return false;
+    }
+    return true;
+}
+
 } // namespace
 
 bool probePortArchive(const std::string& archivePath, PortArchiveProbe& out,
@@ -1576,6 +1716,10 @@ bool probePortArchive(const std::string& archivePath, PortArchiveProbe& out,
     }
     if (base == "switch.7z" || endsWithCi(archivePath, ".7z")) {
         out.ok = probe7z(archivePath, out);
+        return out.ok;
+    }
+    if (base == "switch.rar" || endsWithCi(archivePath, ".rar")) {
+        out.ok = probeRar(archivePath, out);
         return out.ok;
     }
     out.error = "Unsupported port archive type.";
@@ -1623,6 +1767,9 @@ bool extractPortArchive(const std::string& archivePath,
     if (base == "switch.7z" || endsWithCi(archivePath, ".7z"))
         return extract7z(archivePath, targetRoot, sdRoot, probe, cancelled,
                          progress, currentFile, error);
+    if (base == "switch.rar" || endsWithCi(archivePath, ".rar"))
+        return extractRar(archivePath, targetRoot, sdRoot, probe, cancelled,
+                          progress, currentFile, error);
     error = "Unsupported port archive type.";
     return false;
 }

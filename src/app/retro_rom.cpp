@@ -1500,7 +1500,7 @@ bool extractDiscNumberAndKey(const std::string& relPath, std::string& groupKeyOu
 
     auto tryParseIn = [&](const std::string& text, const std::string& lower,
                           std::string& strippedOut, int& discOut) -> bool {
-        for (const char* tag : {"disc ", "disk ", "cd ", "cd"}) {
+        for (const char* tag : {"disc ", "disk ", "disc", "disk", "cd ", "cd"}) {
             const size_t tlen = std::strlen(tag);
             size_t pos = 0;
             while ((pos = lower.find(tag, pos)) != std::string::npos) {
@@ -1550,6 +1550,11 @@ bool extractDiscNumberAndKey(const std::string& relPath, std::string& groupKeyOu
                             discOut = num;
                             return true;
                         }
+                        // Pure disc label (e.g. "CD1.zip", "disc1.iso", "[CD2]"):
+                        // still valid when grouped within the same torrent/folder.
+                        strippedOut = "<disc>";
+                        discOut = num;
+                        return true;
                     }
                 }
                 pos += tlen;
@@ -2969,18 +2974,40 @@ bool isUnpackedDumpJunkFile(const std::string& path) {
     return suffix(path) == ".torrent";
 }
 
-bool isRetroJunkFile(const std::string& path) {
+bool isRetroJunkFile(const std::string& path, bool hasCueInRelease = false) {
     const std::string base = folded(baseNameOf(path));
     if (base == "thumbs.db" || base == ".ds_store" || base == "desktop.ini")
         return true;
+    // BitComet alignment padding artifacts.
+    if (base.rfind("_____padding_file_", 0) == 0)
+        return true;
     const std::string ext = suffix(path);
+    // Preserve CD-DA audio tracks when a .cue sheet is present in the release.
+    if (ext == ".mp3" || ext == ".wav" || ext == ".ogg")
+        return !hasCueInRelease;
     for (const char* junk : {".txt", ".nfo", ".jpg", ".jpeg", ".png", ".bmp", ".gif", ".webp",
                              ".pdf", ".url", ".html", ".htm", ".md", ".sfv", ".md5", ".sha1",
-                             ".sha256", ".log", ".doc", ".docx", ".rtf", ".torrent"}) {
+                             ".sha256", ".log", ".doc", ".docx", ".rtf", ".torrent",
+                             ".mp4", ".avi", ".mkv", ".webm", ".cfg", ".xml", ".psd",
+                             ".exe", ".dll", ".bat", ".cmd", ".lnk"}) {
         if (ext == junk)
             return true;
     }
     return false;
+}
+
+bool releaseHasCueSheet(const std::vector<std::string>& filePaths) {
+    for (const auto& p : filePaths) {
+        if (suffix(p) == ".cue")
+            return true;
+    }
+    return false;
+}
+
+bool isRetroBiosFile(const std::string& path) {
+    const std::string base = folded(baseNameOf(path));
+    return base.find("[bios]") != std::string::npos ||
+           base.find("(bios)") != std::string::npos;
 }
 
 bool isDiscCompanionExtension(const std::string& ext) {
@@ -2992,8 +3019,8 @@ bool isDiscCompanionExtension(const std::string& ext) {
 }
 
 bool isRawTrackExtension(const std::string& ext) {
-    return ext == ".bin" || ext == ".img" || ext == ".mdf" || ext == ".raw" ||
-           ext == ".sub" || ext == ".sbi";
+    return ext == ".bin" || ext == ".img" || ext == ".iso" || ext == ".mdf" ||
+           ext == ".raw" || ext == ".sub" || ext == ".sbi";
 }
 
 } // namespace
@@ -3008,9 +3035,12 @@ bool planRetroAutoSelection(const std::string& platform, bool isRomset,
     if (!console)
         return false;
 
+    bool hasExe = false;
     for (const auto& p : filePaths) {
         if (isMultiVolumeArchive(p))
             return false;
+        if (suffix(p) == ".exe")
+            hasExe = true;
     }
 
     // Single-file torrent: accept any recognized console ROM or single-volume archive.
@@ -3067,11 +3097,12 @@ bool planRetroAutoSelection(const std::string& platform, bool isRomset,
         }
     }
 
+    const bool hasCue = console->discBased && releaseHasCueSheet(filePaths);
     std::vector<size_t> launchIdx;
     std::vector<size_t> archiveIdx;
     std::vector<size_t> companionIdx;
     for (size_t i = 0; i < filePaths.size(); ++i) {
-        if (isRetroJunkFile(filePaths[i]))
+        if (isRetroJunkFile(filePaths[i], hasCue))
             continue;
         const std::string ext = suffix(filePaths[i]);
         const bool isLaunch = consoleHasExtension(*console, ext);
@@ -3081,13 +3112,20 @@ bool planRetroAutoSelection(const std::string& platform, bool isRomset,
             archiveIdx.push_back(i);
         } else if (isLaunch) {
             launchIdx.push_back(i);
-        } else if (console->discBased && isDiscCompanionExtension(ext)) {
+        } else if (console->discBased &&
+                   (isDiscCompanionExtension(ext) ||
+                    (hasCue && (ext == ".mp3" || ext == ".wav" || ext == ".ogg")))) {
             companionIdx.push_back(i);
         } else {
             // Unrecognized non-junk file: fall back to manual file selection.
             return false;
         }
     }
+
+    // Never auto-select archives sitting alongside Windows .exe files when no
+    // direct ROM/disc files are present (e.g. RetroArchHard.exe + patch.zip).
+    if (hasExe && launchIdx.empty())
+        return false;
 
     auto selectIndices = [&](const std::vector<size_t>& a,
                              const std::vector<size_t>& b = {},
@@ -3099,10 +3137,32 @@ bool planRetroAutoSelection(const std::string& platform, bool isRomset,
         return true;
     };
 
-    // Non-disc consoles: exactly 1 ROM or 1 archive (+ optional junk files).
+    // Non-disc consoles: exactly 1 ROM or 1 archive (+ optional junk files),
+    // or a 3DS base + update/DLC .cia set (2-3 .cia files with DLC/Update tags).
     if (!console->discBased) {
         if (launchIdx.size() + archiveIdx.size() == 1)
             return selectIndices(launchIdx, archiveIdx);
+        if (console->id == "3ds" && archiveIdx.empty() &&
+            launchIdx.size() >= 2 && launchIdx.size() <= 3) {
+            bool allCia = true;
+            size_t extraCia = 0;
+            for (size_t idx : launchIdx) {
+                const std::string lower = folded(filePaths[idx]);
+                if (suffix(filePaths[idx]) != ".cia") {
+                    allCia = false;
+                    break;
+                }
+                if (lower.find("dlc") != std::string::npos ||
+                    lower.find("update") != std::string::npos ||
+                    lower.find("patch") != std::string::npos ||
+                    lower.find("0004000e") != std::string::npos ||
+                    lower.find("0004008c") != std::string::npos) {
+                    ++extraCia;
+                }
+            }
+            if (allCia && extraCia > 0 && launchIdx.size() - extraCia == 1)
+                return selectIndices(launchIdx);
+        }
         return false;
     }
 
@@ -3182,6 +3242,134 @@ bool planRetroAutoSelection(const std::string& platform, bool isRomset,
             return false;
     }
     return selectIndices(launchIdx, companionIdx);
+}
+
+RetroReleaseClassification classifyRetroRelease(
+    const std::string& platform, bool isRomset,
+    const std::vector<std::string>& filePaths) {
+    RetroReleaseClassification out;
+    if (filePaths.empty())
+        return out;
+    const auto* console = findRetroConsole(platform);
+    if (!console)
+        return out;
+
+    const bool hasCue = console->discBased && releaseHasCueSheet(filePaths);
+    bool hasExe = false;
+    for (const auto& p : filePaths) {
+        if (suffix(p) == ".exe")
+            hasExe = true;
+        if (isMultiVolumeArchive(p)) {
+            ++out.multiVolumeCount;
+            continue;
+        }
+        if (isRetroBiosFile(p)) {
+            ++out.biosCount;
+            continue;
+        }
+        if (isRetroJunkFile(p, hasCue)) {
+            ++out.junkCount;
+            continue;
+        }
+        const std::string ext = suffix(p);
+        const bool isArch = isArchivePath(p) &&
+                            !(console->packageInstallInEmulator && ext == ".zip");
+        if (isArch) {
+            ++out.archiveCount;
+        } else if (consoleHasExtension(*console, ext)) {
+            ++out.romCount;
+        } else if (console->discBased &&
+                   (isDiscCompanionExtension(ext) ||
+                    (hasCue && (ext == ".mp3" || ext == ".wav" || ext == ".ogg")))) {
+            ++out.companionCount;
+        }
+    }
+
+    if (out.multiVolumeCount > 0) {
+        out.layout = RetroReleaseLayout::MultiVolumeUnsupported;
+        return out;
+    }
+
+    // PC emulator / installer packs with .exe and no direct ROM/disc files
+    // (including packs bundled with Windows patch/config archives).
+    if (hasExe && out.romCount == 0 && out.companionCount == 0) {
+        out.layout = RetroReleaseLayout::UnsupportedFormat;
+        return out;
+    }
+
+    // Wii U WUP Installable encrypted packages (*.app + *.h3 / title.tmd)
+    // cannot be launched directly by Switch emulators.
+    if (console->id == "wiiu") {
+        bool hasApp = false;
+        bool hasH3OrTmd = false;
+        for (const auto& p : filePaths) {
+            const std::string ext = suffix(p);
+            const std::string base = folded(baseNameOf(p));
+            if (ext == ".app") hasApp = true;
+            if (ext == ".h3" || base == "title.tmd" || base == "title.tik")
+                hasH3OrTmd = true;
+        }
+        if (hasApp && hasH3OrTmd) {
+            out.layout = RetroReleaseLayout::UnsupportedFormat;
+            return out;
+        }
+    }
+
+    // Check unpacked folder dumps (PS Vita / Wii U) before romset heuristics,
+    // because unpacked dumps contain hundreds of loose files.
+    if (!isRomset && (console->id == "psvita" || console->id == "wiiu")) {
+        if (planRetroAutoSelection(platform, false, filePaths, out.autoActions)) {
+            if (filePaths.size() > 1) {
+                bool hasUnpackedMarker = false;
+                for (const auto& p : filePaths) {
+                    const std::string lower = folded(p);
+                    if (folded(baseNameOf(p)) == "eboot.bin" ||
+                        (suffix(p) == ".rpx" &&
+                         (lower.find("/code/") != std::string::npos ||
+                          lower.rfind("code/", 0) == 0))) {
+                        hasUnpackedMarker = true;
+                        break;
+                    }
+                }
+                if (hasUnpackedMarker) {
+                    out.layout = RetroReleaseLayout::UnpackedDump;
+                    return out;
+                }
+            }
+            out.layout = RetroReleaseLayout::SingleGame;
+            return out;
+        }
+    }
+
+    if (isRomset) {
+        out.layout = RetroReleaseLayout::Romset;
+        return out;
+    }
+
+    if (planRetroAutoSelection(platform, false, filePaths, out.autoActions)) {
+        size_t cueCount = 0;
+        for (const auto& p : filePaths) {
+            if (suffix(p) == ".cue")
+                ++cueCount;
+        }
+        if (console->discBased &&
+            (out.archiveCount > 1 || (out.romCount > 1 && !(hasCue && cueCount == 1)))) {
+            out.layout = RetroReleaseLayout::MultiDisc;
+        } else {
+            out.layout = RetroReleaseLayout::SingleGame;
+        }
+        return out;
+    }
+
+    // Many catalog collections are not tagged is_romset=true but hold dozens or
+    // thousands of ROMs/archives (e.g. translated GBA/SNES packs, 3DS DLC packs).
+    if (out.romCount + out.archiveCount >= 4) {
+        out.layout = RetroReleaseLayout::Romset;
+        return out;
+    }
+
+    out.layout = RetroReleaseLayout::Ambiguous;
+    return out;
 }
 
 } // namespace pipensx

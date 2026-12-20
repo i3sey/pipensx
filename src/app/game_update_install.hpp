@@ -125,7 +125,8 @@ enum class SkippedExtraNotice {
 
 inline bool skippedExtraIsInstallable(const std::string& path) {
     return isPortArchiveName(path) || hasNroExtension(path) ||
-           isLayeredFsRomfsPath(path) || isLayeredFsExefsPath(path);
+           isLayeredFsRomfsPath(path) || isLayeredFsExefsPath(path) ||
+           isLayeredFsCheatsPath(path) || isAtmosphereExefsPatchesPath(path);
 }
 
 inline SkippedExtraNotice skippedExtraNotice(

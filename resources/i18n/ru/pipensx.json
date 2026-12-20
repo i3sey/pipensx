@@ -332,7 +332,8 @@
     "preset_download_all": "Скачать всё",
     "folders": "Папки",
     "expand": "Развернуть",
-    "folder_files": "{} файлов"
+    "folder_files": "{} файлов",
+    "ambiguous_layout": "В раздаче несколько вариантов игры или мода. Выберите нужные файлы."
   },
   "port_install": {
     "try_automatic": "Автоустановка",
@@ -1395,7 +1396,11 @@
     "vita_install_prompt": "Установите эту игру PS Vita в Vita3K один раз — эмулятор расшифрует её, и ярлык в меню HOME начнёт запускать её напрямую.",
     "prepare_cancel": "Отменить подготовку",
     "prepare_cancelling": "Отмена подготовки…",
-    "prepare_cancelled": "Подготовка ROM отменена."
+    "prepare_cancelled": "Подготовка ROM отменена.",
+    "warn_multi_volume": "Раздача упакована в многотомный архив (.r00 / .part2.rar), который нельзя автоматически распаковать на Switch.",
+    "warn_unsupported_wiiu": "Раздача содержит зашифрованный пакет Wii U WUP (.app / .h3), который эмуляторы на Switch не запускают напрямую.",
+    "warn_unsupported_format": "В раздаче нет поддерживаемых ROM-файлов (например, сборка PC-эмулятора с .exe) — её нельзя запустить на Switch.",
+    "open_files_anyway": "Всё равно выбрать файлы"
   },
   "archive": {
     "main_menu": "Главное меню",

@@ -824,7 +824,9 @@ void annotateTaskFileDestinations(TaskFileInventory& inventory) {
             file.staysInDownloads = false;
             continue;
         }
-        if (isLayeredFsExefsPath(file.logicalPath, &layeredDest)) {
+        if (isLayeredFsExefsPath(file.logicalPath, &layeredDest) ||
+            isLayeredFsCheatsPath(file.logicalPath, &layeredDest) ||
+            isAtmosphereExefsPatchesPath(file.logicalPath, &layeredDest)) {
             file.destinationRoot = "/atmosphere";
             file.destinationExample = layeredDest;
             file.destinationPaths.push_back("/" + layeredDest);

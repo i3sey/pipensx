@@ -925,7 +925,7 @@ $(BUILD_DIR)/tests/test_switch_deploy: tests/test_switch_deploy.cpp \
 		$(BUILD_DIR)/src/install/install_backend_pc.o $(BUILD_DIR)/src/install/nca_verifier.o \
 		$(filter-out $(BUILD_DIR)/src/main_pc.o,$(OBJS)) $(UTP_OBJS)
 	@mkdir -p $(dir $@)
-	$(CXX) $(CXXFLAGS) -Isrc -o $@ $^ $(LDFLAGS) $(INSTALL_LDFLAGS) -lz -pthread
+	$(CXX) $(CXXFLAGS) -Isrc -o $@ $^ $(LDFLAGS) $(INSTALL_LDFLAGS) -larchive -lz -pthread
 
 $(BUILD_DIR)/tests/test_autorun: tests/test_autorun.cpp \
 		$(BUILD_DIR)/src/app/autorun_service.o \
@@ -993,7 +993,7 @@ $(BUILD_DIR)/tests/test_port_archive: tests/test_port_archive.cpp \
 		$(BUILD_DIR)/src/core/sha1.o $(BUILD_DIR)/src/core/util.o \
 		$(BUILD_DIR)/src/platform/storage.o
 	@mkdir -p $(dir $@)
-	$(CXX) $(CXXFLAGS) -Isrc -o $@ $^ $(LDFLAGS) -lz
+	$(CXX) $(CXXFLAGS) -Isrc -o $@ $^ $(LDFLAGS) -larchive -lz
 
 $(BUILD_DIR)/tests/test_telemetry: tests/test_telemetry.c src/core/util.c
 	@mkdir -p $(dir $@)

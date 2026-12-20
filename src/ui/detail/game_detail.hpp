@@ -2035,8 +2035,18 @@ private:
                 }
                 refreshButtons();
                 };
-                if (!cardOneTapUsesPortInstall(layoutPreview) &&
-                    !entry.isAutorun() && torrentHasInstallableExtras(layoutPreview)) {
+                if (!entry.isAutorun() &&
+                    torrentHasAmbiguousLayout(layoutPreview)) {
+                    operationMessage_ = tr("pipensx/torrent/ambiguous_layout");
+                    refreshButtons();
+                    brls::Application::notify(operationMessage_);
+                    brls::Application::pushActivity(new TorrentSelectionActivity(
+                        manager_, "", std::move(layoutPreview), TransferMode::StreamInstall,
+                        settings_->get().streamSelection, {}, import,
+                        makeAbandon, deploy_, entry));
+                } else if (!cardOneTapUsesPortInstall(layoutPreview) &&
+                           !entry.isAutorun() &&
+                           torrentHasInstallableExtras(layoutPreview)) {
                     showExtrasChoice(std::move(queueResolved),
                         [this, import, layoutPreview, entry, makeAbandon]() mutable {
                             brls::Application::pushActivity(new TorrentSelectionActivity(
@@ -2084,9 +2094,18 @@ private:
             return;
         }
 
+        if (!entry_.isAutorun() && torrentHasAmbiguousLayout(preview)) {
+            operationMessage_ = tr("pipensx/torrent/ambiguous_layout");
+            refreshButtons();
+            brls::Application::notify(operationMessage_);
+            openSelection(path, std::move(preview), std::move(initialPeers));
+            return;
+        }
+
         const OneTapPlan plan = planCatalogOneTap(preview, oneTapContext());
         if (!extrasAcknowledged && !entry_.isAutorun() &&
-            !cardOneTapUsesPortInstall(preview) && torrentHasInstallableExtras(preview)) {
+            !cardOneTapUsesPortInstall(preview) &&
+            torrentHasInstallableExtras(preview)) {
             showExtrasChoice(
                 [this, path, preview, initialPeers]() mutable {
                     finishImport(path, std::move(preview), false,

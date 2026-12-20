@@ -332,7 +332,8 @@
     "preset_download_all": "Descargar todo",
     "folders": "Carpetas",
     "expand": "Expandir",
-    "folder_files": "{} archivos"
+    "folder_files": "{} archivos",
+    "ambiguous_layout": "Se encontraron varias variantes del juego o mod. Elige los archivos que quieres instalar."
   },
   "port_install": {
     "try_automatic": "Instalación auto",
@@ -1395,7 +1396,11 @@
     "vita_install_prompt": "Instala este juego de PS Vita una vez en Vita3K para descifrarlo y lanzarlo directamente desde el acceso directo de HOME.",
     "prepare_cancel": "Cancelar preparación",
     "prepare_cancelling": "Cancelando preparación…",
-    "prepare_cancelled": "Preparación de ROM cancelada."
+    "prepare_cancelled": "Preparación de ROM cancelada.",
+    "warn_multi_volume": "Esta descarga es un archivo multivolumen (.r00 / .part2.rar) que no se puede descomprimir automáticamente en Switch.",
+    "warn_unsupported_wiiu": "Esta descarga es un paquete cifrado de Wii U WUP (.app / .h3) que los emuladores de Switch no pueden iniciar directamente.",
+    "warn_unsupported_format": "Esta descarga no contiene ROM compatibles (por ejemplo, un paquete de emulador de PC con .exe) y no puede iniciarse en Switch.",
+    "open_files_anyway": "Elegir archivos igualmente"
   },
   "archive": {
     "main_menu": "Menú principal",

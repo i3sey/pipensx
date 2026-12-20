@@ -10,6 +10,7 @@
 #include <iostream>
 #include <string>
 #include <vector>
+#include <zlib.h>
 
 namespace fs = std::filesystem;
 using namespace pipensx;
@@ -30,6 +31,80 @@ std::string readFile(const fs::path& path) {
 
 bool run(const std::string& cmd) {
     return std::system(cmd.c_str()) == 0;
+}
+
+std::string buildStoredRar4(
+    const std::vector<std::pair<std::string, std::string>>& entries) {
+    auto put16 = [](std::string& dst, uint16_t v) {
+        dst.push_back(static_cast<char>(v & 0xFFu));
+        dst.push_back(static_cast<char>((v >> 8) & 0xFFu));
+    };
+    auto put32 = [](std::string& dst, uint32_t v) {
+        dst.push_back(static_cast<char>(v & 0xFFu));
+        dst.push_back(static_cast<char>((v >> 8) & 0xFFu));
+        dst.push_back(static_cast<char>((v >> 16) & 0xFFu));
+        dst.push_back(static_cast<char>((v >> 24) & 0xFFu));
+    };
+    auto crc16Of = [](const std::string& body) -> uint16_t {
+        const uLong c = ::crc32(0L, reinterpret_cast<const Bytef*>(body.data()),
+                                static_cast<uInt>(body.size()));
+        return static_cast<uint16_t>(c & 0xFFFFu);
+    };
+
+    std::string out;
+    // RAR4 signature
+    const unsigned char sig[7] = {0x52, 0x61, 0x72, 0x21, 0x1A, 0x07, 0x00};
+    out.append(reinterpret_cast<const char*>(sig), sizeof(sig));
+
+    // Main archive header (type 0x73, size 13)
+    {
+        std::string hdr;
+        hdr.push_back(static_cast<char>(0x73));
+        put16(hdr, 0x0000);
+        put16(hdr, 13);
+        put16(hdr, 0);
+        put32(hdr, 0);
+        put16(out, crc16Of(hdr));
+        out += hdr;
+    }
+
+    // Stored file headers (type 0x74, method 0x30)
+    for (const auto& kv : entries) {
+        const std::string& name = kv.first;
+        const std::string& data = kv.second;
+        const uint16_t hdrSize = static_cast<uint16_t>(32 + name.size());
+        const uint32_t fileCrc = static_cast<uint32_t>(
+            ::crc32(0L, reinterpret_cast<const Bytef*>(data.data()),
+                    static_cast<uInt>(data.size())));
+        std::string hdr;
+        hdr.push_back(static_cast<char>(0x74));
+        put16(hdr, 0x8000); // LONG_BLOCK
+        put16(hdr, hdrSize);
+        put32(hdr, static_cast<uint32_t>(data.size()));
+        put32(hdr, static_cast<uint32_t>(data.size()));
+        hdr.push_back(0x03); // Unix host OS
+        put32(hdr, fileCrc);
+        put32(hdr, 0x50210000u); // DOS timestamp
+        hdr.push_back(20);       // UNP_VER 2.0
+        hdr.push_back(0x30);     // Store
+        put16(hdr, static_cast<uint16_t>(name.size()));
+        put32(hdr, 0x000081A4u); // regular file mode
+        hdr += name;
+        put16(out, crc16Of(hdr));
+        out += hdr;
+        out += data;
+    }
+
+    // End-of-archive header (type 0x7B, size 7)
+    {
+        std::string hdr;
+        hdr.push_back(static_cast<char>(0x7B));
+        put16(hdr, 0x4000);
+        put16(hdr, 7);
+        put16(out, crc16Of(hdr));
+        out += hdr;
+    }
+    return out;
 }
 
 } // namespace
@@ -276,6 +351,69 @@ int main() {
         assert(error == "Cancelled.");
         assert(!fs::exists(cancelDir / "game/large.pak"));
         assert(!fs::exists(cancelDir / "game/large.pak.pipensx-part"));
+    }
+
+    // RAR4 port + LayeredFS + cheats probing, extraction, and overwrite refusal.
+    {
+        const fs::path rarRoot = root / "rar-port";
+        const fs::path rarFile = rarRoot / "switch.rar";
+        const std::string cheatText = "[60 FPS]\n04000000 00123456 00000001\n";
+        writeFile(rarFile, buildStoredRar4({
+            {"switch/demo/demo.nro", nro},
+            {"atmosphere/contents/0100B00B51230000/romfs/loc.txt", loc},
+            {"atmosphere/contents/0100B00B51230000/cheats/1234.txt", cheatText},
+            {"extras/readme.txt", "ignored"},
+        }));
+
+        PortArchiveProbe rarProbe;
+        assert(probePortArchive(rarFile.string(), rarProbe));
+        assert(rarProbe.ok);
+        assert(rarProbe.kind == PortArchiveKind::Mixed);
+        assert(rarProbe.switchFiles == 1);
+        assert(rarProbe.layeredFiles == 2);
+        assert(rarProbe.files.size() == 3);
+
+        const fs::path rarSwitch = rarRoot / "switch";
+        const fs::path rarSd = rarRoot / "sd";
+        fs::create_directories(rarSwitch);
+        fs::create_directories(rarSd);
+        uint64_t rarBytes = 0;
+        error.clear();
+        cancelled.store(false);
+        assert(extractPortArchive(
+            rarFile.string(), rarSwitch.string(), rarSd.string(), cancelled,
+            [&](uint64_t n) { rarBytes += n; }, nullptr, error));
+        assert(error.empty());
+        assert(rarBytes == nro.size() + loc.size() + cheatText.size());
+        assert(readFile(rarSwitch / "demo/demo.nro") == nro);
+        assert(readFile(rarSd / "atmosphere/contents/0100B00B51230000/romfs/loc.txt") == loc);
+        assert(readFile(rarSd / "atmosphere/contents/0100B00B51230000/cheats/1234.txt") == cheatText);
+        assert(!fs::exists(rarSwitch / "extras/readme.txt"));
+
+        // Second extraction must refuse to overwrite existing destination files.
+        writeFile(rarSwitch / "demo/demo.nro", "USER-EDITED");
+        error.clear();
+        assert(!extractPortArchive(
+            rarFile.string(), rarSwitch.string(), rarSd.string(), cancelled,
+            nullptr, nullptr, error));
+        assert(!error.empty());
+        assert(readFile(rarSwitch / "demo/demo.nro") == "USER-EDITED");
+
+        // Real compressed RAR5 fixture with manual destination directory.
+        const fs::path rar5Fixture = "tests/fixtures/retro/rar5-compressed.rar";
+        if (fs::exists(rar5Fixture)) {
+            PortArchiveProbe rar5Probe;
+            assert(probePortArchive(rar5Fixture.string(), rar5Probe, "/ports/rar5"));
+            assert(rar5Probe.ok && !rar5Probe.files.empty());
+            const fs::path rar5Sd = rarRoot / "rar5-sd";
+            fs::create_directories(rar5Sd / "switch");
+            error.clear();
+            assert(extractPortArchive(
+                rar5Fixture.string(), (rar5Sd / "switch").string(), rar5Sd.string(),
+                cancelled, nullptr, nullptr, error, {}, "/ports/rar5"));
+            assert(error.empty());
+            assert(fs::exists(rar5Sd / rar5Probe.files[0]));
+        }
     }
 
     fs::remove_all(root);
