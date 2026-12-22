@@ -1,6 +1,6 @@
 ---
 name: switch-gemini
-description: Delegate physical Nintendo Switch testing and console interaction to Gemini 3.8 through local agyx. Use for deployment, screenshots, controller input, console files and logs, and runtime checks in pipensx.
+description: Delegate physical Nintendo Switch testing and console interaction to Gemini Helium (High) through local agyx. Use for deployment, screenshots, controller input, console files and logs, and runtime checks in pipensx.
 ---
 
 # Delegate Switch work to Gemini
@@ -8,7 +8,7 @@ description: Delegate physical Nintendo Switch testing and console interaction t
 The user's standing preference is to spend Codex tokens on implementation and
 reasoning, while Gemini performs console interaction. Delegate the entire
 physical-console scenario, including inspecting screenshots, to `agyx` using
-`gemini-3.8-flash-high`. Host-only unit tests and code changes remain with Codex;
+`gemini-helium-high`. Host-only unit tests and code changes remain with Codex;
 Switch builds needed for deployment may be included in the delegated task.
 
 ## One permission for the conversation session
@@ -84,7 +84,7 @@ and evidence paths. Codex reads that report without reopening the images.
 Run from the repository root, substituting the actual task directory:
 
 ```bash
-agyx --model gemini-3.8-flash-high --output-format text \
+agyx --model gemini-helium-high --output-format text \
   --print "$(cat "$task_dir/task.txt")" \
   >"$task_dir/agent.log" 2>&1
 ```

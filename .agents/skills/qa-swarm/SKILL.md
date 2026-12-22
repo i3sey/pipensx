@@ -12,7 +12,7 @@ description: >-
 
 This skill turns the current conversation into a **live QA coordinator** using
 the `swarm` tool. Follow the user's swarm token-economy rules: coordinator and
-non-coding work run on `gemini-4-hydrogen-medium`; coding workers run on
+non-coding work run on `gemini-helium-medium`; coding workers run on
 `gemini-4-neon-medium` and are spawned only on demand.
 
 ## 1. Session Startup
@@ -22,8 +22,8 @@ non-coding work run on `gemini-4-hydrogen-medium`; coding workers run on
    approved console access in this conversation, ask once before touching the
    Switch.
 2. **Initialize the swarm**: call `swarm(action="title", title="pipensx QA session")`.
-   If you are not already running on `gemini-4-hydrogen-medium`, switch
-   yourself with `swarm(action="model", model="gemini-4-hydrogen-medium")`
+   If you are not already running on `gemini-helium-medium`, switch
+   yourself with `swarm(action="model", model="gemini-helium-medium")`
    unless the user explicitly requested another model.
 3. **Do NOT spawn any workers at startup** and do NOT edit source code
    yourself. Confirm readiness and wait for the user's first bug report.

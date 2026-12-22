@@ -42,6 +42,7 @@ test_pc:
     - python3 scripts/check_source_lists.py
     - python3 scripts/check_i18n.py
     - python3 scripts/check_web_i18n.py
+    - python3 -m unittest tests/test_collections_mirror.py
     - make -f Makefile.pc -j2 all test
 
 test_web:
@@ -56,6 +57,7 @@ test_web:
       when: never
     - when: on_success
   script:
+    - node --test workers/collections-worker/test/worker.test.js
     - npm install --prefix /tmp/pipensx-browser --no-audit --no-fund playwright@1.65.0
     - /tmp/pipensx-browser/node_modules/.bin/playwright install --with-deps chromium
     - node tests/web_companion.cjs
@@ -73,6 +75,20 @@ mirror_langegen:
   script:
     - python3 tests/test_catalog_mirror.py
     - python3 scripts/mirror_langegen.py --publish
+
+mirror_collections:
+  stage: deploy
+  image: python:3.13-slim
+  variables:
+    GIT_SUBMODULE_STRATEGY: none
+  resource_group: collections-mirror
+  rules:
+    - if: $CI_PIPELINE_SOURCE == "schedule" && $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+  before_script:
+    - apt-get update && apt-get install -y --no-install-recommends ca-certificates
+  script:
+    - python3 -m unittest tests/test_collections_mirror.py
+    - python3 scripts/mirror_collections.py --publish
 
 build_switch:
   stage: build
