@@ -103,6 +103,26 @@ class CollectionsMirrorTests(unittest.TestCase):
             json.dumps({
                 "schema_version": 1,
                 "generated_at": 1,
+                "collections": [{**SAMPLE_COLLECTION, "title_ids": ["0000000000000000"]}],
+            }).encode(),
+            json.dumps({
+                "schema_version": 1,
+                "generated_at": 1,
+                "collections": [{**SAMPLE_COLLECTION, "title": "Bad\nTitle"}],
+            }).encode(),
+            json.dumps({
+                "schema_version": 1,
+                "generated_at": 1,
+                "collections": [{**SAMPLE_COLLECTION, "author": "Bad\x00Author"}],
+            }).encode(),
+            json.dumps({
+                "schema_version": 1,
+                "generated_at": 1,
+                "collections": [{**SAMPLE_COLLECTION, "description": "Bad\x07Desc"}],
+            }).encode(),
+            json.dumps({
+                "schema_version": 1,
+                "generated_at": 1,
                 "collections": [SAMPLE_COLLECTION, SAMPLE_COLLECTION],
             }).encode(),
         ]

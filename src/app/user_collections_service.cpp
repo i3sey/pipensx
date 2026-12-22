@@ -142,14 +142,23 @@ bool atomicWriteFile(const std::string& path, const std::string& content,
 
     const std::string temporary = path + ".tmp";
     {
-        std::ofstream output(temporary, std::ios::binary | std::ios::trunc);
-        if (!output) {
+        FILE* fp = std::fopen(temporary.c_str(), "wb");
+        if (!fp) {
             error = "Unable to create " + label + " file.";
             return false;
         }
-        output.write(content.data(), static_cast<std::streamsize>(content.size()));
-        output.flush();
-        if (!output.good()) {
+        const bool writeOk =
+            content.empty() ||
+            std::fwrite(content.data(), 1, content.size(), fp) == content.size();
+        const bool flushOk = writeOk && (std::fflush(fp) == 0);
+        if (flushOk) {
+            const int fd = fileno(fp);
+            if (fd >= 0) {
+                (void)fsync(fd);
+            }
+        }
+        const bool closeOk = (std::fclose(fp) == 0);
+        if (!flushOk || !closeOk) {
             unlink(temporary.c_str());
             error = "Unable to write " + label + " file.";
             return false;
@@ -525,6 +534,36 @@ std::string serializeLocalStore(const std::vector<UserCollection>& collections,
     }
     root["collections"] = std::move(arr);
     return root.dump(2) + "\n";
+}
+
+std::string serializeCommunityIndex(
+    const std::vector<CommunityCollection>& collections,
+    int64_t generatedAt) {
+    Json root = Json::object();
+    root["schema_version"] = kSchemaVersion;
+    root["generated_at"] = generatedAt;
+    Json arr = Json::array();
+    for (const CommunityCollection& c : collections) {
+        Json item = Json::object();
+        item["id"] = c.id;
+        item["title"] = c.title;
+        item["description"] = c.description;
+        item["author"] = c.author;
+        item["pubkey"] = c.pubkey;
+        item["title_ids"] = c.titleIds;
+        Json notesObj = Json::object();
+        for (const auto& [tid, note] : c.notes) {
+            if (!note.empty())
+                notesObj[tid] = note;
+        }
+        item["notes"] = std::move(notesObj);
+        item["likes"] = c.likes;
+        item["created_at"] = c.createdAt;
+        item["updated_at"] = c.updatedAt;
+        arr.push_back(std::move(item));
+    }
+    root["collections"] = std::move(arr);
+    return root.dump() + "\n";
 }
 
 std::string extractErrorMessage(const std::string& body, long status) {
@@ -1512,7 +1551,7 @@ std::optional<UserCollection> UserCollectionsService::importCollectionJson(
     auto it = std::find_if(next.begin(), next.end(),
                            [&](const UserCollection& c) { return c.id == id; });
     UserCollection saved;
-    if (it != next.end()) {
+    if (it != next.end() && !it->published) {
         it->title = cleanTitle;
         it->description = cleanDesc;
         it->author = cleanAuthor;
@@ -1521,6 +1560,25 @@ std::optional<UserCollection> UserCollectionsService::importCollectionJson(
         it->updatedAt = now;
         saved = *it;
     } else {
+        // Avoid silently overwriting an existing published collection's remote handle
+        if (it != next.end() && it->published) {
+            std::string freshId;
+            for (int attempt = 0; attempt < 8; ++attempt) {
+                std::string candidate = generateCollectionId(cleanTitle);
+                const bool exists = std::any_of(
+                    next.begin(), next.end(),
+                    [&](const UserCollection& c) { return c.id == candidate; });
+                if (!exists && isValidCollectionId(candidate)) {
+                    freshId = std::move(candidate);
+                    break;
+                }
+            }
+            if (freshId.empty()) {
+                outError = "Unable to allocate unique collection ID.";
+                return std::nullopt;
+            }
+            id = std::move(freshId);
+        }
         saved.id = id;
         saved.title = cleanTitle;
         saved.description = cleanDesc;
@@ -1680,14 +1738,14 @@ bool UserCollectionsService::refreshCommunityIndex(const std::string& proxyUrl,
         etag = communityEtag_;
     }
 
-    auto tryFetch = [&](const std::string& url, bool sendEtag,
+    auto tryFetch = [&](const std::string& url, bool isPrimary,
                         std::string& errOut, bool& notModified) -> bool {
         notModified = false;
         HttpRequest req;
         req.method = "GET";
         req.url = url;
         req.proxyUrl = proxyUrl;
-        if (sendEtag && !etag.empty())
+        if (isPrimary && !etag.empty())
             req.headers.push_back("If-None-Match: " + etag);
 
         const HttpResult res = performHttp(req);
@@ -1695,7 +1753,7 @@ bool UserCollectionsService::refreshCommunityIndex(const std::string& proxyUrl,
             errOut = res.error;
             return false;
         }
-        if (sendEtag && res.status == 304) {
+        if (isPrimary && res.status == 304) {
             notModified = true;
             return true;
         }
@@ -1708,13 +1766,51 @@ bool UserCollectionsService::refreshCommunityIndex(const std::string& proxyUrl,
         if (!parseCommunityIndexJson(res.body, parsed, generatedAt, errOut))
             return false;
 
-        sortCommunityCollections(parsed);
         std::lock_guard<std::mutex> lock(mutex_);
+        // Guard against stale mirror snapshots regressing locally-liked counts to 0
+        // (BUG-087 #8), while reconciling stale local likes when primary confirms 0.
+        bool likesReconciled = false;
+        bool adjustedFromMirror = false;
+        std::unordered_map<std::string, int64_t> prevLikes;
+        for (const CommunityCollection& prev : communityCollections_)
+            prevLikes[prev.id] = prev.likes;
+
+        for (CommunityCollection& col : parsed) {
+            if (!likedSet_.count(col.id))
+                continue;
+            if (col.likes == 0) {
+                if (!isPrimary) {
+                    const auto prevIt = prevLikes.find(col.id);
+                    col.likes = (prevIt != prevLikes.end() && prevIt->second > 0)
+                                    ? prevIt->second
+                                    : 1;
+                    adjustedFromMirror = true;
+                } else if (generatedAt > communityGeneratedAt_) {
+                    // Authoritative primary snapshot is newer and reports 0 likes
+                    // (e.g. collection deleted/recreated); drop stale local like.
+                    likedSet_.erase(col.id);
+                    likedIds_.erase(
+                        std::remove(likedIds_.begin(), likedIds_.end(), col.id),
+                        likedIds_.end());
+                    likesReconciled = true;
+                }
+            }
+        }
+        if (likesReconciled) {
+            std::string localSaveErr;
+            saveLocalLocked(localCollections_, likedIds_, localSaveErr);
+        }
+
+        sortCommunityCollections(parsed);
         std::string saveErr;
-        saveCommunityCacheLocked(res.body, res.etag, saveErr);
+        const std::string cachePayload =
+            adjustedFromMirror ? serializeCommunityIndex(parsed, generatedAt) : res.body;
+        // Only persist Worker ETag when fetched from primary; never clobber it with mirror ETag.
+        const std::string etagToPersist = isPrimary ? res.etag : std::string();
+        saveCommunityCacheLocked(cachePayload, etagToPersist, saveErr);
         communityCollections_ = std::move(parsed);
         communityGeneratedAt_ = generatedAt;
-        if (!res.etag.empty())
+        if (isPrimary && !res.etag.empty())
             communityEtag_ = res.etag;
         ++generation_;
         return true;
@@ -2009,13 +2105,27 @@ bool UserCollectionsService::setCommunityLike(const std::string& collectionId,
     likedSet_.insert(likedIds_.begin(), likedIds_.end());
 
     if (serverLikes.has_value()) {
+        bool updatedCommunity = false;
         for (CommunityCollection& col : communityCollections_) {
             if (col.id == collectionId) {
                 col.likes = *serverLikes;
+                updatedCommunity = true;
                 break;
             }
         }
-        sortCommunityCollections(communityCollections_);
+        if (updatedCommunity) {
+            sortCommunityCollections(communityCollections_);
+            // Persist updated like count to community_index.json so restart never
+            // displays liked=true with stale likes=0 (BUG-087 #8).
+            const int64_t now = static_cast<int64_t>(std::time(nullptr));
+            if (now > communityGeneratedAt_)
+                communityGeneratedAt_ = now;
+            std::string cacheErr;
+            saveCommunityCacheLocked(
+                serializeCommunityIndex(communityCollections_, communityGeneratedAt_),
+                "",
+                cacheErr);
+        }
     }
     ++generation_;
     return true;

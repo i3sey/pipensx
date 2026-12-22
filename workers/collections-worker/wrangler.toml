@@ -2,6 +2,9 @@ name = "pipensx-collections"
 main = "src/index.js"
 compatibility_date = "2026-01-01"
 
+[vars]
+OFFICIAL_PUBKEYS = "ff2d19d2ee60ef440ab4e43cb1243d876b113a405bda65170be4cd2977eb3378"
+
 [[d1_databases]]
 binding = "DB"
 database_name = "pipensx-collections"

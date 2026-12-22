@@ -149,19 +149,31 @@ bool atomicWriteFile(const std::string& path, const std::string& content,
     makeParentDirectories(path);
     const std::string temporary = path + ".tmp";
     {
-        std::ofstream output(temporary, std::ios::binary | std::ios::trunc);
-        if (!output) {
+        FILE* fp = std::fopen(temporary.c_str(), "wb");
+        if (!fp) {
             error = "Unable to create identity file.";
             return false;
         }
-        output.write(content.data(), static_cast<std::streamsize>(content.size()));
-        output.flush();
-        if (!output.good()) {
+        const bool writeOk =
+            content.empty() ||
+            std::fwrite(content.data(), 1, content.size(), fp) == content.size();
+        const bool flushOk = writeOk && (std::fflush(fp) == 0);
+        if (flushOk) {
+            const int fd = fileno(fp);
+            if (fd >= 0) {
+                (void)fsync(fd);
+            }
+        }
+        const bool closeOk = (std::fclose(fp) == 0);
+        if (!flushOk || !closeOk) {
             unlink(temporary.c_str());
             error = "Unable to write identity file.";
             return false;
         }
     }
+#ifndef __SWITCH__
+    (void)chmod(temporary.c_str(), 0600);
+#endif
     if (rename(temporary.c_str(), path.c_str()) == 0)
         return true;
 
@@ -283,7 +295,7 @@ bool IdentityService::generateAndSaveLocked(std::string& error) {
 
     const std::string oldPubHex = pubkeyHex_;
     const std::string oldCreated = createdAt_;
-    const std::array<uint8_t, 32> oldSeed = seed_;
+    std::array<uint8_t, 32> oldSeed = seed_;
     const std::array<uint8_t, 32> oldPub = pubkey_;
     const bool oldHas = hasIdentity_;
 
@@ -299,12 +311,14 @@ bool IdentityService::generateAndSaveLocked(std::string& error) {
     if (!saveLocked(error)) {
         wipeBuffer(seed_.data(), seed_.size());
         seed_ = oldSeed;
+        wipeBuffer(oldSeed.data(), oldSeed.size());
         pubkey_ = oldPub;
         pubkeyHex_ = oldPubHex;
         createdAt_ = oldCreated;
         hasIdentity_ = oldHas;
         return false;
     }
+    wipeBuffer(oldSeed.data(), oldSeed.size());
     return true;
 }
 

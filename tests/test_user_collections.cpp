@@ -715,14 +715,37 @@ void testRemoteWorkerFlows(const std::string& dir) {
     assert(lastPublishedPayload["notes"]["01006a800016e000"] == "Updated via PUT");
     assert(svc.findLocal(col->id)->remoteLikes == 3);
 
-    // 6. Like & Unlike community collection.
+    // 6. Like & Unlike community collection (and verify likes persist in community_index.json across restart).
     assert(svc.setCommunityLike("mirror-pick-55667788", true, "", err));
     assert(svc.isLiked("mirror-pick-55667788"));
     assert(svc.findCommunity("mirror-pick-55667788")->likes == 10);
+    {
+        UserCollectionsService afterLike(dir, &identity);
+        assert(afterLike.load(err));
+        assert(afterLike.loadCachedCommunityIndex(err));
+        assert(afterLike.isLiked("mirror-pick-55667788"));
+        assert(afterLike.findCommunity("mirror-pick-55667788")->likes == 10);
+    }
 
     assert(svc.setCommunityLike("mirror-pick-55667788", false, "", err));
     assert(!svc.isLiked("mirror-pick-55667788"));
     assert(svc.findCommunity("mirror-pick-55667788")->likes == 9);
+
+    // 6b. Importing a JSON with an existing published collection's ID allocates a fresh ID
+    // instead of clobbering the published collection.
+    {
+        const std::string pubId = col->id;
+        const std::string collisionJson =
+            std::string(R"({"schema_version":1,"id":")") + pubId +
+            R"(","title":"Imported Copy","description":"Should not overwrite published","author":"Importer","title_ids":["0100000000010000"]})";
+        auto imported = svc.importCollectionJson(collisionJson, err);
+        assert(imported.has_value());
+        assert(imported->id != pubId);
+        assert(!imported->published);
+        auto stillPub = svc.findLocal(pubId);
+        assert(stillPub && stillPub->published && stillPub->title == col->title);
+        assert(svc.deleteLocal(imported->id, err));
+    }
 
     // 7. Unpublish clears local publish state and prunes remoteId from liked_ids.
     const std::string publishedId = svc.findLocal(col->id)->remoteId;

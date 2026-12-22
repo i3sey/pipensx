@@ -5,7 +5,7 @@ import { DatabaseSync } from "node:sqlite";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 
-import { handleRequest, sha256Hex, canonicalString } from "../src/index.js";
+import { handleRequest, sha256Hex, canonicalString, normalizeIpForRateLimit } from "../src/index.js";
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const SCHEMA_SQL = readFileSync(join(__dirname, "../schema.sql"), "utf8");
@@ -158,10 +158,10 @@ test("health endpoint and CORS preflight", async () => {
 test("full CRUD, ownership, likes, idempotency, index sorting, ETag and edge cache", async () => {
   const db = createMockD1();
   const cache = createMockCache();
-  const env = { DB: db };
   const ctx = { waitUntil(p) { return p; } };
   const now = 1766000000;
   const alice = await generateIdentity();
+  const env = { DB: db, OFFICIAL_PUBKEYS: alice.pubkey };
   const bob = await generateIdentity();
 
   try {
@@ -533,10 +533,10 @@ test("enforces D1 rate limits on write endpoints", async () => {
 test("supports per-game UTF-8 notes, items alias, validation, and 32 KiB body limit", async () => {
   const db = createMockD1();
   const cache = createMockCache();
-  const env = { DB: db };
   const ctx = { waitUntil(p) { return p; } };
   const now = 1766000000;
   const alice = await generateIdentity();
+  const env = { DB: db, OFFICIAL_PUBKEYS: alice.pubkey };
 
   try {
     // Create with Russian UTF-8 notes (and empty/whitespace note omitted)
@@ -725,7 +725,7 @@ test("supports per-game UTF-8 notes, items alias, validation, and 32 KiB body li
     const largePayload = {
       id: "large-ru-collection",
       title: "Большая коллекция",
-      author: "pipensx",
+      author: "Alice",
       title_ids: manyIds,
       notes: manyNotes,
     };
@@ -742,6 +742,176 @@ test("supports per-game UTF-8 notes, items alias, validation, and 32 KiB body li
     const largeCreated = await largeRes.json();
     assert.equal(largeCreated.title_ids.length, 100);
     assert.equal(Object.keys(largeCreated.notes).length, 100);
+  } finally {
+    db.close();
+  }
+});
+
+test("hardening: zero title ID, bad percent-encoding, reserved authors, moderation, IPv6 /64, HEAD, summary & pagination", async () => {
+  const db = createMockD1();
+  const cache = createMockCache();
+  const alice = await generateIdentity();
+  const official = await generateIdentity();
+  const banned = await generateIdentity();
+  const env = { DB: db, OFFICIAL_PUBKEYS: official.pubkey, IP_HASH_PEPPER: "test-pepper" };
+  const ctx = { waitUntil(p) { return p; } };
+  const now = 1766100000;
+
+  try {
+    // IPv6 /64 normalization groups addresses from same /64
+    assert.equal(
+      normalizeIpForRateLimit("2001:db8:abcd:12::1"),
+      normalizeIpForRateLimit("2001:db8:abcd:12:ffff:ffff:ffff:9999")
+    );
+    assert.notEqual(
+      normalizeIpForRateLimit("2001:db8:abcd:12::1"),
+      normalizeIpForRateLimit("2001:db8:abcd:13::1")
+    );
+    assert.equal(normalizeIpForRateLimit("::ffff:198.51.100.7"), "198.51.100.7");
+
+    // Malformed percent-encoding returns 400 (never 500 URIError)
+    let res = await handleRequest(new Request("https://collections.test/v1/collections/%E0%A4%A"), env, ctx, { nowSec: now });
+    assert.equal(res.status, 400);
+    assert.equal((await res.json()).error, "invalid_id");
+
+    res = await handleRequest(new Request("https://collections.test/v1/collections/%61bc/like", { method: "POST" }), env, ctx, { nowSec: now });
+    assert.equal(res.status, 400);
+    assert.equal((await res.json()).error, "invalid_id");
+
+    // All-zero Title ID rejected
+    res = await handleRequest(
+      await signedRequest(alice, "POST", "/v1/collections", {
+        title: "Zero ID Test",
+        author: "Alice",
+        title_ids: ["0000000000000000"],
+      }, { timestamp: now }),
+      env,
+      ctx,
+      { nowSec: now, cache }
+    );
+    assert.equal(res.status, 400);
+    assert.equal((await res.json()).error, "invalid_title_id");
+
+    // Reserved author blocked for regular pubkey, allowed for OFFICIAL_PUBKEYS
+    res = await handleRequest(
+      await signedRequest(alice, "POST", "/v1/collections", {
+        title: "Fake Official",
+        author: "pipensx",
+        title_ids: ["01007ef00011e000"],
+      }, { timestamp: now }),
+      env,
+      ctx,
+      { nowSec: now, cache }
+    );
+    assert.equal(res.status, 403);
+    assert.equal((await res.json()).error, "reserved_author");
+
+    res = await handleRequest(
+      await signedRequest(official, "POST", "/v1/collections", {
+        id: "official-zelda",
+        title: "Official Zelda",
+        description: "Curated Hyrule picks",
+        author: "pipensx",
+        title_ids: [
+          "01007ef00011e000",
+          "0100f2c0115b6000",
+          "01006bb00c6f0000",
+          "01002da013484000",
+          "01008cf01baac000",
+          "0100000000010000",
+          "01006a800016e000",
+        ],
+        notes: { "01007ef00011e000": "Must play" },
+      }, { timestamp: now }),
+      env,
+      ctx,
+      { nowSec: now, cache }
+    );
+    assert.equal(res.status, 201);
+
+    // Second collection by Alice (newer)
+    res = await handleRequest(
+      await signedRequest(alice, "POST", "/v1/collections", {
+        id: "alice-indies",
+        title: "Alice Indie Picks",
+        description: "Cozy games",
+        author: "Alice",
+        title_ids: ["0100000000010000"],
+      }, { timestamp: now + 10 }),
+      env,
+      ctx,
+      { nowSec: now + 10, cache }
+    );
+    assert.equal(res.status, 201);
+
+    // O(1) like idempotency & no-op unlike
+    res = await handleRequest(
+      await signedRequest(alice, "POST", "/v1/collections/official-zelda/like", null, { timestamp: now + 11 }),
+      env,
+      ctx,
+      { nowSec: now + 11, cache }
+    );
+    assert.equal(res.status, 200);
+    assert.deepEqual(await res.json(), { id: "official-zelda", likes: 1, liked: true });
+
+    // Duplicate like stays 1
+    res = await handleRequest(
+      await signedRequest(alice, "POST", "/v1/collections/official-zelda/like", null, { timestamp: now + 12 }),
+      env,
+      ctx,
+      { nowSec: now + 12, cache }
+    );
+    assert.equal(res.status, 200);
+    assert.deepEqual(await res.json(), { id: "official-zelda", likes: 1, liked: true });
+
+    // HEAD /v1/index.json and GET /v1/index_summary.json
+    res = await handleRequest(new Request("https://collections.test/v1/index.json", { method: "HEAD" }), env, ctx, { nowSec: now + 13, cache });
+    assert.equal(res.status, 200);
+    assert.ok(res.headers.get("ETag"));
+    assert.equal(await res.text(), "");
+
+    res = await handleRequest(new Request("https://collections.test/v1/index_summary.json"), env, ctx, { nowSec: now + 13, cache });
+    assert.equal(res.status, 200);
+    const summary = await res.json();
+    assert.equal(summary.collections.length, 2);
+    assert.equal(summary.collections[0].id, "official-zelda");
+    assert.equal(summary.collections[0].item_count, 7);
+    assert.equal(summary.collections[0].notes_count, 1);
+    assert.equal(summary.collections[0].preview_title_ids.length, 6);
+    assert.equal(summary.collections[0].title_ids, undefined);
+
+    // Paginated GET /v1/collections with sort=new and search q=
+    res = await handleRequest(new Request("https://collections.test/v1/collections?sort=new&limit=1&offset=0"), env, ctx, { nowSec: now + 14 });
+    assert.equal(res.status, 200);
+    let page = await res.json();
+    assert.equal(page.total, 2);
+    assert.equal(page.collections.length, 1);
+    assert.equal(page.collections[0].id, "alice-indies");
+
+    res = await handleRequest(new Request("https://collections.test/v1/collections?q=Hyrule"), env, ctx, { nowSec: now + 14 });
+    assert.equal(res.status, 200);
+    page = await res.json();
+    assert.equal(page.total, 1);
+    assert.equal(page.collections[0].id, "official-zelda");
+
+    // Moderation: hidden collection and banned pubkey are excluded
+    await db.prepare("UPDATE collections SET hidden = 1 WHERE id = ?1").bind("alice-indies").run();
+    res = await handleRequest(new Request("https://collections.test/v1/collections/alice-indies"), env, ctx, { nowSec: now + 15 });
+    assert.equal(res.status, 404);
+
+    await db.prepare("INSERT INTO banned_pubkeys (pubkey, reason, created_at) VALUES (?1, ?2, ?3)").bind(banned.pubkey, "spam", now + 15).run();
+    res = await handleRequest(
+      await signedRequest(banned, "POST", "/v1/collections", {
+        title: "Spam List",
+        author: "Spammer",
+        title_ids: ["01007ef00011e000"],
+      }, { timestamp: now + 16 }),
+      env,
+      ctx,
+      { nowSec: now + 16, cache }
+    );
+    assert.equal(res.status, 403);
+    assert.equal((await res.json()).error, "banned");
   } finally {
     db.close();
   }

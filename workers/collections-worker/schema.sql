@@ -7,12 +7,21 @@ CREATE TABLE IF NOT EXISTS collections (
   title_ids_json TEXT NOT NULL,
   notes_json TEXT NOT NULL DEFAULT '{}',
   likes_count INTEGER NOT NULL DEFAULT 0,
+  hidden INTEGER NOT NULL DEFAULT 0,
   created_at INTEGER NOT NULL,
   updated_at INTEGER NOT NULL
 );
 
 CREATE INDEX IF NOT EXISTS idx_collections_pubkey ON collections(pubkey);
 CREATE INDEX IF NOT EXISTS idx_collections_rank ON collections(likes_count DESC, updated_at DESC, id ASC);
+CREATE INDEX IF NOT EXISTS idx_collections_visible_rank ON collections(hidden, likes_count DESC, updated_at DESC, id ASC);
+CREATE INDEX IF NOT EXISTS idx_collections_visible_new ON collections(hidden, updated_at DESC, id ASC);
+
+CREATE TABLE IF NOT EXISTS banned_pubkeys (
+  pubkey TEXT PRIMARY KEY,
+  reason TEXT NOT NULL DEFAULT '',
+  created_at INTEGER NOT NULL
+);
 
 CREATE TABLE IF NOT EXISTS collection_likes (
   collection_id TEXT NOT NULL,

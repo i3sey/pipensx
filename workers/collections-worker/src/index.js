@@ -19,8 +19,23 @@ const RATE_LIMITS = {
 const HEX64_RE = /^[0-9a-f]{64}$/;
 const HEX128_RE = /^[0-9a-f]{128}$/;
 const TITLE_ID_RE = /^[0-9a-f]{16}$/;
+const ZERO_TITLE_ID = "0000000000000000";
 const COLLECTION_ID_RE = /^[a-z0-9][a-z0-9_-]{2,63}$/;
 const TIMESTAMP_RE = /^\d{1,12}$/;
+const RESERVED_AUTHORS = new Set([
+  "pipensx",
+  "admin",
+  "administrator",
+  "moderator",
+  "mod",
+  "official",
+  "system",
+  "support",
+  "langegen",
+]);
+const SUMMARY_PREVIEW_COUNT = 6;
+const DEFAULT_PAGE_LIMIT = 50;
+const MAX_PAGE_LIMIT = 100;
 
 const FORBIDDEN_PROTOCOL_RE = /(?:https?:\/\/|ftp:\/\/|magnet:)/i;
 const FORBIDDEN_EXT_RE = /\.(?:nsp|xci|nsz|xcz|torrent)(?:$|[\s/\\?#.,;:!?)}\]"'])/i;
@@ -29,7 +44,7 @@ const CTRL_ALLOW_NEWLINE_RE = /[\u0000-\u0009\u000b-\u001f\u007f]/;
 
 const CORS_HEADERS = {
   "Access-Control-Allow-Origin": "*",
-  "Access-Control-Allow-Methods": "GET, POST, PUT, DELETE, OPTIONS",
+  "Access-Control-Allow-Methods": "GET, HEAD, POST, PUT, DELETE, OPTIONS",
   "Access-Control-Allow-Headers": "Content-Type, X-PubKey, X-Timestamp, X-Signature, If-None-Match",
   "Access-Control-Expose-Headers": "ETag",
 };
@@ -96,6 +111,70 @@ export function slugifyTitle(title) {
     .slice(0, 50)
     .replace(/-+$/g, "");
   return ascii.length >= 3 ? ascii : "col";
+}
+
+export function isValidTitleId(value) {
+  return typeof value === "string" && TITLE_ID_RE.test(value) && value !== ZERO_TITLE_ID;
+}
+
+export function normalizeIpForRateLimit(rawIp) {
+  const ip = typeof rawIp === "string" ? rawIp.trim().toLowerCase() : "";
+  if (!ip) return "unknown";
+  // Strip IPv4-mapped IPv6 prefix if present
+  if (ip.startsWith("::ffff:") && ip.includes(".")) {
+    return ip.slice(7);
+  }
+  if (!ip.includes(":")) {
+    return ip;
+  }
+  // Normalize IPv6 to /64 prefix so rotating host bits within one /64 shares a bucket
+  const zoneIdx = ip.indexOf("%");
+  const clean = zoneIdx >= 0 ? ip.slice(0, zoneIdx) : ip;
+  const parts = clean.split("::");
+  if (parts.length > 2) return clean;
+  const left = parts[0] ? parts[0].split(":").filter(Boolean) : [];
+  const right = parts.length === 2 && parts[1] ? parts[1].split(":").filter(Boolean) : [];
+  const missing = 8 - (left.length + right.length);
+  if (missing < 0 || (parts.length === 1 && missing !== 0)) return clean;
+  const full = [
+    ...left,
+    ...new Array(parts.length === 2 ? missing : 0).fill("0"),
+    ...right,
+  ];
+  if (full.length !== 8) return clean;
+  return `${full.slice(0, 4).map((g) => g.padStart(4, "0")).join(":")}::/64`;
+}
+
+function isOfficialPubkey(pubkey, env) {
+  const raw = env && typeof env.OFFICIAL_PUBKEYS === "string" ? env.OFFICIAL_PUBKEYS : "";
+  if (!raw) return false;
+  return raw
+    .split(",")
+    .map((s) => s.trim().toLowerCase())
+    .filter(Boolean)
+    .includes(pubkey);
+}
+
+function isReservedAuthor(author) {
+  const normalized = author.trim().toLowerCase().replace(/[\s._-]+/g, "");
+  return RESERVED_AUTHORS.has(normalized);
+}
+
+function formatSummaryRow(row) {
+  const full = formatCollectionRow(row);
+  return {
+    id: full.id,
+    title: full.title,
+    description: full.description,
+    author: full.author,
+    pubkey: full.pubkey,
+    item_count: full.title_ids.length,
+    notes_count: Object.keys(full.notes).length,
+    preview_title_ids: full.title_ids.slice(0, SUMMARY_PREVIEW_COUNT),
+    likes: full.likes,
+    created_at: full.created_at,
+    updated_at: full.updated_at,
+  };
 }
 
 function generateCollectionId(title) {
@@ -231,10 +310,10 @@ export function validateCollectionPayload(payload, { requireId = false, expected
       };
     }
     for (const rawId of payload.title_ids) {
-      if (typeof rawId !== "string" || !TITLE_ID_RE.test(rawId)) {
+      if (!isValidTitleId(rawId)) {
         return {
           error: "invalid_title_id",
-          message: "Every Title ID must be exactly 16 lowercase hexadecimal characters.",
+          message: "Every Title ID must be 16 non-zero lowercase hexadecimal characters.",
         };
       }
       if (!seen.has(rawId)) {
@@ -257,10 +336,10 @@ export function validateCollectionPayload(payload, { requireId = false, expected
         };
       }
       const rawId = item.title_id;
-      if (typeof rawId !== "string" || !TITLE_ID_RE.test(rawId)) {
+      if (!isValidTitleId(rawId)) {
         return {
           error: "invalid_title_id",
-          message: "Every Title ID must be exactly 16 lowercase hexadecimal characters.",
+          message: "Every Title ID must be 16 non-zero lowercase hexadecimal characters.",
         };
       }
       if (!seen.has(rawId)) {
@@ -287,10 +366,10 @@ export function validateCollectionPayload(payload, { requireId = false, expected
       return { error: "invalid_notes", message: "notes must be a JSON object mapping title_id to text." };
     }
     for (const [rawId, rawNote] of Object.entries(payload.notes)) {
-      if (!TITLE_ID_RE.test(rawId)) {
+      if (!isValidTitleId(rawId)) {
         return {
           error: "invalid_notes",
-          message: "notes keys must be 16 lowercase hexadecimal Title IDs.",
+          message: "notes keys must be 16 non-zero lowercase hexadecimal Title IDs.",
         };
       }
       if (!seen.has(rawId)) {
@@ -417,13 +496,16 @@ async function consumeRateLimit(db, key, limit, nowSec) {
   return { allowed: true, retryAfter: 0 };
 }
 
-async function enforceRateLimits(request, db, pubkey, kind, nowSec, ctx) {
+async function enforceRateLimits(request, env, pubkey, kind, nowSec, ctx) {
+  const db = env.DB;
   const limits = RATE_LIMITS[kind];
   const pkCheck = await consumeRateLimit(db, `pk:${pubkey}:${kind}`, limits.pubkey, nowSec);
   if (!pkCheck.allowed) return pkCheck;
 
-  const ip = request.headers.get("CF-Connecting-IP") || request.headers.get("X-Forwarded-For") || "unknown";
-  const ipHash = (await sha256Hex(encoder.encode(ip))).slice(0, 16);
+  const rawIp = request.headers.get("CF-Connecting-IP") || request.headers.get("X-Forwarded-For") || "unknown";
+  const normalizedIp = normalizeIpForRateLimit(rawIp);
+  const pepper = typeof env.IP_HASH_PEPPER === "string" ? env.IP_HASH_PEPPER : "";
+  const ipHash = (await sha256Hex(encoder.encode(`${pepper}:${normalizedIp}`))).slice(0, 16);
   const ipCheck = await consumeRateLimit(db, `ip:${ipHash}:${kind}`, limits.ip, nowSec);
   if (!ipCheck.allowed) return ipCheck;
 
@@ -441,17 +523,26 @@ async function enforceRateLimits(request, db, pubkey, kind, nowSec, ctx) {
   return { allowed: true, retryAfter: 0 };
 }
 
-function getIndexCacheKey(requestUrl) {
-  const cacheUrl = new URL("/v1/index.json", requestUrl);
+async function isPubkeyBanned(db, pubkey) {
+  const row = await db
+    .prepare("SELECT pubkey FROM banned_pubkeys WHERE pubkey = ?1")
+    .bind(pubkey)
+    .first();
+  return Boolean(row);
+}
+
+function getCacheKeyForPath(requestUrl, targetPath) {
+  const cacheUrl = new URL(targetPath, requestUrl);
   return new Request(cacheUrl.toString(), { method: "GET" });
 }
 
 function purgeIndexCache(requestUrl, ctx, cacheOverride) {
   const cache = cacheOverride !== undefined ? cacheOverride : globalThis.caches?.default;
   if (!cache) return;
-  const promise = cache.delete(getIndexCacheKey(requestUrl)).catch(() => {});
+  const p1 = cache.delete(getCacheKeyForPath(requestUrl, "/v1/index.json")).catch(() => {});
+  const p2 = cache.delete(getCacheKeyForPath(requestUrl, "/v1/index_summary.json")).catch(() => {});
   if (ctx && typeof ctx.waitUntil === "function") {
-    ctx.waitUntil(promise);
+    ctx.waitUntil(Promise.all([p1, p2]));
   }
 }
 
@@ -464,9 +555,10 @@ function etagMatches(ifNoneMatch, etag) {
     .some((part) => part === etag || part === `W/${etag}`);
 }
 
-async function handleGetIndex(request, env, ctx, nowSec, cacheOverride) {
+async function handleGetIndex(request, env, ctx, nowSec, cacheOverride, { summary = false, headOnly = false } = {}) {
   const cache = cacheOverride !== undefined ? cacheOverride : globalThis.caches?.default;
-  const cacheKey = getIndexCacheKey(request.url);
+  const cachePath = summary ? "/v1/index_summary.json" : "/v1/index.json";
+  const cacheKey = getCacheKeyForPath(request.url, cachePath);
   const ifNoneMatch = request.headers.get("If-None-Match");
 
   if (cache) {
@@ -487,19 +579,23 @@ async function handleGetIndex(request, env, ctx, nowSec, cacheOverride) {
       for (const [k, v] of Object.entries(CORS_HEADERS)) {
         headers.set(k, v);
       }
-      return new Response(cached.body, { status: 200, headers });
+      return new Response(headOnly ? null : cached.body, { status: 200, headers });
     }
   }
 
   const result = await env.DB
     .prepare(
-      `SELECT id, pubkey, title, description, author, title_ids_json, notes_json, likes_count, created_at, updated_at
-       FROM collections
-       ORDER BY likes_count DESC, updated_at DESC, id ASC`
+      `SELECT c.id, c.pubkey, c.title, c.description, c.author, c.title_ids_json, c.notes_json,
+              c.likes_count, c.created_at, c.updated_at
+       FROM collections c
+       LEFT JOIN banned_pubkeys b ON b.pubkey = c.pubkey
+       WHERE c.hidden = 0 AND b.pubkey IS NULL
+       ORDER BY c.likes_count DESC, c.updated_at DESC, c.id ASC`
     )
     .all();
 
-  const collections = (result.results || []).map(formatCollectionRow);
+  const rows = result.results || [];
+  const collections = summary ? rows.map(formatSummaryRow) : rows.map(formatCollectionRow);
   const payload = JSON.stringify({
     schema_version: SCHEMA_VERSION,
     generated_at: nowSec,
@@ -523,11 +619,91 @@ async function handleGetIndex(request, env, ctx, nowSec, cacheOverride) {
     }
   }
 
+  // Optional static snapshot offload to R2 when SNAPSHOT_BUCKET binding is configured
+  if (env.SNAPSHOT_BUCKET && typeof env.SNAPSHOT_BUCKET.put === "function") {
+    const r2Key = summary ? "v1/index_summary.json" : "v1/index.json";
+    const r2Promise = env.SNAPSHOT_BUCKET
+      .put(r2Key, payload, {
+        httpMetadata: {
+          contentType: "application/json; charset=utf-8",
+          cacheControl: `public, max-age=${INDEX_CACHE_TTL_SEC}, s-maxage=${INDEX_S_MAXAGE_SEC}`,
+        },
+      })
+      .catch(() => {});
+    if (ctx && typeof ctx.waitUntil === "function") {
+      ctx.waitUntil(r2Promise);
+    }
+  }
+
   if (etagMatches(ifNoneMatch, etag)) {
     return new Response(null, { status: 304, headers });
   }
 
-  return new Response(payload, { status: 200, headers });
+  return new Response(headOnly ? null : payload, { status: 200, headers });
+}
+
+async function handleListCollections(request, env) {
+  const url = new URL(request.url);
+  const rawSort = (url.searchParams.get("sort") || "popular").toLowerCase();
+  const sort = rawSort === "new" ? "new" : "popular";
+  const rawOffset = Number.parseInt(url.searchParams.get("offset") || "0", 10);
+  const rawLimit = Number.parseInt(url.searchParams.get("limit") || String(DEFAULT_PAGE_LIMIT), 10);
+  const offset = Number.isFinite(rawOffset) && rawOffset > 0 ? rawOffset : 0;
+  const limit = Number.isFinite(rawLimit)
+    ? Math.max(1, Math.min(MAX_PAGE_LIMIT, rawLimit))
+    : DEFAULT_PAGE_LIMIT;
+  const q = (url.searchParams.get("q") || "").trim();
+
+  const orderClause =
+    sort === "new"
+      ? "ORDER BY c.updated_at DESC, c.likes_count DESC, c.id ASC"
+      : "ORDER BY c.likes_count DESC, c.updated_at DESC, c.id ASC";
+
+  let whereClause = "WHERE c.hidden = 0 AND b.pubkey IS NULL";
+  const bindParams = [];
+  if (q.length > 0 && q.length <= 64) {
+    const escaped = q.replace(/[\\%_]/g, "\\$&");
+    whereClause +=
+      " AND (LOWER(c.title) LIKE LOWER(?) ESCAPE '\\' OR LOWER(c.description) LIKE LOWER(?) ESCAPE '\\' OR LOWER(c.author) LIKE LOWER(?) ESCAPE '\\')";
+    const pat = `%${escaped}%`;
+    bindParams.push(pat, pat, pat);
+  }
+
+  const totalRow = await env.DB
+    .prepare(
+      `SELECT COUNT(*) AS cnt
+       FROM collections c
+       LEFT JOIN banned_pubkeys b ON b.pubkey = c.pubkey
+       ${whereClause}`
+    )
+    .bind(...bindParams)
+    .first();
+
+  const rowsResult = await env.DB
+    .prepare(
+      `SELECT c.id, c.pubkey, c.title, c.description, c.author, c.title_ids_json, c.notes_json,
+              c.likes_count, c.created_at, c.updated_at
+       FROM collections c
+       LEFT JOIN banned_pubkeys b ON b.pubkey = c.pubkey
+       ${whereClause}
+       ${orderClause}
+       LIMIT ? OFFSET ?`
+    )
+    .bind(...bindParams, limit, offset)
+    .all();
+
+  return jsonResponse(
+    {
+      schema_version: SCHEMA_VERSION,
+      total: Number(totalRow?.cnt || 0),
+      offset,
+      limit,
+      sort,
+      collections: (rowsResult.results || []).map(formatSummaryRow),
+    },
+    200,
+    { "Cache-Control": `public, max-age=30, s-maxage=60` }
+  );
 }
 
 async function handleGetCollection(db, id) {
@@ -536,8 +712,11 @@ async function handleGetCollection(db, id) {
   }
   const row = await db
     .prepare(
-      `SELECT id, pubkey, title, description, author, title_ids_json, notes_json, likes_count, created_at, updated_at
-       FROM collections WHERE id = ?1`
+      `SELECT c.id, c.pubkey, c.title, c.description, c.author, c.title_ids_json, c.notes_json,
+              c.likes_count, c.created_at, c.updated_at
+       FROM collections c
+       LEFT JOIN banned_pubkeys b ON b.pubkey = c.pubkey
+       WHERE c.id = ?1 AND c.hidden = 0 AND b.pubkey IS NULL`
     )
     .bind(id)
     .first();
@@ -572,7 +751,11 @@ async function handlePostCollection(request, env, ctx, path, nowSec, cacheOverri
     return errorResponse(auth.error, auth.status, auth.message, auth.extra);
   }
 
-  const rl = await enforceRateLimits(request, env.DB, auth.pubkey, "write", nowSec, ctx);
+  if (await isPubkeyBanned(env.DB, auth.pubkey)) {
+    return errorResponse("banned", 403, "This identity is banned from publishing.");
+  }
+
+  const rl = await enforceRateLimits(request, env, auth.pubkey, "write", nowSec, ctx);
   if (!rl.allowed) {
     return errorResponse(
       "rate_limited",
@@ -594,67 +777,96 @@ async function handlePostCollection(request, env, ctx, path, nowSec, cacheOverri
   }
 
   const data = validated.value;
-  const id = data.id || generateCollectionId(data.title);
+  if (isReservedAuthor(data.author) && !isOfficialPubkey(auth.pubkey, env)) {
+    return errorResponse("reserved_author", 403, "This author name is reserved.");
+  }
+
   const titleIdsJson = JSON.stringify(data.title_ids);
   const notesJson = JSON.stringify(data.notes);
 
-  const existing = await env.DB
-    .prepare(
-      `SELECT id, pubkey, likes_count, created_at FROM collections WHERE id = ?1`
-    )
-    .bind(id)
-    .first();
-
-  if (existing) {
-    if (existing.pubkey !== auth.pubkey) {
-      return errorResponse("forbidden", 403, "You do not own this collection.");
-    }
-    await env.DB
+  let id = data.id;
+  if (id) {
+    const existing = await env.DB
       .prepare(
-        `UPDATE collections
-         SET title = ?1, description = ?2, author = ?3, title_ids_json = ?4, notes_json = ?5, updated_at = ?6
-         WHERE id = ?7 AND pubkey = ?8`
+        `SELECT id, pubkey, likes_count, created_at FROM collections WHERE id = ?1`
       )
-      .bind(data.title, data.description, data.author, titleIdsJson, notesJson, nowSec, id, auth.pubkey)
-      .run();
+      .bind(id)
+      .first();
 
-    purgeIndexCache(request.url, ctx, cacheOverride);
-    return jsonResponse(
-      {
-        id,
-        title: data.title,
-        description: data.description,
-        author: data.author,
-        pubkey: auth.pubkey,
-        title_ids: data.title_ids,
-        notes: data.notes,
-        likes: Number(existing.likes_count || 0),
-        created_at: Number(existing.created_at),
-        updated_at: nowSec,
-      },
-      200
-    );
+    if (existing) {
+      if (existing.pubkey !== auth.pubkey) {
+        return errorResponse("forbidden", 403, "You do not own this collection.");
+      }
+      await env.DB
+        .prepare(
+          `UPDATE collections
+           SET title = ?1, description = ?2, author = ?3, title_ids_json = ?4, notes_json = ?5, updated_at = ?6
+           WHERE id = ?7 AND pubkey = ?8`
+        )
+        .bind(data.title, data.description, data.author, titleIdsJson, notesJson, nowSec, id, auth.pubkey)
+        .run();
+
+      purgeIndexCache(request.url, ctx, cacheOverride);
+      return jsonResponse(
+        {
+          id,
+          title: data.title,
+          description: data.description,
+          author: data.author,
+          pubkey: auth.pubkey,
+          title_ids: data.title_ids,
+          notes: data.notes,
+          likes: Number(existing.likes_count || 0),
+          created_at: Number(existing.created_at),
+          updated_at: nowSec,
+        },
+        200
+      );
+    }
+  } else {
+    for (let attempt = 0; attempt < 3; attempt++) {
+      const candidate = generateCollectionId(data.title);
+      const clash = await env.DB
+        .prepare("SELECT id FROM collections WHERE id = ?1")
+        .bind(candidate)
+        .first();
+      if (!clash) {
+        id = candidate;
+        break;
+      }
+    }
+    if (!id) {
+      return errorResponse("id_collision", 503, "Could not allocate a unique collection ID.");
+    }
   }
 
-  const countRow = await env.DB
-    .prepare("SELECT COUNT(*) AS cnt FROM collections WHERE pubkey = ?1")
-    .bind(auth.pubkey)
-    .first();
-  if (Number(countRow?.cnt || 0) >= MAX_COLLECTIONS_PER_PUBKEY) {
+  // Atomic per-pubkey cap enforcement (avoids TOCTOU race on concurrent POSTs)
+  const insertResult = await env.DB
+    .prepare(
+      `INSERT INTO collections (id, pubkey, title, description, author, title_ids_json, notes_json, likes_count, hidden, created_at, updated_at)
+       SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, 0, 0, ?8, ?8
+       WHERE (SELECT COUNT(*) FROM collections WHERE pubkey = ?2) < ?9`
+    )
+    .bind(
+      id,
+      auth.pubkey,
+      data.title,
+      data.description,
+      data.author,
+      titleIdsJson,
+      notesJson,
+      nowSec,
+      MAX_COLLECTIONS_PER_PUBKEY
+    )
+    .run();
+
+  if (Number(insertResult?.meta?.changes || 0) === 0) {
     return errorResponse(
       "limit_exceeded",
       403,
       `Maximum of ${MAX_COLLECTIONS_PER_PUBKEY} collections per identity reached.`
     );
   }
-
-  await env.DB
-    .prepare(
-      `INSERT INTO collections (id, pubkey, title, description, author, title_ids_json, notes_json, likes_count, created_at, updated_at)
-       VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 0, ?8, ?8)`
-    )
-    .bind(id, auth.pubkey, data.title, data.description, data.author, titleIdsJson, notesJson, nowSec)
-    .run();
 
   purgeIndexCache(request.url, ctx, cacheOverride);
   return jsonResponse(
@@ -689,7 +901,11 @@ async function handlePutCollection(request, env, ctx, path, id, nowSec, cacheOve
     return errorResponse(auth.error, auth.status, auth.message, auth.extra);
   }
 
-  const rl = await enforceRateLimits(request, env.DB, auth.pubkey, "write", nowSec, ctx);
+  if (await isPubkeyBanned(env.DB, auth.pubkey)) {
+    return errorResponse("banned", 403, "This identity is banned from editing.");
+  }
+
+  const rl = await enforceRateLimits(request, env, auth.pubkey, "write", nowSec, ctx);
   if (!rl.allowed) {
     return errorResponse(
       "rate_limited",
@@ -710,6 +926,11 @@ async function handlePutCollection(request, env, ctx, path, id, nowSec, cacheOve
     return errorResponse(validated.error, 400, validated.message);
   }
 
+  const data = validated.value;
+  if (isReservedAuthor(data.author) && !isOfficialPubkey(auth.pubkey, env)) {
+    return errorResponse("reserved_author", 403, "This author name is reserved.");
+  }
+
   const existing = await env.DB
     .prepare("SELECT id, pubkey, likes_count, created_at FROM collections WHERE id = ?1")
     .bind(id)
@@ -721,7 +942,6 @@ async function handlePutCollection(request, env, ctx, path, id, nowSec, cacheOve
     return errorResponse("forbidden", 403, "You do not own this collection.");
   }
 
-  const data = validated.value;
   await env.DB
     .prepare(
       `UPDATE collections
@@ -773,7 +993,7 @@ async function handleDeleteCollection(request, env, ctx, path, id, nowSec, cache
     return errorResponse(auth.error, auth.status, auth.message, auth.extra);
   }
 
-  const rl = await enforceRateLimits(request, env.DB, auth.pubkey, "write", nowSec, ctx);
+  const rl = await enforceRateLimits(request, env, auth.pubkey, "write", nowSec, ctx);
   if (!rl.allowed) {
     return errorResponse(
       "rate_limited",
@@ -819,7 +1039,11 @@ async function handleLike(request, env, ctx, path, id, addLike, nowSec, cacheOve
     return errorResponse(auth.error, auth.status, auth.message, auth.extra);
   }
 
-  const rl = await enforceRateLimits(request, env.DB, auth.pubkey, "like", nowSec, ctx);
+  if (await isPubkeyBanned(env.DB, auth.pubkey)) {
+    return errorResponse("banned", 403, "This identity is banned.");
+  }
+
+  const rl = await enforceRateLimits(request, env, auth.pubkey, "like", nowSec, ctx);
   if (!rl.allowed) {
     return errorResponse(
       "rate_limited",
@@ -831,38 +1055,54 @@ async function handleLike(request, env, ctx, path, id, addLike, nowSec, cacheOve
   }
 
   const existing = await env.DB
-    .prepare("SELECT id FROM collections WHERE id = ?1")
+    .prepare(
+      `SELECT c.id, c.likes_count
+       FROM collections c
+       LEFT JOIN banned_pubkeys b ON b.pubkey = c.pubkey
+       WHERE c.id = ?1 AND c.hidden = 0 AND b.pubkey IS NULL`
+    )
     .bind(id)
     .first();
   if (!existing) {
     return errorResponse("not_found", 404, "Collection not found.");
   }
 
-  const mutateStmt = addLike
-    ? env.DB
+  // O(1) like update: mutate collection_likes first and only touch collections.likes_count if a row changed.
+  const mutateRes = addLike
+    ? await env.DB
         .prepare("INSERT OR IGNORE INTO collection_likes (collection_id, pubkey, created_at) VALUES (?1, ?2, ?3)")
         .bind(id, auth.pubkey, nowSec)
-    : env.DB
+        .run()
+    : await env.DB
         .prepare("DELETE FROM collection_likes WHERE collection_id = ?1 AND pubkey = ?2")
-        .bind(id, auth.pubkey);
+        .bind(id, auth.pubkey)
+        .run();
 
-  const results = await env.DB.batch([
-    mutateStmt,
-    env.DB
+  const changed = Number(mutateRes?.meta?.changes || 0) > 0;
+  let likes = Number(existing.likes_count || 0);
+  if (changed) {
+    const delta = addLike ? 1 : -1;
+    const updated = await env.DB
       .prepare(
         `UPDATE collections
-         SET likes_count = (SELECT COUNT(*) FROM collection_likes WHERE collection_id = ?1)
-         WHERE id = ?1`
+         SET likes_count = MAX(0, likes_count + ?1)
+         WHERE id = ?2
+         RETURNING likes_count`
       )
-      .bind(id),
-    env.DB.prepare("SELECT likes_count FROM collections WHERE id = ?1").bind(id),
-  ]);
+      .bind(delta, id)
+      .first();
+    likes = Number(updated?.likes_count ?? Math.max(0, likes + delta));
+    purgeIndexCache(request.url, ctx, cacheOverride);
+  }
 
-  const countRow = results[2]?.results?.[0];
-  const likes = Number(countRow?.likes_count || 0);
-
-  purgeIndexCache(request.url, ctx, cacheOverride);
   return jsonResponse({ id, likes, liked: addLike }, 200);
+}
+
+function parsePathCollectionId(rawSegment) {
+  // Valid IDs are strictly [a-z0-9][a-z0-9_-]{2,63}; reject percent-encoded or malformed segments
+  // before signature checks so url.pathname is always canonical and decodeURIComponent never throws.
+  if (!COLLECTION_ID_RE.test(rawSegment)) return null;
+  return rawSegment;
 }
 
 export async function handleRequest(request, env, ctx, options = {}) {
@@ -879,7 +1119,12 @@ export async function handleRequest(request, env, ctx, options = {}) {
 
   try {
     if (path === "/v1/health") {
-      if (method !== "GET") return errorResponse("method_not_allowed", 405, "Method not allowed.");
+      if (method !== "GET" && method !== "HEAD") {
+        return errorResponse("method_not_allowed", 405, "Method not allowed.");
+      }
+      if (method === "HEAD") {
+        return new Response(null, { status: 200, headers: { "Content-Type": "application/json; charset=utf-8", ...CORS_HEADERS } });
+      }
       return jsonResponse({
         ok: true,
         service: SERVICE_NAME,
@@ -889,18 +1134,37 @@ export async function handleRequest(request, env, ctx, options = {}) {
     }
 
     if (path === "/v1/index.json") {
-      if (method !== "GET") return errorResponse("method_not_allowed", 405, "Method not allowed.");
-      return await handleGetIndex(request, env, ctx, nowSec, cacheOverride);
+      if (method !== "GET" && method !== "HEAD") {
+        return errorResponse("method_not_allowed", 405, "Method not allowed.");
+      }
+      return await handleGetIndex(request, env, ctx, nowSec, cacheOverride, {
+        summary: false,
+        headOnly: method === "HEAD",
+      });
+    }
+
+    if (path === "/v1/index_summary.json") {
+      if (method !== "GET" && method !== "HEAD") {
+        return errorResponse("method_not_allowed", 405, "Method not allowed.");
+      }
+      return await handleGetIndex(request, env, ctx, nowSec, cacheOverride, {
+        summary: true,
+        headOnly: method === "HEAD",
+      });
     }
 
     if (path === "/v1/collections") {
-      if (method !== "POST") return errorResponse("method_not_allowed", 405, "Method not allowed.");
-      return await handlePostCollection(request, env, ctx, path, nowSec, cacheOverride);
+      if (method === "GET") return await handleListCollections(request, env);
+      if (method === "POST") return await handlePostCollection(request, env, ctx, path, nowSec, cacheOverride);
+      return errorResponse("method_not_allowed", 405, "Method not allowed.");
     }
 
     const likeMatch = path.match(/^\/v1\/collections\/([^/]+)\/like$/);
     if (likeMatch) {
-      const id = decodeURIComponent(likeMatch[1]);
+      const id = parsePathCollectionId(likeMatch[1]);
+      if (!id) {
+        return errorResponse("invalid_id", 400, "Collection id must match ^[a-z0-9][a-z0-9_-]{2,63}$.");
+      }
       if (method === "POST") {
         return await handleLike(request, env, ctx, path, id, true, nowSec, cacheOverride);
       }
@@ -912,7 +1176,10 @@ export async function handleRequest(request, env, ctx, options = {}) {
 
     const itemMatch = path.match(/^\/v1\/collections\/([^/]+)$/);
     if (itemMatch) {
-      const id = decodeURIComponent(itemMatch[1]);
+      const id = parsePathCollectionId(itemMatch[1]);
+      if (!id) {
+        return errorResponse("invalid_id", 400, "Collection id must match ^[a-z0-9][a-z0-9_-]{2,63}$.");
+      }
       if (method === "GET") return await handleGetCollection(env.DB, id);
       if (method === "PUT") return await handlePutCollection(request, env, ctx, path, id, nowSec, cacheOverride);
       if (method === "DELETE") return await handleDeleteCollection(request, env, ctx, path, id, nowSec, cacheOverride);

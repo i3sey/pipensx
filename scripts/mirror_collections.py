@@ -26,12 +26,14 @@ MAX_BYTES = 4 * 1024 * 1024
 COLLECTION_ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{2,63}$")
 HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
 TITLE_ID_RE = re.compile(r"^[0-9a-f]{16}$")
+ZERO_TITLE_ID = "0000000000000000"
 FORBIDDEN_PROTOCOL_RE = re.compile(r"(?:https?://|ftp://|magnet:)", re.IGNORECASE)
 FORBIDDEN_EXT_RE = re.compile(
     r"\.(?:nsp|xci|nsz|xcz|torrent)(?:$|[\s/\\?#.,;:!?)}\]" + "'" + r"])",
     re.IGNORECASE,
 )
 CTRL_STRICT_RE = re.compile(r"[\x00-\x1f\x7f]")
+CTRL_ALLOW_NEWLINE_RE = re.compile(r"[\x00-\x09\x0b-\x1f\x7f]")
 
 
 def download(url, limit=MAX_BYTES, missing_ok=False):
@@ -62,12 +64,15 @@ def download(url, limit=MAX_BYTES, missing_ok=False):
         time.sleep(2 ** attempt)
 
 
-def _check_text(value, field, min_len, max_len):
+def _check_text(value, field, min_len, max_len, *, allow_newline=False):
     if not isinstance(value, str):
         raise ValueError(f"{field}: must be a string")
     length = len(value)
     if length < min_len or length > max_len:
         raise ValueError(f"{field}: length {length} outside [{min_len}, {max_len}]")
+    ctrl_re = CTRL_ALLOW_NEWLINE_RE if allow_newline else CTRL_STRICT_RE
+    if ctrl_re.search(value):
+        raise ValueError(f"{field}: contains ASCII control characters")
     if FORBIDDEN_PROTOCOL_RE.search(value) or FORBIDDEN_EXT_RE.search(value):
         raise ValueError(f"{field}: contains forbidden link or ROM/torrent extension")
 
@@ -100,14 +105,14 @@ def validate_index(data):
             raise ValueError(f"{cid}: invalid pubkey")
 
         _check_text(item.get("title"), f"{cid}.title", 3, 64)
-        _check_text(item.get("description", ""), f"{cid}.description", 0, 280)
+        _check_text(item.get("description", ""), f"{cid}.description", 0, 280, allow_newline=True)
         _check_text(item.get("author"), f"{cid}.author", 1, 32)
 
         title_ids = item.get("title_ids")
         if not isinstance(title_ids, list) or not (1 <= len(title_ids) <= 150):
             raise ValueError(f"{cid}: title_ids must have 1..150 entries")
         for tid in title_ids:
-            if not isinstance(tid, str) or not TITLE_ID_RE.fullmatch(tid):
+            if not isinstance(tid, str) or not TITLE_ID_RE.fullmatch(tid) or tid == ZERO_TITLE_ID:
                 raise ValueError(f"{cid}: invalid title_id {tid!r}")
         title_id_set = set(title_ids)
 
@@ -116,13 +121,11 @@ def validate_index(data):
             if not isinstance(notes, dict):
                 raise ValueError(f"{cid}: notes must be an object")
             for note_tid, note_val in notes.items():
-                if not isinstance(note_tid, str) or not TITLE_ID_RE.fullmatch(note_tid):
+                if not isinstance(note_tid, str) or not TITLE_ID_RE.fullmatch(note_tid) or note_tid == ZERO_TITLE_ID:
                     raise ValueError(f"{cid}: invalid note title_id {note_tid!r}")
                 if note_tid not in title_id_set:
                     raise ValueError(f"{cid}: note title_id {note_tid!r} not in title_ids")
                 _check_text(note_val, f"{cid}.notes[{note_tid}]", 1, 120)
-                if CTRL_STRICT_RE.search(note_val):
-                    raise ValueError(f"{cid}.notes[{note_tid}]: contains ASCII control characters")
 
         for int_field in ("likes", "created_at", "updated_at"):
             val = item.get(int_field)
