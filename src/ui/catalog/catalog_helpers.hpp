@@ -454,9 +454,7 @@ public:
                 label_->setTextColor(theme::error());
                 return;
             case CatalogFreshness::Kind::Ok:
-                label_->setText(tr("pipensx/catalog/freshness_ok",
-                                    formatEpochDateUtc(state.epochSec)));
-                label_->setTextColor(theme::success());
+                label_->setText("");
                 return;
             case CatalogFreshness::Kind::Stale:
                 label_->setText(tr("pipensx/catalog/freshness_stale",

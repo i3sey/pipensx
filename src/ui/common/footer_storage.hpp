@@ -115,7 +115,10 @@ private:
                     nvgBeginPath(vg);
                     nvgRoundedRectVarying(vg, x, y, usedW, height, radius,
                                           right, right, radius);
-                    nvgFillColor(vg, a(theme::meterUsed()));
+                    const double remaining = static_cast<double>(free_) / total_;
+                    const auto fill = remaining < 0.05 ? theme::error()
+                        : remaining < 0.15 ? theme::warning() : theme::textSecondary();
+                    nvgFillColor(vg, a(fill));
                     nvgFill(vg);
                 }
             }

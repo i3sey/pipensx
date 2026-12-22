@@ -92,6 +92,7 @@ public:
         lifetime_->image = nullptr;
     }
 
+    void setPosterBackdrop(bool enabled) { posterBackdrop_ = enabled; }
     void setDrawScale(float scale) { drawScale_ = scale; }
 
     void innerSetImage(int tex) override {
@@ -139,6 +140,17 @@ public:
             nvgTranslate(vg, -cx, -cy);
         }
         if (this->scalingType == brls::ImageScalingType::FIT) {
+            // Reuse the same texture for a dim full-bleed background behind
+            // square icons. Keep the foreground intact without a blur pass.
+            if (posterBackdrop_ && imageHeight > 0 && imageHeight < height * 0.9f) {
+                const float fillWidth = imageWidth * height / imageHeight;
+                const auto backdrop = nvgImagePattern(vg, x + (width - fillWidth) / 2,
+                    y, fillWidth, height, 0, texture, 0.26f);
+                nvgBeginPath(vg);
+                nvgRoundedRect(vg, x, y, width, height, getCornerRadius());
+                nvgFillPaint(vg, a(backdrop));
+                nvgFill(vg);
+            }
             float coordX = x + this->imageX;
             float coordY = y + this->imageY;
             this->paint.xform[4] = coordX;
@@ -359,6 +371,7 @@ private:
     }
 
     uint64_t artworkFadeStartedUs_ = 0;
+    bool posterBackdrop_ = false;
     float drawScale_ = 1.0f;
     bool uploadScheduled_ = false;
     std::shared_ptr<AsyncImageLifetime> lifetime_;

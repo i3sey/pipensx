@@ -3,6 +3,7 @@
 #include "app/catalog_urls.hpp"
 #include "app/catalog_refresh.hpp"
 #include "app/catalog_presentation.hpp"
+#include "ui/catalog/storefront_title.hpp"
 #include "app/game_metadata_service.hpp"
 #include "app/magnet_resolver.hpp"
 
@@ -4204,7 +4205,22 @@ void testRussianLanguageFilterAndSort() {
     assert(res.indices[3] == 0);
 }
 
+static void testStorefrontTitles() {
+    using pipensx::ui::storefront::cleanStorefrontGameTitle;
+    assert(cleanStorefrontGameTitle("Mario Kart 8 Deluxe (MK8D) + DLC [NSZ][ENG]") ==
+           "Mario Kart 8 Deluxe");
+    assert(cleanStorefrontGameTitle("Super Mario 3D World + Bowser's Fury [NSP]") ==
+           "Super Mario 3D World + Bowser's Fury");
+    assert(cleanStorefrontGameTitle("Игра (Deluxe Edition) [RUS/Multi10]") ==
+           "Игра (Deluxe Edition)");
+    assert(cleanStorefrontGameTitle("Super Smash Bros Ultimate (SSBU) + 99 DLC") ==
+           "Super Smash Bros Ultimate");
+    assert(cleanStorefrontGameTitle("Game + 2 Adventures") == "Game + 2 Adventures");
+    assert(cleanStorefrontGameTitle("[NSZ]") == "[NSZ]");
+}
+
 int main() {
+    testStorefrontTitles();
     {
         char directory[] = "/tmp/pipensx-import-XXXXXX";
         assert(mkdtemp(directory));

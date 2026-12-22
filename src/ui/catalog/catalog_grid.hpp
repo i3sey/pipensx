@@ -18,7 +18,7 @@
 namespace pipensx::ui {
 
 // ---------------------------------------------------------------------------
-// eShop-style catalog: square-icon grid.
+// eShop-style catalog: portrait poster grid.
 //
 // The grid is built with the wiliwili "row of N cells" pattern: every
 // RecyclerFrame row is one recycled GridRowCell that hosts kColumns focusable
@@ -37,11 +37,11 @@ inline constexpr float kCoverHeight = 274.0f;
 inline constexpr int kCoverDecodeDim = static_cast<int>(kCoverHeight);
 inline constexpr float kCoverSize = kCoverWidth;
 inline float iconRadius() { return theme::kRadiusMedium; }
-// Cover (274) + gap (8) + 2-line title (38) + gap (2) + metadata (18) + pad (8).
+// Cover (274) + gap (8) + 2-line title (40) + gap (2) + metadata (18) + pad (6).
 inline constexpr float kCardHeight = 348.0f;
 inline constexpr float kRowHeight = 364.0f;
 inline constexpr float kTopInsetHeight = 8.0f;
-inline constexpr float kFocusZoom = 1.06f;
+inline constexpr float kFocusZoom = 1.03f;
 
 }  // namespace grid
 
@@ -117,7 +117,7 @@ class TwoLineTitle : public brls::View {
 public:
     TwoLineTitle() {
         setFocusable(false);
-        setHeight(38.0f);
+        setHeight(40.0f);
     }
 
     void setText(const std::string& text) {
@@ -185,9 +185,11 @@ public:
                     nvgTextBounds(vg, 0, 0, candidate.c_str(), nullptr, bounds);
                     while (!line.empty() && (bounds[2] - bounds[0]) > width) {
                         do {
+                            const auto byte = static_cast<unsigned char>(line.back());
                             line.pop_back();
-                        } while (!line.empty() &&
-                                 (static_cast<unsigned char>(line.back()) & 0xC0) == 0x80);
+                            if ((byte & 0xC0) != 0x80)
+                                break;
+                        } while (!line.empty());
                         while (!line.empty() && line.back() == ' ')
                             line.pop_back();
                         candidate = line;
@@ -256,6 +258,7 @@ public:
         placeholder_->setTextColor(theme::textSecondary());
         cover_->addView(placeholder_);
         image_ = new AsyncRgbaImage();
+        image_->setPosterBackdrop(true);
         image_->setWidth(grid::kCoverWidth);
         image_->setHeight(grid::kCoverHeight);
         image_->setPositionType(brls::PositionType::ABSOLUTE);
@@ -339,7 +342,7 @@ public:
         addView(cover_);
 
         name_ = new TwoLineTitle();
-        name_->setFontSize(16.0f);
+        name_->setFontSize(17.0f);
         name_->setTextColor(theme::textPrimary());
         name_->setMarginTop(8);
         name_->setMarginLeft(10);
@@ -372,11 +375,11 @@ public:
         metadata->addView(peers_);
         addView(metadata);
 
-        registerAction("", brls::BUTTON_A, [this](brls::View*) {
+        registerAction(tr("pipensx/catalog/random_open"), brls::BUTTON_A, [this](brls::View*) {
             if (onActivate_)
                 onActivate_(entryIndex_);
             return true;
-        }, /*hidden=*/true);
+        }, /*hidden=*/false);
         addGestureRecognizer(new brls::TapGestureRecognizer(this));
     }
 
@@ -399,6 +402,9 @@ public:
             setVisibility(brls::Visibility::VISIBLE);
         if (!isFocusable())
             setFocusable(true);
+        if (!hasCard_ || painted_.selectionMode != info.selectionMode)
+            updateActionHint(brls::BUTTON_A, tr(info.selectionMode
+                ? "pipensx/common/toggle" : "pipensx/catalog/random_open"));
         if (name_->getFullText() != info.title)
             name_->setText(info.title);
         const std::string placeholder = placeholderLetter(info.title);

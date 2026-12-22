@@ -15,6 +15,7 @@
 
 #include <borealis.hpp>
 
+#include "ui/catalog/storefront_title.hpp"
 #include "app/app_settings.hpp"
 #include "app/autorun_service.hpp"
 #include "app/catalog_presentation.hpp"
@@ -61,153 +62,6 @@ inline std::string upperHex(std::string s) {
         return static_cast<char>(std::toupper(c));
     });
     return s;
-}
-
-inline std::string lowerAscii(std::string s) {
-    std::transform(s.begin(), s.end(), s.begin(), [](unsigned char c) {
-        return static_cast<char>(std::tolower(c));
-    });
-    return s;
-}
-
-inline std::string trimSpaces(const std::string& s) {
-    size_t start = 0;
-    while (start < s.size() &&
-           std::isspace(static_cast<unsigned char>(s[start]))) {
-        ++start;
-    }
-    size_t end = s.size();
-    while (end > start &&
-           std::isspace(static_cast<unsigned char>(s[end - 1]))) {
-        --end;
-    }
-    return s.substr(start, end - start);
-}
-
-inline bool isAllUpperAcronym(const std::string& s) {
-    if (s.size() < 2 || s.size() > 6)
-        return false;
-    bool hasAlpha = false;
-    for (unsigned char c : s) {
-        if (c >= 'A' && c <= 'Z') {
-            hasAlpha = true;
-        } else if (c >= '0' && c <= '9') {
-            continue;
-        } else {
-            return false;
-        }
-    }
-    return hasAlpha;
-}
-
-inline bool isNoisePlusSuffix(const std::string& suffix) {
-    const std::string low = lowerAscii(trimSpaces(suffix));
-    if (low.empty())
-        return false;
-    if (low[0] == '[' || low[0] == '(')
-        return true;
-    static const char* const kPrefixes[] = {
-        "update",
-        "upd",
-        "dlc",
-        "patch",
-        "expansion",
-        "season pass",
-        "booster course",
-        "all dlc",
-        "bonus",
-        "the master trials",
-        "champions ballad",
-        "the champions",
-        "bundle",
-        "pack",
-        "build ",
-        "ver.",
-        "ver ",
-    };
-    for (const char* prefix : kPrefixes) {
-        if (low.rfind(prefix, 0) == 0)
-            return true;
-    }
-    if (low.size() >= 2 && low[0] == 'v' &&
-        std::isdigit(static_cast<unsigned char>(low[1]))) {
-        return true;
-    }
-    return false;
-}
-
-// Strips noisy release tags such as [NSP], [NSZ], [RUS/Multi10], short
-// acronym parens like (BOTW)/(EUR), and trailing DLC/update bundles while
-// preserving legitimate titles such as "Super Mario 3D World + Bowser's Fury".
-inline std::string cleanStorefrontGameTitle(const std::string& raw) {
-    if (raw.empty())
-        return raw;
-
-    std::string out;
-    out.reserve(raw.size());
-
-    size_t i = 0;
-    while (i < raw.size()) {
-        const char c = raw[i];
-        if (c == '[') {
-            const size_t close = raw.find(']', i + 1);
-            if (close != std::string::npos) {
-                i = close + 1;
-                if (!out.empty() && out.back() != ' ')
-                    out.push_back(' ');
-                continue;
-            }
-        }
-        if (c == '(') {
-            const size_t close = raw.find(')', i + 1);
-            if (close != std::string::npos) {
-                const std::string inside = raw.substr(i + 1, close - i - 1);
-                if (isAllUpperAcronym(trimSpaces(inside))) {
-                    i = close + 1;
-                    if (!out.empty() && out.back() != ' ')
-                        out.push_back(' ');
-                    continue;
-                }
-            }
-        }
-        out.push_back(c);
-        ++i;
-    }
-
-    // Collapse repeated spaces and trim before checking trailing " + " suffixes.
-    std::string collapsed;
-    collapsed.reserve(out.size());
-    bool prevSpace = false;
-    for (char ch : out) {
-        const bool isSp = std::isspace(static_cast<unsigned char>(ch)) != 0;
-        if (isSp) {
-            if (!collapsed.empty() && !prevSpace)
-                collapsed.push_back(' ');
-        } else {
-            collapsed.push_back(ch);
-        }
-        prevSpace = isSp;
-    }
-    collapsed = trimSpaces(collapsed);
-
-    size_t plusPos = collapsed.find(" + ");
-    while (plusPos != std::string::npos) {
-        const std::string suffix = collapsed.substr(plusPos + 3);
-        if (plusPos > 0 && isNoisePlusSuffix(suffix)) {
-            collapsed = trimSpaces(collapsed.substr(0, plusPos));
-            break;
-        }
-        plusPos = collapsed.find(" + ", plusPos + 3);
-    }
-
-    while (!collapsed.empty() &&
-           (collapsed.back() == '-' || collapsed.back() == '/' ||
-            collapsed.back() == ':' || collapsed.back() == ',' ||
-            std::isspace(static_cast<unsigned char>(collapsed.back())))) {
-        collapsed.pop_back();
-    }
-
-    return collapsed.empty() ? raw : collapsed;
 }
 
 inline bool isBetterCatalogMatch(const CatalogEntry& candidate,
@@ -269,7 +123,7 @@ inline std::string compactLanguageTag(const CatalogEntry& entry) {
     bool hasRu = false;
     bool hasEn = false;
     for (const auto& lang : entry.languagesInterface) {
-        const std::string lower = lowerAscii(lang);
+        const std::string lower = storefront::lowerAscii(lang);
         if (lower.find("ru") != std::string::npos ||
             lower.find("rus") != std::string::npos) {
             hasRu = true;
@@ -278,7 +132,7 @@ inline std::string compactLanguageTag(const CatalogEntry& entry) {
         }
     }
     if (!hasRu && !entry.interfaceLang.empty()) {
-        const std::string lower = lowerAscii(entry.interfaceLang);
+        const std::string lower = storefront::lowerAscii(entry.interfaceLang);
         if (lower.find("ru") != std::string::npos ||
             entry.interfaceLang.find("Рус") != std::string::npos ||
             entry.interfaceLang.find("рус") != std::string::npos) {
@@ -355,6 +209,83 @@ inline brls::Box* makePill(const std::string& text,
     return pill;
 }
 
+// Clean bottom action sheet (no misleading radio checkmark like brls::Dropdown).
+class ActionSheetActivity : public brls::Activity {
+public:
+    ActionSheetActivity(std::string title,
+                        std::vector<std::string> items,
+                        std::function<void(int)> onSelect)
+        : title_(std::move(title)),
+          items_(std::move(items)),
+          onSelect_(std::move(onSelect)) {}
+
+    brls::View* createContentView() override {
+        auto* root = new brls::Box(brls::Axis::COLUMN);
+        root->setWidthPercentage(100.0f);
+        root->setHeightPercentage(100.0f);
+        root->setJustifyContent(brls::JustifyContent::FLEX_END);
+        root->setBackgroundColor(nvgRGBA(0, 0, 0, 155));
+
+        auto* panel = new brls::Box(brls::Axis::COLUMN);
+        panel->setWidthPercentage(100.0f);
+        panel->setBackgroundColor(theme::panel());
+        panel->setPadding(18, 44, 24, 44);
+        panel->setLineColor(nvgTransRGBA(theme::meterBorder(), 70));
+        panel->setLineTop(1.0f);
+
+        auto* titleLbl = new brls::Label();
+        titleLbl->setText(title_);
+        titleLbl->setFontSize(22.0f);
+        titleLbl->setTextColor(theme::textPrimary());
+        titleLbl->setSingleLine(true);
+        titleLbl->setMarginBottom(14);
+        panel->addView(titleLbl);
+
+        for (size_t i = 0; i < items_.size(); ++i) {
+            auto* row = new brls::DetailCell();
+            row->title->setText(items_[i]);
+            row->detail->setText("");
+            const int idx = static_cast<int>(i);
+            row->registerClickAction([this, idx](brls::View*) {
+                auto cb = onSelect_;
+                brls::Application::popActivity(brls::TransitionAnimation::FADE,
+                                               [cb, idx] {
+                                                   if (cb)
+                                                       cb(idx);
+                                               });
+                return true;
+            });
+            row->addGestureRecognizer(new brls::TapGestureRecognizer(row));
+            panel->addView(row);
+            if (i == 0)
+                firstRow_ = row;
+        }
+
+        root->registerAction(
+            tr("pipensx/common/cancel"), brls::BUTTON_B,
+            [](brls::View*) {
+                brls::Application::popActivity(brls::TransitionAnimation::FADE);
+                return true;
+            });
+
+        root->addView(panel);
+        return root;
+    }
+
+    void onContentAvailable() override {
+        if (firstRow_)
+            brls::Application::giveFocus(firstRow_);
+    }
+
+    bool isTranslucent() override { return true; }
+
+private:
+    std::string title_;
+    std::vector<std::string> items_;
+    std::function<void(int)> onSelect_;
+    brls::View* firstRow_ = nullptr;
+};
+
 // Multi-line text view clamped strictly to maxLines with UTF-8 ellipsis so
 // cards in a 2-column storefront row keep identical height and alignment.
 class ClampedTextView : public brls::View {
@@ -399,6 +330,16 @@ public:
             for (int r = 0; r < keep; ++r) {
                 std::string line(rows[static_cast<size_t>(r)].start,
                                  rows[static_cast<size_t>(r)].end);
+                // Strip leading spaces/tabs introduced after wrapped line breaks.
+                if (r > 0) {
+                    size_t lead = 0;
+                    while (lead < line.size() &&
+                           (line[lead] == ' ' || line[lead] == '\t')) {
+                        ++lead;
+                    }
+                    if (lead > 0)
+                        line.erase(0, lead);
+                }
                 const bool isLast = (r == maxLines_ - 1);
                 if (isLast && nrows >= maxLines_) {
                     const char* tail = rows[static_cast<size_t>(r)].end;
@@ -491,7 +432,7 @@ public:
                    std::function<void()> onClick,
                    std::function<void()> onFocus = {})
         : brls::Box(axis),
-          radius_(radius),
+          radius_(radius), baseColor_(bgColor),
           onFocus_(std::move(onFocus)) {
         setFocusable(true);
         setBackgroundColor(bgColor);
@@ -504,14 +445,21 @@ public:
                 onClick();
                 return true;
             });
+            updateActionHint(brls::BUTTON_A, tr("pipensx/catalog/random_open"));
         }
         addGestureRecognizer(new brls::TapGestureRecognizer(this));
     }
 
     void onFocusGained() override {
         brls::Box::onFocusGained();
+        setBackgroundColor(nvgLerpRGBA(baseColor_, theme::accent(), 0.14f));
         if (onFocus_)
             onFocus_();
+    }
+
+    void onFocusLost() override {
+        brls::Box::onFocusLost();
+        setBackgroundColor(baseColor_);
     }
 
     void draw(NVGcontext* vg, float x, float y, float width, float height,
@@ -531,6 +479,7 @@ public:
 
 private:
     float radius_ = 16.0f;
+    NVGcolor baseColor_;
     std::function<void()> onFocus_;
 };
 
@@ -562,11 +511,11 @@ inline std::vector<ResolvedCover> collectResolvedCovers(
             it->second.infoHash, it->second.titleId);
         const CatalogRowPresentation rowPres =
             resolveCatalogRow(it->second, meta);
-        if (rowPres.iconUrl.empty())
+        const auto& poster = it->second.posterUrl;
+        const auto& url = poster.empty() ? rowPres.iconUrl : poster;
+        if (url.empty() || !seenUrls.insert(url).second)
             continue;
-        if (!seenUrls.insert(rowPres.iconUrl).second)
-            continue;
-        covers.push_back({rowPres.iconUrl, rowPres.iconPreserveAspect});
+        covers.push_back({url, !poster.empty() || rowPres.iconPreserveAspect});
     }
     return covers;
 }
@@ -594,32 +543,36 @@ inline brls::Box* makeCoverTile(const ResolvedCover* cover,
         img->setHeightPercentage(100);
         img->setCornerRadius(radius);
         img->setClipsToBounds(true);
-        img->setScalingType((!forceFill && cover->preserveAspect)
+        img->setPosterBackdrop(!forceFill);
+        img->setScalingType(!forceFill
             ? brls::ImageScalingType::FIT
             : brls::ImageScalingType::FILL);
         loadImageInto(img, metadata, cover->url, imageState, imageGen,
-                      GameMetadataService::kImageDimCard,
+                      GameMetadataService::kImageDimGrid,
                       GameMetadataService::ImagePriority::Visible);
         slot->addView(img);
     }
 
     if (!overflowBadge.empty()) {
-        auto* badge = new brls::Box(brls::Axis::ROW);
-        badge->setPositionType(brls::PositionType::ABSOLUTE);
-        badge->setPositionBottom(6);
-        badge->setPositionRight(6);
-        badge->setPadding(3, 8, 3, 8);
-        badge->setCornerRadius(8.0f);
-        badge->setBackgroundColor(nvgTransRGBA(theme::meterTrack(), 220));
-        badge->setAlignItems(brls::AlignItems::CENTER);
+        // Full-tile dimmed scrim with centered +N label (BUG-087 #1).
+        auto* scrim = new brls::Box(brls::Axis::ROW);
+        scrim->setPositionType(brls::PositionType::ABSOLUTE);
+        scrim->setPositionTop(0);
+        scrim->setPositionLeft(0);
+        scrim->setWidthPercentage(100.0f);
+        scrim->setHeightPercentage(100.0f);
+        scrim->setCornerRadius(radius);
+        scrim->setBackgroundColor(nvgRGBA(14, 16, 22, 175));
+        scrim->setAlignItems(brls::AlignItems::CENTER);
+        scrim->setJustifyContent(brls::JustifyContent::CENTER);
 
         auto* lbl = new brls::Label();
         lbl->setText(overflowBadge);
-        lbl->setFontSize(13.0f);
+        lbl->setFontSize(18.0f);
         lbl->setTextColor(theme::textPrimary());
         lbl->setSingleLine(true);
-        badge->addView(lbl);
-        slot->addView(badge);
+        scrim->addView(lbl);
+        slot->addView(scrim);
     }
     return slot;
 }
@@ -1070,8 +1023,9 @@ private:
             }
         }
         if (likesLabel_ && likesPill_) {
-            if (isCommunity_ || published) {
-                likesLabel_->setText(std::string("♥ ") + std::to_string(likes));
+            const int64_t displayLikes = (isCommunity_ && liked && likes == 0) ? 1 : likes;
+            if ((isCommunity_ || published) && displayLikes > 0) {
+                likesLabel_->setText("♥ " + std::to_string(displayLikes));
                 const bool accentLike = isCommunity_ && liked;
                 likesLabel_->setTextColor(
                     accentLike ? theme::accent() : theme::textSecondary());
@@ -1239,7 +1193,7 @@ private:
                 const std::string rawTitle =
                     pres.title.empty() ? it->second.title : pres.title;
                 displayTitle =
-                    collections_detail::cleanStorefrontGameTitle(rawTitle);
+                    storefront::cleanStorefrontGameTitle(rawTitle);
 
                 if (it->second.size > 0)
                     rightMeta = formatBytesShort(it->second.size);
@@ -1519,8 +1473,8 @@ private:
             tr("pipensx/collections/action_edit_desc"),
             tr("pipensx/collections/action_edit_author"),
         };
-        auto* menu = new brls::Dropdown(
-            col.title, labels, [](int) {}, 0,
+        auto* sheet = new collections_detail::ActionSheetActivity(
+            col.title, labels,
             [this, alive = alive_, col](int index) {
                 if (!alive->load() || !ctx_.userCollections)
                     return;
@@ -1603,7 +1557,7 @@ private:
                         col.author, brls::KEYBOARD_DISABLE_NONE);
                 }
             });
-        brls::Application::pushActivity(new brls::Activity(menu));
+        brls::Application::pushActivity(sheet);
     }
 
     void publishAsync() {
@@ -1680,9 +1634,21 @@ private:
         auto colOpt = ctx_.userCollections->findLocal(collectionId_);
         if (!colOpt)
             return;
-        auto* dialog = new brls::Dialog(
-            tr("pipensx/collections/delete_confirm", colOpt->title));
+        std::string prompt = tr("pipensx/collections/delete_confirm", colOpt->title);
+        if (colOpt->published) {
+            prompt += "\n(" + tr("pipensx/collections/action_unpublish") + ")";
+        }
+        auto* dialog = new brls::Dialog(prompt);
         dialog->addButton(tr("pipensx/common/cancel"), [] {});
+        if (colOpt->published) {
+            dialog->addButton(
+                tr("pipensx/collections/unpublish_short"),
+                [this, alive = alive_] {
+                    if (!alive->load())
+                        return;
+                    unpublishAsync();
+                });
+        }
         dialog->addButton(
             tr("pipensx/common/remove"),
             [this, alive = alive_] {
@@ -1758,46 +1724,48 @@ public:
           ctx_(std::move(ctx)),
           alive_(std::make_shared<std::atomic<bool>>(true)),
           imageState_(std::make_shared<ImageRequestState>()) {
-        setPadding(10, 22, 6, 32);
+        constexpr float gridLeft = 8;
+        constexpr float gridRight = 30;
+        constexpr float gridTop = 8;
+        constexpr float toolbarGap = 11;
+        setPadding(toolbarGap, 22, 6, 32);
         setGrow(1.0f);
 
         auto* topBar = new brls::Box(brls::Axis::ROW);
         topBar->setAlignItems(brls::AlignItems::CENTER);
-        topBar->setMarginBottom(6);
-        topBar->setMarginRight(18);
+        topBar->setMarginBottom(toolbarGap - gridTop);
+        topBar->setMarginLeft(gridLeft);
+        topBar->setMarginRight(gridRight);
         topBar->setShrink(0.0f);
 
-        createBtn_ = collections_detail::makeCompactButton(
-            tr("pipensx/collections/new_short"),
-            &brls::BUTTONSTYLE_PRIMARY,
+        auto addButton = [&](const std::string& text, std::function<void()> action) {
+            auto* button = collections_detail::makeCompactButton(
+                text, &brls::BUTTONSTYLE_DEFAULT, std::move(action));
+            topBar->addView(button);
+            topButtons_.push_back(button);
+            return button;
+        };
+        communityBtn_ = addButton(tr("pipensx/collections/community_section"),
+            [this] { showSection(false); });
+        localBtn_ = addButton(tr("pipensx/collections/my_section"),
+            [this] { showSection(true); });
+
+        // Visual divider separating navigation tabs from action/filter controls (matches Games tab).
+        auto* divider = new brls::Box();
+        divider->setFocusable(false);
+        divider->setWidth(1.0f);
+        divider->setHeight(24.0f);
+        divider->setMarginLeft(6.0f);
+        divider->setMarginRight(14.0f);
+        divider->setShrink(0.0f);
+        divider->setBackgroundColor(nvgTransRGBA(theme::meterBorder(), 88));
+        topBar->addView(divider);
+
+        sortBtn_ = addButton(tr("pipensx/catalog/sort_popular") + " ↓",
+            [this] { toggleSort(); });
+        createBtn_ = addButton(tr("pipensx/collections/new_short"),
             [this] { openCreateCollectionIme(); });
-        topBar->addView(createBtn_);
-        topButtons_.push_back(createBtn_);
-
-        exportFavBtn_ = collections_detail::makeCompactButton(
-            tr("pipensx/collections/export_favorites"),
-            &brls::BUTTONSTYLE_DEFAULT,
-            [this] { exportFavoritesFlow(); });
-        if (!ctx_.favorites || !ctx_.catalog) {
-            exportFavBtn_->setVisibility(brls::Visibility::GONE);
-            exportFavBtn_->setFocusable(false);
-        }
-        topBar->addView(exportFavBtn_);
-        topButtons_.push_back(exportFavBtn_);
-
-        importBtn_ = collections_detail::makeCompactButton(
-            tr("pipensx/collections/import_sd"),
-            &brls::BUTTONSTYLE_DEFAULT,
-            [this] { importFromSdFlow(); });
-        topBar->addView(importBtn_);
-        topButtons_.push_back(importBtn_);
-
-        refreshBtn_ = collections_detail::makeCompactButton(
-            tr("pipensx/collections/refresh_community"),
-            &brls::BUTTONSTYLE_DEFAULT,
-            [this] { refreshCommunityAsync(/*silent=*/false); });
-        topBar->addView(refreshBtn_);
-        topButtons_.push_back(refreshBtn_);
+        addButton(tr("pipensx/common/more"), [this] { openMore(); });
 
         auto* spacer = new brls::Box();
         spacer->setGrow(1.0f);
@@ -1805,10 +1773,10 @@ public:
         topBar->addView(spacer);
 
         statusLabel_ = new brls::Label();
-        statusLabel_->setFontSize(13.5f);
+        statusLabel_->setFontSize(14.5f);
         statusLabel_->setTextColor(theme::textTertiary());
         statusLabel_->setSingleLine(true);
-        statusLabel_->setShrink(0.0f);
+        statusLabel_->setShrink(1.0f);
         topBar->addView(statusLabel_);
 
         addView(topBar);
@@ -1818,9 +1786,20 @@ public:
         scroll_->setShrink(1.0f);
 
         listBox_ = new brls::Box(brls::Axis::COLUMN);
-        listBox_->setPadding(4, 18, 24, 4);
+        listBox_->setPadding(gridTop, gridRight, 18, gridLeft);
         scroll_->setContentView(listBox_);
         addView(scroll_);
+
+        registerAction(tr("pipensx/common/search"), brls::BUTTON_Y,
+                       [this](brls::View*) {
+                           openSearchIme();
+                           return true;
+                       });
+        registerAction(tr("pipensx/collections/refresh_community"), brls::BUTTON_X,
+                       [this](brls::View*) {
+                           refreshCommunityAsync(/*silent=*/false);
+                           return true;
+                       });
     }
 
     ~CollectionsTabView() override {
@@ -1830,8 +1809,8 @@ public:
     }
 
     brls::View* getDefaultFocus() override {
-        if (createBtn_)
-            return createBtn_;
+        if (communityBtn_)
+            return showLocal_ ? localBtn_ : communityBtn_;
         return brls::Box::getDefaultFocus();
     }
 
@@ -1845,6 +1824,12 @@ public:
             initialAutoRefreshStarted_ = true;
             refreshCommunityAsync(/*silent=*/true);
         }
+    }
+
+    void willDisappear(bool resetState) override {
+        brls::Box::willDisappear(resetState);
+        if (imageState_)
+            imageState_->generation.fetch_add(1);
     }
 
     void refreshIfStale() {
@@ -1885,6 +1870,11 @@ private:
             statusLabel_->setTextColor(theme::textSecondary());
             return;
         }
+        if (!searchQuery_.empty()) {
+            statusLabel_->setText(tr("pipensx/common/search") + ": «" + searchQuery_ + "»");
+            statusLabel_->setTextColor(theme::accent());
+            return;
+        }
         if (ctx_.identity && ctx_.identity->hasIdentity()) {
             const std::string pk = ctx_.identity->pubkey();
             const std::string shortPk = pk.size() > 8 ? pk.substr(0, 8) : pk;
@@ -1892,17 +1882,16 @@ private:
             statusLabel_->setTextColor(theme::textTertiary());
             return;
         }
-        statusLabel_->setText(tr("pipensx/collections/local_only_hint"));
+        // Only show "local mode" hint on the "My collections" tab to avoid implying
+        // that Community collections are offline.
+        statusLabel_->setText(showLocal_ ? tr("pipensx/collections/local_only_hint")
+                                         : std::string());
         statusLabel_->setTextColor(theme::textTertiary());
     }
 
     void setNetworkBusy(bool busy, const std::string& status = {}) {
         networkBusy_ = busy;
         lastStatus_ = status;
-        if (refreshBtn_) {
-            refreshBtn_->setState(busy ? brls::ButtonState::DISABLED
-                                       : brls::ButtonState::ENABLED);
-        }
         updateStatusLabel();
     }
 
@@ -1925,69 +1914,120 @@ private:
         cacheValid_ = true;
     }
 
-    void addSectionHeader(const std::string& text, bool firstSection) {
-        auto* label = new brls::Label();
-        label->setText(text);
-        label->setFontSize(18.0f);
-        label->setTextColor(theme::accent());
-        label->setMarginTop(firstSection ? 0.0f : 14.0f);
-        label->setMarginBottom(6.0f);
-        label->setMarginLeft(4.0f);
-        listBox_->addView(label);
+    void showSection(bool local) {
+        showLocal_ = local;
+        visibleLimit_ = kPageStep;
+        scroll_->setContentOffsetY(0.0f, false);
+        rebuildList();
     }
 
-    void addEmptyHint(const std::string& text) {
-        auto* hint = new brls::Label();
-        hint->setText(text);
-        hint->setFontSize(theme::kFontSmall);
-        hint->setTextColor(theme::textTertiary());
-        hint->setSingleLine(false);
-        hint->setMarginBottom(10);
-        hint->setMarginLeft(6);
-        listBox_->addView(hint);
+    void toggleSort() {
+        sortNewest_ = !sortNewest_;
+        visibleLimit_ = kPageStep;
+        if (scroll_)
+            scroll_->setContentOffsetY(0.0f, false);
+        rebuildList();
+    }
+
+    void openSearchIme() {
+        brls::Application::getImeManager()->openForText(
+            [this, alive = alive_](std::string query) {
+                brls::sync([this, alive, query = std::move(query)]() mutable {
+                    if (!alive->load())
+                        return;
+                    searchQuery_ = std::move(query);
+                    visibleLimit_ = kPageStep;
+                    if (scroll_)
+                        scroll_->setContentOffsetY(0.0f, false);
+                    rebuildList();
+                });
+            },
+            tr("pipensx/common/search"), "", 64, searchQuery_,
+            brls::KEYBOARD_DISABLE_NONE);
+    }
+
+    void openMore() {
+        const bool canExport = ctx_.favorites && ctx_.catalog;
+        const bool hasSearch = !searchQuery_.empty();
+        std::vector<std::string> labels{
+            tr("pipensx/collections/refresh_community"),
+            tr("pipensx/collections/import_sd")};
+        if (canExport)
+            labels.push_back(tr("pipensx/collections/export_favorites"));
+        if (hasSearch)
+            labels.push_back(tr("pipensx/common/clear") + " — " + tr("pipensx/common/search"));
+        auto* sheet = new collections_detail::ActionSheetActivity(
+            tr("pipensx/common/more"), labels,
+            [this, alive = alive_, canExport, hasSearch](int index) {
+                if (!alive->load())
+                    return;
+                if (index == 0) {
+                    refreshCommunityAsync(false);
+                } else if (index == 1) {
+                    importFromSdFlow();
+                } else if (index == 2 && canExport) {
+                    exportFavoritesFlow();
+                } else if (hasSearch && index == (canExport ? 3 : 2)) {
+                    searchQuery_.clear();
+                    visibleLimit_ = kPageStep;
+                    rebuildList();
+                }
+            });
+        brls::Application::pushActivity(sheet);
     }
 
     brls::Box* buildCoverStrip(const std::vector<std::string>& titleIds,
                                uint64_t imageGen) {
+        constexpr size_t columns = 6;
+        constexpr float height = 114.0f;
+        constexpr float gap = 8.0f;
         const auto covers = collections_detail::collectResolvedCovers(
-            titleIds, resolvedEntries_, ctx_.metadata, 4);
-
+            titleIds, resolvedEntries_, ctx_.metadata, columns);
         if (covers.empty()) {
-            auto* empty = collections_detail::makeEmptyArtworkPanel(106.0f, 10.0f, 32.0f);
-            empty->setMarginBottom(7.0f);
+            auto* empty = collections_detail::makeEmptyArtworkPanel(height, 10.0f, 30.0f);
+            empty->setMarginBottom(8.0f);
             return empty;
         }
 
         auto* strip = new brls::Box(brls::Axis::ROW);
         strip->setWidthPercentage(100.0f);
-        strip->setHeight(106.0f);
-        strip->setMarginBottom(7.0f);
+        strip->setHeight(height);
+        strip->setMarginBottom(8.0f);
         strip->setShrink(0.0f);
-
-        const size_t totalGames = titleIds.size();
-        static constexpr float kPadRight[4] = {6.0f, 4.0f, 2.0f, 0.0f};
-        static constexpr float kPadLeft[4]  = {0.0f, 2.0f, 4.0f, 6.0f};
-        for (size_t i = 0; i < 4; ++i) {
+        for (size_t i = 0; i < covers.size(); ++i) {
             auto* cell = new brls::Box(brls::Axis::COLUMN);
-            cell->setFocusable(false);
-            cell->setHeight(106.0f);
-            cell->setPadding(0.0f, kPadRight[i], 0.0f, kPadLeft[i]);
-            collections_detail::setLockedPercentColumn(cell, 25.0f);
-
-            const collections_detail::ResolvedCover* cov =
-                i < covers.size() ? &covers[i] : nullptr;
+            cell->setHeight(height);
+            // Equal poster widths with no extra gap at either edge.
+            cell->setPadding(0, gap * (columns - 1 - i) / columns,
+                             0, gap * i / columns);
+            collections_detail::setLockedPercentColumn(cell, 100.0f / columns);
             std::string overflow;
-            if (i == 3 && totalGames > 4)
-                overflow = "+" + std::to_string(totalGames - 4);
+            if (i + 1 == covers.size() && titleIds.size() > covers.size())
+                overflow = "+" + std::to_string(titleIds.size() - covers.size());
             auto* tile = collections_detail::makeCoverTile(
-                cov, ctx_.metadata, imageState_, imageGen, 10.0f,
-                /*forceFill=*/true, overflow);
+                &covers[i], ctx_.metadata, imageState_, imageGen, 8.0f,
+                /*forceFill=*/false, overflow);
             tile->setWidthPercentage(100.0f);
-            tile->setHeight(106.0f);
+            tile->setHeight(height);
             cell->addView(tile);
             strip->addView(cell);
         }
         return strip;
+    }
+
+    static brls::Label* collectionSummary(const std::string& author,
+                                          size_t games, size_t notes) {
+        auto* label = new brls::Label();
+        std::string text = tr("pipensx/collections/games_count", games);
+        if (notes)
+            text += " · " + tr("pipensx/collections/notes_count", notes);
+        if (!author.empty())
+            text += " · " + tr("pipensx/collections/by_author", author);
+        label->setText(text);
+        label->setFontSize(14.0f);
+        label->setTextColor(theme::textSecondary());
+        label->setSingleLine(true);
+        return label;
     }
 
     collections_detail::StorefrontCard* buildCommunityCard(
@@ -2000,22 +2040,21 @@ private:
             brls::Axis::COLUMN, 16.0f, theme::surface(),
             [this, id] { openDetail(true, id); },
             [this, cardKey] { focusedKey_ = cardKey; });
-        card->setPadding(10, 13, 10, 13);
+        card->setPadding(12, 14, 11, 14);
         card->setWidthPercentage(100.0f);
         card->setGrow(0.0f);
         card->setShrink(0.0f);
 
-        // Top 4-tile cover collage strip.
         card->addView(buildCoverStrip(col.titleIds, imageGen));
 
-        // Row 1: bold title + likes pill.
+        // Row 1: title + likes.
         auto* titleRow = new brls::Box(brls::Axis::ROW);
         titleRow->setAlignItems(brls::AlignItems::CENTER);
-        titleRow->setMarginBottom(3.0f);
+        titleRow->setMarginBottom(2.0f);
 
         auto* titleLabel = new brls::Label();
         titleLabel->setText(col.title);
-        titleLabel->setFontSize(19.5f);
+        titleLabel->setFontSize(20.5f);
         titleLabel->setTextColor(theme::textPrimary());
         titleLabel->setSingleLine(true);
         titleLabel->setGrow(1.0f);
@@ -2024,12 +2063,15 @@ private:
         titleLabel->setMarginRight(10.0f);
         titleRow->addView(titleLabel);
 
-        auto* likesPill = collections_detail::makePill(
-            std::string("♥ ") + std::to_string(col.likes),
-            liked ? nvgTransRGBA(theme::accent(), 42) : theme::panel(),
-            liked ? theme::accent() : theme::textSecondary(),
-            nullptr, 13.0f, 0.0f);
-        titleRow->addView(likesPill);
+        const int64_t displayLikes = (liked && col.likes == 0) ? 1 : col.likes;
+        if (displayLikes > 0) {
+            auto* likes = new brls::Label();
+            likes->setText("♥ " + std::to_string(displayLikes));
+            likes->setTextColor(liked ? theme::accent() : theme::textSecondary());
+            likes->setFontSize(15.0f);
+            likes->setShrink(0.0f);
+            titleRow->addView(likes);
+        }
 
         card->addView(titleRow);
 
@@ -2038,39 +2080,13 @@ private:
             col.description.empty()
                 ? tr("pipensx/collections/no_description")
                 : col.description,
-            2, 14.0f,
+            2, 15.5f,
             col.description.empty() ? theme::textTertiary() : theme::textSecondary(),
-            1.22f);
+            1.20f);
         desc->setMarginBottom(6.0f);
         card->addView(desc);
 
-        // Row 3: author left + count/notes pills right.
-        auto* metaRow = new brls::Box(brls::Axis::ROW);
-        metaRow->setAlignItems(brls::AlignItems::CENTER);
-
-        auto* authorLabel = new brls::Label();
-        authorLabel->setText(tr("pipensx/collections/by_author", col.author));
-        authorLabel->setFontSize(13.0f);
-        authorLabel->setTextColor(theme::textTertiary());
-        authorLabel->setSingleLine(true);
-        authorLabel->setGrow(1.0f);
-        authorLabel->setShrink(1.0f);
-        authorLabel->setMinWidth(0.0f);
-        metaRow->addView(authorLabel);
-
-        if (!col.notes.empty()) {
-            metaRow->addView(collections_detail::makePill(
-                tr("pipensx/collections/notes_count", col.notes.size()),
-                nvgTransRGBA(theme::accent(), 26), theme::accent(),
-                nullptr, 12.5f, 6.0f));
-        }
-
-        metaRow->addView(collections_detail::makePill(
-            tr("pipensx/collections/games_count", col.titleIds.size()),
-            theme::panel(), theme::textSecondary(),
-            nullptr, 12.5f, 0.0f));
-
-        card->addView(metaRow);
+        card->addView(collectionSummary(col.author, col.titleIds.size(), col.notes.size()));
         return card;
     }
 
@@ -2083,22 +2099,21 @@ private:
             brls::Axis::COLUMN, 16.0f, theme::surface(),
             [this, id] { openDetail(false, id); },
             [this, cardKey] { focusedKey_ = cardKey; });
-        card->setPadding(10, 13, 10, 13);
+        card->setPadding(12, 14, 11, 14);
         card->setWidthPercentage(100.0f);
         card->setGrow(0.0f);
         card->setShrink(0.0f);
 
-        // Top 4-tile cover collage strip.
         card->addView(buildCoverStrip(col.titleIds, imageGen));
 
         // Row 1: bold title + likes or local/published pill.
         auto* titleRow = new brls::Box(brls::Axis::ROW);
         titleRow->setAlignItems(brls::AlignItems::CENTER);
-        titleRow->setMarginBottom(3.0f);
+        titleRow->setMarginBottom(2.0f);
 
         auto* titleLabel = new brls::Label();
         titleLabel->setText(std::string("★ ") + col.title);
-        titleLabel->setFontSize(19.5f);
+        titleLabel->setFontSize(20.5f);
         titleLabel->setTextColor(theme::textPrimary());
         titleLabel->setSingleLine(true);
         titleLabel->setGrow(1.0f);
@@ -2128,41 +2143,13 @@ private:
             col.description.empty()
                 ? tr("pipensx/collections/no_description")
                 : col.description,
-            2, 14.0f,
+            2, 15.5f,
             col.description.empty() ? theme::textTertiary() : theme::textSecondary(),
-            1.22f);
+            1.20f);
         desc->setMarginBottom(6.0f);
         card->addView(desc);
 
-        // Row 3: status/author left + notes/count pills right.
-        auto* metaRow = new brls::Box(brls::Axis::ROW);
-        metaRow->setAlignItems(brls::AlignItems::CENTER);
-
-        auto* authorLabel = new brls::Label();
-        authorLabel->setText(col.author.empty()
-            ? tr("pipensx/collections/badge_local")
-            : tr("pipensx/collections/by_author", col.author));
-        authorLabel->setFontSize(13.0f);
-        authorLabel->setTextColor(theme::textTertiary());
-        authorLabel->setSingleLine(true);
-        authorLabel->setGrow(1.0f);
-        authorLabel->setShrink(1.0f);
-        authorLabel->setMinWidth(0.0f);
-        metaRow->addView(authorLabel);
-
-        if (!col.notes.empty()) {
-            metaRow->addView(collections_detail::makePill(
-                tr("pipensx/collections/notes_count", col.notes.size()),
-                nvgTransRGBA(theme::accent(), 26), theme::accent(),
-                nullptr, 12.5f, 6.0f));
-        }
-
-        metaRow->addView(collections_detail::makePill(
-            tr("pipensx/collections/games_count", col.titleIds.size()),
-            theme::panel(), theme::textSecondary(),
-            nullptr, 12.5f, 0.0f));
-
-        card->addView(metaRow);
+        card->addView(collectionSummary(col.author, col.titleIds.size(), col.notes.size()));
         return card;
     }
 
@@ -2173,7 +2160,7 @@ private:
         for (size_t i = 0; i < items.size(); i += 2) {
             auto* row = new brls::Box(brls::Axis::ROW);
             row->setWidthPercentage(100.0f);
-            row->setMarginBottom(10.0f);
+            row->setMarginBottom(12.0f);
             row->setShrink(0.0f);
             row->setClipsToBounds(false);
 
@@ -2278,6 +2265,41 @@ private:
         }
     }
 
+    void addEmptyHint(const std::string& text,
+                      const std::string& ctaLabel = {},
+                      std::function<void()> onCta = {},
+                      std::vector<std::pair<brls::View*, brls::View*>>* gridRows = nullptr) {
+        auto* hint = new brls::Label();
+        hint->setText(text);
+        hint->setFontSize(theme::kFontSmall);
+        hint->setTextColor(theme::textTertiary());
+        hint->setSingleLine(false);
+        hint->setMarginBottom(12);
+        hint->setMarginLeft(6);
+        listBox_->addView(hint);
+        if (!ctaLabel.empty() && onCta) {
+            auto* row = new brls::Box(brls::Axis::ROW);
+            row->setMarginLeft(6);
+            auto* btn = collections_detail::makeCompactButton(
+                ctaLabel, &brls::BUTTONSTYLE_PRIMARY, std::move(onCta));
+            row->addView(btn);
+            listBox_->addView(row);
+            if (gridRows)
+                gridRows->emplace_back(btn, nullptr);
+        }
+    }
+
+    static bool matchesSearchQuery(const std::string& queryLower,
+                                   const std::string& title,
+                                   const std::string& desc,
+                                   const std::string& author) {
+        if (queryLower.empty())
+            return true;
+        return storefront::lowerAscii(title).find(queryLower) != std::string::npos ||
+               storefront::lowerAscii(desc).find(queryLower) != std::string::npos ||
+               storefront::lowerAscii(author).find(queryLower) != std::string::npos;
+    }
+
     void rebuildList() {
         if (!listBox_ || !ctx_.userCollections)
             return;
@@ -2293,45 +2315,142 @@ private:
         listBox_->clearViews();
         updateStatusLabel();
 
-        const auto communities = ctx_.userCollections->listCommunity();
-        const auto locals = ctx_.userCollections->listLocal();
+        auto communities = ctx_.userCollections->listCommunity();
+        auto locals = ctx_.userCollections->listLocal();
         observedGeneration_ = ctx_.userCollections->generation();
         ensureTabCatalogCache(communities, locals);
+
+        if (sortBtn_) {
+            sortBtn_->setText(
+                tr(sortNewest_ ? "pipensx/catalog/sort_latest"
+                               : "pipensx/catalog/sort_popular") + " ↓");
+            const bool showSort = !showLocal_;
+            if (!showSort && collections_detail::isFocusInside(sortBtn_))
+                brls::Application::giveFocus(localBtn_);
+            sortBtn_->setVisibility(showSort ? brls::Visibility::VISIBLE
+                                             : brls::Visibility::GONE);
+            sortBtn_->setFocusable(showSort);
+        }
 
         std::vector<std::pair<brls::View*, brls::View*>> gridRows;
         std::unordered_map<std::string, brls::View*> keyToView;
 
-        addSectionHeader(tr("pipensx/collections/community_section") +
-                         " (" + std::to_string(communities.size()) + ")",
-                         /*firstSection=*/true);
-        if (communities.empty()) {
-            addEmptyHint(tr("pipensx/collections/community_empty"));
-        } else {
-            std::vector<std::pair<std::string, collections_detail::StorefrontCard*>> items;
-            items.reserve(communities.size());
-            for (const auto& col : communities) {
-                const std::string key = "comm:" + col.id;
-                items.emplace_back(
-                    key,
-                    buildCommunityCard(col, ctx_.userCollections->isLiked(col.id),
-                                       imageGen, key));
+        communityBtn_->setText(tr("pipensx/collections/community_section") +
+                               " (" + std::to_string(communities.size()) + ")");
+        localBtn_->setText(tr("pipensx/collections/my_section") +
+                           " (" + std::to_string(locals.size()) + ")");
+        communityBtn_->setStyle(showLocal_ ? &brls::BUTTONSTYLE_DEFAULT : &brls::BUTTONSTYLE_PRIMARY);
+        localBtn_->setStyle(showLocal_ ? &brls::BUTTONSTYLE_PRIMARY : &brls::BUTTONSTYLE_DEFAULT);
+
+        const std::string queryLower = storefront::lowerAscii(searchQuery_);
+        size_t totalMatching = 0;
+
+        if (!showLocal_) {
+            if (sortNewest_) {
+                std::sort(communities.begin(), communities.end(),
+                          [](const CommunityCollection& a, const CommunityCollection& b) {
+                              if (a.updatedAt != b.updatedAt)
+                                  return a.updatedAt > b.updatedAt;
+                              if (a.likes != b.likes)
+                                  return a.likes > b.likes;
+                              return a.id < b.id;
+                          });
             }
-            appendGridSection(items, gridRows, keyToView);
+            std::vector<CommunityCollection> filtered;
+            filtered.reserve(communities.size());
+            for (const auto& col : communities) {
+                if (matchesSearchQuery(queryLower, col.title, col.description, col.author))
+                    filtered.push_back(col);
+            }
+            totalMatching = filtered.size();
+            if (filtered.empty()) {
+                if (!searchQuery_.empty()) {
+                    addEmptyHint(
+                        tr("pipensx/common/search") + ": «" + searchQuery_ + "» — 0",
+                        tr("pipensx/common/clear"),
+                        [this] {
+                            searchQuery_.clear();
+                            visibleLimit_ = kPageStep;
+                            rebuildList();
+                        },
+                        &gridRows);
+                } else {
+                    addEmptyHint(
+                        tr("pipensx/collections/community_empty"),
+                        tr("pipensx/collections/refresh_community"),
+                        [this] { refreshCommunityAsync(false); },
+                        &gridRows);
+                }
+            } else {
+                const size_t showCount = std::min(filtered.size(), visibleLimit_);
+                std::vector<std::pair<std::string, collections_detail::StorefrontCard*>> items;
+                items.reserve(showCount);
+                for (size_t i = 0; i < showCount; ++i) {
+                    const auto& col = filtered[i];
+                    const std::string key = "comm:" + col.id;
+                    items.emplace_back(
+                        key,
+                        buildCommunityCard(col, ctx_.userCollections->isLiked(col.id),
+                                           imageGen, key));
+                }
+                appendGridSection(items, gridRows, keyToView);
+            }
+        } else {
+            std::vector<UserCollection> filtered;
+            filtered.reserve(locals.size());
+            for (const auto& col : locals) {
+                if (matchesSearchQuery(queryLower, col.title, col.description, col.author))
+                    filtered.push_back(col);
+            }
+            totalMatching = filtered.size();
+            if (filtered.empty()) {
+                if (!searchQuery_.empty()) {
+                    addEmptyHint(
+                        tr("pipensx/common/search") + ": «" + searchQuery_ + "» — 0",
+                        tr("pipensx/common/clear"),
+                        [this] {
+                            searchQuery_.clear();
+                            visibleLimit_ = kPageStep;
+                            rebuildList();
+                        },
+                        &gridRows);
+                } else {
+                    addEmptyHint(
+                        tr("pipensx/collections/my_empty"),
+                        tr("pipensx/collections/new_short"),
+                        [this] { openCreateCollectionIme(); },
+                        &gridRows);
+                }
+            } else {
+                const size_t showCount = std::min(filtered.size(), visibleLimit_);
+                std::vector<std::pair<std::string, collections_detail::StorefrontCard*>> items;
+                items.reserve(showCount);
+                for (size_t i = 0; i < showCount; ++i) {
+                    const auto& col = filtered[i];
+                    const std::string key = "user:" + col.id;
+                    items.emplace_back(key, buildLocalCard(col, imageGen, key));
+                }
+                appendGridSection(items, gridRows, keyToView);
+            }
         }
 
-        addSectionHeader(tr("pipensx/collections/my_section") +
-                         " (" + std::to_string(locals.size()) + ")",
-                         /*firstSection=*/false);
-        if (locals.empty()) {
-            addEmptyHint(tr("pipensx/collections/my_empty"));
-        } else {
-            std::vector<std::pair<std::string, collections_detail::StorefrontCard*>> items;
-            items.reserve(locals.size());
-            for (const auto& col : locals) {
-                const std::string key = "user:" + col.id;
-                items.emplace_back(key, buildLocalCard(col, imageGen, key));
-            }
-            appendGridSection(items, gridRows, keyToView);
+        // Pagination button prevents unbounded AsyncRgbaImage allocations at 100+ collections.
+        if (totalMatching > visibleLimit_) {
+            const size_t remaining = totalMatching - visibleLimit_;
+            auto* moreRow = new brls::Box(brls::Axis::ROW);
+            moreRow->setJustifyContent(brls::JustifyContent::CENTER);
+            moreRow->setMarginTop(4.0f);
+            moreRow->setMarginBottom(8.0f);
+            auto* moreBtn = collections_detail::makeCompactButton(
+                tr("pipensx/common/more") + " (+" + std::to_string(remaining) + ")",
+                &brls::BUTTONSTYLE_DEFAULT,
+                [this] {
+                    visibleLimit_ += kPageStep;
+                    rebuildList();
+                });
+            moreRow->addView(moreBtn);
+            listBox_->addView(moreRow);
+            gridRows.emplace_back(moreBtn, nullptr);
         }
 
         wireGridNavigation(gridRows);
@@ -2378,7 +2497,7 @@ private:
                     }
                     brls::Application::notify(
                         tr("pipensx/collections/created", created->title));
-                    rebuildList();
+                    showSection(true);
                 });
             },
             tr("pipensx/collections/create_title"), "", 64, "",
@@ -2411,7 +2530,7 @@ private:
                     brls::Application::notify(
                         tr("pipensx/collections/exported_favorites",
                            created->title, created->titleIds.size()));
-                    rebuildList();
+                    showSection(true);
                 });
             },
             tr("pipensx/collections/export_favorites_prompt"), "", 64,
@@ -2435,7 +2554,7 @@ private:
         }
         brls::Application::notify(
             tr("pipensx/collections/import_sd_done", count));
-        rebuildList();
+        showSection(true);
     }
 
     void refreshCommunityAsync(bool silent) {
@@ -2451,9 +2570,7 @@ private:
             brls::sync([this, alive, ok, err, silent] {
                 if (!alive->load())
                     return;
-                setNetworkBusy(false, ok
-                    ? tr("pipensx/collections/refreshed_ok")
-                    : (silent ? std::string() : formatCollectionError(err)));
+                setNetworkBusy(false, ok || silent ? std::string() : formatCollectionError(err));
                 if (!silent) {
                     brls::Application::notify(
                         ok ? tr("pipensx/collections/refreshed_ok")
@@ -2469,10 +2586,16 @@ private:
     std::shared_ptr<std::atomic<bool>> alive_;
     std::shared_ptr<ImageRequestState> imageState_;
 
+    static constexpr size_t kPageStep = 12;
+
     brls::Button* createBtn_ = nullptr;
-    brls::Button* exportFavBtn_ = nullptr;
-    brls::Button* importBtn_ = nullptr;
-    brls::Button* refreshBtn_ = nullptr;
+    brls::Button* communityBtn_ = nullptr;
+    brls::Button* localBtn_ = nullptr;
+    brls::Button* sortBtn_ = nullptr;
+    bool showLocal_ = false;
+    bool sortNewest_ = false;
+    size_t visibleLimit_ = kPageStep;
+    std::string searchQuery_;
     std::vector<brls::Button*> topButtons_;
     brls::Label* statusLabel_ = nullptr;
     StickScrollingFrame* scroll_ = nullptr;
