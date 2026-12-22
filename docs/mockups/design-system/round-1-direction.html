@@ -1,0 +1,1629 @@
+<!DOCTYPE html>
+<html lang="ru" data-dir="a" data-mode="dark" data-surface="switch">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>pipensx Design Workshop: Раунд 1, направление и идентичность</title>
+  <style>
+    /* =====================================================================
+       Workshop Chrome (нейтральная оболочка для сравнения вариантов)
+       ===================================================================== */
+    :root {
+      --ws-bg: #0e1014;
+      --ws-panel: #161920;
+      --ws-panel-2: #1e222b;
+      --ws-border: #2c3240;
+      --ws-text: #f2f4f8;
+      --ws-muted: #9aa3b2;
+      --ws-focus: #58a6ff;
+      --ws-font: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+    }
+
+    *, *::before, *::after { box-sizing: border-box; }
+
+    html, body {
+      margin: 0;
+      padding: 0;
+      background: var(--ws-bg);
+      color: var(--ws-text);
+      font-family: var(--ws-font);
+      line-height: 1.5;
+      min-height: 100vh;
+    }
+
+    button, a, input, select {
+      font: inherit;
+      color: inherit;
+    }
+
+    button, a[href], select, label {
+      cursor: pointer;
+    }
+
+    button:disabled {
+      cursor: not-allowed;
+      opacity: 0.5;
+    }
+
+    :focus-visible {
+      outline: 2px solid var(--ws-focus);
+      outline-offset: 2px;
+    }
+
+    /* Top Workshop Bar */
+    .ws-header {
+      position: sticky;
+      top: 0;
+      z-index: 40;
+      background: rgba(14, 16, 20, 0.96);
+      border-bottom: 1px solid var(--ws-border);
+      padding: 14px 20px;
+    }
+
+    .ws-header-inner {
+      max-width: 1360px;
+      margin: 0 auto;
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px 20px;
+    }
+
+    .ws-title-group h1 {
+      margin: 0;
+      font-size: 1.05rem;
+      font-weight: 700;
+      letter-spacing: -0.01em;
+    }
+
+    .ws-title-group p {
+      margin: 2px 0 0;
+      font-size: 0.85rem;
+      color: var(--ws-muted);
+    }
+
+    .ws-controls {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 10px;
+    }
+
+    .seg-group {
+      display: inline-flex;
+      background: var(--ws-panel);
+      border: 1px solid var(--ws-border);
+      border-radius: 8px;
+      padding: 3px;
+      gap: 2px;
+    }
+
+    .seg-btn {
+      min-height: 38px;
+      padding: 6px 12px;
+      border: 0;
+      border-radius: 6px;
+      background: transparent;
+      color: var(--ws-muted);
+      font-size: 0.86rem;
+      font-weight: 500;
+      transition: background 0.15s ease, color 0.15s ease;
+    }
+
+    .seg-btn:hover {
+      color: var(--ws-text);
+      background: rgba(255, 255, 255, 0.05);
+    }
+
+    .seg-btn[aria-pressed="true"] {
+      background: var(--ws-panel-2);
+      color: var(--ws-text);
+      font-weight: 650;
+      box-shadow: inset 0 0 0 1px #424b5e;
+    }
+
+    .ws-main {
+      max-width: 1360px;
+      margin: 0 auto;
+      padding: 20px;
+      display: grid;
+      gap: 20px;
+    }
+
+    /* Direction selector cards */
+    .dir-grid {
+      display: grid;
+      grid-template-columns: repeat(3, minmax(0, 1fr));
+      gap: 12px;
+    }
+
+    .dir-card {
+      text-align: left;
+      background: var(--ws-panel);
+      border: 1px solid var(--ws-border);
+      border-radius: 10px;
+      padding: 16px;
+      display: grid;
+      gap: 8px;
+      align-content: start;
+      transition: border-color 0.15s ease, background 0.15s ease;
+    }
+
+    .dir-card:hover {
+      border-color: #4b5569;
+      background: var(--ws-panel-2);
+    }
+
+    .dir-card[aria-pressed="true"] {
+      border-color: var(--ws-focus);
+      background: var(--ws-panel-2);
+      box-shadow: inset 0 0 0 1px var(--ws-focus);
+    }
+
+    .dir-card-top {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+    }
+
+    .dir-name {
+      font-size: 1rem;
+      font-weight: 700;
+      color: var(--ws-text);
+    }
+
+    .dir-tag {
+      font-size: 0.75rem;
+      font-weight: 600;
+      padding: 2px 8px;
+      border-radius: 4px;
+      background: #252b37;
+      color: #c5cedd;
+      white-space: nowrap;
+    }
+
+    .dir-desc {
+      margin: 0;
+      font-size: 0.86rem;
+      color: var(--ws-muted);
+    }
+
+    .dir-dials {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 6px;
+      margin-top: 2px;
+      font-size: 0.76rem;
+      font-variant-numeric: tabular-nums;
+      color: #c7d0df;
+    }
+
+    .dir-dials span {
+      padding: 2px 7px;
+      border-radius: 4px;
+      background: rgba(255, 255, 255, 0.05);
+      border: 1px solid rgba(255, 255, 255, 0.08);
+    }
+
+    .swatches {
+      display: flex;
+      gap: 6px;
+      margin-top: 4px;
+    }
+
+    .swatch {
+      width: 22px;
+      height: 22px;
+      border-radius: 5px;
+      border: 1px solid rgba(255, 255, 255, 0.2);
+    }
+
+    /* Stage container */
+    .stage-wrap {
+      background: var(--ws-panel);
+      border: 1px solid var(--ws-border);
+      border-radius: 12px;
+      padding: 18px;
+      display: grid;
+      gap: 14px;
+    }
+
+    .stage-bar {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      border-bottom: 1px solid var(--ws-border);
+      padding-bottom: 12px;
+    }
+
+    .stage-meta {
+      font-size: 0.88rem;
+      color: var(--ws-muted);
+    }
+
+    .stage-meta strong {
+      color: var(--ws-text);
+    }
+
+    /* =====================================================================
+       DESIGN SYSTEM TOKENS FOR THE 3 DIRECTIONS (DARK + LIGHT)
+       ===================================================================== */
+
+    /* Direction A: Тихая консоль (Эволюция текущего Switch + Web) */
+    [data-dir="a"][data-mode="dark"] .preview-root {
+      --p-bg: #181a1f;
+      --p-surface: #22252c;
+      --p-surface-2: #2c303a;
+      --p-sidebar: #1d2026;
+      --p-border: #363c48;
+      --p-text: #f3f5f8;
+      --p-muted: #b0b8c5;
+      --p-subtle: #8992a3;
+      --p-accent: #00c3e3;
+      --p-on-accent: #082026;
+      --p-site-cta: #00c3e3;
+      --p-on-site-cta: #082026;
+      --p-danger: #ff5a67;
+      --p-success: #5fd683;
+      --p-warn: #f0ad58;
+      --p-r-sm: 6px;
+      --p-r-md: 8px;
+      --p-r-lg: 12px;
+      --p-border-w: 1px;
+      --p-focus-w: 2px;
+      --p-font-head: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+      --p-font-body: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+      --p-head-track: -0.02em;
+      --p-card-shadow: none;
+    }
+
+    [data-dir="a"][data-mode="light"] .preview-root {
+      --p-bg: #f1f3f5;
+      --p-surface: #ffffff;
+      --p-surface-2: #e7ebef;
+      --p-sidebar: #e9edf1;
+      --p-border: #cfd6df;
+      --p-text: #1c2026;
+      --p-muted: #4d5766;
+      --p-subtle: #647082;
+      --p-accent: #006e85;
+      --p-on-accent: #ffffff;
+      --p-site-cta: #006e85;
+      --p-on-site-cta: #ffffff;
+      --p-danger: #b81d2c;
+      --p-success: #1c733d;
+      --p-warn: #9a5508;
+      --p-r-sm: 6px;
+      --p-r-md: 8px;
+      --p-r-lg: 12px;
+      --p-border-w: 1px;
+      --p-focus-w: 2px;
+      --p-font-head: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+      --p-font-body: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+      --p-head-track: -0.02em;
+      --p-card-shadow: 0 1px 2px rgba(15, 23, 42, 0.06);
+    }
+
+    /* Direction B: Картридж и сигнал (Системный консольный редизайн) */
+    [data-dir="b"][data-mode="dark"] .preview-root {
+      --p-bg: #111317;
+      --p-surface: #191d24;
+      --p-surface-2: #232833;
+      --p-sidebar: #14171d;
+      --p-border: #303746;
+      --p-text: #f5f7fa;
+      --p-muted: #a6b0c0;
+      --p-subtle: #828da0;
+      --p-accent: #00b8d9;
+      --p-on-accent: #061c22;
+      --p-site-cta: #e60012;
+      --p-on-site-cta: #ffffff;
+      --p-danger: #ff4757;
+      --p-success: #4cd97b;
+      --p-warn: #f2a93b;
+      --p-r-sm: 4px;
+      --p-r-md: 10px;
+      --p-r-lg: 14px;
+      --p-border-w: 1px;
+      --p-focus-w: 3px;
+      --p-font-head: "Segoe UI", Roboto, system-ui, sans-serif;
+      --p-font-body: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+      --p-head-track: -0.03em;
+      --p-card-shadow: 0 6px 18px rgba(0, 0, 0, 0.28);
+    }
+
+    [data-dir="b"][data-mode="light"] .preview-root {
+      --p-bg: #f5f5f3;
+      --p-surface: #ffffff;
+      --p-surface-2: #eaeae6;
+      --p-sidebar: #ecece8;
+      --p-border: #d0d2d6;
+      --p-text: #14171c;
+      --p-muted: #4b525e;
+      --p-subtle: #666e7d;
+      --p-accent: #006d84;
+      --p-on-accent: #ffffff;
+      --p-site-cta: #c90010;
+      --p-on-site-cta: #ffffff;
+      --p-danger: #c41222;
+      --p-success: #1b6e39;
+      --p-warn: #945200;
+      --p-r-sm: 4px;
+      --p-r-md: 10px;
+      --p-r-lg: 14px;
+      --p-border-w: 1px;
+      --p-focus-w: 3px;
+      --p-font-head: "Segoe UI", Roboto, system-ui, sans-serif;
+      --p-font-body: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+      --p-head-track: -0.03em;
+      --p-card-shadow: 0 2px 8px rgba(16, 20, 28, 0.07);
+    }
+
+    /* Direction C: Монолит и типографика (Смелый минималистичный редизайн) */
+    [data-dir="c"][data-mode="dark"] .preview-root {
+      --p-bg: #0b0c0e;
+      --p-surface: #141619;
+      --p-surface-2: #1e2126;
+      --p-sidebar: #101215;
+      --p-border: #2a2e35;
+      --p-text: #fafaf9;
+      --p-muted: #a8adb5;
+      --p-subtle: #838992;
+      --p-accent: #18d4b8;
+      --p-on-accent: #041d19;
+      --p-site-cta: #fafaf9;
+      --p-on-site-cta: #0b0c0e;
+      --p-danger: #ff626d;
+      --p-success: #53dc90;
+      --p-warn: #f0b954;
+      --p-r-sm: 2px;
+      --p-r-md: 4px;
+      --p-r-lg: 4px;
+      --p-border-w: 1px;
+      --p-focus-w: 2px;
+      --p-font-head: "Segoe UI", system-ui, -apple-system, sans-serif;
+      --p-font-body: system-ui, -apple-system, "Segoe UI", sans-serif;
+      --p-head-track: -0.04em;
+      --p-card-shadow: none;
+    }
+
+    [data-dir="c"][data-mode="light"] .preview-root {
+      --p-bg: #f6f4ef;
+      --p-surface: #ffffff;
+      --p-surface-2: #ebe8e0;
+      --p-sidebar: #efede6;
+      --p-border: #cfcbc0;
+      --p-text: #121315;
+      --p-muted: #4b4e54;
+      --p-subtle: #666970;
+      --p-accent: #007262;
+      --p-on-accent: #ffffff;
+      --p-site-cta: #121315;
+      --p-on-site-cta: #ffffff;
+      --p-danger: #b51f2b;
+      --p-success: #166c3e;
+      --p-warn: #8c5307;
+      --p-r-sm: 2px;
+      --p-r-md: 4px;
+      --p-r-lg: 4px;
+      --p-border-w: 1px;
+      --p-focus-w: 2px;
+      --p-font-head: "Segoe UI", system-ui, -apple-system, sans-serif;
+      --p-font-body: system-ui, -apple-system, "Segoe UI", sans-serif;
+      --p-head-track: -0.04em;
+      --p-card-shadow: none;
+    }
+
+    /* =====================================================================
+       SHARED PREVIEW BASE
+       ===================================================================== */
+    .preview-root {
+      background: var(--p-bg);
+      color: var(--p-text);
+      font-family: var(--p-font-body);
+      border-radius: 10px;
+      border: 1px solid var(--ws-border);
+      overflow: hidden;
+      transition: background 0.18s ease, color 0.18s ease;
+    }
+
+    .surface-pane { display: none; }
+    [data-surface="switch"] .surface-pane[data-pane="switch"] { display: block; }
+    [data-surface="web"] .surface-pane[data-pane="web"] { display: block; }
+    [data-surface="site"] .surface-pane[data-pane="site"] { display: block; }
+
+    /* =====================================================================
+       SURFACE 1: SWITCH NATIVE (16:9 / 1280x720)
+       ===================================================================== */
+    .switch-canvas {
+      aspect-ratio: 16 / 9;
+      min-height: 540px;
+      display: grid;
+      grid-template-rows: auto 1fr auto;
+      background: var(--p-bg);
+    }
+
+    .sw-topbar {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      padding: 14px 28px;
+      background: var(--p-sidebar);
+      border-bottom: var(--p-border-w) solid var(--p-border);
+    }
+
+    .sw-nav {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      flex-wrap: wrap;
+    }
+
+    .sw-bumper {
+      font-size: 0.72rem;
+      font-weight: 700;
+      padding: 3px 7px;
+      border-radius: 4px;
+      border: 1px solid var(--p-border);
+      color: var(--p-muted);
+      background: var(--p-surface);
+    }
+
+    .sw-tab {
+      border: 0;
+      background: transparent;
+      color: var(--p-muted);
+      padding: 7px 12px;
+      border-radius: var(--p-r-sm);
+      font-size: 0.9rem;
+      font-weight: 600;
+      position: relative;
+    }
+
+    .sw-tab:hover {
+      color: var(--p-text);
+      background: var(--p-surface);
+    }
+
+    .sw-tab[aria-selected="true"] {
+      color: var(--p-text);
+      background: var(--p-surface-2);
+    }
+
+    [data-dir="c"] .sw-tab[aria-selected="true"] {
+      background: transparent;
+      color: var(--p-accent);
+      box-shadow: inset 0 -2px 0 var(--p-accent);
+      border-radius: 0;
+    }
+
+    .sw-tab-badge {
+      display: inline-block;
+      margin-left: 6px;
+      padding: 1px 6px;
+      border-radius: var(--p-r-sm);
+      font-size: 0.74rem;
+      font-variant-numeric: tabular-nums;
+      background: var(--p-accent);
+      color: var(--p-on-accent);
+      font-weight: 700;
+    }
+
+    .sw-body {
+      padding: 22px 28px;
+      display: grid;
+      gap: 18px;
+      align-content: start;
+      overflow: hidden;
+    }
+
+    .sw-section-head {
+      display: flex;
+      align-items: baseline;
+      justify-content: space-between;
+      gap: 12px;
+    }
+
+    .sw-section-head h2 {
+      margin: 0;
+      font-family: var(--p-font-head);
+      font-size: 1.45rem;
+      letter-spacing: var(--p-head-track);
+      font-weight: 700;
+    }
+
+    .sw-filter-row {
+      display: flex;
+      gap: 8px;
+      flex-wrap: wrap;
+    }
+
+    .sw-chip {
+      border: var(--p-border-w) solid var(--p-border);
+      background: var(--p-surface);
+      color: var(--p-muted);
+      padding: 5px 11px;
+      border-radius: var(--p-r-sm);
+      font-size: 0.8rem;
+      font-weight: 600;
+    }
+
+    .sw-chip.active {
+      border-color: var(--p-accent);
+      color: var(--p-text);
+      background: var(--p-surface-2);
+    }
+
+    /* Switch Catalog Grid */
+    .sw-grid {
+      display: grid;
+      grid-template-columns: repeat(4, minmax(0, 1fr));
+      gap: 14px;
+    }
+
+    .sw-card {
+      background: var(--p-surface);
+      border: var(--p-border-w) solid var(--p-border);
+      border-radius: var(--p-r-md);
+      overflow: hidden;
+      display: grid;
+      grid-template-rows: 118px auto;
+      box-shadow: var(--p-card-shadow);
+      text-align: left;
+      padding: 0;
+      transition: transform 0.14s ease, border-color 0.14s ease;
+    }
+
+    .sw-card:hover {
+      border-color: var(--p-muted);
+    }
+
+    .sw-card.focused {
+      border: var(--p-focus-w) solid var(--p-accent);
+      transform: translateY(-2px);
+    }
+
+    [data-dir="c"] .sw-card.focused {
+      transform: none;
+      box-shadow: inset 0 0 0 1px var(--p-accent);
+    }
+
+    .sw-cover {
+      background: var(--p-surface-2);
+      display: flex;
+      flex-direction: column;
+      justify-content: space-between;
+      padding: 10px;
+      border-bottom: var(--p-border-w) solid var(--p-border);
+    }
+
+    .sw-cover-placeholder {
+      font-size: 0.72rem;
+      color: var(--p-subtle);
+      font-weight: 600;
+      letter-spacing: 0.04em;
+    }
+
+    .sw-status {
+      align-self: flex-start;
+      font-size: 0.72rem;
+      font-weight: 700;
+      padding: 2px 7px;
+      border-radius: var(--p-r-sm);
+      background: var(--p-bg);
+      color: var(--p-text);
+      border: 1px solid var(--p-border);
+    }
+
+    .sw-status.ok {
+      color: var(--p-success);
+      border-color: var(--p-success);
+    }
+
+    .sw-status.dl {
+      color: var(--p-accent);
+      border-color: var(--p-accent);
+    }
+
+    .sw-card-body {
+      padding: 11px 12px;
+      display: grid;
+      gap: 4px;
+    }
+
+    .sw-card-title {
+      font-size: 0.92rem;
+      font-weight: 650;
+      color: var(--p-text);
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+
+    .sw-card-meta {
+      font-size: 0.78rem;
+      color: var(--p-muted);
+      font-variant-numeric: tabular-nums;
+      display: flex;
+      justify-content: space-between;
+      gap: 8px;
+    }
+
+    /* Switch Active Download Strip */
+    .sw-dl-strip {
+      background: var(--p-surface);
+      border: var(--p-border-w) solid var(--p-border);
+      border-radius: var(--p-r-md);
+      padding: 12px 16px;
+      display: grid;
+      grid-template-columns: 1fr auto;
+      gap: 10px 16px;
+      align-items: center;
+    }
+
+    .sw-dl-title {
+      font-size: 0.9rem;
+      font-weight: 650;
+    }
+
+    .sw-dl-sub {
+      font-size: 0.8rem;
+      color: var(--p-muted);
+      font-variant-numeric: tabular-nums;
+    }
+
+    .sw-progress-track {
+      grid-column: 1 / -1;
+      height: 7px;
+      border-radius: var(--p-r-sm);
+      background: var(--p-surface-2);
+      overflow: hidden;
+    }
+
+    .sw-progress-fill {
+      height: 100%;
+      width: 64%;
+      background: var(--p-accent);
+    }
+
+    /* Switch Footer */
+    .sw-footer {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 16px;
+      padding: 11px 28px;
+      background: var(--p-sidebar);
+      border-top: var(--p-border-w) solid var(--p-border);
+      font-size: 0.82rem;
+    }
+
+    .sw-storage {
+      display: flex;
+      align-items: center;
+      gap: 14px;
+      font-variant-numeric: tabular-nums;
+      color: var(--p-muted);
+    }
+
+    .sw-meter {
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+    }
+
+    .sw-meter-bar {
+      width: 78px;
+      height: 8px;
+      background: var(--p-bg);
+      border: 1px solid var(--p-border);
+      border-radius: var(--p-r-sm);
+      overflow: hidden;
+    }
+
+    .sw-meter-fill {
+      display: block;
+      height: 100%;
+      background: var(--p-accent);
+    }
+
+    .sw-hints {
+      display: flex;
+      gap: 14px;
+      color: var(--p-muted);
+      flex-wrap: wrap;
+    }
+
+    .sw-btn-cap {
+      display: inline-grid;
+      place-items: center;
+      min-width: 21px;
+      height: 21px;
+      padding: 0 5px;
+      border-radius: 50%;
+      background: var(--p-surface-2);
+      color: var(--p-text);
+      font-size: 0.72rem;
+      font-weight: 700;
+      margin-right: 5px;
+    }
+
+    [data-dir="c"] .sw-btn-cap {
+      border-radius: 2px;
+    }
+
+    /* =====================================================================
+       SURFACE 2: WEB COMPANION
+       ===================================================================== */
+    .web-shell {
+      display: grid;
+      grid-template-columns: 210px 1fr;
+      min-height: 520px;
+      background: var(--p-bg);
+    }
+
+    .web-sidebar {
+      background: var(--p-sidebar);
+      border-right: var(--p-border-w) solid var(--p-border);
+      padding: 20px 14px;
+      display: flex;
+      flex-direction: column;
+      gap: 16px;
+    }
+
+    .web-brand {
+      font-family: var(--p-font-head);
+      font-size: 1.25rem;
+      font-weight: 800;
+      letter-spacing: var(--p-head-track);
+      padding: 0 8px;
+    }
+
+    .web-nav {
+      display: grid;
+      gap: 4px;
+    }
+
+    .web-nav-item {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      min-height: 42px;
+      padding: 8px 12px;
+      border-radius: var(--p-r-sm);
+      color: var(--p-muted);
+      font-size: 0.9rem;
+      font-weight: 500;
+      border: 0;
+      background: transparent;
+      text-align: left;
+    }
+
+    .web-nav-item:hover {
+      background: var(--p-surface-2);
+      color: var(--p-text);
+    }
+
+    .web-nav-item[aria-current="page"] {
+      background: var(--p-surface);
+      color: var(--p-text);
+      font-weight: 650;
+      box-shadow: inset 3px 0 0 var(--p-accent);
+    }
+
+    .web-side-foot {
+      margin-top: auto;
+      padding: 12px 8px 0;
+      border-top: var(--p-border-w) solid var(--p-border);
+      font-size: 0.8rem;
+      color: var(--p-muted);
+      display: grid;
+      gap: 4px;
+    }
+
+    .web-main-col {
+      display: grid;
+      grid-template-rows: auto 1fr;
+    }
+
+    .web-topbar {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      padding: 14px 24px;
+      background: var(--p-surface);
+      border-bottom: var(--p-border-w) solid var(--p-border);
+    }
+
+    .web-status-line {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 16px;
+      font-size: 0.84rem;
+      color: var(--p-muted);
+      font-variant-numeric: tabular-nums;
+    }
+
+    .web-online {
+      color: var(--p-success);
+      font-weight: 650;
+    }
+
+    .p-btn {
+      min-height: 40px;
+      padding: 8px 14px;
+      border-radius: var(--p-r-sm);
+      border: var(--p-border-w) solid var(--p-border);
+      background: var(--p-surface-2);
+      color: var(--p-text);
+      font-size: 0.86rem;
+      font-weight: 600;
+    }
+
+    .p-btn.primary {
+      background: var(--p-accent);
+      color: var(--p-on-accent);
+      border-color: var(--p-accent);
+    }
+
+    .p-btn.site-primary {
+      background: var(--p-site-cta);
+      color: var(--p-on-site-cta);
+      border-color: var(--p-site-cta);
+    }
+
+    .web-content {
+      padding: 24px;
+      display: grid;
+      gap: 16px;
+      align-content: start;
+    }
+
+    .web-content h2 {
+      margin: 0;
+      font-family: var(--p-font-head);
+      font-size: 1.35rem;
+      letter-spacing: var(--p-head-track);
+    }
+
+    .web-task-list {
+      display: grid;
+      gap: 10px;
+    }
+
+    .web-task {
+      background: var(--p-surface);
+      border: var(--p-border-w) solid var(--p-border);
+      border-radius: var(--p-r-md);
+      padding: 14px 16px;
+      display: grid;
+      gap: 10px;
+      box-shadow: var(--p-card-shadow);
+    }
+
+    .web-task-top {
+      display: flex;
+      flex-wrap: wrap;
+      justify-content: space-between;
+      align-items: center;
+      gap: 10px;
+    }
+
+    .web-task-actions {
+      display: flex;
+      gap: 8px;
+    }
+
+    /* =====================================================================
+       SURFACE 3: PUBLIC SITE
+       ===================================================================== */
+    .site-page {
+      background: var(--p-bg);
+      min-height: 520px;
+      display: grid;
+      grid-template-rows: auto 1fr;
+    }
+
+    .site-header {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 14px;
+      padding: 16px 32px;
+      background: var(--p-surface);
+      border-bottom: var(--p-border-w) solid var(--p-border);
+    }
+
+    .site-nav {
+      display: flex;
+      gap: 20px;
+      font-size: 0.9rem;
+      color: var(--p-muted);
+    }
+
+    .site-nav a {
+      text-decoration: none;
+      color: var(--p-muted);
+      font-weight: 500;
+    }
+
+    .site-nav a:hover {
+      color: var(--p-text);
+    }
+
+    .site-hero {
+      padding: 40px 32px;
+      max-width: 1120px;
+      margin: 0 auto;
+      width: 100%;
+      display: grid;
+      grid-template-columns: 1.15fr 0.85fr;
+      gap: 32px;
+      align-items: center;
+    }
+
+    [data-dir="c"] .site-hero {
+      grid-template-columns: 1fr;
+      gap: 24px;
+      padding: 44px 36px;
+    }
+
+    .site-hero h2 {
+      margin: 0;
+      font-family: var(--p-font-head);
+      font-size: 2.2rem;
+      line-height: 1.12;
+      letter-spacing: var(--p-head-track);
+      font-weight: 800;
+    }
+
+    [data-dir="c"] .site-hero h2 {
+      font-size: 2.75rem;
+      max-width: 18ch;
+    }
+
+    .site-lead {
+      margin: 14px 0 0;
+      font-size: 1rem;
+      color: var(--p-muted);
+      max-width: 52ch;
+    }
+
+    .site-actions {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 12px;
+      margin-top: 22px;
+    }
+
+    .site-facts {
+      display: grid;
+      grid-template-columns: repeat(3, minmax(0, 1fr));
+      gap: 12px;
+      margin-top: 26px;
+      padding-top: 20px;
+      border-top: var(--p-border-w) solid var(--p-border);
+    }
+
+    .site-fact-label {
+      font-size: 0.78rem;
+      color: var(--p-subtle);
+    }
+
+    .site-fact-val {
+      font-size: 0.92rem;
+      font-weight: 650;
+      color: var(--p-text);
+      margin-top: 2px;
+    }
+
+    .site-shot {
+      background: var(--p-surface);
+      border: var(--p-border-w) solid var(--p-border);
+      border-radius: var(--p-r-lg);
+      padding: 18px;
+      display: grid;
+      gap: 12px;
+      box-shadow: var(--p-card-shadow);
+    }
+
+    .site-shot-frame {
+      aspect-ratio: 16 / 9;
+      background: var(--p-surface-2);
+      border: var(--p-border-w) solid var(--p-border);
+      border-radius: var(--p-r-md);
+      display: grid;
+      place-items: center;
+      color: var(--p-muted);
+      font-size: 0.85rem;
+      padding: 16px;
+      text-align: center;
+    }
+
+    .site-shot-caption {
+      display: flex;
+      justify-content: space-between;
+      font-size: 0.8rem;
+      color: var(--p-muted);
+    }
+
+    /* =====================================================================
+       DECISION NOTES PANEL
+       ===================================================================== */
+    .decision-box {
+      background: var(--ws-panel);
+      border: 1px solid var(--ws-border);
+      border-radius: 12px;
+      padding: 18px;
+      display: grid;
+      gap: 14px;
+    }
+
+    .decision-box h2 {
+      margin: 0;
+      font-size: 1rem;
+    }
+
+    .decision-grid {
+      display: grid;
+      grid-template-columns: repeat(3, minmax(0, 1fr));
+      gap: 14px;
+    }
+
+    .decision-col {
+      background: var(--ws-panel-2);
+      border: 1px solid var(--ws-border);
+      border-radius: 8px;
+      padding: 12px 14px;
+      display: grid;
+      gap: 8px;
+    }
+
+    .decision-col h3 {
+      margin: 0;
+      font-size: 0.88rem;
+      color: var(--ws-text);
+    }
+
+    .decision-col p {
+      margin: 0;
+      font-size: 0.82rem;
+      color: var(--ws-muted);
+    }
+
+    .choice-row {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 6px;
+    }
+
+    .choice-pill {
+      min-height: 34px;
+      padding: 4px 10px;
+      border-radius: 6px;
+      border: 1px solid var(--ws-border);
+      background: var(--ws-panel);
+      color: var(--ws-muted);
+      font-size: 0.8rem;
+      font-weight: 600;
+    }
+
+    .choice-pill[aria-pressed="true"] {
+      border-color: var(--ws-focus);
+      color: var(--ws-text);
+      background: #233044;
+    }
+
+    .summary-bar {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      padding: 12px 14px;
+      background: #101319;
+      border: 1px solid var(--ws-border);
+      border-radius: 8px;
+      font-size: 0.86rem;
+    }
+
+    .summary-code {
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      color: #d6e4ff;
+      word-break: break-word;
+    }
+
+    @media (max-width: 960px) {
+      .dir-grid, .decision-grid { grid-template-columns: 1fr; }
+      .sw-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+      .web-shell { grid-template-columns: 1fr; }
+      .web-sidebar { border-right: 0; border-bottom: var(--p-border-w) solid var(--p-border); }
+      .site-hero { grid-template-columns: 1fr; }
+      .switch-canvas { aspect-ratio: auto; }
+    }
+
+    @media (prefers-reduced-motion: reduce) {
+      *, *::before, *::after { transition: none !important; }
+    }
+  </style>
+</head>
+<body>
+  <header class="ws-header">
+    <div class="ws-header-inner">
+      <div class="ws-title-group">
+        <h1>pipensx DESIGN.md: Раунд 1, направление и идентичность</h1>
+        <p>Переключай 3 направления, 3 поверхности и тёмную/светлую тему, чтобы выбрать базу для гайдлайнов.</p>
+      </div>
+      <div class="ws-controls">
+        <div class="seg-group" role="group" aria-label="Поверхность">
+          <button type="button" class="seg-btn" data-set-surface="switch" aria-pressed="true">Switch (1280×720)</button>
+          <button type="button" class="seg-btn" data-set-surface="web" aria-pressed="false">Web Companion</button>
+          <button type="button" class="seg-btn" data-set-surface="site" aria-pressed="false">Публичный сайт</button>
+        </div>
+        <div class="seg-group" role="group" aria-label="Режим темы">
+          <button type="button" class="seg-btn" data-set-mode="dark" aria-pressed="true">Тёмная</button>
+          <button type="button" class="seg-btn" data-set-mode="light" aria-pressed="false">Светлая</button>
+        </div>
+      </div>
+    </div>
+  </header>
+
+  <main class="ws-main">
+    <!-- 3 Direction Cards -->
+    <section aria-label="Выбор направления">
+      <div class="dir-grid">
+        <button type="button" class="dir-card" data-set-dir="a" aria-pressed="true">
+          <div class="dir-card-top">
+            <span class="dir-name">A. Тихая консоль</span>
+            <span class="dir-tag">Эволюция текущего</span>
+          </div>
+          <p class="dir-desc">Полируем текущий язык Switch + Web: один циановый акцент #00C3E3 на все 3 поверхности, спокойные графитовые панели, минимум визуального шума.</p>
+          <div class="dir-dials">
+            <span>ENERGY 1</span><span>RHYTHM 1</span><span>MOTION 1</span>
+          </div>
+          <div class="swatches" aria-hidden="true">
+            <span class="swatch" style="background:#181a1f"></span>
+            <span class="swatch" style="background:#22252c"></span>
+            <span class="swatch" style="background:#00c3e3"></span>
+            <span class="swatch" style="background:#ff5a67"></span>
+          </div>
+        </button>
+
+        <button type="button" class="dir-card" data-set-dir="b" aria-pressed="false">
+          <div class="dir-card-top">
+            <span class="dir-name">B. Картридж и сигнал</span>
+            <span class="dir-tag">Системный редизайн</span>
+          </div>
+          <p class="dir-desc">Чёткая консольная эстетика «железа»: глубокий уголь, выраженный фокус 3px, циан для навигации и загрузок, красный #E60012 для главного CTA сайта и критичных статусов.</p>
+          <div class="dir-dials">
+            <span>ENERGY 2</span><span>RHYTHM 2</span><span>MOTION 1</span>
+          </div>
+          <div class="swatches" aria-hidden="true">
+            <span class="swatch" style="background:#111317"></span>
+            <span class="swatch" style="background:#191d24"></span>
+            <span class="swatch" style="background:#00b8d9"></span>
+            <span class="swatch" style="background:#e60012"></span>
+          </div>
+        </button>
+
+        <button type="button" class="dir-card" data-set-dir="c" aria-pressed="false">
+          <div class="dir-card-top">
+            <span class="dir-name">C. Монолит и типографика</span>
+            <span class="dir-tag">Смелый редизайн</span>
+          </div>
+          <p class="dir-desc">Строгие углы 2-4px, высокий контраст (чистый чёрный / тёплая бумага), подчёркнутая навигация без теней, крупная типографика и мятно-циановый акцент #18D4B8.</p>
+          <div class="dir-dials">
+            <span>ENERGY 3</span><span>RHYTHM 3</span><span>MOTION 2</span>
+          </div>
+          <div class="swatches" aria-hidden="true">
+            <span class="swatch" style="background:#0b0c0e"></span>
+            <span class="swatch" style="background:#f6f4ef"></span>
+            <span class="swatch" style="background:#18d4b8"></span>
+            <span class="swatch" style="background:#ff626d"></span>
+          </div>
+        </button>
+      </div>
+    </section>
+
+    <!-- Live Surface Preview -->
+    <section class="stage-wrap" aria-label="Живое превью поверхности">
+      <div class="stage-bar">
+        <div class="stage-meta" id="stage-meta">
+          Сейчас открыто: <strong>A. Тихая консоль</strong> · <strong>Switch (1280×720)</strong> · Тёмная тема
+        </div>
+        <div class="stage-meta">Кликай по карточкам и вкладкам внутри макета, чтобы проверить фокус и состояния.</div>
+      </div>
+
+      <div class="preview-root">
+        <!-- SURFACE 1: SWITCH -->
+        <div class="surface-pane" data-pane="switch">
+          <div class="switch-canvas">
+            <div class="sw-topbar">
+              <div class="sw-nav" role="tablist" aria-label="Вкладки Switch">
+                <span class="sw-bumper" aria-hidden="true">L</span>
+                <button type="button" class="sw-tab" role="tab" aria-selected="false">Главная</button>
+                <button type="button" class="sw-tab" role="tab" aria-selected="true">Игры</button>
+                <button type="button" class="sw-tab" role="tab" aria-selected="false">Порты</button>
+                <button type="button" class="sw-tab" role="tab" aria-selected="false">Ретро</button>
+                <button type="button" class="sw-tab" role="tab" aria-selected="false">Homebrew</button>
+                <button type="button" class="sw-tab" role="tab" aria-selected="false">Загрузки <span class="sw-tab-badge">1</span></button>
+                <button type="button" class="sw-tab" role="tab" aria-selected="false">Установлено</button>
+                <button type="button" class="sw-tab" role="tab" aria-selected="false">Настройки</button>
+                <span class="sw-bumper" aria-hidden="true">R</span>
+              </div>
+            </div>
+
+            <div class="sw-body">
+              <div class="sw-section-head">
+                <h2>Каталог игр</h2>
+                <div class="sw-filter-row">
+                  <button type="button" class="sw-chip active">Все релизы</button>
+                  <button type="button" class="sw-chip">Новые</button>
+                  <button type="button" class="sw-chip">Обновления</button>
+                  <button type="button" class="sw-chip">Избранное</button>
+                </div>
+              </div>
+
+              <div class="sw-grid" aria-label="Сетка каталога (пример контента)">
+                <button type="button" class="sw-card focused">
+                  <div class="sw-cover">
+                    <span class="sw-status dl">Загрузка 64%</span>
+                    <span class="sw-cover-placeholder">[COVER 16:9]</span>
+                  </div>
+                  <div class="sw-card-body">
+                    <div class="sw-card-title">Пример игры #1 (NSP)</div>
+                    <div class="sw-card-meta"><span>11.4 ГБ</span><span>v1.2.0</span></div>
+                  </div>
+                </button>
+
+                <button type="button" class="sw-card">
+                  <div class="sw-cover">
+                    <span class="sw-status ok">Установлено</span>
+                    <span class="sw-cover-placeholder">[COVER 16:9]</span>
+                  </div>
+                  <div class="sw-card-body">
+                    <div class="sw-card-title">Пример игры #2 (Base + DLC)</div>
+                    <div class="sw-card-meta"><span>6.8 ГБ</span><span>v2.0.1</span></div>
+                  </div>
+                </button>
+
+                <button type="button" class="sw-card">
+                  <div class="sw-cover">
+                    <span class="sw-status">Торрент</span>
+                    <span class="sw-cover-placeholder">[COVER 16:9]</span>
+                  </div>
+                  <div class="sw-card-body">
+                    <div class="sw-card-title">Пример игры #3</div>
+                    <div class="sw-card-meta"><span>4.2 ГБ</span><span>v1.0.0</span></div>
+                  </div>
+                </button>
+
+                <button type="button" class="sw-card">
+                  <div class="sw-cover">
+                    <span class="sw-status">Дебрид</span>
+                    <span class="sw-cover-placeholder">[COVER 16:9]</span>
+                  </div>
+                  <div class="sw-card-body">
+                    <div class="sw-card-title">Пример игры #4</div>
+                    <div class="sw-card-meta"><span>14.1 ГБ</span><span>v1.4.0</span></div>
+                  </div>
+                </button>
+              </div>
+
+              <div class="sw-dl-strip">
+                <div>
+                  <div class="sw-dl-title">Потоковая установка: Пример игры #1 (NSP)</div>
+                  <div class="sw-dl-sub">64% · 14.2 МБ/с · осталось ~3 мин · запись на SD</div>
+                </div>
+                <div class="sw-dl-sub">Пиры: 18 · Сиды: 9</div>
+                <div class="sw-progress-track" aria-hidden="true"><div class="sw-progress-fill"></div></div>
+              </div>
+            </div>
+
+            <div class="sw-footer">
+              <div class="sw-storage">
+                <span class="sw-meter">
+                  SD: 72 ГБ
+                  <span class="sw-meter-bar"><span class="sw-meter-fill" style="width:68%"></span></span>
+                </span>
+                <span class="sw-meter">
+                  NAND: 20 ГБ
+                  <span class="sw-meter-bar"><span class="sw-meter-fill" style="width:42%"></span></span>
+                </span>
+              </div>
+              <div class="sw-hints">
+                <span><span class="sw-btn-cap">A</span>Открыть</span>
+                <span><span class="sw-btn-cap">X</span>Поиск</span>
+                <span><span class="sw-btn-cap">Y</span>Фильтр</span>
+                <span><span class="sw-btn-cap">B</span>Назад</span>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <!-- SURFACE 2: WEB COMPANION -->
+        <div class="surface-pane" data-pane="web">
+          <div class="web-shell">
+            <aside class="web-sidebar" aria-label="Навигация Web Companion">
+              <div class="web-brand">pipensx</div>
+              <nav class="web-nav">
+                <button type="button" class="web-nav-item" aria-current="page"><span>Загрузки</span><span>1</span></button>
+                <button type="button" class="web-nav-item"><span>Каталог</span></button>
+                <button type="button" class="web-nav-item"><span>Установлено</span></button>
+                <button type="button" class="web-nav-item"><span>Настройки</span></button>
+                <button type="button" class="web-nav-item"><span>Обслуживание</span></button>
+              </nav>
+              <div class="web-side-foot">
+                <span>Switch: 192.168.1.x</span>
+                <span>Web Companion</span>
+              </div>
+            </aside>
+
+            <div class="web-main-col">
+              <div class="web-topbar">
+                <div class="web-status-line">
+                  <span class="web-online">Подключено</span>
+                  <span>SD свободно: 72 ГБ</span>
+                  <span>NAND свободно: 20 ГБ</span>
+                </div>
+                <button type="button" class="p-btn primary">Добавить загрузку</button>
+              </div>
+
+              <div class="web-content">
+                <h2>Очередь загрузок</h2>
+                <div class="web-task-list">
+                  <div class="web-task">
+                    <div class="web-task-top">
+                      <div>
+                        <div class="sw-dl-title">Пример игры #1 (NSP)</div>
+                        <div class="sw-dl-sub">Потоковая установка на SD · 64% · 14.2 МБ/с</div>
+                      </div>
+                      <div class="web-task-actions">
+                        <button type="button" class="p-btn">Пауза</button>
+                        <button type="button" class="p-btn">Файлы</button>
+                      </div>
+                    </div>
+                    <div class="sw-progress-track" aria-hidden="true"><div class="sw-progress-fill"></div></div>
+                  </div>
+
+                  <div class="web-task">
+                    <div class="web-task-top">
+                      <div>
+                        <div class="sw-dl-title">Пример обновления #2 (Update v2.0.1)</div>
+                        <div class="sw-dl-sub">В очереди · 1.8 ГБ · TorBox Debrid</div>
+                      </div>
+                      <div class="web-task-actions">
+                        <button type="button" class="p-btn">Запустить</button>
+                        <button type="button" class="p-btn">Удалить</button>
+                      </div>
+                    </div>
+                  </div>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <!-- SURFACE 3: PUBLIC SITE -->
+        <div class="surface-pane" data-pane="site">
+          <div class="site-page">
+            <div class="site-header">
+              <div class="web-brand">pipensx</div>
+              <nav class="site-nav" aria-label="Навигация сайта">
+                <a href="#site-preview" onclick="return false;">Возможности</a>
+                <a href="#site-preview" onclick="return false;">Установка</a>
+                <a href="#site-preview" onclick="return false;">Темы</a>
+                <a href="#site-preview" onclick="return false;">GitHub</a>
+              </nav>
+            </div>
+
+            <div class="site-hero" id="site-preview">
+              <div>
+                <h2>BitTorrent и потоковая установка игр прямо на Nintendo Switch</h2>
+                <p class="site-lead">
+                  Нативное homebrew-приложение на C/C++ и Borealis. Скачивает и устанавливает NSP/NSZ по сети без промежуточной копии на SD-карте, с управлением из браузера.
+                </p>
+                <div class="site-actions">
+                  <button type="button" class="p-btn site-primary">Скачать последний NRO</button>
+                  <button type="button" class="p-btn">Инструкция по установке</button>
+                </div>
+                <div class="site-facts">
+                  <div>
+                    <div class="site-fact-label">Установка</div>
+                    <div class="site-fact-val">Потоково (NSP/NSZ)</div>
+                  </div>
+                  <div>
+                    <div class="site-fact-label">Источники</div>
+                    <div class="site-fact-val">BitTorrent и Debrid</div>
+                  </div>
+                  <div>
+                    <div class="site-fact-label">Управление</div>
+                    <div class="site-fact-val">Консоль + Web Companion</div>
+                  </div>
+                </div>
+              </div>
+
+              <div class="site-shot">
+                <div class="site-shot-frame">
+                  [Реальный скриншот Switch UI 1280×720]
+                </div>
+                <div class="site-shot-caption">
+                  <span>Снято на Nintendo Switch</span>
+                  <span>Темная и светлая темы</span>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Quick Interactive Decision Helper -->
+    <section class="decision-box" aria-label="Сборка ответа по Раунду 1">
+      <h2>Зафиксировать выбор по Раунду 1 (можно просто написать в чат своими словами)</h2>
+      <div class="decision-grid">
+        <div class="decision-col">
+          <h3>1. Базовое направление</h3>
+          <p>Какой характер ближе к тому, каким ты видишь pipensx?</p>
+          <div class="choice-row" data-choice-group="base">
+            <button type="button" class="choice-pill" data-val="A (Тихая консоль)" aria-pressed="true">A</button>
+            <button type="button" class="choice-pill" data-val="B (Картридж и сигнал)" aria-pressed="false">B</button>
+            <button type="button" class="choice-pill" data-val="C (Монолит)" aria-pressed="false">C</button>
+            <button type="button" class="choice-pill" data-val="Гибрид" aria-pressed="false">Гибрид</button>
+          </div>
+        </div>
+
+        <div class="decision-col">
+          <h3>2. Акцент сайта и Switch</h3>
+          <p>Делаем один общий акцент или на сайте оставляем красный?</p>
+          <div class="choice-row" data-choice-group="accent">
+            <button type="button" class="choice-pill" data-val="Единый циан везде" aria-pressed="true">Единый циан</button>
+            <button type="button" class="choice-pill" data-val="Циан в приложении + красный CTA на сайте" aria-pressed="false">Циан + красный на сайте</button>
+            <button type="button" class="choice-pill" data-val="Другой акцент" aria-pressed="false">Другой цвет</button>
+          </div>
+        </div>
+
+        <div class="decision-col">
+          <h3>3. Масштаб изменений</h3>
+          <p>Освежаем текущий UI или закладываем более глубокий редизайн?</p>
+          <div class="choice-row" data-choice-group="scope">
+            <button type="button" class="choice-pill" data-val="Эволюция + чистка" aria-pressed="true">Эволюция + чистка</button>
+            <button type="button" class="choice-pill" data-val="Заметный редизайн" aria-pressed="false">Заметный редизайн</button>
+          </div>
+        </div>
+      </div>
+
+      <div class="summary-bar">
+        <span class="summary-code" id="summary-text">Раунд 1: A (Тихая консоль) | Единый циан везде | Эволюция + чистка</span>
+        <button type="button" class="p-btn" id="copy-btn">Скопировать выбор</button>
+      </div>
+    </section>
+  </main>
+
+  <script>
+    const root = document.documentElement;
+    const dirNames = {
+      a: 'A. Тихая консоль',
+      b: 'B. Картридж и сигнал',
+      c: 'C. Монолит и типографика'
+    };
+    const surfNames = {
+      switch: 'Switch (1280×720)',
+      web: 'Web Companion',
+      site: 'Публичный сайт'
+    };
+
+    function updateMeta() {
+      const d = root.getAttribute('data-dir');
+      const s = root.getAttribute('data-surface');
+      const m = root.getAttribute('data-mode') === 'dark' ? 'Тёмная тема' : 'Светлая тема';
+      document.getElementById('stage-meta').innerHTML =
+        'Сейчас открыто: <strong>' + dirNames[d] + '</strong> · <strong>' + surfNames[s] + '</strong> · ' + m;
+    }
+
+    document.querySelectorAll('[data-set-dir]').forEach(btn => {
+      btn.addEventListener('click', () => {
+        const val = btn.getAttribute('data-set-dir');
+        root.setAttribute('data-dir', val);
+        document.querySelectorAll('[data-set-dir]').forEach(b => b.setAttribute('aria-pressed', String(b === btn)));
+        updateMeta();
+      });
+    });
+
+    document.querySelectorAll('[data-set-surface]').forEach(btn => {
+      btn.addEventListener('click', () => {
+        const val = btn.getAttribute('data-set-surface');
+        root.setAttribute('data-surface', val);
+        document.querySelectorAll('[data-set-surface]').forEach(b => b.setAttribute('aria-pressed', String(b === btn)));
+        updateMeta();
+      });
+    });
+
+    document.querySelectorAll('[data-set-mode]').forEach(btn => {
+      btn.addEventListener('click', () => {
+        const val = btn.getAttribute('data-set-mode');
+        root.setAttribute('data-mode', val);
+        document.querySelectorAll('[data-set-mode]').forEach(b => b.setAttribute('aria-pressed', String(b === btn)));
+        updateMeta();
+      });
+    });
+
+    // Interactive focus preview inside Switch cards
+    document.querySelectorAll('.sw-card').forEach(card => {
+      card.addEventListener('click', () => {
+        document.querySelectorAll('.sw-card').forEach(c => c.classList.remove('focused'));
+        card.classList.add('focused');
+      });
+    });
+
+    // Interactive tabs inside Switch topbar
+    document.querySelectorAll('.sw-tab').forEach(tab => {
+      tab.addEventListener('click', () => {
+        document.querySelectorAll('.sw-tab').forEach(t => t.setAttribute('aria-selected', 'false'));
+        tab.setAttribute('aria-selected', 'true');
+      });
+    });
+
+    // Interactive filter chips
+    document.querySelectorAll('.sw-chip').forEach(chip => {
+      chip.addEventListener('click', () => {
+        document.querySelectorAll('.sw-chip').forEach(c => c.classList.remove('active'));
+        chip.classList.add('active');
+      });
+    });
+
+    // Interactive Web Companion nav
+    document.querySelectorAll('.web-nav-item').forEach(item => {
+      item.addEventListener('click', () => {
+        document.querySelectorAll('.web-nav-item').forEach(i => i.removeAttribute('aria-current'));
+        item.setAttribute('aria-current', 'page');
+      });
+    });
+
+    // Decision summary builder
+    const choices = {
+      base: 'A (Тихая консоль)',
+      accent: 'Единый циан везде',
+      scope: 'Эволюция + чистка'
+    };
+
+    function renderSummary() {
+      document.getElementById('summary-text').textContent =
+        'Раунд 1: ' + choices.base + ' | ' + choices.accent + ' | ' + choices.scope;
+    }
+
+    document.querySelectorAll('[data-choice-group]').forEach(group => {
+      const key = group.getAttribute('data-choice-group');
+      group.querySelectorAll('.choice-pill').forEach(btn => {
+        btn.addEventListener('click', () => {
+          group.querySelectorAll('.choice-pill').forEach(b => b.setAttribute('aria-pressed', 'false'));
+          btn.setAttribute('aria-pressed', 'true');
+          choices[key] = btn.getAttribute('data-val');
+          renderSummary();
+        });
+      });
+    });
+
+    document.getElementById('copy-btn').addEventListener('click', async () => {
+      const text = document.getElementById('summary-text').textContent;
+      const btn = document.getElementById('copy-btn');
+      try {
+        await navigator.clipboard.writeText(text);
+        btn.textContent = 'Скопировано';
+        setTimeout(() => { btn.textContent = 'Скопировать выбор'; }, 1500);
+      } catch {
+        btn.textContent = 'Выдели текст слева';
+        setTimeout(() => { btn.textContent = 'Скопировать выбор'; }, 1500);
+      }
+    });
+  </script>
+</body>
+</html>
