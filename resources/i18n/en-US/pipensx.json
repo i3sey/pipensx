@@ -197,7 +197,8 @@
     "random_action": "Random",
     "random_open": "Open",
     "random_reroll": "Roll again",
-    "random_empty": "No titles match the current filters."
+    "random_empty": "No titles match the current filters.",
+    "count_filtered": "{} of {}"
   },
   "health": {
     "stale": "Stale",
@@ -472,7 +473,8 @@
     "result_installed": "Installed · {}",
     "result_saved": "Saved · {}",
     "status_paused_slow_skip": "Paused (stalled)",
-    "battery_auto_paused": "Downloads paused — low battery ({}%)"
+    "battery_auto_paused": "Downloads paused — low battery ({}%)",
+    "storage_free_short": "{} free"
   },
   "files": {
     "title": "Downloaded files",

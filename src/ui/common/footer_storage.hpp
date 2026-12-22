@@ -13,6 +13,7 @@
 
 #include <borealis.hpp>
 
+#include "ui/i18n.hpp"
 #include "ui/theme.hpp"
 
 namespace pipensx::ui {
@@ -41,7 +42,9 @@ public:
             return;
         }
         bar_->setData(total, free);
-        const std::string text = storageLabel + ": " + formatShort(free);
+        const std::string text = storageLabel == "SD"
+            ? tr("pipensx/downloads/storage_free_short", formatShort(free))
+            : storageLabel + ": " + formatShort(free);
         if (text != lastLabelText_) {
             lastLabelText_ = text;
             label_->setText(text);

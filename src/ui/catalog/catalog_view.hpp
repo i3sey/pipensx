@@ -140,8 +140,11 @@ private:
             ? badge
             : size ? formatBytes(size)
                    : tr("pipensx/catalog/unknown_size");
-        if (entry && (entry->hasPeerCount || entry->peerCount > 0))
-            info.peers = std::to_string(entry->peerCount) + " ↑";
+        if (entry && (entry->hasPeerCount || entry->peerCount > 0)) {
+            info.peers = "↑ " + std::to_string(entry->peerCount);
+            info.peerCount = entry->peerCount;
+            info.hasPeerCount = true;
+        }
         if (entry && !entry->posterUrl.empty()) {
             info.iconUrl = entry->posterUrl;
             info.iconPreserveAspect = true;
@@ -235,7 +238,7 @@ public:
         header_ = new brls::Box(brls::Axis::ROW);
         header_->setHeight(44);
         header_->setShrink(0.0f);
-        header_->setMarginTop(12);
+        header_->setMarginTop(14);
         header_->setMarginBottom(10);
         header_->setMarginLeft(28);
         header_->setMarginRight(28);
@@ -265,6 +268,7 @@ public:
             favoritesOnly_ = !favoritesOnly_;
             rebuildEntries();
         });
+        filterFavorites_->updateActionHint(brls::BUTTON_A, tr("pipensx/common/toggle"));
         filterFavorites_->setMarginLeft(0);
         filterFits_ = makeChip(tr("pipensx/catalog/filter_fits"), [this] {
             fitsOnly_ = !fitsOnly_;
@@ -272,14 +276,18 @@ public:
             if (fitsOnly_)
                 scheduleStorageRefresh();
         });
+        filterFits_->updateActionHint(brls::BUTTON_A, tr("pipensx/common/toggle"));
         filterPlayers_ = makeChip(tr("pipensx/catalog/filter_players"),
                                   [this] { openPlayerFilterMenu(); });
+        filterPlayers_->updateActionHint(brls::BUTTON_A, tr("pipensx/catalog/random_open"));
         filterGenres_ = makeChip(tr("pipensx/catalog/filter_genres"),
                                  [this] { openFilterSheet(); });
+        filterGenres_->updateActionHint(brls::BUTTON_A, tr("pipensx/catalog/random_open"));
         filterUltraNx_ = makeChip(tr("pipensx/ultranx/filter_chip"), [this] {
             ultraNxOnly_ = !ultraNxOnly_;
             rebuildEntries();
         });
+        filterUltraNx_->updateActionHint(brls::BUTTON_A, tr("pipensx/common/toggle"));
         filters->addView(filterFavorites_);
         filters->addView(filterFits_);
         filters->addView(filterPlayers_);
@@ -948,9 +956,16 @@ private:
             applyingCatalog_ = false;
             setRefreshInFlight(refreshInFlight_);
         }
-        countText_ = query_.empty()
-            ? tr("pipensx/catalog/count_releases", withThousands(count))
-            : tr("pipensx/catalog/count_matches", withThousands(count));
+        const size_t totalCount =
+            (catalog_ && catalog_->sharedEntries())
+                ? catalog_->sharedEntries()->size() : count;
+        if (!query_.empty() || (filtersDirty() && count < totalCount)) {
+            countText_ = tr("pipensx/catalog/count_filtered",
+                            withThousands(count), withThousands(totalCount));
+        } else {
+            countText_ = tr("pipensx/catalog/count_releases",
+                            withThousands(count));
+        }
         updateHeader();
     }
 

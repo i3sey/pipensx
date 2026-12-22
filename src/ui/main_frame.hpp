@@ -503,14 +503,38 @@ public:
         brand->addView(wordmark);
         topbar_->addView(brand);
 
+        auto makeShoulderBadge = [](const char* text) {
+            auto* badge = new brls::Box();
+            badge->setFocusable(false);
+            badge->setWidth(24.0f);
+            badge->setHeight(20.0f);
+            badge->setCornerRadius(5.0f);
+            badge->setBackgroundColor(nvgTransRGBA(theme::meterBorder(), 56));
+            badge->setAlignItems(brls::AlignItems::CENTER);
+            badge->setJustifyContent(brls::JustifyContent::CENTER);
+            badge->setShrink(0.0f);
+            auto* lbl = new brls::Label();
+            lbl->setText(text);
+            lbl->setFontSize(12.0f);
+            lbl->setTextColor(theme::textTertiary());
+            lbl->setSingleLine(true);
+            badge->addView(lbl);
+            return badge;
+        };
         auto* navWrap = new brls::Box(brls::Axis::ROW);
         navWrap->setGrow(1.0f);
         navWrap->setAlignItems(brls::AlignItems::CENTER);
         navWrap->setJustifyContent(brls::JustifyContent::CENTER);
+        auto* leftBadge = makeShoulderBadge("L");
+        leftBadge->setMarginRight(6.0f);
+        navWrap->addView(leftBadge);
         nav_ = new brls::Box(brls::Axis::ROW);
         nav_->setAlignItems(brls::AlignItems::CENTER);
         nav_->setMinWidth(0);
         navWrap->addView(nav_);
+        auto* rightBadge = makeShoulderBadge("R");
+        rightBadge->setMarginLeft(6.0f);
+        navWrap->addView(rightBadge);
         topbar_->addView(navWrap);
 
         addView(topbar_);

@@ -197,7 +197,8 @@
     "random_action": "랜덤",
     "random_open": "열기",
     "random_reroll": "다시 뽑기",
-    "random_empty": "현재 필터와 일치하는 타이틀이 없습니다."
+    "random_empty": "현재 필터와 일치하는 타이틀이 없습니다.",
+    "count_filtered": "{} / {}"
   },
   "health": {
     "stale": "오래됨",
@@ -472,7 +473,8 @@
     "result_installed": "설치됨 · {} 저장됨",
     "result_saved": "다운로드됨 · {} 저장됨",
     "status_paused_slow_skip": "일시중지 (정체됨)",
-    "battery_auto_paused": "다운로드 일시중지 — 배터리 부족 ({}%)"
+    "battery_auto_paused": "다운로드 일시중지 — 배터리 부족 ({}%)",
+    "storage_free_short": "{} 여유"
   },
   "files": {
     "title": "다운로드한 파일",

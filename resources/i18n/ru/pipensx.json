@@ -197,7 +197,8 @@
     "random_action": "Случайная",
     "random_open": "Открыть",
     "random_reroll": "Другая",
-    "random_empty": "Нет игр по текущим фильтрам."
+    "random_empty": "Нет игр по текущим фильтрам.",
+    "count_filtered": "{} из {}"
   },
   "health": {
     "stale": "Устарел",
@@ -472,7 +473,8 @@
     "result_installed": "Установлено · {}",
     "result_saved": "Сохранено · {}",
     "status_paused_slow_skip": "Пауза (нет прогресса)",
-    "battery_auto_paused": "Загрузки на паузе — низкий заряд ({}%)"
+    "battery_auto_paused": "Загрузки на паузе — низкий заряд ({}%)",
+    "storage_free_short": "{} свободно"
   },
   "files": {
     "title": "Загруженные файлы",

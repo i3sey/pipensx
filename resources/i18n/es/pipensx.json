@@ -197,7 +197,8 @@
     "random_action": "Aleatorio",
     "random_open": "Abrir",
     "random_reroll": "Otra",
-    "random_empty": "Ningún título coincide con los filtros actuales."
+    "random_empty": "Ningún título coincide con los filtros actuales.",
+    "count_filtered": "{} de {}"
   },
   "health": {
     "stale": "Desactualizado",
@@ -472,7 +473,8 @@
     "result_installed": "Instalado · {} guardados",
     "result_saved": "Descargado · {} guardados",
     "status_paused_slow_skip": "En pausa (estancado)",
-    "battery_auto_paused": "Descargas en pausa — batería baja ({}%)"
+    "battery_auto_paused": "Descargas en pausa — batería baja ({}%)",
+    "storage_free_short": "{} libres"
   },
   "files": {
     "title": "Archivos descargados",

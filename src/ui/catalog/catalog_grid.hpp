@@ -54,6 +54,8 @@ struct GridCardInfo {
     std::string title;
     std::string sub;
     std::string peers;
+    uint32_t peerCount = 0;
+    bool hasPeerCount = false;
     std::vector<std::string> diffChips;
     bool subIsBadge = false;
     std::string iconUrl;
@@ -72,6 +74,8 @@ inline bool sameGridCardInfo(const GridCardInfo& left,
     return left.entryIndex == right.entryIndex &&
            left.infoHash == right.infoHash && left.title == right.title &&
            left.sub == right.sub && left.peers == right.peers &&
+           left.peerCount == right.peerCount &&
+           left.hasPeerCount == right.hasPeerCount &&
            left.subIsBadge == right.subIsBadge &&
            left.diffChips == right.diffChips &&
            left.iconUrl == right.iconUrl &&
@@ -418,6 +422,15 @@ public:
                                : brls::Visibility::VISIBLE;
         if (peers_->getVisibility() != peersVisibility)
             peers_->setVisibility(peersVisibility);
+        if (info.hasPeerCount && (!hasCard_ || painted_.peerCount != info.peerCount ||
+                                  painted_.hasPeerCount != info.hasPeerCount)) {
+            if (info.peerCount >= 10)
+                peers_->setTextColor(theme::success());
+            else if (info.peerCount == 0)
+                peers_->setTextColor(theme::warning());
+            else
+                peers_->setTextColor(theme::textSecondary());
+        }
         if (!hasCard_ || painted_.diffChips != info.diffChips) {
             diffChips_->clearViews();
             for (const auto& text : info.diffChips) {
