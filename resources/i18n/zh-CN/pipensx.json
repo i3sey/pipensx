@@ -470,7 +470,8 @@
     "filter_empty_body": "请选择其他筛选条件或添加下载。",
     "details": "详情",
     "result_installed": "已安装 · 已保存 {}",
-    "result_saved": "已下载 · 已保存 {}"
+    "result_saved": "已下载 · 已保存 {}",
+    "status_paused_slow_skip": "已暂停（无进度）"
   },
   "files": {
     "title": "已下载文件",
@@ -948,7 +949,15 @@
     "mse_encryption": "协议加密 (MSE/PE)",
     "mse_encryption_prefer": "优先加密",
     "mse_encryption_disabled": "已禁用",
-    "mse_encryption_note": "优先尝试加密握手，若被节点拒绝则回退到明文连接。"
+    "mse_encryption_note": "优先尝试加密握手，若被节点拒绝则回退到明文连接。",
+    "slow_skip_hours": "自动暂停无进度种子",
+    "slow_skip_off": "关闭",
+    "slow_skip_1h": "1 小时",
+    "slow_skip_2h": "2 小时",
+    "slow_skip_6h": "6 小时",
+    "slow_skip_12h": "12 小时",
+    "slow_skip_24h": "24 小时",
+    "slow_skip_hours_note": "若下载字节在指定时间内无增长，则自动暂停并启动队列中的下一个任务。"
   },
   "about": {
     "version": "版本 {}",

@@ -41,6 +41,45 @@ inline uint32_t clampMaxActiveDownloads(uint64_t value) {
     return static_cast<uint32_t>(value);
 }
 
+inline constexpr const char* kPauseReasonSlowSkip = "slow_skip";
+
+// Tracks whether downloaded bytes have stalled for slowSkipHours while a task
+// is actively downloading. Resets on any byte growth, limit change to 0, or
+// explicit reset() (e.g. verifying/installing/paused states).
+class SlowProgressTracker {
+public:
+    void reset(uint64_t bytes, uint64_t nowMs) {
+        active_ = false;
+        lastBytes_ = bytes;
+        lastProgressMs_ = nowMs;
+    }
+
+    bool update(uint64_t bytes, uint64_t nowMs, uint32_t limitHours) {
+        if (limitHours == 0) {
+            reset(bytes, nowMs);
+            return false;
+        }
+        if (!active_ || bytes > lastBytes_) {
+            active_ = true;
+            lastBytes_ = bytes;
+            lastProgressMs_ = nowMs;
+            return false;
+        }
+        if (nowMs < lastProgressMs_) {
+            lastProgressMs_ = nowMs;
+            return false;
+        }
+        const uint64_t limitMs =
+            static_cast<uint64_t>(limitHours) * 3600ULL * 1000ULL;
+        return (nowMs - lastProgressMs_) >= limitMs;
+    }
+
+private:
+    bool active_ = false;
+    uint64_t lastBytes_ = 0;
+    uint64_t lastProgressMs_ = 0;
+};
+
 enum class DownloadStatus {
     Queued,
     Checking,
@@ -439,6 +478,7 @@ public:
     bool torrentingEnabled() const;
     void setLiveSeedingEnabled(bool enabled) { liveSeedingEnabled_ = enabled; }
     void setPreferMse(bool enabled) { preferMse_ = enabled; }
+    void setSlowSkipHours(uint32_t hours) { slowSkipHours_ = hours; }
     void setAutorunWineRoot(std::string root);
     std::string autorunWineRoot() const;
     void setAutorunGamesRoot(std::string root);
@@ -740,6 +780,7 @@ private:
     std::atomic<bool> torrentingEnabled_{false};
     std::atomic<bool> liveSeedingEnabled_{true};
     std::atomic<bool> preferMse_{true};
+    std::atomic<uint32_t> slowSkipHours_{0};
 
     mutable std::mutex mutex_;
     std::condition_variable condition_;

@@ -128,6 +128,7 @@ bool parseSettings(const std::string& text, AppSettingsData& values,
     // while retaining every existing provider/account and transfer setting.
     std::string theme = fileVersion < 4 ? "dark" : themeName(values.theme);
     uint64_t screenOnMinutes = fileVersion < 4 ? 0 : values.screenOnMinutes;
+    uint64_t slowSkipHours = values.slowSkipHours;
     if (fileVersion < 4) values.keepScreenOnDuringTransfers = true;
     if (!readString(root, "language", values.language, error) ||
         !readString(root, "catalog_filter", catalog, error) ||
@@ -173,6 +174,7 @@ bool parseSettings(const std::string& text, AppSettingsData& values,
         !readBool(root, "keep_uncached_debrid", values.keepUncachedDebrid, error) ||
         !readBool(root, "live_seeding_enabled", values.liveSeedingEnabled, error) ||
         !readBool(root, "prefer_mse", values.preferMse, error) ||
+        !readUnsigned(root, "slow_skip_hours", slowSkipHours, error) ||
         !readBool(root, "seeding_notice_ack", values.seedingNoticeAcknowledged, error) ||
         !readString(root, "torbox_api_key", values.torboxApiKey, error) ||
         !readString(root, "realdebrid_api_key", values.realdebridApiKey,
@@ -212,6 +214,11 @@ bool parseSettings(const std::string& text, AppSettingsData& values,
         return false;
     }
     values.screenOnMinutes = static_cast<uint32_t>(screenOnMinutes);
+    if (!isSupportedSlowSkipHours(slowSkipHours)) {
+        error = "Setting 'slow_skip_hours' must be 0, 1, 2, 6, 12 or 24.";
+        return false;
+    }
+    values.slowSkipHours = static_cast<uint32_t>(slowSkipHours);
     if (theme == "system") values.theme = AppTheme::System;
     else if (theme == "dark") values.theme = AppTheme::Dark;
     else if (theme == "light") values.theme = AppTheme::Light;
@@ -368,6 +375,7 @@ std::string serializeSettings(const AppSettingsData& values) {
     root["keep_uncached_debrid"] = values.keepUncachedDebrid;
     root["live_seeding_enabled"] = values.liveSeedingEnabled;
     root["prefer_mse"] = values.preferMse;
+    root["slow_skip_hours"] = values.slowSkipHours;
     root["seeding_notice_ack"] = values.seedingNoticeAcknowledged;
     root["torbox_api_key"] = values.torboxApiKey;
     root["torrserver_url"] = values.torrserverUrl;
@@ -544,6 +552,7 @@ bool AppSettingsData::operator==(const AppSettingsData& other) const {
            torrentingEnabled == other.torrentingEnabled &&
            liveSeedingEnabled == other.liveSeedingEnabled &&
            preferMse == other.preferMse &&
+           slowSkipHours == other.slowSkipHours &&
            seedingNoticeAcknowledged == other.seedingNoticeAcknowledged &&
            torboxApiKey == other.torboxApiKey &&
            torrserverUrl == other.torrserverUrl &&

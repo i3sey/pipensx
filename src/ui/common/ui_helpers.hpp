@@ -410,6 +410,9 @@ inline std::string downloadStatusLabel(DownloadStatus status) {
 }
 
 inline std::string downloadStatusLabel(const DownloadTask& task) {
+    if (task.status == DownloadStatus::Paused &&
+        task.error == kPauseReasonSlowSkip)
+        return tr("pipensx/downloads/status_paused_slow_skip");
     if (task.status == DownloadStatus::Completed &&
         (task.mode == TransferMode::DownloadOnly ||
          task.mode == TransferMode::PortInstall))
@@ -515,7 +518,7 @@ inline std::string taskStatusText(const DownloadTask& task) {
                                              : installProgressOf(task)));
         case DownloadStatus::Paused:
         case DownloadStatus::Error: {
-            const std::string label = downloadStatusLabel(task.status);
+            const std::string label = downloadStatusLabel(task);
             int pct = percentOf(progressOf(task));
             return pct > 0 ? withPercent(label, pct) : label;
         }

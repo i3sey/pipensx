@@ -791,6 +791,47 @@ void testQueueSleepPolicy() {
     assert(!policy.update({{"tiny", S::Completed}}, true, false));
 }
 
+void testSlowSkipHoursAndTracker() {
+    cleanup();
+    {
+        AppSettings settings(SettingsPath, LegacyPath);
+        assert(settings.get().slowSkipHours == 0);
+        auto values = settings.get();
+        values.slowSkipHours = 6;
+        std::string error;
+        assert(settings.update(values, error));
+        AppSettings restored(SettingsPath, LegacyPath);
+        assert(restored.load(error));
+        assert(restored.get().slowSkipHours == 6);
+    }
+    cleanup();
+    {
+        std::ofstream output(SettingsPath);
+        output << R"({"version":5,"slow_skip_hours":5})";
+    }
+    {
+        AppSettings settings(SettingsPath, LegacyPath);
+        std::string error;
+        assert(!settings.load(error));
+        assert(!error.empty());
+    }
+    pipensx::SlowProgressTracker tracker;
+    const uint64_t hourMs = 3600ULL * 1000ULL;
+    assert(!tracker.update(0, 1000, 0));
+    assert(!tracker.update(0, 1000 + 24 * hourMs, 0));
+    assert(!tracker.update(100, 1000, 2));
+    assert(!tracker.update(100, 1000 + hourMs, 2));
+    // Progress resets timer.
+    assert(!tracker.update(101, 1000 + 2 * hourMs - 1, 2));
+    assert(!tracker.update(101, 1000 + 3 * hourMs, 2));
+    assert(tracker.update(101, 1000 + 4 * hourMs, 2));
+    // Explicit reset (e.g. verifying/paused) clears elapsed window.
+    tracker.reset(101, 1000 + 5 * hourMs);
+    assert(!tracker.update(101, 1000 + 5 * hourMs, 2));
+    assert(!tracker.update(101, 1000 + 6 * hourMs, 2));
+    assert(tracker.update(101, 1000 + 7 * hourMs, 2));
+}
+
 int main() {
     cleanup();
     {
@@ -838,6 +879,7 @@ int main() {
     testProxySettingUsesThreadSafeStore();
     testDailyRefreshDue();
     testIsLocalToday();
+    testSlowSkipHoursAndTracker();
     cleanup();
     std::puts("app settings tests passed");
     return 0;

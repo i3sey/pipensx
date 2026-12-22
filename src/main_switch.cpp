@@ -1087,6 +1087,7 @@ int main(int argc, char** argv) {
         manager.setTorrentingEnabled(settings.get().torrentingEnabled);
         manager.setLiveSeedingEnabled(settings.get().liveSeedingEnabled);
         manager.setPreferMse(settings.get().preferMse);
+        manager.setSlowSkipHours(settings.get().slowSkipHours);
         pipensx::ui::refreshPendingDebridAsync(&settings, &manager);
         metadata.setImageNetwork(
             manager.hasActiveTransfer()

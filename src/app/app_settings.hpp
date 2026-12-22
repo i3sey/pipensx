@@ -75,6 +75,14 @@ inline bool isSupportedScreenOnMinutes(uint64_t minutes) {
     return false;
 }
 
+inline constexpr uint32_t kSlowSkipHours[] = {0, 1, 2, 6, 12, 24};
+
+inline bool isSupportedSlowSkipHours(uint64_t hours) {
+    for (uint32_t supported : kSlowSkipHours)
+        if (supported == hours) return true;
+    return false;
+}
+
 enum class UltraNxSourcePreference : uint8_t {
     Ask = 0,
     PreferUltraNx = 1,
@@ -150,6 +158,7 @@ struct AppSettingsData {
     bool torrentingEnabled = false;
     bool liveSeedingEnabled = true;
     bool preferMse = true;
+    uint32_t slowSkipHours = 0;
     bool seedingNoticeAcknowledged = false;
     std::string torboxApiKey;
     // Base URL of the TorrServer instance, e.g. "http://192.168.1.10:8090".

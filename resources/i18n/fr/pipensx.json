@@ -470,7 +470,8 @@
     "filter_empty_body": "Choisissez un autre filtre ou ajoutez un téléchargement.",
     "details": "Détails",
     "result_installed": "Installé · {}",
-    "result_saved": "Enregistré · {}"
+    "result_saved": "Enregistré · {}",
+    "status_paused_slow_skip": "En pause (bloqué)"
   },
   "files": {
     "title": "Fichiers téléchargés",
@@ -948,7 +949,15 @@
     "mse_encryption": "Chiffrement du protocole (MSE/PE)",
     "mse_encryption_prefer": "Préférer",
     "mse_encryption_disabled": "Désactivé",
-    "mse_encryption_note": "Essaie d’abord les échanges chiffrés, puis bascule en clair en cas de refus."
+    "mse_encryption_note": "Essaie d’abord les échanges chiffrés, puis bascule en clair en cas de refus.",
+    "slow_skip_hours": "Pause auto des torrents bloqués",
+    "slow_skip_off": "Désactivé",
+    "slow_skip_1h": "1 heure",
+    "slow_skip_2h": "2 heures",
+    "slow_skip_6h": "6 heures",
+    "slow_skip_12h": "12 heures",
+    "slow_skip_24h": "24 heures",
+    "slow_skip_hours_note": "Met en pause un torrent actif sans progression pendant cette durée afin de lancer le suivant."
   },
   "about": {
     "version": "Version {}",

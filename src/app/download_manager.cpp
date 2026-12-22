@@ -3837,6 +3837,7 @@ void DownloadManager::runTask(RunnerSlot* slot, ClaimedTask claim) {
     bool lastFreeze = false;
     uint64_t lastCheckpointBytes = 0;
     bool downloadingSeen = false;
+    SlowProgressTracker slowTracker;
     while (!stopping_) {
         torrent_set_upload_enabled(torrent, liveSeedingEnabled_.load());
         torrent_set_prefer_mse(torrent, preferMse_.load() ? 1 : 0);
@@ -3997,6 +3998,25 @@ void DownloadManager::runTask(RunnerSlot* slot, ClaimedTask claim) {
                 !downloadingSeen) {
                 downloadingSeen = true;
                 lastCheckpointMs = now_ms();
+            }
+            if (running > 0) {
+                if (task->status == DownloadStatus::Downloading) {
+                    const uint32_t limitHours = slowSkipHours_.load();
+                    if (slowTracker.update(stat.downloaded, now_ms(),
+                                           limitHours)) {
+                        log_msg("[manager] auto-pausing stalled task %s after "
+                                "%uh without progress\n",
+                                activeId.c_str(),
+                                static_cast<unsigned>(limitHours));
+                        task->status = DownloadStatus::Paused;
+                        task->error = kPauseReasonSlowSkip;
+                        task->speedBytesPerSecond = 0;
+                        condition_.notify_all();
+                        break;
+                    }
+                } else {
+                    slowTracker.reset(stat.downloaded, now_ms());
+                }
             }
             if (running < 0) {
                 if (mode == TransferMode::StreamInstall &&

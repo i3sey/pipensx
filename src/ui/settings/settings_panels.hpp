@@ -721,6 +721,39 @@ public:
         content_->addView(mseEncryption_);
         addNote(content_, tr("pipensx/settings/mse_encryption_note"));
 
+        auto slowSkipIndex = [](uint32_t hours) -> int {
+            for (size_t i = 0; i < sizeof(kSlowSkipHours) / sizeof(kSlowSkipHours[0]); ++i)
+                if (kSlowSkipHours[i] == hours) return static_cast<int>(i);
+            return 0;
+        };
+        slowSkipHours_ = new brls::SelectorCell();
+        slowSkipHours_->init(
+            tr("pipensx/settings/slow_skip_hours"),
+            {tr("pipensx/settings/slow_skip_off"),
+             tr("pipensx/settings/slow_skip_1h"),
+             tr("pipensx/settings/slow_skip_2h"),
+             tr("pipensx/settings/slow_skip_6h"),
+             tr("pipensx/settings/slow_skip_12h"),
+             tr("pipensx/settings/slow_skip_24h")},
+            slowSkipIndex(settings_->get().slowSkipHours),
+            [this, slowSkipIndex](int selected) {
+                AppSettingsData values = settings_->get();
+                const uint32_t previous = values.slowSkipHours;
+                const size_t count =
+                    sizeof(kSlowSkipHours) / sizeof(kSlowSkipHours[0]);
+                const size_t idx = selected >= 0 && static_cast<size_t>(selected) < count
+                                       ? static_cast<size_t>(selected)
+                                       : 0;
+                values.slowSkipHours = kSlowSkipHours[idx];
+                if (!persistSettings(settings_, values, "slow_skip_hours")) {
+                    slowSkipHours_->setSelection(slowSkipIndex(previous), true);
+                    return;
+                }
+                if (manager_) manager_->setSlowSkipHours(values.slowSkipHours);
+            });
+        content_->addView(slowSkipHours_);
+        addNote(content_, tr("pipensx/settings/slow_skip_hours_note"));
+
         addSection(content_, tr("pipensx/settings/section_install"));
         installLocation_ = new brls::SelectorCell();
         installLocation_->init(tr("pipensx/settings/install_location"),
@@ -822,6 +855,16 @@ public:
         if (mseEncryption_) {
             mseEncryption_->setSelection(values.preferMse ? 0 : 1, true);
         }
+        if (slowSkipHours_) {
+            int idx = 0;
+            for (size_t i = 0; i < sizeof(kSlowSkipHours) / sizeof(kSlowSkipHours[0]); ++i) {
+                if (kSlowSkipHours[i] == values.slowSkipHours) {
+                    idx = static_cast<int>(i);
+                    break;
+                }
+            }
+            slowSkipHours_->setSelection(idx, true);
+        }
         screenSaver_->setOn(values.screenSaverEnabled, false);
         sleepAfterDownloads_->setOn(values.sleepAfterDownloads, false);
         installLocation_->setSelection(
@@ -835,6 +878,7 @@ public:
         }
         if (manager_) {
             manager_->setPreferMse(values.preferMse);
+            manager_->setSlowSkipHours(values.slowSkipHours);
             manager_->setInstallTarget(
                 installTargetFor(values.installLocation));
             manager_->setNcaVerifyMode(
@@ -850,6 +894,7 @@ private:
     brls::BooleanCell* showCompleted_ = nullptr;
     brls::BooleanCell* liveSeeding_ = nullptr;
     brls::SelectorCell* mseEncryption_ = nullptr;
+    brls::SelectorCell* slowSkipHours_ = nullptr;
     brls::BooleanCell* screenSaver_ = nullptr;
     brls::BooleanCell* sleepAfterDownloads_ = nullptr;
     brls::SelectorCell* installLocation_ = nullptr;

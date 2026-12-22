@@ -470,7 +470,8 @@
     "filter_empty_body": "다른 필터를 선택하거나 다운로드를 추가하세요.",
     "details": "자세히",
     "result_installed": "설치됨 · {} 저장됨",
-    "result_saved": "다운로드됨 · {} 저장됨"
+    "result_saved": "다운로드됨 · {} 저장됨",
+    "status_paused_slow_skip": "일시중지 (정체됨)"
   },
   "files": {
     "title": "다운로드한 파일",
@@ -948,7 +949,15 @@
     "mse_encryption": "프로토콜 암호화 (MSE/PE)",
     "mse_encryption_prefer": "선호",
     "mse_encryption_disabled": "사용 안 함",
-    "mse_encryption_note": "암호화 핸드셰이크를 먼저 시도하고 거부되면 일반 연결로 전환합니다."
+    "mse_encryption_note": "암호화 핸드셰이크를 먼저 시도하고 거부되면 일반 연결로 전환합니다.",
+    "slow_skip_hours": "멈춘 토렌트 자동 일시중지",
+    "slow_skip_off": "끄기",
+    "slow_skip_1h": "1시간",
+    "slow_skip_2h": "2시간",
+    "slow_skip_6h": "6시간",
+    "slow_skip_12h": "12시간",
+    "slow_skip_24h": "24시간",
+    "slow_skip_hours_note": "지정된 시간 동안 다운로드량이 늘지 않으면 일시중지하고 다음 대기 작업을 시작합니다."
   },
   "about": {
     "version": "버전 {}",

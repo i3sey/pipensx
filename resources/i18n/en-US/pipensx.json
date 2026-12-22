@@ -470,7 +470,8 @@
     "filter_empty_body": "Choose another filter or add a download.",
     "details": "Details",
     "result_installed": "Installed · {}",
-    "result_saved": "Saved · {}"
+    "result_saved": "Saved · {}",
+    "status_paused_slow_skip": "Paused (stalled)"
   },
   "files": {
     "title": "Downloaded files",
@@ -948,7 +949,15 @@
     "mse_encryption": "Protocol encryption (MSE/PE)",
     "mse_encryption_prefer": "Prefer",
     "mse_encryption_disabled": "Disabled",
-    "mse_encryption_note": "Tries encrypted peer handshakes first and falls back to plaintext if refused."
+    "mse_encryption_note": "Tries encrypted peer handshakes first and falls back to plaintext if refused.",
+    "slow_skip_hours": "Auto-pause stalled torrents",
+    "slow_skip_off": "Off",
+    "slow_skip_1h": "1 hour",
+    "slow_skip_2h": "2 hours",
+    "slow_skip_6h": "6 hours",
+    "slow_skip_12h": "12 hours",
+    "slow_skip_24h": "24 hours",
+    "slow_skip_hours_note": "Pauses an active torrent if downloaded bytes do not grow for this long, letting the next queued download start."
   },
   "about": {
     "version": "Version {}",
