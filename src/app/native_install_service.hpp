@@ -1,0 +1,200 @@
+#pragma once
+
+#include "app_settings.hpp"
+#include "debrid_provider.hpp"
+#include "torrserver_provider.hpp"
+
+#include <atomic>
+#include <cstdint>
+#include <functional>
+#include <string>
+#include <vector>
+
+namespace pipensx {
+
+inline constexpr const char* kNativeSysmoduleTitleId = "4200000000004155";
+inline constexpr const char* kNativeHostsMarkerStart =
+    "# >>> pipensx-native-install >>>";
+inline constexpr const char* kNativeHostsMarkerEnd =
+    "# <<< pipensx-native-install <<<";
+
+struct NativeSysmoduleInstallStatus {
+    bool bundledAvailable = false;
+    bool exefsInstalled = false;
+    bool updateAvailable = false;
+    bool bootFlagEnabled = false;
+    bool hostsConfigured = false;
+    bool sslPatchesInstalled = false;
+    bool sleepDownloadsEnabled = true;
+    std::string configUrl;
+
+    bool fullyInstalled() const {
+        return exefsInstalled && bootFlagEnabled && hostsConfigured &&
+               sslPatchesInstalled;
+    }
+};
+
+struct NativeSysmoduleLiveStatus {
+    bool reachable = false;
+    std::string version;
+    int protocol = 0;
+    std::string torrserverUrl;
+    bool torrserverOk = false;
+    std::string torrserverVersion;
+    size_t indexedTitles = 0;
+    size_t pinnedTasks = 0;
+    int activeStreams = 0;
+    std::string activeTid;
+    uint64_t activeBytes = 0;
+    uint64_t activeTotal = 0;
+};
+
+struct NativeInstallTaskSpec {
+    bool isPatch = false;
+    std::string baseTitleId; // 16 lowercase hex, e.g. 01009b90006dc000
+    std::string titleId;     // 16 lowercase hex, e.g. 01009b90006dc800
+    uint32_t version = 0;
+    std::string hash;        // 40 lowercase hex infohash
+    uint32_t fileId = 0;     // 1-based TorrServer file index
+    uint64_t fileSize = 0;
+    bool isNsz = false;
+    std::string displayPath;
+};
+
+struct NativeHttpRequest {
+    std::string method; // "GET" or "POST"
+    std::string path;   // "/pipensx/status", "/pipensx/reload", "/pipensx/task"
+    std::string body;
+    long timeoutSeconds = 5;
+};
+
+struct NativeHttpResponse {
+    long status = 0;
+    std::string body;
+};
+
+using NativeHttpTransport = std::function<bool(const NativeHttpRequest&,
+                                               NativeHttpResponse&,
+                                               std::string&)>;
+
+enum class NativeHandoffStage {
+    SubmittingTorrent,
+    FetchingFiles,
+    PreparingMetadata,
+    StartingSystemDownload,
+};
+
+using NativeHandoffProgress = std::function<void(NativeHandoffStage)>;
+
+struct NativeHandoffRequest {
+    std::string torrserverUrl;
+    std::string magnetUri;
+    std::string infoHash;
+    std::string baseTitleId;
+    bool updateOnly = false;
+    std::string targetPatchVersion;
+    InstallLocation installLocation = InstallLocation::SdCard;
+};
+
+struct NativeHandoffResult {
+    bool ok = false;
+    bool updateOnly = false;
+    std::vector<NativeInstallTaskSpec> tasks;
+    std::string error;
+};
+
+// Pure helpers (unit-tested on PC).
+std::string parseTorrserverConfigUrl(const std::string& content);
+std::string mergeTorrserverConfig(const std::string& existingContent,
+                                  const std::string& torrserverUrl);
+std::string mergeManagedHostsBlock(const std::string& existingContent,
+                                   const std::string& managedBlockContent);
+std::string removeManagedHostsBlock(const std::string& existingContent);
+bool hostsContentHasNimRedirect(const std::string& content);
+
+// Inspect and selectively restore only the [bgtc] half-awake scheduler keys in
+// atmosphere/config/system_settings.ini without touching anti-telemetry blocks.
+bool systemSettingsHasHalfAwakeEnabled(const std::string& iniContent);
+std::string enableHalfAwakeInSystemSettings(const std::string& iniContent);
+
+// Select Base (...000) and/or Patch (...800) packages from a TorrServer file
+// list for `baseTitleId`. DLC and unrelated titles are excluded.
+std::vector<NativeInstallTaskSpec> selectNativePackages(
+    const std::vector<DebridFile>& files,
+    const std::string& infoHash,
+    const std::string& baseTitleId,
+    bool wantBase,
+    bool wantPatch,
+    const std::string& targetPatchVersion = {});
+
+// Parse a /pipensx/status or /pipensx/reload JSON payload.
+bool parseNativeLiveStatusJson(const std::string& json,
+                               NativeSysmoduleLiveStatus& out);
+
+class NativeInstallService {
+public:
+    explicit NativeInstallService(
+        std::string sdRoot = "sdmc:",
+        std::string romfsRoot = "romfs:",
+        NativeHttpTransport httpTransport = {},
+        TsTransport torrserverTransport = {});
+
+    NativeSysmoduleInstallStatus inspectInstallStatus() const;
+
+    bool installSysmodule(const std::string& torrserverUrl,
+                          bool& needsReboot,
+                          std::string& error) const;
+
+    bool uninstallSysmodule(std::string& error) const;
+
+    // Update url= in switch/torrserver-sys.cfg and ask the running sysmodule
+    // to reload without a reboot.
+    bool syncConfig(const std::string& torrserverUrl,
+                    std::string& error) const;
+
+    // Restore factory [bgtc] half-awake keys in atmosphere/config/system_settings.ini
+    // (leaving all anti-telemetry sections untouched). Saves a one-time .bak.
+    bool enableSleepDownloads(bool& needsReboot, std::string& error) const;
+
+    bool probeLiveStatus(NativeSysmoduleLiveStatus& out,
+                         std::string& error) const;
+
+    bool reloadSysmodule(NativeSysmoduleLiveStatus& out,
+                         std::string& error) const;
+
+    // Persist pinned task(s) to SD tasks.txt and push them to the running
+    // sysmodule (optionally pre-warming PFS0+CNMT metadata before nim starts).
+    bool registerTasks(const std::vector<NativeInstallTaskSpec>& tasks,
+                       bool clearFamily,
+                       bool prepare,
+                       std::string& error) const;
+
+    // Trigger Horizon OS native background download (cmd 85 for updateOnly,
+    // cmd 82 DownloadApplication for full install).
+    bool triggerSystemDownload(const std::string& baseTitleId,
+                               bool updateOnly,
+                               InstallLocation location,
+                               std::string& error) const;
+
+    // Full end-to-end handoff: add torrent to TorrServer -> fetch files ->
+    // select Base/Patch -> sync config -> register + pre-warm sysmodule ->
+    // trigger Horizon OS nim download.
+    NativeHandoffResult handoff(const NativeHandoffRequest& req,
+                                std::atomic<bool>& cancelled,
+                                const NativeHandoffProgress& progress = {}) const;
+
+private:
+    std::string sdPath(const std::string& rel) const;
+    std::string romfsPath(const std::string& rel) const;
+    bool upsertTasksFile(const std::vector<NativeInstallTaskSpec>& tasks,
+                         bool clearFamily,
+                         std::string& error) const;
+    bool commitSd() const;
+
+    std::string sdRoot_;
+    std::string romfsRoot_;
+    NativeHttpTransport http_;
+    TsTransport tsTransport_;
+};
+
+} // namespace pipensx

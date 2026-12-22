@@ -1,0 +1,26 @@
+# pipensx native background install (Atmosphere dns_mitm -> 127.0.0.1)
+127.0.0.1 receive-%.dg.srv.nintendo.net
+127.0.0.1 receive-%.er.srv.nintendo.net
+127.0.0.1 realtime-receive-%.dg.srv.nintendo.net
+127.0.0.1 atum.hac.lp1.d4c.nintendo.net
+127.0.0.1 atum-4ff.hac.lp1.d4c.nintendo.net
+127.0.0.1 atum-eda.hac.lp1.d4c.nintendo.net
+127.0.0.1 atum-5a8.hac.lp1.d4c.nintendo.net
+127.0.0.1 atum-f03.hac.lp1.d4c.nintendo.net
+127.0.0.1 atumn.hac.lp1.d4c.nintendo.net
+127.0.0.1 aqua.hac.lp1.d4c.nintendo.net
+127.0.0.1 veer.hac.lp1.d4c.nintendo.net
+127.0.0.1 superfly.hac.lp1.d4c.nintendo.net
+127.0.0.1 sun.hac.lp1.d4c.nintendo.net
+127.0.0.1 tagaya.hac.lp1.eshop.nintendo.net
+127.0.0.1 pushmo.hac.lp1.eshop.nintendo.net
+127.0.0.1 pegasus.hac.lp1.pegasus.srv.nintendo.net
+127.0.0.1 dragons.hac.lp1.dragons.nintendo.net
+127.0.0.1 dragonst.hac.lp1.dragons.nintendo.net
+127.0.0.1 tigers.hac.lp1.dragons.nintendo.net
+127.0.0.1 dauth-lp1.ndas.srv.nintendo.net
+127.0.0.1 dcert-lp1.ndas.srv.nintendo.net
+127.0.0.1 aauth-lp1.ndas.srv.nintendo.net
+127.0.0.1 bvc-hac-lp1.cdn.nintendo.net
+127.0.0.1 ctest.cdn.nintendo.net
+127.0.0.1 api.hac.lp1.ctest.srv.nintendo.net

@@ -1,0 +1,1570 @@
+#include "native_install_service.hpp"
+
+#include "../core/client_identity.h"
+
+extern "C" {
+#include "../core/sha256.h"
+#include "../core/util.h"
+}
+
+#include <borealis/extern/nlohmann/json.hpp>
+#include <curl/curl.h>
+
+#ifdef __SWITCH__
+#include <switch.h>
+#endif
+
+#include <algorithm>
+#include <cctype>
+#include <cerrno>
+#include <chrono>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <dirent.h>
+#include <fstream>
+#include <sstream>
+#include <sys/stat.h>
+#include <thread>
+#include <unistd.h>
+
+namespace pipensx {
+namespace {
+
+using Json = nlohmann::json;
+
+std::string lowerAscii(std::string s) {
+    std::transform(s.begin(), s.end(), s.begin(),
+                   [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+    return s;
+}
+
+std::string trimAscii(const std::string& s) {
+    const size_t first = s.find_first_not_of(" \t\r\n");
+    if (first == std::string::npos)
+        return {};
+    const size_t last = s.find_last_not_of(" \t\r\n");
+    return s.substr(first, last - first + 1);
+}
+
+bool isHexString(const std::string& s, size_t exactLen) {
+    if (s.size() != exactLen)
+        return false;
+    for (unsigned char c : s) {
+        if (!std::isxdigit(c))
+            return false;
+    }
+    return true;
+}
+
+bool parseHexU64(const std::string& hex, uint64_t& out) {
+    if (!isHexString(hex, 16))
+        return false;
+    char* end = nullptr;
+    unsigned long long val = std::strtoull(hex.c_str(), &end, 16);
+    if (!end || *end != '\0')
+        return false;
+    out = static_cast<uint64_t>(val);
+    return true;
+}
+
+std::string formatTidLower(uint64_t tid) {
+    char buf[17];
+    std::snprintf(buf, sizeof(buf), "%016llx",
+                  static_cast<unsigned long long>(tid));
+    return std::string(buf);
+}
+
+bool fileExists(const std::string& path) {
+    struct stat st {};
+    return stat(path.c_str(), &st) == 0 && S_ISREG(st.st_mode);
+}
+
+bool ensureDirRecursive(const std::string& path) {
+    if (path.empty())
+        return false;
+    std::string cur;
+    size_t pos = 0;
+    if (path.rfind("sdmc:", 0) == 0) {
+        cur = "sdmc:";
+        pos = 5;
+        if (pos < path.size() && path[pos] == '/') {
+            cur.push_back('/');
+            ++pos;
+        }
+    } else if (path[0] == '/') {
+        cur = "/";
+        pos = 1;
+    }
+    while (pos <= path.size()) {
+        const size_t slash = path.find('/', pos);
+        const std::string part =
+            slash == std::string::npos ? path.substr(pos)
+                                       : path.substr(pos, slash - pos);
+        if (!part.empty()) {
+            if (!cur.empty() && cur.back() != '/' && cur.back() != ':')
+                cur.push_back('/');
+            cur += part;
+            if (mkdir(cur.c_str(), 0777) != 0 && errno != EEXIST) {
+                struct stat st {};
+                if (stat(cur.c_str(), &st) != 0 || !S_ISDIR(st.st_mode))
+                    return false;
+            }
+        }
+        if (slash == std::string::npos)
+            break;
+        pos = slash + 1;
+    }
+    return true;
+}
+
+std::string parentDirOf(const std::string& path) {
+    const size_t slash = path.find_last_of('/');
+    if (slash == std::string::npos)
+        return {};
+    return path.substr(0, slash);
+}
+
+bool readFileAll(const std::string& path, std::string& out) {
+    out.clear();
+    std::ifstream in(path, std::ios::binary);
+    if (!in)
+        return false;
+    std::ostringstream ss;
+    ss << in.rdbuf();
+    if (!in.good() && !in.eof())
+        return false;
+    out = ss.str();
+    return true;
+}
+
+bool writeFileAtomic(const std::string& path, const void* data, size_t size,
+                     std::string& error) {
+    const std::string dir = parentDirOf(path);
+    if (!dir.empty() && !ensureDirRecursive(dir)) {
+        error = "Unable to create directory: " + dir;
+        return false;
+    }
+    const std::string tmp = path + ".tmp";
+    {
+        std::ofstream out(tmp, std::ios::binary | std::ios::trunc);
+        if (!out) {
+            error = "Unable to open file for writing: " + path;
+            return false;
+        }
+        if (size > 0) {
+            out.write(static_cast<const char*>(data),
+                      static_cast<std::streamsize>(size));
+        }
+        out.flush();
+        if (!out.good()) {
+            out.close();
+            unlink(tmp.c_str());
+            error = "Write failed: " + path;
+            return false;
+        }
+    }
+    if (rename(tmp.c_str(), path.c_str()) == 0)
+        return true;
+    // Switch FAT32 fsdev refuses rename() over an existing destination.
+    if ((unlink(path.c_str()) == 0 || errno == ENOENT) &&
+        rename(tmp.c_str(), path.c_str()) == 0)
+        return true;
+    unlink(tmp.c_str());
+    error = "Unable to replace file: " + path;
+    return false;
+}
+
+bool sha256File(const std::string& path, uint8_t digest[32]) {
+    std::FILE* f = std::fopen(path.c_str(), "rb");
+    if (!f)
+        return false;
+    sha256_ctx_t ctx;
+    sha256_init(&ctx);
+    uint8_t buf[16384];
+    while (true) {
+        const size_t n = std::fread(buf, 1, sizeof(buf), f);
+        if (n > 0)
+            sha256_update(&ctx, buf, n);
+        if (n < sizeof(buf)) {
+            if (std::ferror(f)) {
+                std::fclose(f);
+                return false;
+            }
+            break;
+        }
+    }
+    std::fclose(f);
+    sha256_final(&ctx, digest);
+    return true;
+}
+
+bool filesHaveSameContent(const std::string& a, const std::string& b) {
+    struct stat sa {};
+    struct stat sb {};
+    if (stat(a.c_str(), &sa) != 0 || stat(b.c_str(), &sb) != 0)
+        return false;
+    if (sa.st_size != sb.st_size)
+        return false;
+    uint8_t da[32];
+    uint8_t db[32];
+    return sha256File(a, da) && sha256File(b, db) &&
+           std::memcmp(da, db, 32) == 0;
+}
+
+bool copyFileIfChanged(const std::string& src, const std::string& dst,
+                       bool& changed, std::string& error) {
+    changed = false;
+    if (filesHaveSameContent(src, dst))
+        return true;
+    std::string bytes;
+    if (!readFileAll(src, bytes)) {
+        error = "Missing bundled asset: " + src;
+        return false;
+    }
+    if (!writeFileAtomic(dst, bytes.data(), bytes.size(), error))
+        return false;
+    changed = true;
+    return true;
+}
+
+bool directoryHasIpsFiles(const std::string& dirPath) {
+    DIR* dir = opendir(dirPath.c_str());
+    if (!dir)
+        return false;
+    bool found = false;
+    while (dirent* ent = readdir(dir)) {
+        const std::string name = ent->d_name;
+        if (name.size() > 4 &&
+            lowerAscii(name.substr(name.size() - 4)) == ".ips") {
+            found = true;
+            break;
+        }
+    }
+    closedir(dir);
+    return found;
+}
+
+bool copyIpsDirectory(const std::string& srcDir, const std::string& dstDir,
+                      bool& anyChanged, std::string& error) {
+    DIR* dir = opendir(srcDir.c_str());
+    if (!dir)
+        return true; // Optional on PC / custom builds.
+    if (!ensureDirRecursive(dstDir)) {
+        closedir(dir);
+        error = "Unable to create patch directory: " + dstDir;
+        return false;
+    }
+    while (dirent* ent = readdir(dir)) {
+        const std::string name = ent->d_name;
+        if (name == "." || name == "..")
+            continue;
+        if (name.size() <= 4 ||
+            lowerAscii(name.substr(name.size() - 4)) != ".ips")
+            continue;
+        bool changed = false;
+        if (!copyFileIfChanged(srcDir + "/" + name, dstDir + "/" + name,
+                               changed, error)) {
+            closedir(dir);
+            return false;
+        }
+        if (changed)
+            anyChanged = true;
+    }
+    closedir(dir);
+    return true;
+}
+
+size_t writeBody(char* data, size_t size, size_t count, void* user) {
+    auto* body = static_cast<std::string*>(user);
+    body->append(data, size * count);
+    return size * count;
+}
+
+bool defaultCurlTransport(const NativeHttpRequest& req,
+                          NativeHttpResponse& resp,
+                          std::string& error) {
+    CURL* curl = curl_easy_init();
+    if (!curl) {
+        error = "Unable to initialize HTTP client.";
+        return false;
+    }
+    char errbuf[CURL_ERROR_SIZE] = {};
+    const std::string url = "https://127.0.0.1" + req.path;
+    curl_slist* headers = nullptr;
+    if (req.method == "POST") {
+        headers = curl_slist_append(headers, "Content-Type: application/json");
+        curl_easy_setopt(curl, CURLOPT_POST, 1L);
+        curl_easy_setopt(curl, CURLOPT_POSTFIELDS, req.body.c_str());
+        curl_easy_setopt(curl, CURLOPT_POSTFIELDSIZE,
+                         static_cast<long>(req.body.size()));
+    }
+    curl_easy_setopt(curl, CURLOPT_URL, url.c_str());
+    if (headers)
+        curl_easy_setopt(curl, CURLOPT_HTTPHEADER, headers);
+    curl_easy_setopt(curl, CURLOPT_USERAGENT, PIPENSX_USER_AGENT);
+    // Self-signed localhost cert on 127.0.0.1:443 served by our own sysmodule.
+    curl_easy_setopt(curl, CURLOPT_SSL_VERIFYPEER, 0L);
+    curl_easy_setopt(curl, CURLOPT_SSL_VERIFYHOST, 0L);
+    curl_easy_setopt(curl, CURLOPT_NOPROXY, "*");
+    curl_easy_setopt(curl, CURLOPT_NOSIGNAL, 1L);
+    curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT, 5L);
+    curl_easy_setopt(curl, CURLOPT_TIMEOUT,
+                     req.timeoutSeconds > 0 ? req.timeoutSeconds : 5L);
+    curl_easy_setopt(curl, CURLOPT_HTTP_VERSION, CURL_HTTP_VERSION_1_1);
+    curl_easy_setopt(curl, CURLOPT_IPRESOLVE, CURL_IPRESOLVE_V4);
+    curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, writeBody);
+    curl_easy_setopt(curl, CURLOPT_WRITEDATA, &resp.body);
+    curl_easy_setopt(curl, CURLOPT_ERRORBUFFER, errbuf);
+
+    const CURLcode rc = curl_easy_perform(curl);
+    curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &resp.status);
+    if (headers)
+        curl_slist_free_all(headers);
+    curl_easy_cleanup(curl);
+    if (rc != CURLE_OK) {
+        log_msg("[native_install] http %s %s failed rc=%d (%s) detail='%s' status=%ld body=%zu\n",
+                req.method.c_str(), req.path.c_str(), static_cast<int>(rc),
+                curl_easy_strerror(rc), errbuf, resp.status, resp.body.size());
+        error = std::string("Local sysmodule unreachable: ") +
+                (errbuf[0] ? errbuf : curl_easy_strerror(rc));
+        return false;
+    }
+    return true;
+}
+
+bool endsWithCi(const std::string& s, const char* suffix) {
+    const size_t slen = std::strlen(suffix);
+    if (s.size() < slen)
+        return false;
+    const std::string tail = lowerAscii(s.substr(s.size() - slen));
+    return tail == lowerAscii(suffix);
+}
+
+std::string basenameOf(const std::string& path) {
+    const size_t pos = path.find_last_of("/\\");
+    return pos == std::string::npos ? path : path.substr(pos + 1);
+}
+
+bool extractVersionTag(const std::string& base, uint32_t& verOut) {
+    for (size_t i = 0; i + 2 < base.size(); ++i) {
+        const char c = base[i];
+        if ((c == 'v' || c == 'V') &&
+            std::isdigit(static_cast<unsigned char>(base[i + 1]))) {
+            const char prev = (i > 0) ? base[i - 1] : '[';
+            if (prev == '[' || prev == '(' || prev == '.' || prev == '_' ||
+                prev == ' ' || prev == '-') {
+                char* end = nullptr;
+                const unsigned long v =
+                    std::strtoul(base.c_str() + i + 1, &end, 10);
+                if (end && end > base.c_str() + i + 1 &&
+                    (*end == ']' || *end == ')' || *end == '.' || *end == '_' ||
+                     *end == ' ' || *end == '\0')) {
+                    verOut = static_cast<uint32_t>(v);
+                    return true;
+                }
+            }
+        }
+    }
+    return false;
+}
+
+bool extractSwitchTid(const std::string& base, uint64_t& tidOut) {
+    for (size_t i = 0; i + 16 <= base.size(); ++i) {
+        if (i > 0 && std::isxdigit(static_cast<unsigned char>(base[i - 1])))
+            continue;
+        if (i + 16 < base.size() &&
+            std::isxdigit(static_cast<unsigned char>(base[i + 16])))
+            continue;
+        if (base[i] != '0' || base[i + 1] != '1')
+            continue;
+        const std::string cand = base.substr(i, 16);
+        uint64_t val = 0;
+        if (parseHexU64(cand, val)) {
+            tidOut = val;
+            return true;
+        }
+    }
+    return false;
+}
+
+const char* kDefaultConfigBody =
+    "tls_chunk=1408\n"
+    "sndbuf=262144\n"
+    "rcvbuf=65536\n"
+    "tcp_maxseg=1460\n"
+    "tcp_nodelay=1\n"
+    "yield_us=0\n"
+    "worker_prio=56\n"
+    "timeout_sec=45\n"
+    "bsd_mode=system\n";
+
+} // namespace
+
+std::string parseTorrserverConfigUrl(const std::string& content) {
+    std::istringstream in(content);
+    std::string line;
+    while (std::getline(in, line)) {
+        const std::string trimmed = trimAscii(line);
+        if (trimmed.empty() || trimmed[0] == '#')
+            continue;
+        const size_t eq = trimmed.find('=');
+        if (eq == std::string::npos)
+            continue;
+        if (trimAscii(trimmed.substr(0, eq)) == "url")
+            return trimAscii(trimmed.substr(eq + 1));
+    }
+    return {};
+}
+
+std::string mergeTorrserverConfig(const std::string& existingContent,
+                                  const std::string& torrserverUrl) {
+    const std::string normalized =
+        torrserverUrl.empty()
+            ? std::string("http://torrserver.home")
+            : TorrserverProvider::normalizeBaseUrl(torrserverUrl);
+    if (trimAscii(existingContent).empty()) {
+        return "url=" + normalized + "\n" + kDefaultConfigBody;
+    }
+
+    std::istringstream in(existingContent);
+    std::ostringstream out;
+    std::string line;
+    bool replacedUrl = false;
+    bool hasTlsChunk = false;
+    bool hasBsdMode = false;
+    while (std::getline(in, line)) {
+        if (!line.empty() && line.back() == '\r')
+            line.pop_back();
+        const std::string trimmed = trimAscii(line);
+        const size_t eq = trimmed.find('=');
+        if (!trimmed.empty() && trimmed[0] != '#' && eq != std::string::npos) {
+            const std::string key = trimAscii(trimmed.substr(0, eq));
+            if (key == "url") {
+                if (!replacedUrl) {
+                    out << "url=" << normalized << "\n";
+                    replacedUrl = true;
+                }
+                continue;
+            }
+            if (key == "tls_chunk")
+                hasTlsChunk = true;
+            if (key == "bsd_mode")
+                hasBsdMode = true;
+        }
+        out << line << "\n";
+    }
+    if (!replacedUrl) {
+        const std::string body = out.str();
+        out.str("");
+        out.clear();
+        out << "url=" << normalized << "\n" << body;
+    }
+    if (!hasTlsChunk)
+        out << "tls_chunk=1408\nsndbuf=262144\nrcvbuf=65536\ntcp_maxseg=1460\n"
+               "tcp_nodelay=1\nyield_us=0\nworker_prio=56\ntimeout_sec=45\n";
+    if (!hasBsdMode)
+        out << "bsd_mode=system\n";
+    return out.str();
+}
+
+bool hostsContentHasNimRedirect(const std::string& content) {
+    std::istringstream in(content);
+    std::string line;
+    while (std::getline(in, line)) {
+        const std::string trimmed = trimAscii(line);
+        if (trimmed.empty() || trimmed[0] == '#')
+            continue;
+        if (trimmed.find("127.0.0.1") != std::string::npos &&
+            trimmed.find("atum.hac.lp1.d4c.nintendo.net") != std::string::npos)
+            return true;
+    }
+    return false;
+}
+
+namespace {
+
+bool parseIniU32Value(const std::string& raw, uint32_t& out) {
+    std::string v = trimAscii(raw);
+    const size_t bang = v.find('!');
+    if (bang != std::string::npos)
+        v = trimAscii(v.substr(bang + 1));
+    if (v.empty())
+        return false;
+    char* end = nullptr;
+    const unsigned long long parsed = std::strtoull(v.c_str(), &end, 0);
+    if (!end || *end != '\0')
+        return false;
+    out = static_cast<uint32_t>(parsed);
+    return true;
+}
+
+struct BgtcSetting {
+    const char* key;
+    const char* value;
+};
+
+constexpr BgtcSetting kFactoryBgtcSettings[] = {
+    {"enable_halfawake", "u32!0x1"},
+    {"minimum_interval_normal", "u32!0x4b0"},
+    {"minimum_interval_save", "u32!0x15180"},
+    {"battery_threshold_save", "u32!0x14"},
+    {"battery_threshold_stop", "u32!0x14"},
+};
+
+} // namespace
+
+bool systemSettingsHasHalfAwakeEnabled(const std::string& iniContent) {
+    // Missing file or absent [bgtc] section means Horizon OS uses factory defaults.
+    bool inBgtc = false;
+    bool hasEnable = false;
+    uint32_t enableVal = 1;
+    uint32_t minNormal = 0x4b0;
+    uint32_t battStop = 0x14;
+
+    std::istringstream in(iniContent);
+    std::string line;
+    while (std::getline(in, line)) {
+        const std::string trimmed = trimAscii(line);
+        if (trimmed.empty() || trimmed[0] == ';' || trimmed[0] == '#')
+            continue;
+        if (trimmed.front() == '[' && trimmed.back() == ']') {
+            const std::string sec =
+                lowerAscii(trimAscii(trimmed.substr(1, trimmed.size() - 2)));
+            inBgtc = (sec == "bgtc");
+            continue;
+        }
+        if (!inBgtc)
+            continue;
+        const size_t eq = trimmed.find('=');
+        if (eq == std::string::npos)
+            continue;
+        const std::string key = lowerAscii(trimAscii(trimmed.substr(0, eq)));
+        const std::string val = trimmed.substr(eq + 1);
+        uint32_t parsed = 0;
+        if (!parseIniU32Value(val, parsed))
+            continue;
+        if (key == "enable_halfawake") {
+            hasEnable = true;
+            enableVal = parsed;
+        } else if (key == "minimum_interval_normal") {
+            minNormal = parsed;
+        } else if (key == "battery_threshold_stop") {
+            battStop = parsed;
+        }
+    }
+    if (hasEnable && enableVal == 0)
+        return false;
+    if (minNormal >= 0x7FFFFFFFu)
+        return false;
+    if (battStop >= 100u)
+        return false;
+    return true;
+}
+
+std::string enableHalfAwakeInSystemSettings(const std::string& iniContent) {
+    constexpr size_t kNumKeys =
+        sizeof(kFactoryBgtcSettings) / sizeof(kFactoryBgtcSettings[0]);
+    bool seenKey[kNumKeys] = {};
+    bool foundBgtcSection = false;
+    bool inBgtc = false;
+
+    std::istringstream in(iniContent);
+    std::ostringstream out;
+    std::string line;
+    auto flushMissingBgtcKeys = [&] {
+        for (size_t i = 0; i < kNumKeys; ++i) {
+            if (!seenKey[i]) {
+                out << kFactoryBgtcSettings[i].key << "="
+                    << kFactoryBgtcSettings[i].value << "\n";
+                seenKey[i] = true;
+            }
+        }
+    };
+
+    while (std::getline(in, line)) {
+        if (!line.empty() && line.back() == '\r')
+            line.pop_back();
+        const std::string trimmed = trimAscii(line);
+        if (!trimmed.empty() && trimmed.front() == '[' && trimmed.back() == ']') {
+            if (inBgtc)
+                flushMissingBgtcKeys();
+            const std::string sec =
+                lowerAscii(trimAscii(trimmed.substr(1, trimmed.size() - 2)));
+            inBgtc = (sec == "bgtc");
+            if (inBgtc)
+                foundBgtcSection = true;
+            out << line << "\n";
+            continue;
+        }
+        if (inBgtc && !trimmed.empty() && trimmed[0] != ';' && trimmed[0] != '#') {
+            const size_t eq = trimmed.find('=');
+            if (eq != std::string::npos) {
+                const std::string key =
+                    lowerAscii(trimAscii(trimmed.substr(0, eq)));
+                bool replaced = false;
+                for (size_t i = 0; i < kNumKeys; ++i) {
+                    if (key == kFactoryBgtcSettings[i].key) {
+                        if (!seenKey[i]) {
+                            out << kFactoryBgtcSettings[i].key << "="
+                                << kFactoryBgtcSettings[i].value << "\n";
+                            seenKey[i] = true;
+                        }
+                        replaced = true;
+                        break;
+                    }
+                }
+                if (replaced)
+                    continue;
+            }
+        }
+        out << line << "\n";
+    }
+    if (inBgtc) {
+        flushMissingBgtcKeys();
+    } else if (!foundBgtcSection) {
+        std::string cur = out.str();
+        if (!trimAscii(cur).empty() && cur.back() != '\n')
+            out << "\n";
+        if (!trimAscii(cur).empty())
+            out << "\n";
+        out << "[bgtc]\n";
+        flushMissingBgtcKeys();
+    }
+    return out.str();
+}
+
+std::string removeManagedHostsBlock(const std::string& existingContent) {
+    std::istringstream in(existingContent);
+    std::ostringstream out;
+    std::string line;
+    bool skipping = false;
+    while (std::getline(in, line)) {
+        if (!line.empty() && line.back() == '\r')
+            line.pop_back();
+        const std::string trimmed = trimAscii(line);
+        if (trimmed == kNativeHostsMarkerStart) {
+            skipping = true;
+            continue;
+        }
+        if (trimmed == kNativeHostsMarkerEnd) {
+            skipping = false;
+            continue;
+        }
+        if (!skipping)
+            out << line << "\n";
+    }
+    std::string result = out.str();
+    while (result.size() >= 2 && result[result.size() - 1] == '\n' &&
+           result[result.size() - 2] == '\n') {
+        result.pop_back();
+    }
+    return result;
+}
+
+std::string mergeManagedHostsBlock(const std::string& existingContent,
+                                   const std::string& managedBlockContent) {
+    const std::string stripped = removeManagedHostsBlock(existingContent);
+    // If the user already configured custom 127.0.0.1 nim hosts outside our
+    // managed markers (e.g. from manual setup), leave their file untouched so
+    // we do not create duplicate entries.
+    if (stripped == existingContent && hostsContentHasNimRedirect(stripped))
+        return existingContent;
+
+    std::ostringstream out;
+    if (!trimAscii(stripped).empty()) {
+        out << stripped;
+        if (stripped.back() != '\n')
+            out << "\n";
+        out << "\n";
+    }
+    out << kNativeHostsMarkerStart << "\n";
+    std::istringstream blockIn(managedBlockContent);
+    std::string line;
+    while (std::getline(blockIn, line)) {
+        if (!line.empty() && line.back() == '\r')
+            line.pop_back();
+        out << line << "\n";
+    }
+    out << kNativeHostsMarkerEnd << "\n";
+    return out.str();
+}
+
+std::vector<NativeInstallTaskSpec> selectNativePackages(
+    const std::vector<DebridFile>& files,
+    const std::string& infoHash,
+    const std::string& baseTitleId,
+    bool wantBase,
+    bool wantPatch,
+    const std::string& targetPatchVersion) {
+    std::vector<NativeInstallTaskSpec> result;
+    uint64_t baseTidVal = 0;
+    const std::string normBase = lowerAscii(trimAscii(baseTitleId));
+    const std::string normHash = lowerAscii(trimAscii(infoHash));
+    if (!parseHexU64(normBase, baseTidVal) || !isHexString(normHash, 40))
+        return result;
+    baseTidVal &= ~0xFFFULL;
+    const uint64_t patchTidVal = baseTidVal | 0x800ULL;
+    const std::string baseHex = formatTidLower(baseTidVal);
+    const std::string patchHex = formatTidLower(patchTidVal);
+
+    uint32_t desiredPatchVer = 0;
+    bool haveDesiredPatchVer = false;
+    if (!targetPatchVersion.empty()) {
+        std::string vstr = trimAscii(targetPatchVersion);
+        if (!vstr.empty() && (vstr[0] == 'v' || vstr[0] == 'V'))
+            vstr = vstr.substr(1);
+        char* end = nullptr;
+        const unsigned long parsed = std::strtoul(vstr.c_str(), &end, 10);
+        if (end && end > vstr.c_str() && *end == '\0' && parsed > 0) {
+            desiredPatchVer = static_cast<uint32_t>(parsed);
+            haveDesiredPatchVer = true;
+        }
+    }
+
+    bool haveBase = false;
+    NativeInstallTaskSpec bestBase;
+    bool havePatch = false;
+    bool patchExactMatch = false;
+    NativeInstallTaskSpec bestPatch;
+
+    std::vector<const DebridFile*> untaggedPackages;
+    for (const DebridFile& file : files) {
+        const std::string base = basenameOf(file.path);
+        const bool isNsp = endsWithCi(base, ".nsp");
+        const bool isNsz = endsWithCi(base, ".nsz");
+        if (!isNsp && !isNsz)
+            continue;
+        char* fidEnd = nullptr;
+        const unsigned long fid = std::strtoul(file.id.c_str(), &fidEnd, 10);
+        if (!fidEnd || fidEnd == file.id.c_str() || *fidEnd != '\0' || fid == 0)
+            continue;
+
+        uint64_t tid = 0;
+        if (!extractSwitchTid(base, tid)) {
+            untaggedPackages.push_back(&file);
+            continue;
+        }
+        const uint64_t fam = tid & ~0xFFFULL;
+        const uint64_t low = tid & 0xFFFULL;
+        if (fam != baseTidVal)
+            continue;
+
+        uint32_t ver = 0;
+        const bool hasVer = extractVersionTag(base, ver);
+        if (low == 0x000ULL && wantBase) {
+            if (!hasVer || (ver != 0 && (ver % 65536u) != 0))
+                ver = 0;
+            NativeInstallTaskSpec cand;
+            cand.isPatch = false;
+            cand.baseTitleId = baseHex;
+            cand.titleId = baseHex;
+            cand.version = ver;
+            cand.hash = normHash;
+            cand.fileId = static_cast<uint32_t>(fid);
+            cand.fileSize = file.bytes;
+            cand.isNsz = isNsz;
+            cand.displayPath = file.path;
+            if (!haveBase || cand.version > bestBase.version ||
+                (cand.version == bestBase.version && !cand.isNsz && bestBase.isNsz)) {
+                bestBase = std::move(cand);
+                haveBase = true;
+            }
+        } else if (low == 0x800ULL && wantPatch) {
+            if (!hasVer || ver == 0)
+                continue;
+            NativeInstallTaskSpec cand;
+            cand.isPatch = true;
+            cand.baseTitleId = baseHex;
+            cand.titleId = patchHex;
+            cand.version = ver;
+            cand.hash = normHash;
+            cand.fileId = static_cast<uint32_t>(fid);
+            cand.fileSize = file.bytes;
+            cand.isNsz = isNsz;
+            cand.displayPath = file.path;
+
+            const bool isExact = haveDesiredPatchVer && ver == desiredPatchVer;
+            if (!havePatch) {
+                bestPatch = std::move(cand);
+                havePatch = true;
+                patchExactMatch = isExact;
+            } else if (isExact && !patchExactMatch) {
+                bestPatch = std::move(cand);
+                patchExactMatch = true;
+            } else if (isExact == patchExactMatch) {
+                if (cand.version > bestPatch.version ||
+                    (cand.version == bestPatch.version && !cand.isNsz &&
+                     bestPatch.isNsz)) {
+                    bestPatch = std::move(cand);
+                }
+            }
+        }
+    }
+
+    // Fallback for single-package torrents whose filename omits the [01...] TID.
+    if (!haveBase && !havePatch && untaggedPackages.size() == 1) {
+        const DebridFile& file = *untaggedPackages[0];
+        const std::string base = basenameOf(file.path);
+        const bool isNsz = endsWithCi(base, ".nsz");
+        const uint32_t fid =
+            static_cast<uint32_t>(std::strtoul(file.id.c_str(), nullptr, 10));
+        uint32_t ver = 0;
+        const bool hasVer = extractVersionTag(base, ver);
+        if (wantPatch && !wantBase && hasVer && ver > 0) {
+            NativeInstallTaskSpec cand;
+            cand.isPatch = true;
+            cand.baseTitleId = baseHex;
+            cand.titleId = patchHex;
+            cand.version = ver;
+            cand.hash = normHash;
+            cand.fileId = fid;
+            cand.fileSize = file.bytes;
+            cand.isNsz = isNsz;
+            cand.displayPath = file.path;
+            bestPatch = std::move(cand);
+            havePatch = true;
+        } else if (wantBase && (!hasVer || ver == 0)) {
+            NativeInstallTaskSpec cand;
+            cand.isPatch = false;
+            cand.baseTitleId = baseHex;
+            cand.titleId = baseHex;
+            cand.version = 0;
+            cand.hash = normHash;
+            cand.fileId = fid;
+            cand.fileSize = file.bytes;
+            cand.isNsz = isNsz;
+            cand.displayPath = file.path;
+            bestBase = std::move(cand);
+            haveBase = true;
+        }
+    }
+
+    if (wantBase && haveBase)
+        result.push_back(std::move(bestBase));
+    if (wantPatch && havePatch)
+        result.push_back(std::move(bestPatch));
+    return result;
+}
+
+bool parseNativeLiveStatusJson(const std::string& json,
+                               NativeSysmoduleLiveStatus& out) {
+    out = NativeSysmoduleLiveStatus{};
+    Json root = Json::parse(json, nullptr, false);
+    if (root.is_discarded() || !root.is_object())
+        return false;
+    if (!root.value("ok", false))
+        return false;
+    out.reachable = true;
+    out.version = root.value("version", std::string());
+    out.protocol = root.value("protocol", 0);
+    out.torrserverUrl = root.value("torrserver_url", std::string());
+    out.torrserverOk = root.value("torrserver_ok", false);
+    out.torrserverVersion = root.value("torrserver_version", std::string());
+    out.indexedTitles = root.value("indexed_titles", static_cast<size_t>(0));
+    out.pinnedTasks = root.value("pinned_tasks", static_cast<size_t>(0));
+    out.activeStreams = root.value("active_streams", 0);
+    out.activeTid = root.value("active_tid", std::string());
+    out.activeBytes = root.value("active_bytes", static_cast<uint64_t>(0));
+    out.activeTotal = root.value("active_total", static_cast<uint64_t>(0));
+    return true;
+}
+
+NativeInstallService::NativeInstallService(std::string sdRoot,
+                                           std::string romfsRoot,
+                                           NativeHttpTransport httpTransport,
+                                           TsTransport torrserverTransport)
+    : sdRoot_(std::move(sdRoot)),
+      romfsRoot_(std::move(romfsRoot)),
+      http_(httpTransport ? std::move(httpTransport) : defaultCurlTransport),
+      tsTransport_(std::move(torrserverTransport)) {}
+
+std::string NativeInstallService::sdPath(const std::string& rel) const {
+    if (sdRoot_.empty())
+        return rel;
+    if (sdRoot_.back() == '/' || (!rel.empty() && rel.front() == '/'))
+        return sdRoot_ + rel;
+    return sdRoot_ + "/" + rel;
+}
+
+std::string NativeInstallService::romfsPath(const std::string& rel) const {
+    if (romfsRoot_.empty())
+        return rel;
+    if (romfsRoot_.back() == '/' || (!rel.empty() && rel.front() == '/'))
+        return romfsRoot_ + rel;
+    return romfsRoot_ + "/" + rel;
+}
+
+bool NativeInstallService::commitSd() const {
+#ifdef __SWITCH__
+    if (sdRoot_.rfind("sdmc:", 0) == 0) {
+        const Result rc = fsdevCommitDevice("sdmc");
+        if (R_FAILED(rc)) {
+            diagnostic_error("native_install", "commit_sdmc",
+                             "result=0x%08x", rc);
+            return false;
+        }
+    }
+#endif
+    return true;
+}
+
+NativeSysmoduleInstallStatus NativeInstallService::inspectInstallStatus() const {
+    NativeSysmoduleInstallStatus st;
+    const std::string bundledExefs = romfsPath("native-install/exefs.nsp");
+    const std::string installedExefs =
+        sdPath(std::string("atmosphere/contents/") + kNativeSysmoduleTitleId +
+               "/exefs.nsp");
+    const std::string bootFlag =
+        sdPath(std::string("atmosphere/contents/") + kNativeSysmoduleTitleId +
+               "/flags/boot2.flag");
+    const std::string hostsEmummc = sdPath("atmosphere/hosts/emummc.txt");
+    const std::string hostsDefault = sdPath("atmosphere/hosts/default.txt");
+    const std::string caDir =
+        sdPath("atmosphere/exefs_patches/disable_ca_verification");
+    const std::string pkiDir =
+        sdPath("atmosphere/exefs_patches/ignore_blank_client_pki");
+    const std::string cfgPath = sdPath("switch/torrserver-sys.cfg");
+
+    st.bundledAvailable = fileExists(bundledExefs);
+    st.exefsInstalled = fileExists(installedExefs);
+    if (st.bundledAvailable && st.exefsInstalled) {
+        st.updateAvailable = !filesHaveSameContent(bundledExefs, installedExefs);
+    }
+    st.bootFlagEnabled = fileExists(bootFlag);
+
+    std::string hostsText;
+    if ((readFileAll(hostsEmummc, hostsText) &&
+         hostsContentHasNimRedirect(hostsText)) ||
+        (readFileAll(hostsDefault, hostsText) &&
+         hostsContentHasNimRedirect(hostsText))) {
+        st.hostsConfigured = true;
+    }
+
+    st.sslPatchesInstalled =
+        directoryHasIpsFiles(caDir) && directoryHasIpsFiles(pkiDir);
+
+    std::string sysSettingsText;
+    if (readFileAll(sdPath("atmosphere/config/system_settings.ini"),
+                    sysSettingsText)) {
+        st.sleepDownloadsEnabled =
+            systemSettingsHasHalfAwakeEnabled(sysSettingsText);
+    } else {
+        st.sleepDownloadsEnabled = true;
+    }
+
+    std::string cfgText;
+    if (readFileAll(cfgPath, cfgText)) {
+        st.configUrl = parseTorrserverConfigUrl(cfgText);
+    }
+    return st;
+}
+
+bool NativeInstallService::installSysmodule(const std::string& torrserverUrl,
+                                            bool& needsReboot,
+                                            std::string& error) const {
+    needsReboot = false;
+    error.clear();
+
+    const std::string bundledExefs = romfsPath("native-install/exefs.nsp");
+    if (!fileExists(bundledExefs)) {
+        error = "Bundled sysmodule binary not found in RomFS.";
+        return false;
+    }
+
+    const std::string contentBase =
+        sdPath(std::string("atmosphere/contents/") + kNativeSysmoduleTitleId);
+    const std::string exefsDst = contentBase + "/exefs.nsp";
+    const std::string bootFlagDst = contentBase + "/flags/boot2.flag";
+    const std::string toolboxSrc = romfsPath("native-install/toolbox.json");
+    const std::string toolboxDst = contentBase + "/toolbox.json";
+
+    bool exefsChanged = false;
+    if (!copyFileIfChanged(bundledExefs, exefsDst, exefsChanged, error))
+        return false;
+    if (exefsChanged)
+        needsReboot = true;
+
+    if (!fileExists(bootFlagDst)) {
+        if (!writeFileAtomic(bootFlagDst, "", 0, error))
+            return false;
+        needsReboot = true;
+    }
+
+    if (fileExists(toolboxSrc)) {
+        bool ignored = false;
+        if (!copyFileIfChanged(toolboxSrc, toolboxDst, ignored, error))
+            return false;
+    }
+
+    // Merge Atmosphère dns_mitm hosts block into emummc.txt without clobbering
+    // user entries.
+    const std::string hostsTplSrc = romfsPath("native-install/hosts-emummc.txt");
+    const std::string hostsDst = sdPath("atmosphere/hosts/emummc.txt");
+    std::string hostsTpl;
+    if (readFileAll(hostsTplSrc, hostsTpl)) {
+        std::string existingHosts;
+        readFileAll(hostsDst, existingHosts);
+        const std::string mergedHosts =
+            mergeManagedHostsBlock(existingHosts, hostsTpl);
+        if (mergedHosts != existingHosts) {
+            if (!writeFileAtomic(hostsDst, mergedHosts.data(),
+                                 mergedHosts.size(), error))
+                return false;
+            needsReboot = true;
+        }
+    }
+
+    // Install SSL patches required for local HTTPS mirror + blank PRODINFO.
+    bool patchesChanged = false;
+    if (!copyIpsDirectory(
+            romfsPath("native-install/patches/disable_ca_verification"),
+            sdPath("atmosphere/exefs_patches/disable_ca_verification"),
+            patchesChanged, error))
+        return false;
+    if (!copyIpsDirectory(
+            romfsPath("native-install/patches/ignore_blank_client_pki"),
+            sdPath("atmosphere/exefs_patches/ignore_blank_client_pki"),
+            patchesChanged, error))
+        return false;
+    if (patchesChanged)
+        needsReboot = true;
+
+    // Sync TorrServer URL & proven loopback profile into torrserver-sys.cfg.
+    const std::string cfgPath = sdPath("switch/torrserver-sys.cfg");
+    std::string existingCfg;
+    readFileAll(cfgPath, existingCfg);
+    const std::string mergedCfg =
+        mergeTorrserverConfig(existingCfg, torrserverUrl);
+    if (mergedCfg != existingCfg) {
+        if (!writeFileAtomic(cfgPath, mergedCfg.data(), mergedCfg.size(), error))
+            return false;
+    }
+
+    commitSd();
+
+    // If sysmodule is not currently reachable on 127.0.0.1:443, a reboot is
+    // needed to load it (or if it is already running and unchanged, reload it).
+    NativeSysmoduleLiveStatus live;
+    std::string probeErr;
+    if (!probeLiveStatus(live, probeErr)) {
+        needsReboot = true;
+    } else if (!needsReboot) {
+        std::string reloadErr;
+        reloadSysmodule(live, reloadErr);
+    }
+
+    log_msg("[native_install] installed sysmodule (needsReboot=%d url=%s)\n",
+            needsReboot ? 1 : 0, torrserverUrl.c_str());
+    return true;
+}
+
+bool NativeInstallService::uninstallSysmodule(std::string& error) const {
+    error.clear();
+    const std::string contentBase =
+        sdPath(std::string("atmosphere/contents/") + kNativeSysmoduleTitleId);
+    unlink((contentBase + "/exefs.nsp").c_str());
+    unlink((contentBase + "/flags/boot2.flag").c_str());
+    unlink((contentBase + "/toolbox.json").c_str());
+    rmdir((contentBase + "/flags").c_str());
+    rmdir(contentBase.c_str());
+
+    unlink(sdPath("switch/torrserver-cache/tasks.txt").c_str());
+
+    // Remove only our managed block from atmosphere/hosts/emummc.txt.
+    const std::string hostsDst = sdPath("atmosphere/hosts/emummc.txt");
+    std::string existingHosts;
+    if (readFileAll(hostsDst, existingHosts)) {
+        const std::string cleaned = removeManagedHostsBlock(existingHosts);
+        if (cleaned != existingHosts) {
+            if (trimAscii(cleaned).empty()) {
+                unlink(hostsDst.c_str());
+            } else if (!writeFileAtomic(hostsDst, cleaned.data(),
+                                        cleaned.size(), error)) {
+                return false;
+            }
+        }
+    }
+
+    commitSd();
+    log_msg("[native_install] uninstalled sysmodule\n");
+    return true;
+}
+
+bool NativeInstallService::syncConfig(const std::string& torrserverUrl,
+                                      std::string& error) const {
+    error.clear();
+    const std::string cfgPath = sdPath("switch/torrserver-sys.cfg");
+    std::string existingCfg;
+    readFileAll(cfgPath, existingCfg);
+    const std::string mergedCfg =
+        mergeTorrserverConfig(existingCfg, torrserverUrl);
+    if (mergedCfg != existingCfg) {
+        if (!writeFileAtomic(cfgPath, mergedCfg.data(), mergedCfg.size(), error))
+            return false;
+        commitSd();
+    }
+    NativeSysmoduleLiveStatus live;
+    std::string ignored;
+    reloadSysmodule(live, ignored);
+    return true;
+}
+
+bool NativeInstallService::enableSleepDownloads(bool& needsReboot,
+                                                std::string& error) const {
+    needsReboot = false;
+    error.clear();
+    const std::string iniPath = sdPath("atmosphere/config/system_settings.ini");
+    std::string existing;
+    readFileAll(iniPath, existing);
+    const std::string updated = enableHalfAwakeInSystemSettings(existing);
+    if (updated == existing)
+        return true;
+
+    if (!existing.empty()) {
+        const std::string bakPath = iniPath + ".bak";
+        if (!fileExists(bakPath)) {
+            std::string bakErr;
+            writeFileAtomic(bakPath, existing.data(), existing.size(), bakErr);
+        }
+    }
+    if (!writeFileAtomic(iniPath, updated.data(), updated.size(), error))
+        return false;
+    commitSd();
+    needsReboot = true;
+    log_msg("[native_install] restored [bgtc] half-awake settings in system_settings.ini\n");
+    return true;
+}
+
+bool NativeInstallService::probeLiveStatus(NativeSysmoduleLiveStatus& out,
+                                           std::string& error) const {
+    out = NativeSysmoduleLiveStatus{};
+    error.clear();
+    NativeHttpRequest req;
+    req.method = "GET";
+    req.path = "/pipensx/status";
+    req.timeoutSeconds = 6;
+    NativeHttpResponse resp;
+    for (int attempt = 0; attempt < 3; ++attempt) {
+        resp = NativeHttpResponse{};
+        error.clear();
+        if (http_(req, resp, error))
+            break;
+        if (attempt < 2)
+            std::this_thread::sleep_for(std::chrono::milliseconds(300));
+    }
+    if (!error.empty())
+        return false;
+    if (resp.status != 200) {
+        error = "Sysmodule returned HTTP " + std::to_string(resp.status) + ".";
+        return false;
+    }
+    if (!parseNativeLiveStatusJson(resp.body, out)) {
+        log_msg("[native_install] status parse failed status=%ld body='%.200s'\n",
+                resp.status, resp.body.c_str());
+        error = "Sysmodule returned an unexpected status payload.";
+        return false;
+    }
+    return true;
+}
+
+bool NativeInstallService::reloadSysmodule(NativeSysmoduleLiveStatus& out,
+                                           std::string& error) const {
+    out = NativeSysmoduleLiveStatus{};
+    error.clear();
+    NativeHttpRequest req;
+    req.method = "POST";
+    req.path = "/pipensx/reload";
+    req.body = "{}";
+    req.timeoutSeconds = 8;
+    NativeHttpResponse resp;
+    for (int attempt = 0; attempt < 2; ++attempt) {
+        resp = NativeHttpResponse{};
+        error.clear();
+        if (http_(req, resp, error))
+            break;
+        if (attempt == 0)
+            std::this_thread::sleep_for(std::chrono::milliseconds(150));
+    }
+    if (!error.empty())
+        return false;
+    if (resp.status != 200) {
+        error = "Sysmodule reload returned HTTP " +
+                std::to_string(resp.status) + ".";
+        return false;
+    }
+    if (!parseNativeLiveStatusJson(resp.body, out)) {
+        error = "Sysmodule returned an unexpected reload payload.";
+        return false;
+    }
+    return true;
+}
+
+bool NativeInstallService::upsertTasksFile(
+    const std::vector<NativeInstallTaskSpec>& tasks,
+    bool clearFamily,
+    std::string& error) const {
+    if (tasks.empty())
+        return true;
+    const std::string path = sdPath("switch/torrserver-cache/tasks.txt");
+    std::vector<NativeInstallTaskSpec> current;
+    std::string existing;
+    if (readFileAll(path, existing)) {
+        std::istringstream in(existing);
+        std::string line;
+        while (std::getline(in, line)) {
+            if (line.rfind("TASK ", 0) != 0)
+                continue;
+            std::istringstream ls(line.substr(5));
+            NativeInstallTaskSpec e;
+            int isP = 0, isN = 0;
+            if (ls >> isP >> e.baseTitleId >> e.titleId >> e.version >>
+                e.hash >> e.fileId >> e.fileSize >> isN) {
+                e.isPatch = (isP != 0);
+                e.isNsz = (isN != 0);
+                e.baseTitleId = lowerAscii(e.baseTitleId);
+                e.titleId = lowerAscii(e.titleId);
+                e.hash = lowerAscii(e.hash);
+                current.push_back(std::move(e));
+            }
+        }
+    }
+
+    if (clearFamily) {
+        const std::string targetBase = lowerAscii(tasks.front().baseTitleId);
+        current.erase(
+            std::remove_if(current.begin(), current.end(),
+                           [&](const NativeInstallTaskSpec& item) {
+                               return item.baseTitleId == targetBase;
+                           }),
+            current.end());
+    }
+
+    for (const NativeInstallTaskSpec& incoming : tasks) {
+        const std::string normTid = lowerAscii(incoming.titleId);
+        bool updated = false;
+        for (NativeInstallTaskSpec& slot : current) {
+            if (slot.titleId == normTid) {
+                slot = incoming;
+                slot.baseTitleId = lowerAscii(slot.baseTitleId);
+                slot.titleId = normTid;
+                slot.hash = lowerAscii(slot.hash);
+                updated = true;
+                break;
+            }
+        }
+        if (!updated) {
+            NativeInstallTaskSpec copy = incoming;
+            copy.baseTitleId = lowerAscii(copy.baseTitleId);
+            copy.titleId = normTid;
+            copy.hash = lowerAscii(copy.hash);
+            current.push_back(std::move(copy));
+        }
+    }
+
+    std::ostringstream out;
+    for (const NativeInstallTaskSpec& e : current) {
+        out << "TASK " << (e.isPatch ? 1 : 0) << ' ' << e.baseTitleId << ' '
+            << e.titleId << ' ' << e.version << ' ' << e.hash << ' '
+            << e.fileId << ' ' << e.fileSize << ' ' << (e.isNsz ? 1 : 0)
+            << '\n';
+    }
+    const std::string body = out.str();
+    if (!writeFileAtomic(path, body.data(), body.size(), error))
+        return false;
+    commitSd();
+    return true;
+}
+
+bool NativeInstallService::registerTasks(
+    const std::vector<NativeInstallTaskSpec>& tasks,
+    bool clearFamily,
+    bool prepare,
+    std::string& error) const {
+    error.clear();
+    if (tasks.empty()) {
+        error = "No installable NSP/NSZ package selected.";
+        return false;
+    }
+    if (!upsertTasksFile(tasks, clearFamily, error))
+        return false;
+
+    for (size_t i = 0; i < tasks.size(); ++i) {
+        const NativeInstallTaskSpec& t = tasks[i];
+        Json payload;
+        payload["base_tid"] = lowerAscii(t.baseTitleId);
+        payload["title_id"] = lowerAscii(t.titleId);
+        payload["is_patch"] = t.isPatch;
+        payload["version"] = t.version;
+        payload["hash"] = lowerAscii(t.hash);
+        payload["file_id"] = t.fileId;
+        payload["file_size"] = t.fileSize;
+        payload["is_nsz"] = t.isNsz;
+        payload["clear_family"] = (i == 0 && clearFamily);
+        payload["prepare"] = prepare;
+
+        NativeHttpRequest req;
+        req.method = "POST";
+        req.path = "/pipensx/task";
+        req.body = payload.dump();
+        // Cold-starting a torrent on TorrServer for PFS0+CNMT can take ~25s.
+        req.timeoutSeconds = prepare ? 60 : 10;
+
+        NativeHttpResponse resp;
+        for (int attempt = 0; attempt < 2; ++attempt) {
+            resp = NativeHttpResponse{};
+            error.clear();
+            if (http_(req, resp, error))
+                break;
+            if (attempt == 0)
+                std::this_thread::sleep_for(std::chrono::milliseconds(200));
+        }
+        if (!error.empty())
+            return false;
+        if (resp.status != 200) {
+            Json errJson = Json::parse(resp.body, nullptr, false);
+            if (!errJson.is_discarded() && errJson.is_object() &&
+                errJson.contains("error") && errJson["error"].is_string()) {
+                error = errJson["error"].get<std::string>();
+            } else {
+                error = "Sysmodule rejected task (HTTP " +
+                        std::to_string(resp.status) + ").";
+            }
+            return false;
+        }
+    }
+    return true;
+}
+
+bool NativeInstallService::triggerSystemDownload(
+    const std::string& baseTitleId,
+    bool updateOnly,
+    InstallLocation location,
+    std::string& error) const {
+    error.clear();
+    uint64_t tid = 0;
+    if (!parseHexU64(lowerAscii(trimAscii(baseTitleId)), tid)) {
+        error = "Invalid Title ID.";
+        return false;
+    }
+    tid &= ~0xFFFULL;
+
+#ifdef __SWITCH__
+    // Horizon OS ns/nim requires IsAnyInternetRequestAccepted == 1 when the
+    // task is queued, and then the NifmRequest MUST be closed immediately so
+    // it does not keep nim background downloads paused.
+    NifmRequest nifmReq{};
+    bool nifmOpen = false;
+    const Result reqRc = nifmCreateRequest(&nifmReq, true);
+    if (R_SUCCEEDED(reqRc)) {
+        nifmOpen = true;
+        const Result subRc = nifmRequestSubmitAndWait(&nifmReq);
+        log_msg("[native_install] nifmSubmitAndWait rc=0x%08x\n", subRc);
+    } else {
+        log_msg("[native_install] nifmCreateRequest rc=0x%08x\n", reqRc);
+    }
+
+    Result rc = 0;
+    if (updateOnly) {
+        AsyncResult ar{};
+        rc = nsRequestUpdateApplication2(&ar, tid);
+        log_msg("[native_install] cmd85 RequestUpdateApplication2 tid=%016llx rc=0x%08x\n",
+                static_cast<unsigned long long>(tid), rc);
+        if (R_SUCCEEDED(rc)) {
+            const Result wr = eventWait(&ar.event, 30000000000ULL);
+            if (R_SUCCEEDED(wr)) {
+                rc = asyncResultGet(&ar);
+                log_msg("[native_install] cmd85 async result=0x%08x\n", rc);
+            } else {
+                rc = wr;
+                log_msg("[native_install] cmd85 eventWait rc=0x%08x\n", wr);
+            }
+            asyncResultClose(&ar);
+        }
+    } else {
+        Service am{};
+        rc = nsGetApplicationManagerInterface(&am);
+        if (R_SUCCEEDED(rc)) {
+            const u8 storageId =
+                (location == InstallLocation::SystemMemory)
+                    ? static_cast<u8>(NcmStorageId_BuiltInUser)
+                    : static_cast<u8>(NcmStorageId_SdCard);
+            struct {
+                u8 storage_id;
+                u8 pad[7];
+                u64 app_id;
+            } in16 = {storageId, {0}, tid};
+            rc = serviceDispatchIn(&am, 82, in16);
+            log_msg("[native_install] cmd82 DownloadApplication tid=%016llx storage=%u rc=0x%08x\n",
+                    static_cast<unsigned long long>(tid),
+                    static_cast<unsigned>(storageId), rc);
+            serviceClose(&am);
+        } else {
+            log_msg("[native_install] nsGetApplicationManagerInterface rc=0x%08x\n",
+                    rc);
+        }
+    }
+
+    if (nifmOpen)
+        nifmRequestClose(&nifmReq);
+
+    if (R_FAILED(rc)) {
+        char buf[160];
+        std::snprintf(buf, sizeof(buf),
+                      updateOnly
+                          ? "System update request failed (0x%08x)."
+                          : "System download request failed (0x%08x).",
+                      rc);
+        error = buf;
+        diagnostic_error("native_install", formatTidLower(tid).c_str(),
+                         "update_only=%d result=0x%08x",
+                         updateOnly ? 1 : 0, rc);
+        return false;
+    }
+    return true;
+#else
+    (void)location;
+    (void)updateOnly;
+    return true;
+#endif
+}
+
+NativeHandoffResult NativeInstallService::handoff(
+    const NativeHandoffRequest& req,
+    std::atomic<bool>& cancelled,
+    const NativeHandoffProgress& progress) const {
+    NativeHandoffResult res;
+    res.updateOnly = req.updateOnly;
+
+    if (req.torrserverUrl.empty()) {
+        res.error = "TorrServer address is not configured.";
+        return res;
+    }
+    if (req.baseTitleId.empty()) {
+        res.error = "Game Title ID is missing.";
+        return res;
+    }
+
+    // 1. Make sure sysmodule is running & synced with current TorrServer URL.
+    NativeSysmoduleLiveStatus live;
+    std::string liveErr;
+    if (!probeLiveStatus(live, liveErr)) {
+        res.error = "Native install sysmodule is not running. Install it in "
+                    "Settings -> Source and restart the console.";
+        if (!liveErr.empty())
+            res.error += " (" + liveErr + ")";
+        return res;
+    }
+    const std::string normalizedUrl =
+        TorrserverProvider::normalizeBaseUrl(req.torrserverUrl);
+    if (lowerAscii(live.torrserverUrl) != lowerAscii(normalizedUrl)) {
+        std::string syncErr;
+        syncConfig(normalizedUrl, syncErr);
+    }
+
+    if (cancelled.load()) {
+        res.error = "Cancelled.";
+        return res;
+    }
+
+    // 2. Add/wake torrent on TorrServer and fetch file_stats.
+    if (progress)
+        progress(NativeHandoffStage::SubmittingTorrent);
+
+    TorrserverProvider provider(normalizedUrl, tsTransport_);
+    std::string magnet = req.magnetUri;
+    if (magnet.empty() && isHexString(req.infoHash, 40))
+        magnet = "magnet:?xt=urn:btih:" + lowerAscii(req.infoHash);
+    if (magnet.empty()) {
+        res.error = "No torrent magnet available for this release.";
+        return res;
+    }
+
+    std::string hash;
+    if (!provider.createFromMagnet(magnet, hash, res.error))
+        return res;
+    if (cancelled.load()) {
+        res.error = "Cancelled.";
+        return res;
+    }
+
+    if (progress)
+        progress(NativeHandoffStage::FetchingFiles);
+
+    DebridInfo info;
+    const auto deadline =
+        std::chrono::steady_clock::now() + std::chrono::seconds(35);
+    while (true) {
+        if (cancelled.load()) {
+            res.error = "Cancelled.";
+            return res;
+        }
+        std::string fetchErr;
+        if (!provider.fetchInfo(hash, info, fetchErr)) {
+            res.error = fetchErr;
+            return res;
+        }
+        if (!info.files.empty())
+            break;
+        if (std::chrono::steady_clock::now() >= deadline) {
+            res.error = "Timed out waiting for TorrServer file list.";
+            return res;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(500));
+    }
+
+    // 3. Pick Base and/or Patch NSP/NSZ package(s) for this Title ID.
+    const bool wantBase = !req.updateOnly;
+    const bool wantPatch = true;
+    res.tasks = selectNativePackages(info.files, hash, req.baseTitleId,
+                                     wantBase, wantPatch,
+                                     req.targetPatchVersion);
+    if (res.tasks.empty()) {
+        res.error = req.updateOnly
+                        ? "No matching update NSP/NSZ found in this torrent."
+                        : "No matching game NSP/NSZ found in this torrent.";
+        return res;
+    }
+    if (!req.updateOnly) {
+        bool hasBase = false;
+        for (const auto& t : res.tasks) {
+            if (!t.isPatch)
+                hasBase = true;
+        }
+        if (!hasBase) {
+            res.error = "No matching base game NSP/NSZ found in this torrent.";
+            return res;
+        }
+    }
+
+    if (cancelled.load()) {
+        res.error = "Cancelled.";
+        return res;
+    }
+
+    // 4. Register task(s) with sysmodule and pre-warm PFS0 + CNMT cache.
+    if (progress)
+        progress(NativeHandoffStage::PreparingMetadata);
+    if (!registerTasks(res.tasks, /*clearFamily=*/true, /*prepare=*/true,
+                       res.error)) {
+        return res;
+    }
+
+    if (cancelled.load()) {
+        res.error = "Cancelled.";
+        return res;
+    }
+
+    // 5. Hand off to Horizon OS nim.
+    if (progress)
+        progress(NativeHandoffStage::StartingSystemDownload);
+    if (!triggerSystemDownload(req.baseTitleId, req.updateOnly,
+                               req.installLocation, res.error)) {
+        return res;
+    }
+
+    res.ok = true;
+    return res;
+}
+
+} // namespace pipensx

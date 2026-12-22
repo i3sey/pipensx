@@ -153,6 +153,9 @@ struct AppSettingsData {
     std::string torboxApiKey;
     // Base URL of the TorrServer instance, e.g. "http://192.168.1.10:8090".
     std::string torrserverUrl;
+    // Hand off TorrServer installs/updates to the local native sysmodule (nim)
+    // so downloads continue natively on HOME after minimizing/closing pipensx.
+    bool nativeBackgroundInstall = false;
     std::string realdebridApiKey;
     std::string alldebridApiKey;
     std::string debridlinkApiKey;

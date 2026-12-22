@@ -245,6 +245,9 @@ bool parseSettings(const std::string& text, AppSettingsData& values,
         if (!readString(root, "torrserver_url", values.torrserverUrl, error))
             return false;
     }
+    if (!readBool(root, "native_background_install",
+                  values.nativeBackgroundInstall, error))
+        return false;
     if (root.contains("debrid_provider")) {
         std::string provider = "torbox";
         if (!readString(root, "debrid_provider", provider, error))
@@ -366,6 +369,7 @@ std::string serializeSettings(const AppSettingsData& values) {
     root["seeding_notice_ack"] = values.seedingNoticeAcknowledged;
     root["torbox_api_key"] = values.torboxApiKey;
     root["torrserver_url"] = values.torrserverUrl;
+    root["native_background_install"] = values.nativeBackgroundInstall;
     root["realdebrid_api_key"] = values.realdebridApiKey;
     root["alldebrid_api_key"] = values.alldebridApiKey;
     root["debridlink_api_key"] = values.debridlinkApiKey;
@@ -540,6 +544,7 @@ bool AppSettingsData::operator==(const AppSettingsData& other) const {
            seedingNoticeAcknowledged == other.seedingNoticeAcknowledged &&
            torboxApiKey == other.torboxApiKey &&
            torrserverUrl == other.torrserverUrl &&
+           nativeBackgroundInstall == other.nativeBackgroundInstall &&
            realdebridApiKey == other.realdebridApiKey &&
            alldebridApiKey == other.alldebridApiKey &&
            debridlinkApiKey == other.debridlinkApiKey &&

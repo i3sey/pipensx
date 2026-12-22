@@ -1,0 +1,1270 @@
+#include "torrserver_client.h"
+#include "log.h"
+
+#include <switch.h>
+
+#include <arpa/inet.h>
+#include <ctype.h>
+#include <errno.h>
+#include <netinet/in.h>
+#include <netinet/tcp.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/socket.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+#define CACHE_DIR       "sdmc:/switch/torrserver-cache"
+#define INDEX_CACHE     "sdmc:/switch/torrserver-cache/index_v2.txt"
+#define TASKS_CACHE     "sdmc:/switch/torrserver-cache/tasks.txt"
+#define MAX_TITLES      256
+#define MAX_PINNED      64
+#define MAX_KNOWN_HASH  256
+#define MAX_JSON_BODY   (1 * 1024 * 1024)
+
+static Mutex g_ts_mutex;
+static TsTitleEntry g_titles[MAX_TITLES];
+static size_t g_title_cnt = 0;
+
+static TsTitleEntry g_pinned[MAX_PINNED];
+static size_t g_pinned_cnt = 0;
+static bool g_tasks_loaded = false;
+static time_t g_tasks_mtime = 0;
+static off_t g_tasks_size = -1;
+
+static char g_dns_cached_host[128] = {0};
+static char g_dns_cached_ip[64] = {0};
+
+static bool g_last_echo_ok = false;
+static char g_last_echo_ver[64] = {0};
+
+static char g_known_hashes[MAX_KNOWN_HASH][41];
+static size_t g_known_cnt = 0;
+static bool g_cache_loaded = false;
+static uint64_t g_last_refresh_tick = 0;
+static volatile bool g_ncz_streaming = false;
+
+void ts_client_init(void) {
+    mutexInit(&g_ts_mutex);
+}
+
+void ts_set_ncz_streaming(bool active) {
+    g_ncz_streaming = active;
+}
+
+void ts_dns_clear_cache(void) {
+    mutexLock(&g_ts_mutex);
+    g_dns_cached_host[0] = '\0';
+    g_dns_cached_ip[0] = '\0';
+    mutexUnlock(&g_ts_mutex);
+}
+
+void ts_get_last_echo(bool *ok_out, char *ver_out, size_t ver_sz) {
+    mutexLock(&g_ts_mutex);
+    if (ok_out) *ok_out = g_last_echo_ok;
+    if (ver_out && ver_sz > 0) snprintf(ver_out, ver_sz, "%s", g_last_echo_ver);
+    mutexUnlock(&g_ts_mutex);
+}
+
+void ts_get_counts(size_t *indexed_out, size_t *pinned_out) {
+    mutexLock(&g_ts_mutex);
+    if (indexed_out) *indexed_out = g_title_cnt;
+    if (pinned_out) *pinned_out = g_pinned_cnt;
+    mutexUnlock(&g_ts_mutex);
+}
+
+// --- LAN UDP DNS resolver (queries router DNS from nifm first!) ---
+
+static int dns_skip_name(const uint8_t *pkt, int pkt_len, int off) {
+    int jumps = 0;
+    while (off < pkt_len) {
+        uint8_t len = pkt[off];
+        if (len == 0) return off + 1;
+        if ((len & 0xC0) == 0xC0) return (off + 2 <= pkt_len) ? (off + 2) : -1;
+        off += 1 + len;
+        if (++jumps > 64) return -1;
+    }
+    return -1;
+}
+
+static bool dns_resolve_ipv4_lan(const char *host, char *ip_out, size_t ip_sz) {
+    struct in_addr ina;
+    if (inet_aton(host, &ina) != 0) {
+        snprintf(ip_out, ip_sz, "%.*s", (int)(ip_sz ? ip_sz - 1 : 0), host);
+        return true;
+    }
+
+    mutexLock(&g_ts_mutex);
+    if (g_dns_cached_host[0] && strcasecmp(g_dns_cached_host, host) == 0 && g_dns_cached_ip[0]) {
+        snprintf(ip_out, ip_sz, "%s", g_dns_cached_ip);
+        mutexUnlock(&g_ts_mutex);
+        return true;
+    }
+    mutexUnlock(&g_ts_mutex);
+
+    u32 servers[6] = {0};
+    int server_cnt = 0;
+    u32 cur_ip = 0, mask = 0, gw = 0, dns1 = 0, dns2 = 0;
+    Result nrc = nifmGetCurrentIpConfigInfo(&cur_ip, &mask, &gw, &dns1, &dns2);
+    if (R_SUCCEEDED(nrc)) {
+        u32 cands[3] = { dns1, dns2, gw };
+        for (int i = 0; i < 3; i++) {
+            if (cands[i] == 0) continue;
+            bool dup = false;
+            for (int j = 0; j < server_cnt; j++) {
+                if (servers[j] == cands[i]) dup = true;
+            }
+            if (!dup) servers[server_cnt++] = cands[i];
+        }
+    } else {
+        sys_log("[dns] nifmGetCurrentIpConfigInfo rc=0x%08x\n", nrc);
+    }
+    struct in_addr fb0, fb1, fb2;
+    inet_aton("192.168.1.1", &fb0);
+    inet_aton("1.1.1.1", &fb1);
+    inet_aton("8.8.8.8", &fb2);
+    u32 fallbacks[3] = { fb0.s_addr, fb1.s_addr, fb2.s_addr };
+    for (int i = 0; i < 3 && server_cnt < 6; i++) {
+        bool dup = false;
+        for (int j = 0; j < server_cnt; j++) {
+            if (servers[j] == fallbacks[i]) dup = true;
+        }
+        if (!dup) servers[server_cnt++] = fallbacks[i];
+    }
+
+    uint8_t q[512];
+    memset(q, 0, sizeof(q));
+    q[0] = 0x42; q[1] = 0x55;
+    q[2] = 0x01; q[5] = 0x01;
+
+    int pos = 12;
+    const char *p = host;
+    while (*p && pos + 64 < (int)sizeof(q)) {
+        const char *dot = strchr(p, '.');
+        size_t l = dot ? (size_t)(dot - p) : strlen(p);
+        if (l == 0 || l > 63) return false;
+        q[pos++] = (uint8_t)l;
+        memcpy(q + pos, p, l);
+        pos += (int)l;
+        p += l;
+        if (*p == '.') p++;
+    }
+    q[pos++] = 0;
+    q[pos++] = 0; q[pos++] = 1; // QTYPE A
+    q[pos++] = 0; q[pos++] = 1; // QCLASS IN
+
+    for (int s = 0; s < server_cnt; s++) {
+        int fd = socket(AF_INET, SOCK_DGRAM, 0);
+        if (fd < 0) continue;
+        struct timeval tv = { .tv_sec = 2, .tv_usec = 0 };
+        setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+
+        struct sockaddr_in dst;
+        memset(&dst, 0, sizeof(dst));
+        dst.sin_family = AF_INET;
+        dst.sin_port = htons(53);
+        dst.sin_addr.s_addr = servers[s];
+
+        if (sendto(fd, q, (size_t)pos, 0, (struct sockaddr *)&dst, sizeof(dst)) == pos) {
+            uint8_t r[512];
+            ssize_t n = recvfrom(fd, r, sizeof(r), 0, NULL, NULL);
+            if (n > 12 && r[0] == 0x42 && r[1] == 0x55) {
+                int ancount = (r[6] << 8) | r[7];
+                int off = dns_skip_name(r, (int)n, 12);
+                if (off > 0 && off + 4 <= (int)n) {
+                    off += 4;
+                    for (int a = 0; a < ancount && off > 0 && off < (int)n; a++) {
+                        off = dns_skip_name(r, (int)n, off);
+                        if (off < 0 || off + 10 > (int)n) break;
+                        uint16_t typ = (uint16_t)((r[off] << 8) | r[off + 1]);
+                        uint16_t rdlen = (uint16_t)((r[off + 8] << 8) | r[off + 9]);
+                        off += 10;
+                        if (off + rdlen > (int)n) break;
+                        if (typ == 1 && rdlen == 4) {
+                            snprintf(ip_out, ip_sz, "%u.%u.%u.%u",
+                                     r[off], r[off + 1], r[off + 2], r[off + 3]);
+                            close(fd);
+                            struct in_addr srv_a;
+                            srv_a.s_addr = servers[s];
+                            sys_log("[dns] %s -> %s (via %s)\n", host, ip_out, inet_ntoa(srv_a));
+                            mutexLock(&g_ts_mutex);
+                            snprintf(g_dns_cached_host, sizeof(g_dns_cached_host), "%s", host);
+                            snprintf(g_dns_cached_ip, sizeof(g_dns_cached_ip), "%s", ip_out);
+                            mutexUnlock(&g_ts_mutex);
+                            return true;
+                        }
+                        off += rdlen;
+                    }
+                }
+            }
+        }
+        close(fd);
+    }
+    sys_log("[dns] failed to resolve %s (tried %d servers)\n", host, server_cnt);
+    return false;
+}
+
+// --- Plain HTTP/1.1 client ---
+
+typedef struct {
+    char *data;
+    size_t size;
+    size_t cap;
+} MemBuf;
+
+typedef struct {
+    long status;
+    int64_t content_len;
+    MemBuf body;
+} HttpResp;
+
+static bool sock_send_all(int fd, const uint8_t *buf, size_t len) {
+    size_t sent = 0;
+    while (sent < len) {
+        ssize_t r = send(fd, buf + sent, len - sent, 0);
+        if (r < 0) {
+            if (errno == EINTR) continue;
+            return false;
+        }
+        if (r == 0) return false;
+        sent += (size_t)r;
+    }
+    return true;
+}
+
+static bool ts_http_perform(const TsConfig *cfg, const char *method,
+                            const char *path, const char *json_body,
+                            const char *range_hdr,
+                            TsStreamChunkCb stream_cb, void *stream_ctx,
+                            HttpResp *resp_out) {
+    char ip[64];
+    if (!dns_resolve_ipv4_lan(cfg->host, ip, sizeof(ip))) return false;
+
+    int fd = socket(AF_INET, SOCK_STREAM, 0);
+    if (fd < 0) {
+        sys_log("[ts-http] socket() fail errno=%d\n", errno);
+        return false;
+    }
+
+    struct timeval tv_rx = { .tv_sec = cfg->timeout_sec > 0 ? cfg->timeout_sec : 45, .tv_usec = 0 };
+    struct timeval tv_tx = { .tv_sec = 15, .tv_usec = 0 };
+    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv_rx, sizeof(tv_rx));
+    setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv_tx, sizeof(tv_tx));
+    int rcvbuf = 0x40000;
+    int sndbuf = 0x10000;
+    setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &rcvbuf, sizeof(rcvbuf));
+    setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &sndbuf, sizeof(sndbuf));
+    int nd = 1;
+    setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &nd, sizeof(nd));
+
+    struct sockaddr_in sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.sin_family = AF_INET;
+    sa.sin_port = htons(cfg->port);
+    inet_aton(ip, &sa.sin_addr);
+
+    if (connect(fd, (struct sockaddr *)&sa, sizeof(sa)) != 0) {
+        sys_log("[ts-http] connect %s:%u (%s) fail errno=%d\n", cfg->host, cfg->port, ip, errno);
+        close(fd);
+        return false;
+    }
+
+    char *req = (char *)malloc(2048);
+    if (!req) { close(fd); return false; }
+
+    size_t body_len = (json_body && json_body[0]) ? strlen(json_body) : 0;
+    int rn = snprintf(req, 2048,
+                      "%s %s HTTP/1.1\r\n"
+                      "Host: %s\r\n"
+                      "User-Agent: pipensx-torrserver-sys/0.1\r\n"
+                      "Accept: */*\r\n"
+                      "Connection: close\r\n",
+                      method, path, cfg->host);
+    if (cfg->auth_b64[0]) {
+        rn += snprintf(req + rn, 2048 - rn, "Authorization: Basic %s\r\n", cfg->auth_b64);
+    }
+    if (range_hdr && range_hdr[0]) {
+        rn += snprintf(req + rn, 2048 - rn, "Range: bytes=%s\r\n", range_hdr);
+    }
+    if (body_len > 0) {
+        rn += snprintf(req + rn, 2048 - rn,
+                       "Content-Type: application/json\r\n"
+                       "Content-Length: %zu\r\n", body_len);
+    }
+    rn += snprintf(req + rn, 2048 - rn, "\r\n");
+
+    bool ok = sock_send_all(fd, (const uint8_t *)req, (size_t)rn) &&
+              (body_len == 0 || sock_send_all(fd, (const uint8_t *)json_body, body_len));
+    free(req);
+    if (!ok) {
+        sys_log("[ts-http] send fail %s %s errno=%d\n", method, path, errno);
+        close(fd);
+        return false;
+    }
+
+    char *hbuf = (char *)malloc(16384);
+    if (!hbuf) { close(fd); return false; }
+    size_t hpos = 0;
+    char *hdr_end = NULL;
+    while (hpos < 16383) {
+        ssize_t r = recv(fd, hbuf + hpos, 16383 - hpos, 0);
+        if (r < 0 && errno == EINTR) continue;
+        if (r <= 0) break;
+        hpos += (size_t)r;
+        hbuf[hpos] = '\0';
+        hdr_end = strstr(hbuf, "\r\n\r\n");
+        if (hdr_end) break;
+    }
+    if (!hdr_end) {
+        sys_log("[ts-http] no hdr_end %s %s (hpos=%zu errno=%d)\n", method, path, hpos, errno);
+        free(hbuf);
+        close(fd);
+        return false;
+    }
+
+    size_t hdr_bytes = (size_t)(hdr_end - hbuf) + 4;
+    *hdr_end = '\0';
+    long status = 0;
+    const char *sp = strchr(hbuf, ' ');
+    if (sp) status = strtol(sp + 1, NULL, 10);
+
+    bool chunked = false;
+    int64_t clen = -1;
+    char *line = strstr(hbuf, "\r\n");
+    while (line) {
+        line += 2;
+        char *next = strstr(line, "\r\n");
+        if (next) *next = '\0';
+        if (strncasecmp(line, "Content-Length:", 15) == 0) {
+            clen = strtoll(line + 15, NULL, 10);
+        } else if (strncasecmp(line, "Transfer-Encoding:", 18) == 0 &&
+                   (strstr(line + 18, "chunked") || strstr(line + 18, "Chunked"))) {
+            chunked = true;
+        }
+        line = next;
+    }
+
+    if (resp_out) {
+        resp_out->status = status;
+        resp_out->content_len = clen;
+    }
+
+    size_t extra_len = hpos - hdr_bytes;
+    uint8_t *extra = (uint8_t *)(hbuf + hdr_bytes);
+
+    if (stream_cb && (status == 200 || status == 206)) {
+        uint64_t read_total = 0;
+        uint64_t t_read_ticks = 0;
+        uint64_t t_cb_ticks = 0;
+        uint64_t t_start = armGetSystemTick();
+        uint64_t t_last_log = t_start;
+        if (extra_len > 0) {
+            uint64_t tc0 = armGetSystemTick();
+            if (stream_cb(extra, extra_len, stream_ctx) != extra_len) ok = false;
+            t_cb_ticks += armGetSystemTick() - tc0;
+            read_total += extra_len;
+        }
+        uint8_t *sbuf = (uint8_t *)malloc(65536);
+        while (ok && sbuf && (clen < 0 || (int64_t)read_total < clen)) {
+            uint64_t tr0 = armGetSystemTick();
+            ssize_t r = recv(fd, sbuf, 65536, 0);
+            t_read_ticks += armGetSystemTick() - tr0;
+            if (r < 0 && errno == EINTR) continue;
+            if (r <= 0) {
+                if (clen >= 0 && (int64_t)read_total < clen) {
+                    sys_log("[ts-http] short read r=%zd errno=%d read=%llu/%lld\n",
+                            r, errno, (unsigned long long)read_total, (long long)clen);
+                    ok = false;
+                }
+                break;
+            }
+            uint64_t tc0 = armGetSystemTick();
+            size_t handled = stream_cb(sbuf, (size_t)r, stream_ctx);
+            t_cb_ticks += armGetSystemTick() - tc0;
+            read_total += (uint64_t)r;
+            if (handled != (size_t)r) {
+                ok = false;
+                break;
+            }
+            uint64_t now = armGetSystemTick();
+            if (armTicksToNs(now - t_last_log) >= 5000000000ULL) {
+                uint64_t dt_ms = armTicksToNs(now - t_start) / 1000000ULL;
+                uint64_t rd_ms = armTicksToNs(t_read_ticks) / 1000000ULL;
+                uint64_t cb_ms = armTicksToNs(t_cb_ticks) / 1000000ULL;
+                uint64_t kbps = dt_ms ? (read_total * 1000ULL / dt_ms / 1024ULL) : 0;
+                sys_log("[prof-in] in=%llu B dt=%llums rate=%lluKB/s read=%llums cb=%llums\n",
+                        (unsigned long long)read_total, (unsigned long long)dt_ms,
+                        (unsigned long long)kbps, (unsigned long long)rd_ms,
+                        (unsigned long long)cb_ms);
+                t_last_log = now;
+            }
+        }
+        {
+            uint64_t dt_ms = armTicksToNs(armGetSystemTick() - t_start) / 1000000ULL;
+            uint64_t rd_ms = armTicksToNs(t_read_ticks) / 1000000ULL;
+            uint64_t cb_ms = armTicksToNs(t_cb_ticks) / 1000000ULL;
+            uint64_t kbps = dt_ms ? (read_total * 1000ULL / dt_ms / 1024ULL) : 0;
+            sys_log("[prof-in] DONE in=%llu B dt=%llums rate=%lluKB/s read=%llums cb=%llums ok=%d\n",
+                    (unsigned long long)read_total, (unsigned long long)dt_ms,
+                    (unsigned long long)kbps, (unsigned long long)rd_ms,
+                    (unsigned long long)cb_ms, (int)ok);
+        }
+        free(sbuf);
+    } else if (resp_out) {
+        MemBuf *mb = &resp_out->body;
+        mb->cap = (clen > 0 && clen < MAX_JSON_BODY) ? ((size_t)clen + 16) : 32768;
+        mb->data = (char *)malloc(mb->cap);
+        mb->size = 0;
+        if (mb->data && extra_len > 0) {
+            if (extra_len + 1 > mb->cap) {
+                char *nb = (char *)realloc(mb->data, extra_len + 16);
+                if (nb) { mb->data = nb; mb->cap = extra_len + 16; }
+            }
+            if (extra_len < mb->cap) {
+                memcpy(mb->data, extra, extra_len);
+                mb->size = extra_len;
+            }
+        }
+        while (mb->data && (clen < 0 || (int64_t)mb->size < clen)) {
+            if (mb->size + 16384 + 1 > mb->cap) {
+                size_t ncap = mb->cap * 2;
+                if (ncap > MAX_JSON_BODY) ncap = MAX_JSON_BODY;
+                if (mb->size + 1 >= ncap) break;
+                char *nb = (char *)realloc(mb->data, ncap);
+                if (!nb) break;
+                mb->data = nb;
+                mb->cap = ncap;
+            }
+            ssize_t r = recv(fd, mb->data + mb->size, mb->cap - mb->size - 1, 0);
+            if (r < 0 && errno == EINTR) continue;
+            if (r <= 0) break;
+            mb->size += (size_t)r;
+        }
+        if (mb->data) {
+            mb->data[mb->size] = '\0';
+            if (chunked && mb->size > 0) {
+                size_t in_p = 0, out_p = 0;
+                while (in_p < mb->size) {
+                    char *crlf = strstr(mb->data + in_p, "\r\n");
+                    if (!crlf) break;
+                    size_t csz = (size_t)strtoul(mb->data + in_p, NULL, 16);
+                    in_p = (size_t)(crlf - mb->data) + 2;
+                    if (csz == 0 || in_p + csz > mb->size) break;
+                    memmove(mb->data + out_p, mb->data + in_p, csz);
+                    out_p += csz;
+                    in_p += csz + 2;
+                }
+                mb->size = out_p;
+                mb->data[mb->size] = '\0';
+            }
+        }
+    }
+
+    free(hbuf);
+    close(fd);
+    return ok;
+}
+
+bool ts_echo(const TsConfig *cfg, char *ver_out, size_t ver_sz) {
+    HttpResp resp;
+    memset(&resp, 0, sizeof(resp));
+    if (!ts_http_perform(cfg, "GET", "/echo", NULL, NULL, NULL, NULL, &resp)) {
+        free(resp.body.data);
+        mutexLock(&g_ts_mutex);
+        g_last_echo_ok = false;
+        g_last_echo_ver[0] = '\0';
+        mutexUnlock(&g_ts_mutex);
+        return false;
+    }
+    bool ok = (resp.status == 200 && resp.body.data && resp.body.size > 0);
+    char ver_tmp[64] = {0};
+    if (ok) {
+        snprintf(ver_tmp, sizeof(ver_tmp), "%s", resp.body.data);
+        size_t l = strlen(ver_tmp);
+        while (l > 0 && (ver_tmp[l - 1] == '\r' || ver_tmp[l - 1] == '\n' || ver_tmp[l - 1] == ' '))
+            ver_tmp[--l] = '\0';
+    }
+    mutexLock(&g_ts_mutex);
+    g_last_echo_ok = ok;
+    snprintf(g_last_echo_ver, sizeof(g_last_echo_ver), "%s", ver_tmp);
+    mutexUnlock(&g_ts_mutex);
+    if (ok && ver_out && ver_sz > 0) {
+        snprintf(ver_out, ver_sz, "%s", ver_tmp);
+    }
+    free(resp.body.data);
+    return ok;
+}
+
+bool ts_wake_torrent(const TsConfig *cfg, const char *hash) {
+    char body[256];
+    snprintf(body, sizeof(body),
+             "{\"action\":\"add\",\"link\":\"magnet:?xt=urn:btih:%.40s\",\"save_to_db\":true}",
+             hash);
+    HttpResp resp;
+    memset(&resp, 0, sizeof(resp));
+    bool ok = ts_http_perform(cfg, "POST", "/torrents", body, NULL, NULL, NULL, &resp);
+    bool good = ok && resp.status == 200;
+    free(resp.body.data);
+    return good;
+}
+
+void ts_build_play_path(const char *hash, uint32_t file_id, char *path_out, size_t path_sz) {
+    snprintf(path_out, path_sz, "/play/%s/%u", hash, file_id);
+}
+
+bool ts_http_range_fetch(const TsConfig *cfg, const char *path,
+                         uint64_t start, size_t len,
+                         uint8_t *out_buf, size_t *out_read) {
+    *out_read = 0;
+    if (len == 0) return true;
+    char range_hdr[96];
+    snprintf(range_hdr, sizeof(range_hdr), "%llu-%llu",
+             (unsigned long long)start, (unsigned long long)(start + len - 1));
+
+    HttpResp resp;
+    memset(&resp, 0, sizeof(resp));
+    bool ok = ts_http_perform(cfg, "GET", path, NULL, range_hdr, NULL, NULL, &resp);
+    if (ok && (resp.status == 200 || resp.status == 206) && resp.body.data) {
+        size_t copy = resp.body.size < len ? resp.body.size : len;
+        memcpy(out_buf, resp.body.data, copy);
+        *out_read = copy;
+        free(resp.body.data);
+        return true;
+    }
+    free(resp.body.data);
+    return false;
+}
+
+bool ts_http_stream_range(const TsConfig *cfg, const char *path,
+                          uint64_t start, uint64_t end_inclusive,
+                          TsStreamChunkCb cb, void *ctx) {
+    char range_hdr[96];
+    if (end_inclusive == UINT64_MAX) {
+        snprintf(range_hdr, sizeof(range_hdr), "%llu-", (unsigned long long)start);
+    } else {
+        snprintf(range_hdr, sizeof(range_hdr), "%llu-%llu",
+                 (unsigned long long)start, (unsigned long long)end_inclusive);
+    }
+    HttpResp resp;
+    memset(&resp, 0, sizeof(resp));
+    bool ok = ts_http_perform(cfg, "GET", path, NULL, range_hdr, cb, ctx, &resp);
+    free(resp.body.data);
+    return ok && (resp.status == 200 || resp.status == 206);
+}
+
+// --- Minimal JSON scanner & strict Patch filename parser ---
+
+static const char *skip_ws(const char *p) {
+    while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') p++;
+    return p;
+}
+
+static const char *skip_json_str(const char *p) {
+    if (*p != '"') return p;
+    p++;
+    while (*p) {
+        if (*p == '\\' && p[1]) { p += 2; continue; }
+        if (*p == '"') return p + 1;
+        p++;
+    }
+    return p;
+}
+
+static const char *skip_json_val(const char *p) {
+    p = skip_ws(p);
+    if (*p == '"') return skip_json_str(p);
+    if (*p == '{' || *p == '[') {
+        char open = *p, close = (open == '{') ? '}' : ']';
+        int depth = 1;
+        p++;
+        while (*p && depth > 0) {
+            if (*p == '"') { p = skip_json_str(p); continue; }
+            if (*p == open) depth++;
+            else if (*p == close) depth--;
+            p++;
+        }
+        return p;
+    }
+    while (*p && *p != ',' && *p != '}' && *p != ']' &&
+           *p != ' ' && *p != '\t' && *p != '\r' && *p != '\n') p++;
+    return p;
+}
+
+static bool extract_json_str(const char *p, char *out, size_t out_sz) {
+    if (*p != '"') return false;
+    p++;
+    size_t pos = 0;
+    while (*p && *p != '"') {
+        char ch = *p++;
+        if (ch == '\\' && *p) {
+            char esc = *p++;
+            switch (esc) {
+                case '"': ch = '"'; break;
+                case '\\': ch = '\\'; break;
+                case '/': ch = '/'; break;
+                case 'n': ch = '\n'; break;
+                case 'r': ch = '\r'; break;
+                case 't': ch = '\t'; break;
+                default: ch = esc; break;
+            }
+        }
+        if (pos + 1 < out_sz) out[pos++] = ch;
+    }
+    out[pos] = '\0';
+    return *p == '"';
+}
+
+static bool ends_with_ci(const char *s, const char *suf) {
+    size_t sl = strlen(s), sufl = strlen(suf);
+    if (sl < sufl) return false;
+    return strcasecmp(s + sl - sufl, suf) == 0;
+}
+
+// Base + Patch filter: .nsp/.nsz basename must carry a 16-hex TID starting with "01",
+// where (tid & 0xFFF) == 0x000 (Base Application; [v0] optional) or == 0x800 (Patch; version > 0 required).
+// Non-01... homebrew NSPs and DLC (...001..7FF, ...801..FFF) are rejected.
+static bool parse_package_filename(const char *path, uint8_t *is_patch_out,
+                                   char base_tid_out[17], char title_id_out[17],
+                                   uint32_t *ver_out, bool *is_nsz_out) {
+    const char *base = strrchr(path, '/');
+    const char *bs = strrchr(path, '\\');
+    if (bs && (!base || bs > base)) base = bs;
+    base = base ? (base + 1) : path;
+
+    bool is_nsp = ends_with_ci(base, ".nsp");
+    bool is_nsz = ends_with_ci(base, ".nsz");
+    if (!is_nsp && !is_nsz) return false;
+
+    uint64_t found_tid_val = 0;
+    uint8_t is_patch = 0;
+    bool found_tid = false;
+    size_t blen = strlen(base);
+    for (size_t i = 0; i + 16 <= blen; i++) {
+        if (i > 0 && isxdigit((unsigned char)base[i - 1])) continue;
+        if (i + 16 < blen && isxdigit((unsigned char)base[i + 16])) continue;
+        if (base[i] != '0' || base[i + 1] != '1') continue;
+        bool all_hex = true;
+        for (size_t j = 0; j < 16; j++) {
+            if (!isxdigit((unsigned char)base[i + j])) { all_hex = false; break; }
+        }
+        if (!all_hex) continue;
+        char tmp[17];
+        memcpy(tmp, base + i, 16);
+        tmp[16] = '\0';
+        uint64_t tid = strtoull(tmp, NULL, 16);
+        uint64_t low = tid & 0xFFFULL;
+        if (low == 0x000ULL) {
+            found_tid_val = tid;
+            is_patch = 0;
+            found_tid = true;
+            break;
+        } else if (low == 0x800ULL) {
+            found_tid_val = tid;
+            is_patch = 1;
+            found_tid = true;
+            break;
+        }
+    }
+    if (!found_tid) return false;
+
+    uint32_t ver = 0;
+    bool has_ver = false;
+    for (size_t i = 0; i + 2 < blen; i++) {
+        char c = base[i];
+        if ((c == 'v' || c == 'V') && isdigit((unsigned char)base[i + 1])) {
+            char prev = (i > 0) ? base[i - 1] : '[';
+            if (prev == '[' || prev == '(' || prev == '.' || prev == '_' || prev == ' ' || prev == '-') {
+                char *end = NULL;
+                unsigned long v = strtoul(base + i + 1, &end, 10);
+                if (end && end > base + i + 1 &&
+                    (*end == ']' || *end == ')' || *end == '.' || *end == '_' || *end == ' ' || *end == '\0')) {
+                    ver = (uint32_t)v;
+                    has_ver = true;
+                    break;
+                }
+            }
+        }
+    }
+
+    if (is_patch) {
+        if (!has_ver || ver == 0) return false;
+    } else {
+        // Base Application: [v0] is optional; ignore stray small numbers like "v2" in title text
+        if (!has_ver || (ver != 0 && (ver % 65536U) != 0)) {
+            ver = 0;
+        }
+    }
+
+    uint64_t btid = found_tid_val & ~0xFFFULL;
+    snprintf(base_tid_out, 17, "%016llx", (unsigned long long)btid);
+    snprintf(title_id_out, 17, "%016llx", (unsigned long long)found_tid_val);
+    *is_patch_out = is_patch;
+    *ver_out = ver;
+    *is_nsz_out = is_nsz;
+    return true;
+}
+
+static void upsert_title_locked(const TsTitleEntry *cand) {
+    for (size_t i = 0; i < g_title_cnt; i++) {
+        if (strcmp(g_titles[i].title_id, cand->title_id) == 0) {
+            if (cand->version > g_titles[i].version ||
+                (cand->version == g_titles[i].version && (!cand->is_nsz || g_titles[i].is_nsz))) {
+                g_titles[i] = *cand;
+            }
+            return;
+        }
+    }
+    if (g_title_cnt < MAX_TITLES) {
+        g_titles[g_title_cnt++] = *cand;
+    }
+}
+
+static bool is_known_hash_locked(const char *hash) {
+    for (size_t i = 0; i < g_known_cnt; i++) {
+        if (strcasecmp(g_known_hashes[i], hash) == 0) return true;
+    }
+    return false;
+}
+
+static void add_known_hash_locked(const char *hash) {
+    if (is_known_hash_locked(hash)) return;
+    if (g_known_cnt < MAX_KNOWN_HASH) {
+        snprintf(g_known_hashes[g_known_cnt++], 41, "%s", hash);
+    }
+}
+
+static void load_index_cache_locked(void) {
+    if (g_cache_loaded) return;
+    g_cache_loaded = true;
+    FILE *f = fopen(INDEX_CACHE, "r");
+    if (!f) return;
+    char line[512];
+    while (fgets(line, sizeof(line), f)) {
+        if (strncmp(line, "KNOWN ", 6) == 0) {
+            char h[41] = {0};
+            if (sscanf(line + 6, "%40s", h) == 1 && strlen(h) == 40) {
+                add_known_hash_locked(h);
+            }
+        } else if (strncmp(line, "TITLE ", 6) == 0) {
+            TsTitleEntry e;
+            memset(&e, 0, sizeof(e));
+            unsigned long long sz = 0;
+            int is_p = 0, nsz = 0;
+            if (sscanf(line + 6, "%d %16s %16s %u %40s %u %llu %d",
+                       &is_p, e.base_tid, e.title_id, &e.version,
+                       e.hash, &e.file_id, &sz, &nsz) == 8) {
+                e.is_patch = (uint8_t)(is_p != 0);
+                e.file_size = (uint64_t)sz;
+                e.is_nsz = (nsz != 0);
+                upsert_title_locked(&e);
+            }
+        }
+    }
+    fclose(f);
+    sys_log("[ts-idx] loaded SD cache v2: known=%zu titles=%zu\n", g_known_cnt, g_title_cnt);
+}
+
+static void save_index_cache_locked(void) {
+    mkdir(CACHE_DIR, 0777);
+    char tmp[128];
+    snprintf(tmp, sizeof(tmp), "%s.tmp", INDEX_CACHE);
+    FILE *f = fopen(tmp, "w");
+    if (!f) return;
+    for (size_t i = 0; i < g_known_cnt; i++) {
+        fprintf(f, "KNOWN %s\n", g_known_hashes[i]);
+    }
+    for (size_t i = 0; i < g_title_cnt; i++) {
+        const TsTitleEntry *e = &g_titles[i];
+        fprintf(f, "TITLE %u %s %s %u %s %u %llu %d\n",
+                (unsigned)e->is_patch, e->base_tid, e->title_id, e->version,
+                e->hash, e->file_id, (unsigned long long)e->file_size,
+                e->is_nsz ? 1 : 0);
+    }
+    fclose(f);
+    if (rename(tmp, INDEX_CACHE) != 0) {
+        unlink(INDEX_CACHE);
+        rename(tmp, INDEX_CACHE);
+    }
+}
+
+// Scan JSON array of {"id":N,"path":"...","length":N} objects (either file_stats or data.Files).
+static size_t scan_files_array_locked(const char *arr_start, const char *hash) {
+    size_t found = 0;
+    const char *p = skip_ws(arr_start);
+    if (*p != '[') return 0;
+    p++;
+    while (*p) {
+        p = skip_ws(p);
+        if (*p == ']' || *p == '\0') break;
+        if (*p == ',') { p++; continue; }
+        if (*p != '{') { p = skip_json_val(p); continue; }
+        p++;
+
+        uint32_t fid = 0;
+        uint64_t flen = 0;
+        char fpath[512] = {0};
+
+        while (*p && *p != '}') {
+            p = skip_ws(p);
+            if (*p == ',') { p++; continue; }
+            if (*p != '"') break;
+            char key[32] = {0};
+            extract_json_str(p, key, sizeof(key));
+            p = skip_ws(skip_json_str(p));
+            if (*p != ':') break;
+            p = skip_ws(p + 1);
+            if (strcmp(key, "id") == 0 && isdigit((unsigned char)*p)) {
+                fid = (uint32_t)strtoul(p, NULL, 10);
+            } else if (strcmp(key, "length") == 0 && isdigit((unsigned char)*p)) {
+                flen = (uint64_t)strtoull(p, NULL, 10);
+            } else if (strcmp(key, "path") == 0 && *p == '"') {
+                extract_json_str(p, fpath, sizeof(fpath));
+            }
+            p = skip_json_val(p);
+        }
+        if (*p == '}') p++;
+
+        if (fid > 0 && fpath[0]) {
+            TsTitleEntry cand;
+            memset(&cand, 0, sizeof(cand));
+            if (parse_package_filename(fpath, &cand.is_patch, cand.base_tid, cand.title_id,
+                                       &cand.version, &cand.is_nsz)) {
+                snprintf(cand.hash, sizeof(cand.hash), "%s", hash);
+                cand.file_id = fid;
+                cand.file_size = flen;
+                upsert_title_locked(&cand);
+                sys_log("[ts-idx] %s %s -> %s v%u (hash=%.8s.. #%u %lluB %s)\n",
+                        cand.is_patch ? "PATCH" : "APP  ",
+                        cand.base_tid, cand.title_id, cand.version,
+                        cand.hash, cand.file_id, (unsigned long long)cand.file_size,
+                        cand.is_nsz ? "NSZ" : "NSP");
+                found++;
+            }
+        }
+    }
+    return found;
+}
+
+static bool inspect_torrent_via_add(const TsConfig *cfg, const char *hash) {
+    char body[256];
+    snprintf(body, sizeof(body),
+             "{\"action\":\"add\",\"link\":\"magnet:?xt=urn:btih:%.40s\",\"save_to_db\":true}",
+             hash);
+    HttpResp resp;
+    memset(&resp, 0, sizeof(resp));
+    if (!ts_http_perform(cfg, "POST", "/torrents", body, NULL, NULL, NULL, &resp) ||
+        resp.status != 200 || !resp.body.data) {
+        free(resp.body.data);
+        return false;
+    }
+
+    // Locate "file_stats" array in response
+    const char *p = resp.body.data;
+    const char *fs = NULL;
+    while ((p = strstr(p, "\"file_stats\"")) != NULL) {
+        const char *q = skip_ws(p + 12);
+        if (*q == ':') {
+            q = skip_ws(q + 1);
+            if (*q == '[') { fs = q; break; }
+        }
+        p += 12;
+    }
+    if (fs) {
+        mutexLock(&g_ts_mutex);
+        scan_files_array_locked(fs, hash);
+        add_known_hash_locked(hash);
+        mutexUnlock(&g_ts_mutex);
+    }
+    free(resp.body.data);
+    return fs != NULL;
+}
+
+bool ts_refresh_index(const TsConfig *cfg, bool force) {
+    if (!force && g_ncz_streaming) {
+        return true;
+    }
+    mutexLock(&g_ts_mutex);
+    load_index_cache_locked();
+    uint64_t now = armGetSystemTick();
+    if (!force && g_last_refresh_tick != 0 &&
+        armTicksToNs(now - g_last_refresh_tick) < 30000000000ULL) {
+        mutexUnlock(&g_ts_mutex);
+        return true;
+    }
+    mutexUnlock(&g_ts_mutex);
+
+    HttpResp resp;
+    memset(&resp, 0, sizeof(resp));
+    if (!ts_http_perform(cfg, "POST", "/torrents", "{\"action\":\"list\"}",
+                         NULL, NULL, NULL, &resp) ||
+        resp.status != 200 || !resp.body.data) {
+        sys_log("[ts-idx] /torrents list failed (status=%ld)\n", resp.status);
+        free(resp.body.data);
+        return false;
+    }
+
+    char hashes_to_wake[32][41];
+    size_t wake_cnt = 0;
+
+    const char *p = skip_ws(resp.body.data);
+    if (*p == '[') {
+        p++;
+        while (*p) {
+            p = skip_ws(p);
+            if (*p == ']' || *p == '\0') break;
+            if (*p == ',') { p++; continue; }
+            if (*p != '{') { p = skip_json_val(p); continue; }
+            p++;
+
+            char hash[41] = {0};
+            char *data_str = NULL;
+
+            while (*p && *p != '}') {
+                p = skip_ws(p);
+                if (*p == ',') { p++; continue; }
+                if (*p != '"') break;
+                char key[32] = {0};
+                extract_json_str(p, key, sizeof(key));
+                p = skip_ws(skip_json_str(p));
+                if (*p != ':') break;
+                p = skip_ws(p + 1);
+                if (strcmp(key, "hash") == 0 && *p == '"') {
+                    extract_json_str(p, hash, sizeof(hash));
+                } else if (strcmp(key, "data") == 0 && *p == '"') {
+                    const char *end = skip_json_str(p);
+                    size_t raw_len = (size_t)(end - p);
+                    if (raw_len > 16 && raw_len < 512 * 1024) {
+                        data_str = (char *)malloc(raw_len + 1);
+                        if (data_str) extract_json_str(p, data_str, raw_len + 1);
+                    }
+                }
+                p = skip_json_val(p);
+            }
+            if (*p == '}') p++;
+
+            if (strlen(hash) == 40) {
+                mutexLock(&g_ts_mutex);
+                bool known = is_known_hash_locked(hash);
+                if (!known) {
+                    const char *files_arr = data_str ? strstr(data_str, "\"Files\"") : NULL;
+                    if (files_arr) {
+                        const char *q = skip_ws(files_arr + 7);
+                        if (*q == ':') q = skip_ws(q + 1);
+                        if (*q == '[') {
+                            scan_files_array_locked(q, hash);
+                            add_known_hash_locked(hash);
+                            known = true;
+                        }
+                    }
+                }
+                mutexUnlock(&g_ts_mutex);
+
+                if (!known && wake_cnt < 32) {
+                    snprintf(hashes_to_wake[wake_cnt++], 41, "%s", hash);
+                }
+            }
+            free(data_str);
+        }
+    }
+    free(resp.body.data);
+
+    for (size_t i = 0; i < wake_cnt; i++) {
+        sys_log("[ts-idx] inspecting new hash %.8s.. via action=add\n", hashes_to_wake[i]);
+        inspect_torrent_via_add(cfg, hashes_to_wake[i]);
+    }
+
+    mutexLock(&g_ts_mutex);
+    g_last_refresh_tick = armGetSystemTick();
+    save_index_cache_locked();
+    size_t tcnt = g_title_cnt;
+    mutexUnlock(&g_ts_mutex);
+
+    sys_log("[ts-idx] index ready: %zu title(s) available\n", tcnt);
+    return true;
+}
+
+static void lower_copy(char *dst, size_t dst_sz, const char *src) {
+    if (!dst || dst_sz == 0) return;
+    size_t i = 0;
+    for (; i + 1 < dst_sz && src && src[i]; i++) {
+        dst[i] = (char)tolower((unsigned char)src[i]);
+    }
+    dst[i] = '\0';
+}
+
+static void upsert_pinned_locked(const TsTitleEntry *cand) {
+    for (size_t i = 0; i < g_pinned_cnt; i++) {
+        if (strcmp(g_pinned[i].title_id, cand->title_id) == 0) {
+            g_pinned[i] = *cand;
+            return;
+        }
+    }
+    if (g_pinned_cnt < MAX_PINNED) {
+        g_pinned[g_pinned_cnt++] = *cand;
+    }
+}
+
+static void clear_pinned_family_locked(const char *base_lower) {
+    size_t dst = 0;
+    for (size_t i = 0; i < g_pinned_cnt; i++) {
+        if (strcmp(g_pinned[i].base_tid, base_lower) != 0) {
+            if (dst != i) g_pinned[dst] = g_pinned[i];
+            dst++;
+        }
+    }
+    g_pinned_cnt = dst;
+}
+
+static void save_tasks_file_locked(void) {
+    mkdir(CACHE_DIR, 0777);
+    char tmp[160];
+    snprintf(tmp, sizeof(tmp), "%s.tmp", TASKS_CACHE);
+    FILE *f = fopen(tmp, "w");
+    if (!f) return;
+    for (size_t i = 0; i < g_pinned_cnt; i++) {
+        const TsTitleEntry *e = &g_pinned[i];
+        fprintf(f, "TASK %u %s %s %u %s %u %llu %d\n",
+                (unsigned)e->is_patch, e->base_tid, e->title_id, e->version,
+                e->hash, e->file_id, (unsigned long long)e->file_size,
+                e->is_nsz ? 1 : 0);
+    }
+    fclose(f);
+    if (rename(tmp, TASKS_CACHE) != 0) {
+        unlink(TASKS_CACHE);
+        rename(tmp, TASKS_CACHE);
+    }
+    struct stat st;
+    if (stat(TASKS_CACHE, &st) == 0) {
+        g_tasks_mtime = st.st_mtime;
+        g_tasks_size = st.st_size;
+    }
+}
+
+static void load_tasks_file_locked(bool force) {
+    struct stat st;
+    if (stat(TASKS_CACHE, &st) != 0) {
+        if (g_tasks_loaded && g_tasks_size >= 0) {
+            g_pinned_cnt = 0;
+            g_tasks_size = -1;
+            g_tasks_mtime = 0;
+        }
+        g_tasks_loaded = true;
+        return;
+    }
+    if (!force && g_tasks_loaded && st.st_mtime == g_tasks_mtime && st.st_size == g_tasks_size) {
+        return;
+    }
+    FILE *f = fopen(TASKS_CACHE, "r");
+    if (!f) return;
+    g_pinned_cnt = 0;
+    char line[512];
+    while (fgets(line, sizeof(line), f)) {
+        if (strncmp(line, "TASK ", 5) == 0) {
+            TsTitleEntry e;
+            memset(&e, 0, sizeof(e));
+            char btid[32] = {0}, tid[32] = {0}, h[64] = {0};
+            unsigned long long sz = 0;
+            int is_p = 0, nsz = 0;
+            if (sscanf(line + 5, "%d %16s %16s %u %40s %u %llu %d",
+                       &is_p, btid, tid, &e.version,
+                       h, &e.file_id, &sz, &nsz) == 8 &&
+                strlen(btid) == 16 && strlen(tid) == 16 && strlen(h) == 40 && e.file_id > 0) {
+                e.is_patch = (uint8_t)(is_p != 0);
+                lower_copy(e.base_tid, sizeof(e.base_tid), btid);
+                lower_copy(e.title_id, sizeof(e.title_id), tid);
+                lower_copy(e.hash, sizeof(e.hash), h);
+                e.file_size = (uint64_t)sz;
+                e.is_nsz = (nsz != 0);
+                upsert_pinned_locked(&e);
+            }
+        }
+    }
+    fclose(f);
+    g_tasks_loaded = true;
+    g_tasks_mtime = st.st_mtime;
+    g_tasks_size = st.st_size;
+    sys_log("[ts-tasks] loaded %zu pinned task(s) from %s\n", g_pinned_cnt, TASKS_CACHE);
+}
+
+void ts_reload_tasks_file(bool force) {
+    mutexLock(&g_ts_mutex);
+    load_tasks_file_locked(force);
+    mutexUnlock(&g_ts_mutex);
+}
+
+bool ts_upsert_pinned_task(const TsTitleEntry *entry, bool clear_family) {
+    if (!entry || strlen(entry->base_tid) != 16 || strlen(entry->title_id) != 16 ||
+        strlen(entry->hash) != 40 || entry->file_id == 0) {
+        return false;
+    }
+    TsTitleEntry norm;
+    memset(&norm, 0, sizeof(norm));
+    norm.is_patch = entry->is_patch ? 1 : 0;
+    lower_copy(norm.base_tid, sizeof(norm.base_tid), entry->base_tid);
+    lower_copy(norm.title_id, sizeof(norm.title_id), entry->title_id);
+    norm.version = entry->version;
+    lower_copy(norm.hash, sizeof(norm.hash), entry->hash);
+    norm.file_id = entry->file_id;
+    norm.file_size = entry->file_size;
+    norm.is_nsz = entry->is_nsz;
+
+    mutexLock(&g_ts_mutex);
+    load_tasks_file_locked(false);
+    if (clear_family) {
+        clear_pinned_family_locked(norm.base_tid);
+    }
+    upsert_pinned_locked(&norm);
+    save_tasks_file_locked();
+    mutexUnlock(&g_ts_mutex);
+    sys_log("[ts-tasks] pinned %s base=%s tid=%s v%u hash=%.8s.. #%u %lluB %s (clear_family=%d)\n",
+            norm.is_patch ? "PATCH" : "APP", norm.base_tid, norm.title_id, norm.version,
+            norm.hash, norm.file_id, (unsigned long long)norm.file_size,
+            norm.is_nsz ? "NSZ" : "NSP", (int)clear_family);
+    return true;
+}
+
+bool ts_clear_pinned_family(const char *base_tid_hex) {
+    if (!base_tid_hex || strlen(base_tid_hex) != 16) return false;
+    char base[17];
+    lower_copy(base, sizeof(base), base_tid_hex);
+    uint64_t v = strtoull(base, NULL, 16) & ~0xFFFULL;
+    snprintf(base, sizeof(base), "%016llx", (unsigned long long)v);
+
+    mutexLock(&g_ts_mutex);
+    load_tasks_file_locked(false);
+    clear_pinned_family_locked(base);
+    save_tasks_file_locked();
+    mutexUnlock(&g_ts_mutex);
+    return true;
+}
+
+size_t ts_copy_pinned_tasks(TsTitleEntry *out, size_t max_out) {
+    mutexLock(&g_ts_mutex);
+    load_tasks_file_locked(false);
+    size_t n = g_pinned_cnt < max_out ? g_pinned_cnt : max_out;
+    if (out && n > 0) memcpy(out, g_pinned, n * sizeof(TsTitleEntry));
+    mutexUnlock(&g_ts_mutex);
+    return n;
+}
+
+static bool find_title_in_mem_locked(const char *tid_lower, TsTitleEntry *out) {
+    for (size_t i = 0; i < g_pinned_cnt; i++) {
+        if (strcmp(g_pinned[i].title_id, tid_lower) == 0) {
+            *out = g_pinned[i];
+            return true;
+        }
+    }
+    for (size_t i = 0; i < g_title_cnt; i++) {
+        if (strcmp(g_titles[i].title_id, tid_lower) == 0) {
+            *out = g_titles[i];
+            return true;
+        }
+    }
+    return false;
+}
+
+bool ts_find_title(const TsConfig *cfg, const char *tid_hex, TsTitleEntry *out) {
+    char tid[17] = {0};
+    for (int i = 0; i < 16 && tid_hex[i]; i++) {
+        tid[i] = (char)tolower((unsigned char)tid_hex[i]);
+    }
+
+    ts_reload_tasks_file(false);
+    mutexLock(&g_ts_mutex);
+    for (size_t i = 0; i < g_pinned_cnt; i++) {
+        if (strcmp(g_pinned[i].title_id, tid) == 0) {
+            *out = g_pinned[i];
+            mutexUnlock(&g_ts_mutex);
+            return true;
+        }
+    }
+    mutexUnlock(&g_ts_mutex);
+
+    ts_refresh_index(cfg, false);
+
+    mutexLock(&g_ts_mutex);
+    bool found = find_title_in_mem_locked(tid, out);
+    mutexUnlock(&g_ts_mutex);
+    if (found) return true;
+
+    ts_refresh_index(cfg, true);
+    mutexLock(&g_ts_mutex);
+    found = find_title_in_mem_locked(tid, out);
+    mutexUnlock(&g_ts_mutex);
+    return found;
+}
+
+static bool find_pinned_family_locked(const char *base_lower,
+                                      TsTitleEntry *app_out, bool *has_app,
+                                      TsTitleEntry *patch_out, bool *has_patch) {
+    *has_app = false;
+    *has_patch = false;
+    for (size_t i = 0; i < g_pinned_cnt; i++) {
+        if (strcmp(g_pinned[i].base_tid, base_lower) == 0) {
+            if (g_pinned[i].is_patch) {
+                if (patch_out) *patch_out = g_pinned[i];
+                *has_patch = true;
+            } else {
+                if (app_out) *app_out = g_pinned[i];
+                *has_app = true;
+            }
+        }
+    }
+    return *has_app || *has_patch;
+}
+
+static bool find_family_in_mem_locked(const char *base_lower,
+                                      TsTitleEntry *app_out, bool *has_app,
+                                      TsTitleEntry *patch_out, bool *has_patch) {
+    if (find_pinned_family_locked(base_lower, app_out, has_app, patch_out, has_patch)) {
+        return true;
+    }
+    *has_app = false;
+    *has_patch = false;
+    for (size_t i = 0; i < g_title_cnt; i++) {
+        if (strcmp(g_titles[i].base_tid, base_lower) == 0) {
+            if (g_titles[i].is_patch) {
+                if (patch_out) *patch_out = g_titles[i];
+                *has_patch = true;
+            } else {
+                if (app_out) *app_out = g_titles[i];
+                *has_app = true;
+            }
+        }
+    }
+    return *has_app || *has_patch;
+}
+
+bool ts_find_family(const TsConfig *cfg, const char *tid_hex,
+                    TsTitleEntry *app_out, bool *has_app,
+                    TsTitleEntry *patch_out, bool *has_patch) {
+    char base[17] = {0};
+    for (int i = 0; i < 16 && tid_hex[i]; i++) {
+        base[i] = (char)tolower((unsigned char)tid_hex[i]);
+    }
+    uint64_t tid_val = strtoull(base, NULL, 16);
+    tid_val &= ~0xFFFULL;
+    snprintf(base, sizeof(base), "%016llx", (unsigned long long)tid_val);
+
+    ts_reload_tasks_file(false);
+    mutexLock(&g_ts_mutex);
+    if (find_pinned_family_locked(base, app_out, has_app, patch_out, has_patch)) {
+        mutexUnlock(&g_ts_mutex);
+        return true;
+    }
+    mutexUnlock(&g_ts_mutex);
+
+    ts_refresh_index(cfg, false);
+
+    mutexLock(&g_ts_mutex);
+    bool found = find_family_in_mem_locked(base, app_out, has_app, patch_out, has_patch);
+    mutexUnlock(&g_ts_mutex);
+    if (found) return true;
+
+    ts_refresh_index(cfg, true);
+    mutexLock(&g_ts_mutex);
+    found = find_family_in_mem_locked(base, app_out, has_app, patch_out, has_patch);
+    mutexUnlock(&g_ts_mutex);
+    return found;
+}

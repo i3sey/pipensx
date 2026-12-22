@@ -219,6 +219,8 @@ set(APP_SERVICE_SOURCES
     src/app/torbox_provider.cpp
     src/app/pending_debrid.cpp
     src/app/torrserver_provider.cpp
+    src/app/native_install_service.cpp
+    src/app/sysmodule_manager.cpp
     src/app/realdebrid_client.cpp
     src/app/realdebrid_provider.cpp
     src/app/alldebrid_client.cpp
@@ -241,6 +243,7 @@ set(UI_SOURCES
     src/ui/retro/retro_view.cpp
     src/ui/retro/retro_download_view.cpp
     src/ui/homebrew/homebrew_view.cpp
+    src/ui/sysmodules/sysmodules_view.cpp
     src/ui/catalog/batch_install.cpp
     src/ui/catalog/catalog_view.cpp
     src/ui/detail/torrent_selection.cpp
@@ -313,6 +316,94 @@ target_compile_options(pipensx_daemon PRIVATE
     -Wextra
     -ffunction-sections
     -fdata-sections
+)
+
+# Native background install sysmodule (TorrServer -> 127.0.0.1:443 -> nim).
+# Built directly alongside pipensx and bundled into romfs:/native-install/ so
+# users can install or update it from Settings without manual SD copying.
+set(NATIVE_SYSMODULE_GEN_DIR "${CMAKE_BINARY_DIR}/native-sysmodule-gen")
+add_custom_command(
+    OUTPUT "${NATIVE_SYSMODULE_GEN_DIR}/mirror_crt_bin.h"
+    COMMAND ${Python3_EXECUTABLE} "${CMAKE_CURRENT_SOURCE_DIR}/scripts/bin2c.py"
+        "${CMAKE_CURRENT_SOURCE_DIR}/src/native_sysmodule/data/mirror_crt.der"
+        "${NATIVE_SYSMODULE_GEN_DIR}/mirror_crt_bin.h"
+        mirror_crt_bin
+    DEPENDS
+        "${CMAKE_CURRENT_SOURCE_DIR}/scripts/bin2c.py"
+        "${CMAKE_CURRENT_SOURCE_DIR}/src/native_sysmodule/data/mirror_crt.der"
+    VERBATIM
+)
+add_custom_command(
+    OUTPUT "${NATIVE_SYSMODULE_GEN_DIR}/mirror_key_bin.h"
+    COMMAND ${Python3_EXECUTABLE} "${CMAKE_CURRENT_SOURCE_DIR}/scripts/bin2c.py"
+        "${CMAKE_CURRENT_SOURCE_DIR}/src/native_sysmodule/data/mirror_key.der"
+        "${NATIVE_SYSMODULE_GEN_DIR}/mirror_key_bin.h"
+        mirror_key_bin
+    DEPENDS
+        "${CMAKE_CURRENT_SOURCE_DIR}/scripts/bin2c.py"
+        "${CMAKE_CURRENT_SOURCE_DIR}/src/native_sysmodule/data/mirror_key.der"
+    VERBATIM
+)
+add_custom_command(
+    OUTPUT "${NATIVE_SYSMODULE_GEN_DIR}/zstd_paged_block.c"
+    COMMAND ${Python3_EXECUTABLE} "${CMAKE_CURRENT_SOURCE_DIR}/scripts/gen_zstd_paged_block.py"
+        "${CMAKE_CURRENT_SOURCE_DIR}/vendor/zstd/lib/decompress/zstd_decompress_block.c"
+        "${NATIVE_SYSMODULE_GEN_DIR}/zstd_paged_block.c"
+    DEPENDS
+        "${CMAKE_CURRENT_SOURCE_DIR}/scripts/gen_zstd_paged_block.py"
+        "${CMAKE_CURRENT_SOURCE_DIR}/vendor/zstd/lib/decompress/zstd_decompress_block.c"
+    VERBATIM
+)
+set(NATIVE_SYSMODULE_ZSTD_SOURCES
+    vendor/zstd/lib/common/entropy_common.c
+    vendor/zstd/lib/common/error_private.c
+    vendor/zstd/lib/common/fse_decompress.c
+    vendor/zstd/lib/common/xxhash.c
+    vendor/zstd/lib/common/zstd_common.c
+    vendor/zstd/lib/decompress/huf_decompress.c
+    vendor/zstd/lib/decompress/zstd_ddict.c
+    vendor/zstd/lib/decompress/zstd_decompress.c
+    "${NATIVE_SYSMODULE_GEN_DIR}/zstd_paged_block.c"
+)
+set_source_files_properties(${NATIVE_SYSMODULE_ZSTD_SOURCES} PROPERTIES
+    COMPILE_OPTIONS "-Wno-unused-parameter;-Wno-sign-compare;-Wno-implicit-fallthrough"
+)
+program_target(pipensx_native_sysmodule
+    "src/native_sysmodule/main.c;src/native_sysmodule/config.c;src/native_sysmodule/log.c;src/native_sysmodule/gcm_arm64.c;src/native_sysmodule/torrserver_client.c;src/native_sysmodule/paged_zstd.c;src/native_sysmodule/pkg_stream.c;src/native_sysmodule/nim_server.c;${NATIVE_SYSMODULE_ZSTD_SOURCES};${NATIVE_SYSMODULE_GEN_DIR}/mirror_crt_bin.h;${NATIVE_SYSMODULE_GEN_DIR}/mirror_key_bin.h")
+set_target_properties(pipensx_native_sysmodule PROPERTIES
+    C_STANDARD 11
+)
+target_include_directories(pipensx_native_sysmodule PRIVATE
+    src/native_sysmodule
+    "${NATIVE_SYSMODULE_GEN_DIR}"
+    vendor/zstd/lib
+    vendor/zstd/lib/common
+    vendor/zstd/lib/decompress
+)
+target_compile_definitions(pipensx_native_sysmodule PRIVATE
+    __SWITCH__
+    PIPENSX_VERSION="${PIPENSX_VERSION}"
+    ZSTD_DISABLE_ASM
+    ZSTD_FORCE_DECOMPRESS_SEQUENCES_SHORT
+    ZSTD_PAGED_HISTORY
+    XXH_NAMESPACE=ZSTD_
+)
+target_compile_options(pipensx_native_sysmodule PRIVATE
+    -Wall
+    -Wextra
+    -ffunction-sections
+    -fdata-sections
+)
+target_link_options(pipensx_native_sysmodule PRIVATE
+    -Wl,--wrap=mbedtls_gcm_setkey
+    -Wl,--wrap=mbedtls_gcm_crypt_and_tag
+    -Wl,--wrap=mbedtls_gcm_free
+)
+target_link_libraries(pipensx_native_sysmodule PRIVATE
+    mbedtls
+    mbedx509
+    mbedcrypto
+    z
 )
 
 # H8 client: a throwaway NRO launched from hbmenu while the probe runs.
@@ -498,6 +589,35 @@ add_custom_target(sync_autorun_forwarder ALL
     VERBATIM
 )
 
+set(NATIVE_SYSMODULE_TITLE_ID 4200000000004155)
+set(NATIVE_SYSMODULE_EXEFS_DIR ${CMAKE_BINARY_DIR}/native-sysmodule-exefs)
+add_custom_target(sync_native_sysmodule ALL
+    COMMAND ${CMAKE_COMMAND} -E make_directory "${NATIVE_SYSMODULE_EXEFS_DIR}"
+    COMMAND ${CMAKE_COMMAND} -E make_directory "${ROMFS_DIR}/native-install"
+    COMMAND ${NX_ELF2NSO_EXE} pipensx_native_sysmodule.elf "${NATIVE_SYSMODULE_EXEFS_DIR}/main"
+    COMMAND ${NX_NPDMTOOL_EXE}
+        "${CMAKE_CURRENT_SOURCE_DIR}/src/native_sysmodule/sysmodule.json"
+        "${NATIVE_SYSMODULE_EXEFS_DIR}/main.npdm"
+    COMMAND ${NX_BUILD_PFS0_EXE} "${NATIVE_SYSMODULE_EXEFS_DIR}"
+        "${ROMFS_DIR}/native-install/exefs.nsp"
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different
+        "${CMAKE_CURRENT_SOURCE_DIR}/src/native_sysmodule/toolbox.json"
+        "${ROMFS_DIR}/native-install/toolbox.json"
+    COMMAND ${CMAKE_COMMAND} -E copy_directory
+        "${CMAKE_CURRENT_SOURCE_DIR}/resources/native-install"
+        "${ROMFS_DIR}/native-install"
+    DEPENDS
+        pipensx_native_sysmodule
+        "${CMAKE_CURRENT_SOURCE_DIR}/src/native_sysmodule/sysmodule.json"
+        "${CMAKE_CURRENT_SOURCE_DIR}/src/native_sysmodule/toolbox.json"
+    BYPRODUCTS
+        "${ROMFS_DIR}/native-install/exefs.nsp"
+        "${ROMFS_DIR}/native-install/toolbox.json"
+        "${NATIVE_SYSMODULE_EXEFS_DIR}/main"
+        "${NATIVE_SYSMODULE_EXEFS_DIR}/main.npdm"
+    VERBATIM
+)
+
 file(COPY
     ${CMAKE_CURRENT_SOURCE_DIR}/vendor/borealis/resources/img/sys
     DESTINATION ${ROMFS_DIR}/img
@@ -543,6 +663,7 @@ file(REMOVE_RECURSE ${ROMFS_DIR}/catalog)
 set(PIPENSX_NRO_DEPENDS pipensx)
 list(APPEND PIPENSX_NRO_DEPENDS sync_update_helper)
 list(APPEND PIPENSX_NRO_DEPENDS sync_autorun_forwarder)
+list(APPEND PIPENSX_NRO_DEPENDS sync_native_sysmodule)
 list(APPEND PIPENSX_NRO_DEPENDS sync_i18n)
 list(APPEND PIPENSX_NRO_DEPENDS sync_web)
 
