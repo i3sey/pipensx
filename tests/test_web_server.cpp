@@ -1265,7 +1265,11 @@ int main() {
         const auto infoJson = nlohmann::json::parse(responseBody(request(colPort, "GET", "/api/info")));
         assert(infoJson["features"]["collections"] == true);
 
-        // Auth & same-origin guards on all mutations
+        // Auth & same-origin guards on reads and mutations
+        assert(request(colPort, "GET", "/api/collections").find("401") != std::string::npos);
+        assert(request(colPort, "GET", "/api/collections", "", badOrigin).find("403") != std::string::npos);
+        assert(request(colPort, "GET", "/api/collections/does-not-exist/export").find("401") != std::string::npos);
+        assert(request(colPort, "GET", "/api/collections/does-not-exist/export", "", badOrigin).find("403") != std::string::npos);
         assert(request(colPort, "POST", "/api/collections", R"({"title":"NoPin"})").find("401") != std::string::npos);
         assert(request(colPort, "POST", "/api/collections", R"({"title":"BadOrigin"})", badOrigin).find("403") != std::string::npos);
         assert(request(colPort, "PUT", "/api/collections/author", R"({"author":"Bob"})").find("401") != std::string::npos);
@@ -1275,7 +1279,7 @@ int main() {
         assert(request(colPort, "DELETE", "/api/collections/does-not-exist").find("401") != std::string::npos);
 
         // GET /api/collections initial state
-        const auto get0 = nlohmann::json::parse(responseBody(request(colPort, "GET", "/api/collections")));
+        const auto get0 = nlohmann::json::parse(responseBody(request(colPort, "GET", "/api/collections", "", pinHeader)));
         assert(get0["ok"] == true && get0["local"].empty() && get0["community"].empty());
 
         // PUT /api/collections/author
@@ -1351,7 +1355,7 @@ int main() {
         assert(updNotesJson["notes"]["0100000000010000"] == "Must play");
 
         // GET /api/collections emits notes on local items
-        const auto get1 = nlohmann::json::parse(responseBody(request(colPort, "GET", "/api/collections")));
+        const auto get1 = nlohmann::json::parse(responseBody(request(colPort, "GET", "/api/collections", "", pinHeader)));
         assert(get1["local"].size() == 1);
         assert(get1["local"][0]["notes"]["0100000000010000"] == "Must play");
 
@@ -1364,7 +1368,7 @@ int main() {
         assert(catByTid.size() == 1 && catByTid[0]["title"] == "Odyssey");
 
         // GET /api/collections/:id/export includes notes
-        const auto expResp = request(colPort, "GET", "/api/collections/" + cid + "/export");
+        const auto expResp = request(colPort, "GET", "/api/collections/" + cid + "/export", "", pinHeader);
         assert(expResp.find("200 OK") != std::string::npos);
         assert(expResp.find("Content-Disposition: attachment; filename=\"" + cid + ".json\"") != std::string::npos);
         const auto expJson = nlohmann::json::parse(responseBody(expResp));
@@ -1394,7 +1398,7 @@ int main() {
         assert(copyCol["notes"]["0100000000010000"] == "Essential 3D platformer");
 
         // GET /api/collections emits community notes too
-        const auto get2 = nlohmann::json::parse(responseBody(request(colPort, "GET", "/api/collections")));
+        const auto get2 = nlohmann::json::parse(responseBody(request(colPort, "GET", "/api/collections", "", pinHeader)));
         assert(get2["community"][0]["notes"]["0100000000010000"] == "Essential 3D platformer");
 
         // GET /api/catalog?collection=comm:<id>

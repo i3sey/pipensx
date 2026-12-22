@@ -24,9 +24,9 @@ let stateLoaded = false, features = {}, online = null, restarting = false;
 let catalog = null, catalogBusy = false, catalogSection = "games", favoritesOnly = false;
 let catalogGeneration = null;
 let favorites = new Set(), selected = new Set(), filteredCatalog = [], shown = 0;
-let collectionsData = null, collectionsBusy = false, collectionsTab = "mine";
+let collectionsData = null, collectionsBusy = false, collectionsTab = "mine", collectionsShown = 24;
 let openCollectionDetails = new Set();
-let activeCollectionFilter = null, titleIdToName = new Map();
+let activeCollectionFilter = null, titleIdToName = new Map(), titleIdToCover = new Map();
 let library = null, libraryBusy = false, settings = null, logText = "", logBusy = false;
 let updateStatus = null, updateBusy = false, toastTimer, pendingPin, navigating = false;
 let instanceId = null;
@@ -361,10 +361,13 @@ async function loadCatalog(force = false) {
   try {
     catalog = (await api("/api/catalog")).filter(entry => entry.section !== "autorun");
     titleIdToName = new Map();
+    titleIdToCover = new Map();
     for (const entry of catalog) {
       const tid = String(entry.titleId || "").trim().toLowerCase();
-      if (/^[0-9a-f]{16}$/.test(tid) && !titleIdToName.has(tid))
-        titleIdToName.set(tid, entry.title || tid);
+      if (/^[0-9a-f]{16}$/.test(tid)) {
+        if (!titleIdToName.has(tid)) titleIdToName.set(tid, entry.title || tid);
+        if (!titleIdToCover.has(tid) && safeImage(entry.posterUrl)) titleIdToCover.set(tid, entry.posterUrl);
+      }
     }
     catalogGeneration = state.catalogGeneration;
     if (features.favorites) favorites = new Set((await api("/api/favorites")).hashes);
@@ -1120,10 +1123,34 @@ async function loadCollections(force = false) {
   try {
     collectionsData = await api("/api/collections");
     renderCollections();
+    if (!catalog && !catalogBusy)
+      loadCatalog().then(() => { if (collectionsData) renderCollections(); }).catch(() => {});
   } catch (error) {
     $("col-status").hidden = false;
     $("col-status").textContent = errorText(error);
   } finally { collectionsBusy = false; }
+}
+function renderCollectionCoverStrip(col) {
+  const tids = col.title_ids || [];
+  if (!tids.length) return "";
+  const covers = [];
+  const seen = new Set();
+  for (const rawTid of tids) {
+    const tid = String(rawTid || "").trim().toLowerCase();
+    const url = titleIdToCover.get(tid);
+    if (url && !seen.has(url)) {
+      seen.add(url);
+      covers.push({ url, name: titleIdToName.get(tid) || tid });
+      if (covers.length >= 6) break;
+    }
+  }
+  if (!covers.length) return "";
+  const extra = tids.length - covers.length;
+  return '<div class="col-covers">' + covers.map((c, idx) =>
+    '<span class="col-cover-slot"><img src="' + esc(c.url) + '" alt="' + esc(c.name) +
+    '" width="60" height="90" loading="lazy">' +
+    (idx === covers.length - 1 && extra > 0 ? '<span class="col-cover-more">+' + extra + "</span>" : "") +
+    "</span>").join("") + "</div>";
 }
 function renderCollectionGamesPreview(scopeKey, col) {
   const tids = col.title_ids || [];
@@ -1133,9 +1160,13 @@ function renderCollectionGamesPreview(scopeKey, col) {
   const rows = tids.map(rawTid => {
     const tid = String(rawTid || "").trim().toLowerCase();
     const name = titleIdToName.get(tid);
+    const cover = titleIdToCover.get(tid);
     const note = typeof notes[tid] === "string" ? notes[tid].trim() : "";
     if (note) noteCount++;
-    return '<li><div class="col-game-row"><span>' + esc(name || tid) + '</span>' +
+    return '<li><div class="col-game-row">' +
+      '<div class="col-game-main">' +
+      (cover ? '<img class="col-thumb" src="' + esc(cover) + '" alt="" width="28" height="42" loading="lazy">' : "") +
+      '<span>' + esc(name || tid) + '</span></div>' +
       (name ? '<small>' + esc(tid) + '</small>' : "") + '</div>' +
       (note ? '<p class="col-game-note">' + esc("«" + note + "»") + '</p>' : "") + '</li>';
   }).join("");
@@ -1156,9 +1187,24 @@ function renderCollections() {
     ? "ID: " + identity.pubkey.slice(0, 12) + "…" : "";
   $("col-tab-mine").setAttribute("aria-pressed", String(collectionsTab === "mine"));
   $("col-tab-community").setAttribute("aria-pressed", String(collectionsTab === "community"));
-  const items = collectionsTab === "mine" ? (collectionsData.local || []) : (collectionsData.community || []);
+  const rawItems = collectionsTab === "mine" ? (collectionsData.local || []) : (collectionsData.community || []);
+  const query = ($("col-search")?.value || "").trim().toLowerCase();
+  const sortMode = $("col-sort")?.value || "likes";
+  const filtered = rawItems.filter(col => !query ||
+    [col.title, col.description, col.author].some(v => String(v || "").toLowerCase().includes(query)));
+  filtered.sort((a, b) => {
+    if (sortMode === "name") return (a.title || "").localeCompare(b.title || "", lang);
+    if (sortMode === "recent") return (b.updated_at || 0) - (a.updated_at || 0);
+    const likesA = collectionsTab === "mine" ? (a.remote_likes || 0) : (a.likes || 0);
+    const likesB = collectionsTab === "mine" ? (b.remote_likes || 0) : (b.likes || 0);
+    return likesB - likesA || (b.updated_at || 0) - (a.updated_at || 0);
+  });
+  const items = filtered.slice(0, collectionsShown);
+  $("col-more").hidden = filtered.length <= items.length;
   $("col-status").hidden = items.length > 0;
-  $("col-status").textContent = t(collectionsTab === "mine" ? "col.emptyMine" : "col.emptyCommunity");
+  $("col-status").textContent = query && rawItems.length > 0
+    ? t("web.noResults")
+    : t(collectionsTab === "mine" ? "col.emptyMine" : "col.emptyCommunity");
   if (collectionsTab === "mine") {
     $("col-list").innerHTML = items.map(col => {
       const count = (col.title_ids || []).length;
@@ -1171,6 +1217,7 @@ function renderCollections() {
         : "";
       return '<article class="task"><div class="task-heading"><h2>' + esc(col.title) +
         '</h2><div class="col-badges">' + badge + '</div></div>' +
+        renderCollectionCoverStrip(col) +
         (col.description ? "<p>" + esc(col.description) + "</p>" : "") +
         '<div class="task-meta"><span>' + esc(col.author || "") + '</span><span>' +
         esc(t("col.gamesCount", count)) + "</span></div>" + share +
@@ -1189,8 +1236,10 @@ function renderCollections() {
     $("col-list").innerHTML = items.map(col => {
       const count = (col.title_ids || []).length;
       const liked = Boolean(col.liked);
+      const displayLikes = liked && !(col.likes > 0) ? 1 : (col.likes || 0);
       return '<article class="task"><div class="task-heading"><h2>' + esc(col.title) +
-        '</h2><div class="col-badges"><span class="col-badge">♥ ' + esc(col.likes || 0) + '</span></div></div>' +
+        '</h2><div class="col-badges"><span class="col-badge">♥ ' + esc(displayLikes) + '</span></div></div>' +
+        renderCollectionCoverStrip(col) +
         (col.description ? "<p>" + esc(col.description) + "</p>" : "") +
         '<div class="task-meta"><span>' + esc(col.author || "") + '</span><span>' +
         esc(t("col.gamesCount", count)) + "</span></div>" +
@@ -1223,9 +1272,9 @@ function openCollectionEditor(existing = null) {
   const defaultAuthor = existing?.author || collectionsData?.identity?.author || "";
   modal(t(existing ? "col.edit" : "col.create"),
     '<form id="col-edit-form" class="col-form">' +
-    '<label><span>' + esc(t("col.title")) + '</span><input id="col-edit-title" type="text" required minlength="3" maxlength="64" value="' + esc(existing?.title || "") + '"></label>' +
-    '<label><span>' + esc(t("col.description")) + '</span><textarea id="col-edit-desc" rows="2" maxlength="280">' + esc(existing?.description || "") + '</textarea></label>' +
-    '<label><span>' + esc(t("col.author")) + '</span><input id="col-edit-author" type="text" maxlength="32" value="' + esc(defaultAuthor) + '"></label>' +
+    '<label><span>' + esc(t("col.title")) + ' <small id="col-title-cnt" class="muted"></small></span><input id="col-edit-title" type="text" required minlength="3" maxlength="64" value="' + esc(existing?.title || "") + '"></label>' +
+    '<label><span>' + esc(t("col.description")) + ' <small id="col-desc-cnt" class="muted"></small></span><textarea id="col-edit-desc" rows="2" maxlength="280">' + esc(existing?.description || "") + '</textarea></label>' +
+    '<label><span>' + esc(t("col.author")) + ' <small id="col-author-cnt" class="muted"></small></span><input id="col-edit-author" type="text" maxlength="32" value="' + esc(defaultAuthor) + '"></label>' +
     '<div class="col-search-row"><label><span>' + esc(t("col.searchGames")) + '</span><input id="col-game-search" type="search" autocomplete="off"></label>' +
     '<button id="col-add-manual" type="button">' + esc(t("col.addManual")) + '</button></div>' +
     '<div id="col-search-results" class="col-search-results" hidden></div>' +
@@ -1233,15 +1282,27 @@ function openCollectionEditor(existing = null) {
     '</form>',
     '<button id="col-edit-save" type="submit" form="col-edit-form" class="primary">' + esc(t("col.save")) + '</button>');
 
+  const syncCounters = () => {
+    $("col-title-cnt").textContent = [...$("col-edit-title").value].length + "/64";
+    $("col-desc-cnt").textContent = [...$("col-edit-desc").value].length + "/280";
+    $("col-author-cnt").textContent = [...$("col-edit-author").value].length + "/32";
+  };
+  for (const id of ["col-edit-title", "col-edit-desc", "col-edit-author"]) $(id).oninput = syncCounters;
+  syncCounters();
+
   const renderPicked = () => {
     $("col-picked-label").textContent = t("col.selectedGames", picked.length);
-    $("col-picked").innerHTML = picked.map(tid => {
+    $("col-picked").innerHTML = picked.map((tid, idx) => {
       const name = titleIdToName.get(tid);
+      const cover = titleIdToCover.get(tid);
       const displayName = name || tid;
       return '<div class="col-picked-row">' +
         '<div class="col-picked-head">' +
+        (cover ? '<img class="col-thumb" src="' + esc(cover) + '" alt="" width="24" height="36" loading="lazy">' : "") +
         '<span class="col-picked-title" title="' + esc(name ? name + " (" + tid + ")" : tid) + '">' + esc(displayName) + '</span>' +
         (name ? '<small>' + esc(tid) + '</small>' : "") +
+        '<button type="button" data-col-up="' + idx + '"' + (idx === 0 ? " disabled" : "") + ' aria-label="' + esc(t("web.moveUp")) + '">↑</button>' +
+        '<button type="button" data-col-down="' + idx + '"' + (idx === picked.length - 1 ? " disabled" : "") + ' aria-label="' + esc(t("web.moveDown")) + '">↓</button>' +
         '<button type="button" data-col-rm="' + esc(tid) + '" aria-label="' + esc(t("task.remove")) + '">×</button>' +
         '</div>' +
         '<input type="text" class="col-note-input" maxlength="120" data-col-note="' + esc(tid) + '" ' +
@@ -1252,7 +1313,7 @@ function openCollectionEditor(existing = null) {
   };
   const addTid = raw => {
     const tid = String(raw || "").trim().toLowerCase();
-    if (!/^[0-9a-f]{16}$/.test(tid)) { toast(t("col.invalidTitleId"), true); return; }
+    if (!/^[0-9a-f]{16}$/.test(tid) || tid === "0000000000000000") { toast(t("col.invalidTitleId"), true); return; }
     if (picked.includes(tid)) return;
     if (picked.length >= 150) { toast(t("col.limitReached"), true); return; }
     picked.push(tid);
@@ -1266,17 +1327,18 @@ function openCollectionEditor(existing = null) {
     const matches = [];
     for (const entry of catalog) {
       const tid = String(entry.titleId || "").trim().toLowerCase();
-      if (!/^[0-9a-f]{16}$/.test(tid) || seen.has(tid) || picked.includes(tid)) continue;
+      if (!/^[0-9a-f]{16}$/.test(tid) || tid === "0000000000000000" || seen.has(tid) || picked.includes(tid)) continue;
       if ((entry.title || "").toLowerCase().includes(q) || tid.includes(q)) {
         seen.add(tid);
-        matches.push({ title: entry.title || tid, tid });
+        matches.push({ title: entry.title || tid, tid, cover: titleIdToCover.get(tid) || "" });
         if (matches.length >= 20) break;
       }
     }
     box.hidden = matches.length === 0;
     box.innerHTML = matches.map(m =>
-      '<button type="button" class="col-search-item" data-col-add="' + esc(m.tid) + '"><span>' +
-      esc(m.title) + '</span><small>' + esc(m.tid) + "</small></button>").join("");
+      '<button type="button" class="col-search-item" data-col-add="' + esc(m.tid) + '"><span class="col-game-main">' +
+      (m.cover ? '<img class="col-thumb" src="' + esc(m.cover) + '" alt="" width="24" height="36" loading="lazy">' : "") +
+      '<span>' + esc(m.title) + '</span></span><small>' + esc(m.tid) + "</small></button>").join("");
   };
   $("col-picked").oninput = event => {
     const input = event.target.closest("[data-col-note]");
@@ -1286,6 +1348,18 @@ function openCollectionEditor(existing = null) {
     else delete notes[tid];
   };
   $("col-picked").onclick = event => {
+    const up = event.target.closest("[data-col-up]");
+    if (up) {
+      const idx = Number(up.dataset.colUp);
+      if (idx > 0) { [picked[idx - 1], picked[idx]] = [picked[idx], picked[idx - 1]]; renderPicked(); }
+      return;
+    }
+    const down = event.target.closest("[data-col-down]");
+    if (down) {
+      const idx = Number(down.dataset.colDown);
+      if (idx >= 0 && idx + 1 < picked.length) { [picked[idx], picked[idx + 1]] = [picked[idx + 1], picked[idx]]; renderPicked(); }
+      return;
+    }
     const btn = event.target.closest("[data-col-rm]");
     if (!btn) return;
     const tid = btn.dataset.colRm;
@@ -1368,7 +1442,9 @@ function openImportCollectionModal() {
 }
 function openFromFavoritesModal() {
   const defaultAuthor = collectionsData?.identity?.author || "";
+  const favCount = favorites.size > 0 ? '<p class="muted">' + esc(t("col.gamesCount", favorites.size)) + "</p>" : "";
   modal(t("col.fromFavorites"),
+    favCount +
     '<form id="col-fav-form" class="col-form">' +
     '<label><span>' + esc(t("col.title")) + '</span><input id="col-fav-title" type="text" required minlength="3" maxlength="64" value="' + esc(t("web.favorites")) + '"></label>' +
     '<label><span>' + esc(t("col.description")) + '</span><textarea id="col-fav-desc" rows="2" maxlength="280"></textarea></label>' +
@@ -1390,8 +1466,11 @@ function openFromFavoritesModal() {
     });
   };
 }
-$("col-tab-mine").onclick = () => { collectionsTab = "mine"; renderCollections(); };
-$("col-tab-community").onclick = () => { collectionsTab = "community"; renderCollections(); };
+$("col-tab-mine").onclick = () => { collectionsTab = "mine"; collectionsShown = 24; renderCollections(); };
+$("col-tab-community").onclick = () => { collectionsTab = "community"; collectionsShown = 24; renderCollections(); };
+$("col-search").oninput = () => { collectionsShown = 24; renderCollections(); };
+$("col-sort").onchange = () => { collectionsShown = 24; renderCollections(); };
+$("col-more").onclick = () => { collectionsShown += 24; renderCollections(); };
 $("col-create").onclick = () => openCollectionEditor(null);
 $("col-from-favorites").onclick = () => openFromFavoritesModal();
 $("col-import").onclick = () => openImportCollectionModal();
@@ -1448,15 +1527,24 @@ $("col-list").onclick = event => {
     });
   } else if (btn.dataset.colExport) {
     const id = btn.dataset.colExport;
-    const link = document.createElement("a");
-    link.href = "/api/collections/" + encodeURIComponent(id) + "/export";
-    link.download = id + ".json";
-    link.click();
+    busy(btn, async () => {
+      const raw = await api("/api/collections/" + encodeURIComponent(id) + "/export", { raw: true });
+      const blob = new Blob([raw], { type: "application/json;charset=utf-8" });
+      const url = URL.createObjectURL(blob);
+      const link = document.createElement("a");
+      link.href = url;
+      link.download = id + ".json";
+      link.click();
+      setTimeout(() => URL.revokeObjectURL(url), 1000);
+    });
   } else if (btn.dataset.colDelete) {
     const id = btn.dataset.colDelete;
     const col = (collectionsData?.local || []).find(c => c.id === id);
     busy(btn, async () => {
-      if (!await ask(t("task.remove"), t("col.deleteAsk", col?.title || id))) return;
+      const msg = col?.published
+        ? t("col.deleteAsk", col.title) + " (" + t("col.unpublish") + ")"
+        : t("col.deleteAsk", col?.title || id);
+      if (!await ask(t("task.remove"), msg)) return;
       await api("/api/collections/" + encodeURIComponent(id), { method: "DELETE" });
       toast(t("col.deleted"));
       await loadCollections(true);

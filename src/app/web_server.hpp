@@ -213,6 +213,7 @@ private:
     UserCollectionsService* collections_ = nullptr;
     std::function<std::vector<std::string>()> favoritesTitleIdsGetter_;
     std::function<std::string()> proxyUrlGetter_;
+    std::mutex collectionsLoadMutex_;
     bool collectionsLoaded_ = false;
     std::string maintenanceJson_ = "{}";
     std::string updateTargetPath_;

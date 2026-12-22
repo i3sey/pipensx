@@ -81,8 +81,13 @@
           <button id="col-tab-mine" type="button" aria-pressed="true" data-i18n="col.mine">My collections</button>
           <button id="col-tab-community" type="button" aria-pressed="false" data-i18n="col.community">Community</button>
         </div>
+        <div class="filters">
+          <label class="search-field"><span data-i18n="web.search">Search</span><input id="col-search" type="search" autocomplete="off"></label>
+          <label><span data-i18n="web.sort">Sort</span><select id="col-sort"><option value="likes" data-i18n="col.like">Like</option><option value="recent" data-i18n="catalog.newest">Newest</option><option value="name" data-i18n="sort.name">Name</option></select></label>
+        </div>
         <p id="col-status" class="empty" role="status" hidden></p>
         <div id="col-list" class="task-list"></div>
+        <button id="col-more" class="load-more" type="button" hidden data-i18n="web.more">Load more</button>
       </section>
       <section id="view-library" hidden>
         <div class="page-heading"><h1 data-i18n="tabs.library">Installed</h1><button id="library-refresh" data-i18n="library.refresh">Check updates</button></div>

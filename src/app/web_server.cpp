@@ -87,10 +87,25 @@ HttpResponse jsonError(int status, const std::string& message) {
 }
 
 int collectionsErrorStatus(const std::string& err) {
-    if (err.find("not found") != std::string::npos) return 404;
+    if (err.find("not found") != std::string::npos ||
+        err.find("Not found") != std::string::npos) return 404;
     if (err.find("not configured") != std::string::npos) return 501;
-    if (err.find("limit") != std::string::npos || err.find("forbidden") != std::string::npos) return 403;
-    if (err.find("exceeds") != std::string::npos) return 413;
+    if (err.find("Too many") != std::string::npos ||
+        err.find("rate_limited") != std::string::npos ||
+        err.find("HTTP 429") != std::string::npos) return 429;
+    if (err.find("Invalid signature") != std::string::npos ||
+        err.find("invalid_signature") != std::string::npos ||
+        err.find("clock_skew") != std::string::npos ||
+        err.find("HTTP 401") != std::string::npos) return 401;
+    if (err.find("limit_exceeded") != std::string::npos ||
+        err.find("Maximum of") != std::string::npos ||
+        err.find("forbidden") != std::string::npos ||
+        err.find("do not own") != std::string::npos ||
+        err.find("banned") != std::string::npos ||
+        err.find("reserved") != std::string::npos ||
+        err.find("HTTP 403") != std::string::npos) return 403;
+    if (err.find("exceeds") != std::string::npos ||
+        err.find("HTTP 413") != std::string::npos) return 413;
     if (err.find("Primary failed") != std::string::npos ||
         err.find("timeout") != std::string::npos ||
         err.find("network") != std::string::npos ||
@@ -1439,24 +1454,28 @@ void WebServer::setCollectionsServices(
 
 void WebServer::ensureCollectionsLoaded(IdentityService* identity,
                                         UserCollectionsService* collections) {
-    bool needLoad = false;
+    std::lock_guard<std::mutex> loadLock(collectionsLoadMutex_);
     {
         std::lock_guard<std::mutex> lock(configMutex_);
-        if (!collectionsLoaded_) {
-            needLoad = true;
-            collectionsLoaded_ = true;
-        }
+        if (collectionsLoaded_) return;
     }
-    if (!needLoad) return;
-    std::string err;
-    if (identity) identity->load(err);
+    std::string idErr;
+    std::string colErr;
+    std::string cacheErr;
+    const bool idOk = !identity || identity->load(idErr);
+    const bool colOk = !collections || collections->load(colErr);
     if (collections) {
-        collections->load(err);
-        collections->loadCachedCommunityIndex(err);
+        collections->loadCachedCommunityIndex(cacheErr);
+    }
+    if (idOk && colOk) {
+        std::lock_guard<std::mutex> lock(configMutex_);
+        collectionsLoaded_ = true;
     }
 }
 
-HttpResponse WebServer::handleCollectionsGet(const HttpRequest&) {
+HttpResponse WebServer::handleCollectionsGet(const HttpRequest& req) {
+    if (!sameOrigin(req)) return jsonError(403, "cross-origin");
+    if (!authorized(req)) return jsonError(401, "pin");
     IdentityService* identity = nullptr;
     UserCollectionsService* collections = nullptr;
     {
@@ -1482,8 +1501,10 @@ HttpResponse WebServer::handleCollectionsGet(const HttpRequest&) {
     return resp;
 }
 
-HttpResponse WebServer::handleCollectionsExport(const HttpRequest&,
+HttpResponse WebServer::handleCollectionsExport(const HttpRequest& req,
                                                 const std::string& id) {
+    if (!sameOrigin(req)) return jsonError(403, "cross-origin");
+    if (!authorized(req)) return jsonError(401, "pin");
     IdentityService* identity = nullptr;
     UserCollectionsService* collections = nullptr;
     {
