@@ -2117,25 +2117,28 @@ int main(int argc, char** argv) {
                     settings.get().lowBatteryPausePercent;
                 if (lowBatteryThreshold == 0) {
                     batteryPausePolicy.update(0, 100, false, false);
-                } else if (lastBatteryCheckMs == 0 ||
-                           displayNowMs < lastBatteryCheckMs ||
-                           displayNowMs - lastBatteryCheckMs >= 5000) {
-                    lastBatteryCheckMs = displayNowMs;
-                    uint32_t batteryPercent = 100;
-                    bool charging = true;
-                    if (pipensx::switchReadBatteryStatus(batteryPercent,
-                                                         charging) &&
-                        batteryPausePolicy.update(lowBatteryThreshold,
-                                                  batteryPercent, charging,
-                                                  activeTransfer)) {
-                        log_msg("[power] low battery (%u%% <= %u%%); pausing "
-                                "downloads\n",
-                                static_cast<unsigned>(batteryPercent),
-                                static_cast<unsigned>(lowBatteryThreshold));
-                        manager.pauseAll();
-                        brls::Application::notify(tr(
-                            "pipensx/downloads/battery_auto_paused",
-                            batteryPercent));
+                } else {
+                    const uint64_t batteryNowMs = now_ms();
+                    if (lastBatteryCheckMs == 0 ||
+                        batteryNowMs < lastBatteryCheckMs ||
+                        batteryNowMs - lastBatteryCheckMs >= 5000) {
+                        lastBatteryCheckMs = batteryNowMs;
+                        uint32_t batteryPercent = 100;
+                        bool charging = true;
+                        if (pipensx::switchReadBatteryStatus(batteryPercent,
+                                                             charging) &&
+                            batteryPausePolicy.update(lowBatteryThreshold,
+                                                      batteryPercent, charging,
+                                                      activeTransfer)) {
+                            log_msg("[power] low battery (%u%% <= %u%%); "
+                                    "pausing downloads\n",
+                                    static_cast<unsigned>(batteryPercent),
+                                    static_cast<unsigned>(lowBatteryThreshold));
+                            manager.pauseAll();
+                            brls::Application::notify(tr(
+                                "pipensx/downloads/battery_auto_paused",
+                                batteryPercent));
+                        }
                     }
                 }
 
