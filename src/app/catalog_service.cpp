@@ -203,11 +203,52 @@ bool readFile(const std::string& path, std::string& data,
     return true;
 }
 
-bool httpGet(const std::string& url, std::string& body, std::string& error,
-             const std::string& sourceUrl,
-             const std::atomic<bool>* cancelled,
-             const CatalogService::ProgressCallback& progress = {}) {
+struct EtagCapture {
+    std::string etag;
+};
+
+size_t captureEtagHeader(char* ptr, size_t size, size_t nmemb, void* user) {
+    const size_t total = size * nmemb;
+    if (total == 0 || !user)
+        return total;
+    auto* capture = static_cast<EtagCapture*>(user);
+    const std::string line(ptr, total);
+    std::string parsed = CatalogService::parseEtagHeader(line);
+    if (!parsed.empty())
+        capture->etag = std::move(parsed);
+    return total;
+}
+
+std::string readEtagSidecar(const std::string& path) {
+    std::ifstream input(path, std::ios::binary);
+    if (!input)
+        return {};
+    std::string value;
+    std::getline(input, value);
+    while (!value.empty() &&
+           (value.back() == '\r' || value.back() == '\n' ||
+            value.back() == ' ' || value.back() == '\t')) {
+        value.pop_back();
+    }
+    if (value.size() > 256)
+        return {};
+    for (unsigned char c : value) {
+        if (c < 0x20 || c == 0x7f)
+            return {};
+    }
+    return value;
+}
+
+bool httpGetWithEtag(const std::string& url, std::string& body, std::string& error,
+                     const std::string& sourceUrl,
+                     const std::atomic<bool>* cancelled,
+                     const CatalogService::ProgressCallback& progress,
+                     const std::string& ifNoneMatch,
+                     std::string* outEtag,
+                     bool* outNotModified) {
     body.clear();
+    if (outEtag) outEtag->clear();
+    if (outNotModified) *outNotModified = false;
     if (failIfCancelled(cancelled, error))
         return false;
     CURL* curl = curl_easy_init();
@@ -216,14 +257,21 @@ bool httpGet(const std::string& url, std::string& body, std::string& error,
         return false;
     }
     HttpBuffer buffer;
+    EtagCapture etagCapture;
     curl_slist* headers = nullptr;
     headers = curl_slist_append(headers,
         url.rfind(kCatalogApiBaseUrl, 0) == 0
             ? "Accept: application/vnd.github.raw+json"
             : "Accept: application/vnd.github+json");
     headers = curl_slist_append(headers, "X-GitHub-Api-Version: 2022-11-28");
+    if (!ifNoneMatch.empty()) {
+        const std::string headerLine = "If-None-Match: " + ifNoneMatch;
+        headers = curl_slist_append(headers, headerLine.c_str());
+    }
     curl_easy_setopt(curl, CURLOPT_URL, url.c_str());
     curl_easy_setopt(curl, CURLOPT_HTTPHEADER, headers);
+    curl_easy_setopt(curl, CURLOPT_HEADERFUNCTION, captureEtagHeader);
+    curl_easy_setopt(curl, CURLOPT_HEADERDATA, &etagCapture);
     curl_easy_setopt(curl, CURLOPT_USERAGENT, PIPENSX_USER_AGENT);
     curl_easy_setopt(curl, CURLOPT_FOLLOWLOCATION, 1L);
     curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT, 10L);
@@ -276,6 +324,11 @@ bool httpGet(const std::string& url, std::string& body, std::string& error,
     curl_easy_cleanup(curl);
     if (failIfCancelled(cancelled, error))
         return false;
+    if (result == CURLE_OK && status == 304 && !ifNoneMatch.empty()) {
+        if (outNotModified) *outNotModified = true;
+        if (outEtag) *outEtag = std::move(etagCapture.etag);
+        return true;
+    }
     if (result != CURLE_OK || status < 200 || status >= 300 ||
         buffer.overflow) {
         if (buffer.overflow)
@@ -304,9 +357,18 @@ bool httpGet(const std::string& url, std::string& body, std::string& error,
         }
     }
     body = std::move(buffer.data);
+    if (outEtag) *outEtag = std::move(etagCapture.etag);
     if (progress)
         progress(1.0f);
     return true;
+}
+
+bool httpGet(const std::string& url, std::string& body, std::string& error,
+             const std::string& sourceUrl,
+             const std::atomic<bool>* cancelled,
+             const CatalogService::ProgressCallback& progress = {}) {
+    return httpGetWithEtag(url, body, error, sourceUrl, cancelled, progress,
+                           {}, nullptr, nullptr);
 }
 
 bool writeAtomic(const std::string& path, const std::string& data,
@@ -1496,6 +1558,35 @@ bool CatalogService::isTrustedRedirect(const std::string& url) {
     return false;
 }
 
+std::string CatalogService::parseEtagHeader(const std::string& line) {
+    constexpr const char kName[] = "etag:";
+    constexpr size_t kNameLen = 5;
+    if (line.size() <= kNameLen)
+        return {};
+    for (size_t i = 0; i < kNameLen; ++i) {
+        if (std::tolower(static_cast<unsigned char>(line[i])) != kName[i])
+            return {};
+    }
+    size_t start = kNameLen;
+    size_t end = line.size();
+    while (start < end && (line[start] == ' ' || line[start] == '\t'))
+        ++start;
+    while (end > start &&
+           (line[end - 1] == '\r' || line[end - 1] == '\n' ||
+            line[end - 1] == ' ' || line[end - 1] == '\t')) {
+        --end;
+    }
+    const size_t len = end - start;
+    if (len == 0 || len > 256)
+        return {};
+    std::string value = line.substr(start, len);
+    for (unsigned char c : value) {
+        if (c < 0x20 || c == 0x7f)
+            return {};
+    }
+    return value;
+}
+
 bool CatalogService::parseManifest(const std::string& body,
                                    CatalogManifest& manifest,
                                    std::string& error) {
@@ -2015,10 +2106,60 @@ bool CatalogService::fetchDefaultChannel(
     const std::atomic<bool>* cancelled,
     const ProgressCallback& progress) {
     parsed.clear();
+    const std::string manifestEtagPath = manifestPath_ + ".etag";
+    auto loadVerifiedCache = [&](const CatalogManifest& manifest,
+                                 std::string& cacheError) -> bool {
+        std::string cachedBody;
+        if (!readFile(cachePath_, cachedBody, cacheError) ||
+            !verifyCatalogBody(cachedBody, manifest, cacheError) ||
+            !parseJson(cachedBody, parsed, cacheError, cancelled)) {
+            parsed.clear();
+            return false;
+        }
+        if (parsed.size() != manifest.catalogEntries) {
+            cacheError = "Cached catalog entry count does not match the manifest.";
+            parsed.clear();
+            return false;
+        }
+        return true;
+    };
+
+    std::string cachedManifestBody;
+    std::string cachedManifestErr;
+    CatalogManifest cachedManifest;
+    const bool haveLocalManifest =
+        readFile(manifestPath_, cachedManifestBody, cachedManifestErr) &&
+        parseManifest(cachedManifestBody, cachedManifest, cachedManifestErr);
+    const std::string ifNoneMatch =
+        haveLocalManifest ? readEtagSidecar(manifestEtagPath) : std::string();
+
     std::string manifestBody;
-    if (!httpGet(kDefaultCatalogManifestUrl, manifestBody, error,
-                 kDefaultCatalogManifestUrl, cancelled))
+    std::string responseEtag;
+    bool notModified = false;
+    if (!httpGetWithEtag(kDefaultCatalogManifestUrl, manifestBody, error,
+                         kDefaultCatalogManifestUrl, cancelled, {},
+                         ifNoneMatch, &responseEtag, &notModified))
         return false;
+    if (notModified) {
+        std::string cacheError;
+        if (haveLocalManifest && loadVerifiedCache(cachedManifest, cacheError)) {
+            unlink((cachePath_ + ".sync").c_str());
+            log_msg("[catalog] manifest unchanged (HTTP 304), "
+                    "catalog kept from cache\n");
+            error.clear();
+            return true;
+        }
+        log_msg("[catalog] HTTP 304 cache unusable (%s), retrying without ETag\n",
+                cacheError.c_str());
+        unlink(manifestEtagPath.c_str());
+        manifestBody.clear();
+        responseEtag.clear();
+        notModified = false;
+        if (!httpGetWithEtag(kDefaultCatalogManifestUrl, manifestBody, error,
+                             kDefaultCatalogManifestUrl, cancelled, {},
+                             {}, &responseEtag, &notModified))
+            return false;
+    }
     if (manifestBody.empty() || manifestBody.size() > kMaxManifestBytes) {
         error = "Catalog manifest is empty or too large.";
         return false;
@@ -2081,6 +2222,12 @@ bool CatalogService::fetchDefaultChannel(
         return false;
     if (!writeAtomic(manifestPath_, manifestBody, error, cancelled))
         return false;
+    if (!responseEtag.empty()) {
+        std::string etagError;
+        writeAtomic(manifestEtagPath, responseEtag + "\n", etagError, cancelled);
+    } else {
+        unlink(manifestEtagPath.c_str());
+    }
     if (failIfCancelled(cancelled, error)) {
         parsed.clear();
         return false;

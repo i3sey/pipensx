@@ -284,6 +284,9 @@ public:
     static bool verifyCatalogBody(const std::string& body,
                                   const CatalogManifest& manifest,
                                   std::string& error);
+    // Extract a validated HTTP ETag value from a raw response header line.
+    // Returns empty if the line is not an ETag header or contains invalid chars.
+    static std::string parseEtagHeader(const std::string& line);
 
 private:
     bool fetchCatalog(std::vector<CatalogEntry>& parsed, std::string& error,

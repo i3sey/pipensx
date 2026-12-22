@@ -196,6 +196,70 @@ struct ScopedWorkerCurlSlot {
     }
 };
 
+struct EtagCapture {
+    std::string etag;
+};
+
+std::string parseEtagHeaderLine(const std::string& line) {
+    constexpr const char kName[] = "etag:";
+    constexpr size_t kNameLen = 5;
+    if (line.size() <= kNameLen)
+        return {};
+    for (size_t i = 0; i < kNameLen; ++i) {
+        if (std::tolower(static_cast<unsigned char>(line[i])) != kName[i])
+            return {};
+    }
+    size_t start = kNameLen;
+    size_t end = line.size();
+    while (start < end && (line[start] == ' ' || line[start] == '\t'))
+        ++start;
+    while (end > start &&
+           (line[end - 1] == '\r' || line[end - 1] == '\n' ||
+            line[end - 1] == ' ' || line[end - 1] == '\t')) {
+        --end;
+    }
+    const size_t len = end - start;
+    if (len == 0 || len > 256)
+        return {};
+    std::string value = line.substr(start, len);
+    for (unsigned char c : value) {
+        if (c < 0x20 || c == 0x7f)
+            return {};
+    }
+    return value;
+}
+
+size_t captureEtagHeader(char* ptr, size_t size, size_t nmemb, void* user) {
+    const size_t total = size * nmemb;
+    if (total == 0 || !user)
+        return total;
+    auto* capture = static_cast<EtagCapture*>(user);
+    std::string parsed = parseEtagHeaderLine(std::string(ptr, total));
+    if (!parsed.empty())
+        capture->etag = std::move(parsed);
+    return total;
+}
+
+std::string readEtagSidecar(const std::string& path) {
+    std::ifstream input(path, std::ios::binary);
+    if (!input)
+        return {};
+    std::string value;
+    std::getline(input, value);
+    while (!value.empty() &&
+           (value.back() == '\r' || value.back() == '\n' ||
+            value.back() == ' ' || value.back() == '\t')) {
+        value.pop_back();
+    }
+    if (value.size() > 256)
+        return {};
+    for (unsigned char c : value) {
+        if (c < 0x20 || c == 0x7f)
+            return {};
+    }
+    return value;
+}
+
 bool httpGetOnce(const std::string& url, size_t limit,
                  std::vector<uint8_t>& data, std::string& error,
                  bool followRedirects = true,
@@ -203,8 +267,13 @@ bool httpGetOnce(const std::string& url, size_t limit,
                  bool verifyTls = false,
                  const std::atomic<bool>* stopping = nullptr,
                  long maxRecvBytesPerSecond = 0,
-                 const std::atomic<bool>* cancelled = nullptr) {
+                 const std::atomic<bool>* cancelled = nullptr,
+                 const std::string& ifNoneMatch = {},
+                 std::string* outEtag = nullptr,
+                 bool* outNotModified = nullptr) {
     data.clear();
+    if (outEtag) outEtag->clear();
+    if (outNotModified) *outNotModified = false;
     const bool pooled = tlsWorkerCurlSlot != nullptr;
     CURL* curl = nullptr;
     if (pooled) {
@@ -234,6 +303,15 @@ bool httpGetOnce(const std::string& url, size_t limit,
         curl_easy_setopt(curl, CURLOPT_MAXCONNECTS, 2L);
     HttpBuffer buffer;
     buffer.limit = limit;
+    EtagCapture etagCapture;
+    curl_slist* headers = nullptr;
+    if (!ifNoneMatch.empty()) {
+        const std::string line = "If-None-Match: " + ifNoneMatch;
+        headers = curl_slist_append(headers, line.c_str());
+        curl_easy_setopt(curl, CURLOPT_HTTPHEADER, headers);
+    }
+    curl_easy_setopt(curl, CURLOPT_HEADERFUNCTION, captureEtagHeader);
+    curl_easy_setopt(curl, CURLOPT_HEADERDATA, &etagCapture);
     curl_easy_setopt(curl, CURLOPT_URL, url.c_str());
     curl_easy_setopt(curl, CURLOPT_USERAGENT, PIPENSX_USER_AGENT);
     curl_easy_setopt(curl, CURLOPT_FOLLOWLOCATION, followRedirects ? 1L : 0L);
@@ -276,8 +354,15 @@ bool httpGetOnce(const std::string& url, size_t limit,
     curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &status);
     char* effective = nullptr;
     curl_easy_getinfo(curl, CURLINFO_EFFECTIVE_URL, &effective);
+    if (headers)
+        curl_slist_free_all(headers);
     if (effectiveUrl)
         *effectiveUrl = effective ? std::string(effective) : std::string();
+    if (result == CURLE_OK && status == 304 && !ifNoneMatch.empty()) {
+        if (outNotModified) *outNotModified = true;
+        if (outEtag) *outEtag = std::move(etagCapture.etag);
+        return true;
+    }
     if (result != CURLE_OK || status < 200 || status >= 300 ||
         buffer.overflow) {
         if (buffer.overflow)
@@ -289,6 +374,7 @@ bool httpGetOnce(const std::string& url, size_t limit,
         return false;
     }
     data = std::move(buffer.data);
+    if (outEtag) *outEtag = std::move(etagCapture.etag);
     return true;
 }
 
@@ -679,13 +765,18 @@ std::string manifestIndexSha(const std::string& json) {
 bool fetchTrustedMetadata(const std::string& url, size_t limit,
                           std::vector<uint8_t>& data, std::string& error,
                           const std::atomic<bool>* stopping = nullptr,
-                          const std::atomic<bool>* cancelled = nullptr) {
+                          const std::atomic<bool>* cancelled = nullptr,
+                          const std::string& ifNoneMatch = {},
+                          std::string* outEtag = nullptr,
+                          bool* outNotModified = nullptr) {
     std::string effectiveUrl;
     if (!httpGetOnce(url, limit, data, error, true, &effectiveUrl, true,
-                     stopping, 0, cancelled))
+                     stopping, 0, cancelled, ifNoneMatch, outEtag,
+                     outNotModified))
         return false;
     if (!GameMetadataService::isTrustedRedirect(effectiveUrl)) {
         data.clear();
+        if (outNotModified) *outNotModified = false;
         error = "Metadata download redirected to an untrusted host.";
         return false;
     }
@@ -724,6 +815,7 @@ GameMetadataService::GameMetadataService(std::string rootPath,
       bundledPath_(std::move(bundledPath)),
       manifestUrl_(std::move(manifestUrl)),
       metadataFetcher_(std::move(metadataFetcher)),
+      customMetadataFetcher_(static_cast<bool>(metadataFetcher_)),
       imageFetcher_(std::move(imageFetcher)) {
     if (!metadataFetcher_) {
         metadataFetcher_ = [this](const std::string& url, size_t limit,
@@ -1312,10 +1404,46 @@ bool GameMetadataService::fetchLatest(MetadataSnapshot& snapshot,
         error = "No remote metadata source configured.";
         return false;
     }
+    const std::string manifestEtagPath = cacheRoot_ + "/manifest.etag";
+    std::string responseEtag;
     std::vector<uint8_t> manifestBytes;
-    if (!metadataFetcher_(manifestUrl_, kMaxManifestBytes, manifestBytes,
-                          error, cancelled))
+    if (!customMetadataFetcher_) {
+        struct stat st {};
+        const bool haveLocalManifest =
+            stat((cacheRoot_ + "/manifest.json").c_str(), &st) == 0 &&
+            st.st_size > 0;
+        const std::string ifNoneMatch =
+            haveLocalManifest ? readEtagSidecar(manifestEtagPath) : std::string();
+        bool notModified = false;
+        if (!fetchTrustedMetadata(manifestUrl_, kMaxManifestBytes, manifestBytes,
+                                  error, &stoppingRequested_, cancelled,
+                                  ifNoneMatch, &responseEtag, &notModified))
+            return useCachedAfterFailure(error);
+        if (notModified) {
+            std::string cacheError;
+            MetadataSnapshot cached;
+            if (loadCachedSnapshot(cached, cacheError, cancelled)) {
+                snapshot = std::move(cached);
+                error.clear();
+                log_msg("[metadata] manifest unchanged (HTTP 304), "
+                        "index kept from cache\n");
+                return true;
+            }
+            log_msg("[metadata] HTTP 304 cache unusable (%s), retrying without ETag\n",
+                    cacheError.c_str());
+            unlink(manifestEtagPath.c_str());
+            manifestBytes.clear();
+            responseEtag.clear();
+            notModified = false;
+            if (!fetchTrustedMetadata(manifestUrl_, kMaxManifestBytes, manifestBytes,
+                                      error, &stoppingRequested_, cancelled,
+                                      {}, &responseEtag, &notModified))
+                return useCachedAfterFailure(error);
+        }
+    } else if (!metadataFetcher_(manifestUrl_, kMaxManifestBytes, manifestBytes,
+                                 error, cancelled)) {
         return useCachedAfterFailure(error);
+    }
     if (failIfRefreshCancelled(cancelled, error))
         return false;
     const std::string manifestJson(
@@ -1364,6 +1492,16 @@ bool GameMetadataService::fetchLatest(MetadataSnapshot& snapshot,
     if (!writeAtomic(cacheRoot_ + "/manifest.json", manifestBytes, error,
                      cancelled))
         return useCachedAfterFailure(error);
+    if (!customMetadataFetcher_) {
+        if (!responseEtag.empty()) {
+            const std::string line = responseEtag + "\n";
+            const std::vector<uint8_t> etagBytes(line.begin(), line.end());
+            std::string etagError;
+            writeAtomic(manifestEtagPath, etagBytes, etagError, cancelled);
+        } else {
+            unlink(manifestEtagPath.c_str());
+        }
+    }
     if (failIfRefreshCancelled(cancelled, error)) {
         snapshot = {};
         return false;

@@ -4219,6 +4219,15 @@ static void testStorefrontTitles() {
     assert(cleanStorefrontGameTitle("[NSZ]") == "[NSZ]");
 }
 
+void testEtagHeaderParsing() {
+    assert(CatalogService::parseEtagHeader("ETag: \"abc123\"\r\n") == "\"abc123\"");
+    assert(CatalogService::parseEtagHeader("etag:   W/\"weak-1\"  \n") == "W/\"weak-1\"");
+    assert(CatalogService::parseEtagHeader("Content-Type: application/json\r\n").empty());
+    assert(CatalogService::parseEtagHeader("ETag:   \r\n").empty());
+    assert(CatalogService::parseEtagHeader("ETag: \"bad\x01val\"\r\n").empty());
+    assert(CatalogService::parseEtagHeader("ETag: " + std::string(260, 'a') + "\r\n").empty());
+}
+
 int main() {
     testStorefrontTitles();
     {
@@ -4334,6 +4343,7 @@ int main() {
     testLocalImageBypassesBlockedNetworkWorkers();
     testNormalizeImageUrl();
     testCatalogTlsCertificateErrorHint();
+    testEtagHeaderParsing();
     testTrackerCancellation();
     runLiveResolutionIfRequested();
     dht_engine_shutdown();

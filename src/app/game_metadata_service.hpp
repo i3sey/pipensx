@@ -343,6 +343,7 @@ private:
     std::string bundledPath_;
     std::string manifestUrl_;
     MetadataFetcher metadataFetcher_;
+    bool customMetadataFetcher_ = false;
     ImageFetcher imageFetcher_;
     mutable std::mutex imageMutex_;
     mutable std::condition_variable imageReady_;
