@@ -1,0 +1,9 @@
+name = "pipensx-feedback"
+main = "src/index.js"
+compatibility_date = "2026-01-01"
+
+[vars]
+# GitHub repository in "owner/repo" format
+GITHUB_REPO = "i3sey/pipensx"
+# Comma-separated allowed origins
+ALLOWED_ORIGIN = "https://i3sey.github.io"
