@@ -127,6 +127,7 @@ struct AppSettingsData {
     bool screenSaverEnabled = true;
     bool blankScreenDuringTransfers = false;
     bool sleepAfterDownloads = false;
+    bool completionSoundEnabled = false;
     uint32_t lowBatteryPausePercent = 0;
     // Legacy display fields retained for settings compatibility. Transfers
     // now use blankScreenDuringTransfers instead of these idle durations.

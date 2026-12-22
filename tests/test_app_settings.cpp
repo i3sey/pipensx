@@ -868,6 +868,19 @@ void testLowBatteryPausePolicy() {
     assert(policy.update(15, 14, false, true));      // triggers again
     assert(!policy.update(15, 14, true, false));     // charger re-arms
     assert(policy.update(15, 14, false, true));      // unplugging below threshold triggers
+
+    cleanup();
+    {
+        AppSettings settings(SettingsPath, LegacyPath);
+        assert(!settings.get().completionSoundEnabled);
+        auto values = settings.get();
+        values.completionSoundEnabled = true;
+        std::string error;
+        assert(settings.update(values, error));
+        AppSettings restored(SettingsPath, LegacyPath);
+        assert(restored.load(error));
+        assert(restored.get().completionSoundEnabled);
+    }
 }
 
 int main() {

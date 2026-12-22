@@ -961,7 +961,9 @@
     "slow_skip_hours_note": "지정된 시간 동안 다운로드량이 늘지 않으면 일시중지하고 다음 대기 작업을 시작합니다.",
     "low_battery_pause": "배터리 부족 시 일시중지",
     "low_battery_pause_off": "끄기",
-    "low_battery_pause_note": "배터리 사용 중 지정 잔량 이하이면 다운로드를 일시중지합니다. 충전 연결 후에도 유지됩니다."
+    "low_battery_pause_note": "배터리 사용 중 지정 잔량 이하이면 다운로드를 일시중지합니다. 충전 연결 후에도 유지됩니다.",
+    "completion_sound": "완료 알림음",
+    "completion_sound_note": "전체 다운로드 대기열이 완료되면 짧은 알림음을 재생합니다."
   },
   "about": {
     "version": "버전 {}",

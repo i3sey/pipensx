@@ -1906,6 +1906,7 @@ int main(int argc, char** argv) {
         pipensx::TransferScreenTimer transferScreenTimer;
         pipensx::WakeInputGuard wakeInputGuard;
         pipensx::QueueSleepPolicy queueSleepPolicy;
+        pipensx::QueueSleepPolicy queueSoundPolicy;
         pipensx::BatteryPausePolicy batteryPausePolicy;
         uint64_t lastBatteryCheckMs = 0;
         bool queueSleepRequested = false;
@@ -2102,9 +2103,15 @@ int main(int argc, char** argv) {
                     configureImageCache(installActive);
                 }
                 performance.setActive(activeTransfer);
+                const auto powerSnap = manager.powerSnapshot();
                 queueSleepRequested = queueSleepPolicy.update(
-                    manager.powerSnapshot(), settings.get().sleepAfterDownloads,
+                    powerSnap, settings.get().sleepAfterDownloads,
                     activeTransfer);
+                if (queueSoundPolicy.update(
+                        powerSnap, settings.get().completionSoundEnabled,
+                        activeTransfer)) {
+                    brls::async([] { pipensx::switchPlayCompletionSound(); });
+                }
 
                 const uint32_t lowBatteryThreshold =
                     settings.get().lowBatteryPausePercent;

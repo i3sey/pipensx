@@ -855,6 +855,20 @@ public:
             });
         content_->addView(lowBatteryPause_);
         addNote(content_, tr("pipensx/settings/low_battery_pause_note"));
+
+        completionSound_ = new brls::BooleanCell();
+        completionSound_->init(
+            tr("pipensx/settings/completion_sound"),
+            settings_->get().completionSoundEnabled,
+            [this](bool enabled) {
+                AppSettingsData values = settings_->get();
+                const bool previous = values.completionSoundEnabled;
+                values.completionSoundEnabled = enabled;
+                if (!persistSettings(settings_, values, "completion_sound_enabled"))
+                    completionSound_->setOn(previous, false);
+            });
+        content_->addView(completionSound_);
+        addNote(content_, tr("pipensx/settings/completion_sound_note"));
         screenSaver_ = new brls::BooleanCell();
         screenSaver_->init(tr("pipensx/settings/screen_saver"),
             settings_->get().screenSaverEnabled,
@@ -894,6 +908,8 @@ public:
         }
         screenSaver_->setOn(values.screenSaverEnabled, false);
         sleepAfterDownloads_->setOn(values.sleepAfterDownloads, false);
+        if (completionSound_)
+            completionSound_->setOn(values.completionSoundEnabled, false);
         if (lowBatteryPause_) {
             int idx = 0;
             for (size_t i = 0; i < sizeof(kBatteryPausePercents) / sizeof(kBatteryPausePercents[0]); ++i) {
@@ -934,6 +950,7 @@ private:
     brls::SelectorCell* slowSkipHours_ = nullptr;
     brls::BooleanCell* screenSaver_ = nullptr;
     brls::BooleanCell* sleepAfterDownloads_ = nullptr;
+    brls::BooleanCell* completionSound_ = nullptr;
     brls::SelectorCell* lowBatteryPause_ = nullptr;
     brls::SelectorCell* installLocation_ = nullptr;
     brls::SelectorCell* ncaVerification_ = nullptr;

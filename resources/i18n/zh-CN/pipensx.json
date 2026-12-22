@@ -961,7 +961,9 @@
     "slow_skip_hours_note": "若下载字节在指定时间内无增长，则自动暂停并启动队列中的下一个任务。",
     "low_battery_pause": "低电量自动暂停",
     "low_battery_pause_off": "关闭",
-    "low_battery_pause_note": "使用电池且电量不高于此阈值时暂停下载；接通电源后保持暂停。"
+    "low_battery_pause_note": "使用电池且电量不高于此阈值时暂停下载；接通电源后保持暂停。",
+    "completion_sound": "完成提示音",
+    "completion_sound_note": "整个下载队列完成时播放简短提示音。"
   },
   "about": {
     "version": "版本 {}",

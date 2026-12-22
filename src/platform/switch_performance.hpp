@@ -7,6 +7,7 @@ namespace pipensx {
 bool switchSystemSleepSupported();
 bool switchRequestSystemSleep();
 bool switchReadBatteryStatus(uint32_t& chargePercent, bool& charging);
+void switchPlayCompletionSound();
 
 class SwitchPerformanceController {
 public:

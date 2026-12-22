@@ -961,7 +961,9 @@
     "slow_skip_hours_note": "Met en pause un torrent actif sans progression pendant cette durée afin de lancer le suivant.",
     "low_battery_pause": "Pause si batterie faible",
     "low_battery_pause_off": "Désactivé",
-    "low_battery_pause_note": "Met les téléchargements en pause sous ce seuil sur batterie. Reste en pause au branchement."
+    "low_battery_pause_note": "Met les téléchargements en pause sous ce seuil sur batterie. Reste en pause au branchement.",
+    "completion_sound": "Son de fin de file",
+    "completion_sound_note": "Joue un court signal lorsque toute la file de téléchargements est terminée."
   },
   "about": {
     "version": "Version {}",

@@ -961,7 +961,9 @@
     "slow_skip_hours_note": "Pauses an active torrent if downloaded bytes do not grow for this long, letting the next queued download start.",
     "low_battery_pause": "Pause on low battery",
     "low_battery_pause_off": "Off",
-    "low_battery_pause_note": "Pauses active downloads on battery at or below this level. Stays paused after plugging in."
+    "low_battery_pause_note": "Pauses active downloads on battery at or below this level. Stays paused after plugging in.",
+    "completion_sound": "Completion sound",
+    "completion_sound_note": "Plays a short chime when the entire download queue finishes."
   },
   "about": {
     "version": "Version {}",

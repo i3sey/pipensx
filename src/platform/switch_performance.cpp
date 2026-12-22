@@ -6,6 +6,11 @@ extern "C" {
 
 #include <switch.h>
 
+#include <atomic>
+#include <cmath>
+#include <cstring>
+#include <malloc.h>
+
 namespace pipensx {
 
 namespace {
@@ -54,6 +59,88 @@ bool switchReadBatteryStatus(uint32_t& chargePercent, bool& charging) {
     chargePercent = static_cast<uint32_t>(percent);
     charging = (charger != PsmChargerType_Unconnected);
     return true;
+}
+
+void switchPlayCompletionSound() {
+    static std::atomic<bool> playing{false};
+    bool expected = false;
+    if (!playing.compare_exchange_strong(expected, true))
+        return;
+
+    struct Guard {
+        std::atomic<bool>& flag;
+        ~Guard() { flag.store(false); }
+    } guard{playing};
+
+    Result rc = audoutInitialize();
+    if (R_FAILED(rc)) {
+        logFailure("audoutInitialize", rc);
+        return;
+    }
+    rc = audoutStartAudioOut();
+    if (R_FAILED(rc)) {
+        logFailure("audoutStartAudioOut", rc);
+        audoutExit();
+        return;
+    }
+
+    const u32 sampleRate = audoutGetSampleRate() ? audoutGetSampleRate() : 48000;
+    const u32 channels = audoutGetChannelCount() ? audoutGetChannelCount() : 2;
+    const PcmFormat fmt = audoutGetPcmFormat();
+    if (fmt != PcmFormat_Int16) {
+        log_msg("[performance] unsupported audout PCM format: %d\n",
+                static_cast<int>(fmt));
+        audoutStopAudioOut();
+        audoutExit();
+        return;
+    }
+
+    // Short pleasant two-note chime (C5 -> G5), ~320 ms total.
+    const size_t totalFrames = (static_cast<size_t>(sampleRate) * 32) / 100;
+    const size_t splitFrame = totalFrames / 2;
+    const size_t dataSize = totalFrames * channels * sizeof(int16_t);
+    const size_t bufSize = (dataSize + 0xFFFu) & ~static_cast<size_t>(0xFFFu);
+    auto* pcm = static_cast<int16_t*>(memalign(0x1000, bufSize));
+    if (!pcm) {
+        audoutStopAudioOut();
+        audoutExit();
+        return;
+    }
+    std::memset(pcm, 0, bufSize);
+
+    constexpr double kPi = 3.14159265358979323846;
+    const double invRate = 1.0 / static_cast<double>(sampleRate);
+    for (size_t i = 0; i < totalFrames; ++i) {
+        const bool second = i >= splitFrame;
+        const size_t noteIdx = second ? (i - splitFrame) : i;
+        const size_t noteLen = second ? (totalFrames - splitFrame) : splitFrame;
+        const double freq = second ? 783.99 : 523.25;
+        const double pos = static_cast<double>(noteIdx) / static_cast<double>(noteLen);
+        const double attack = pos < 0.08 ? (pos / 0.08) : 1.0;
+        const double release = 1.0 - pos;
+        const double env = attack * release * release;
+        const double sample =
+            std::sin(2.0 * kPi * freq * static_cast<double>(noteIdx) * invRate);
+        const int16_t val = static_cast<int16_t>(sample * env * 9000.0);
+        for (u32 c = 0; c < channels; ++c)
+            pcm[i * channels + c] = val;
+    }
+
+    AudioOutBuffer buf {};
+    buf.next = nullptr;
+    buf.buffer = pcm;
+    buf.buffer_size = bufSize;
+    buf.data_size = dataSize;
+    buf.data_offset = 0;
+
+    AudioOutBuffer* released = nullptr;
+    rc = audoutPlayBuffer(&buf, &released);
+    if (R_FAILED(rc))
+        logFailure("audoutPlayBuffer", rc);
+
+    free(pcm);
+    audoutStopAudioOut();
+    audoutExit();
 }
 
 SwitchPerformanceController::~SwitchPerformanceController() {

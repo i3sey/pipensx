@@ -150,6 +150,8 @@ bool parseSettings(const std::string& text, AppSettingsData& values,
                   values.blankScreenDuringTransfers, error) ||
         !readBool(root, "sleep_after_downloads",
                   values.sleepAfterDownloads, error) ||
+        !readBool(root, "completion_sound_enabled",
+                  values.completionSoundEnabled, error) ||
         !readBool(root, "screen_saver_enabled",
                   values.screenSaverEnabled, error) ||
         !readBool(root, "keep_screen_on_during_transfers",
@@ -364,6 +366,7 @@ std::string serializeSettings(const AppSettingsData& values) {
     root["show_completed_downloads"] = values.showCompletedDownloads;
     root["blank_screen_during_transfers"] = values.blankScreenDuringTransfers;
     root["sleep_after_downloads"] = values.sleepAfterDownloads;
+    root["completion_sound_enabled"] = values.completionSoundEnabled;
     root["screen_saver_enabled"] = values.screenSaverEnabled;
     root["keep_screen_on_during_transfers"] = values.keepScreenOnDuringTransfers;
     root["screen_on_minutes"] = values.screenOnMinutes;
@@ -544,6 +547,7 @@ bool AppSettingsData::operator==(const AppSettingsData& other) const {
            showCompletedDownloads == other.showCompletedDownloads &&
            blankScreenDuringTransfers == other.blankScreenDuringTransfers &&
            sleepAfterDownloads == other.sleepAfterDownloads &&
+           completionSoundEnabled == other.completionSoundEnabled &&
            lowBatteryPausePercent == other.lowBatteryPausePercent &&
            screenSaverEnabled == other.screenSaverEnabled &&
            keepScreenOnDuringTransfers == other.keepScreenOnDuringTransfers &&
