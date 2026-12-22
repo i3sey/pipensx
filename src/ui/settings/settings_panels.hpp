@@ -828,6 +828,33 @@ public:
             });
         content_->addView(sleepAfterDownloads_);
         addNote(content_, tr("pipensx/settings/sleep_after_downloads_note"));
+
+        auto batteryPauseIndex = [](uint32_t pct) -> int {
+            for (size_t i = 0; i < sizeof(kBatteryPausePercents) / sizeof(kBatteryPausePercents[0]); ++i)
+                if (kBatteryPausePercents[i] == pct) return static_cast<int>(i);
+            return 0;
+        };
+        lowBatteryPause_ = new brls::SelectorCell();
+        lowBatteryPause_->init(
+            tr("pipensx/settings/low_battery_pause"),
+            {tr("pipensx/settings/low_battery_pause_off"),
+             "10%", "15%", "20%"},
+            batteryPauseIndex(settings_->get().lowBatteryPausePercent),
+            [this, batteryPauseIndex](int selected) {
+                AppSettingsData values = settings_->get();
+                const uint32_t previous = values.lowBatteryPausePercent;
+                const size_t count =
+                    sizeof(kBatteryPausePercents) / sizeof(kBatteryPausePercents[0]);
+                const size_t idx = selected >= 0 && static_cast<size_t>(selected) < count
+                                       ? static_cast<size_t>(selected)
+                                       : 0;
+                values.lowBatteryPausePercent = kBatteryPausePercents[idx];
+                if (!persistSettings(settings_, values, "low_battery_pause_percent")) {
+                    lowBatteryPause_->setSelection(batteryPauseIndex(previous), true);
+                }
+            });
+        content_->addView(lowBatteryPause_);
+        addNote(content_, tr("pipensx/settings/low_battery_pause_note"));
         screenSaver_ = new brls::BooleanCell();
         screenSaver_->init(tr("pipensx/settings/screen_saver"),
             settings_->get().screenSaverEnabled,
@@ -867,6 +894,16 @@ public:
         }
         screenSaver_->setOn(values.screenSaverEnabled, false);
         sleepAfterDownloads_->setOn(values.sleepAfterDownloads, false);
+        if (lowBatteryPause_) {
+            int idx = 0;
+            for (size_t i = 0; i < sizeof(kBatteryPausePercents) / sizeof(kBatteryPausePercents[0]); ++i) {
+                if (kBatteryPausePercents[i] == values.lowBatteryPausePercent) {
+                    idx = static_cast<int>(i);
+                    break;
+                }
+            }
+            lowBatteryPause_->setSelection(idx, true);
+        }
         installLocation_->setSelection(
             values.installLocation == InstallLocation::SystemMemory ? 1 : 0,
             true);
@@ -897,6 +934,7 @@ private:
     brls::SelectorCell* slowSkipHours_ = nullptr;
     brls::BooleanCell* screenSaver_ = nullptr;
     brls::BooleanCell* sleepAfterDownloads_ = nullptr;
+    brls::SelectorCell* lowBatteryPause_ = nullptr;
     brls::SelectorCell* installLocation_ = nullptr;
     brls::SelectorCell* ncaVerification_ = nullptr;
 };

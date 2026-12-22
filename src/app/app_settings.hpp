@@ -83,6 +83,14 @@ inline bool isSupportedSlowSkipHours(uint64_t hours) {
     return false;
 }
 
+inline constexpr uint32_t kBatteryPausePercents[] = {0, 10, 15, 20};
+
+inline bool isSupportedBatteryPausePercent(uint64_t percent) {
+    for (uint32_t supported : kBatteryPausePercents)
+        if (supported == percent) return true;
+    return false;
+}
+
 enum class UltraNxSourcePreference : uint8_t {
     Ask = 0,
     PreferUltraNx = 1,
@@ -119,6 +127,7 @@ struct AppSettingsData {
     bool screenSaverEnabled = true;
     bool blankScreenDuringTransfers = false;
     bool sleepAfterDownloads = false;
+    uint32_t lowBatteryPausePercent = 0;
     // Legacy display fields retained for settings compatibility. Transfers
     // now use blankScreenDuringTransfers instead of these idle durations.
     bool keepScreenOnDuringTransfers = true;

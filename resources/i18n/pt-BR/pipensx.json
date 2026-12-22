@@ -471,7 +471,8 @@
     "details": "Detalhes",
     "result_installed": "Instalado · {}",
     "result_saved": "Salvo · {}",
-    "status_paused_slow_skip": "Pausado (sem progresso)"
+    "status_paused_slow_skip": "Pausado (sem progresso)",
+    "battery_auto_paused": "Downloads pausados — bateria baixa ({}%)"
   },
   "files": {
     "title": "Arquivos baixados",
@@ -957,7 +958,10 @@
     "slow_skip_6h": "6 horas",
     "slow_skip_12h": "12 horas",
     "slow_skip_24h": "24 horas",
-    "slow_skip_hours_note": "Pausa um torrent ativo se os bytes baixados não aumentarem por esse tempo, iniciando o próximo da fila."
+    "slow_skip_hours_note": "Pausa um torrent ativo se os bytes baixados não aumentarem por esse tempo, iniciando o próximo da fila.",
+    "low_battery_pause": "Pausar com bateria baixa",
+    "low_battery_pause_off": "Desativado",
+    "low_battery_pause_note": "Pausa downloads ativos na bateria neste nível ou abaixo. Permanece pausado ao carregar."
   },
   "about": {
     "version": "Versão {}",

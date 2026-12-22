@@ -38,6 +38,24 @@ bool switchRequestSystemSleep() {
     return true;
 }
 
+bool switchReadBatteryStatus(uint32_t& chargePercent, bool& charging) {
+    u32 percent = 0;
+    Result rc = psmGetBatteryChargePercentage(&percent);
+    if (R_FAILED(rc)) {
+        logFailure("read battery percentage", rc);
+        return false;
+    }
+    PsmChargerType charger = PsmChargerType_Unconnected;
+    rc = psmGetChargerType(&charger);
+    if (R_FAILED(rc)) {
+        logFailure("read charger type", rc);
+        return false;
+    }
+    chargePercent = static_cast<uint32_t>(percent);
+    charging = (charger != PsmChargerType_Unconnected);
+    return true;
+}
+
 SwitchPerformanceController::~SwitchPerformanceController() {
     startupBoost_ = false;
     deactivate();

@@ -471,7 +471,8 @@
     "details": "详情",
     "result_installed": "已安装 · 已保存 {}",
     "result_saved": "已下载 · 已保存 {}",
-    "status_paused_slow_skip": "已暂停（无进度）"
+    "status_paused_slow_skip": "已暂停（无进度）",
+    "battery_auto_paused": "已暂停下载 — 电量低 ({}%)"
   },
   "files": {
     "title": "已下载文件",
@@ -957,7 +958,10 @@
     "slow_skip_6h": "6 小时",
     "slow_skip_12h": "12 小时",
     "slow_skip_24h": "24 小时",
-    "slow_skip_hours_note": "若下载字节在指定时间内无增长，则自动暂停并启动队列中的下一个任务。"
+    "slow_skip_hours_note": "若下载字节在指定时间内无增长，则自动暂停并启动队列中的下一个任务。",
+    "low_battery_pause": "低电量自动暂停",
+    "low_battery_pause_off": "关闭",
+    "low_battery_pause_note": "使用电池且电量不高于此阈值时暂停下载；接通电源后保持暂停。"
   },
   "about": {
     "version": "版本 {}",

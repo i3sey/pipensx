@@ -67,4 +67,34 @@ private:
     bool initialized_ = false;
 };
 
+// Auto-pauses active transfers when running on battery at or below threshold.
+// Disarms after firing until a charger is connected or charge recovers by at
+// least kHysteresisPercent (+5%), preventing flapping around the threshold.
+// Never auto-resumes when the charger reconnects.
+class BatteryPausePolicy {
+public:
+    static constexpr uint32_t kHysteresisPercent = 5;
+
+    bool update(uint32_t thresholdPercent, uint32_t batteryPercent,
+                bool charging, bool hasActiveTransfers) {
+        if (thresholdPercent == 0 || charging) {
+            armed_ = true;
+            return false;
+        }
+        if (!armed_) {
+            if (batteryPercent >= thresholdPercent + kHysteresisPercent)
+                armed_ = true;
+            return false;
+        }
+        if (batteryPercent <= thresholdPercent && hasActiveTransfers) {
+            armed_ = false;
+            return true;
+        }
+        return false;
+    }
+
+private:
+    bool armed_ = true;
+};
+
 } // namespace pipensx

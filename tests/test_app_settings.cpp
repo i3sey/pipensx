@@ -832,6 +832,44 @@ void testSlowSkipHoursAndTracker() {
     assert(tracker.update(101, 1000 + 7 * hourMs, 2));
 }
 
+void testLowBatteryPausePolicy() {
+    cleanup();
+    {
+        AppSettings settings(SettingsPath, LegacyPath);
+        assert(settings.get().lowBatteryPausePercent == 0);
+        auto values = settings.get();
+        values.lowBatteryPausePercent = 15;
+        std::string error;
+        assert(settings.update(values, error));
+        AppSettings restored(SettingsPath, LegacyPath);
+        assert(restored.load(error));
+        assert(restored.get().lowBatteryPausePercent == 15);
+    }
+    cleanup();
+    {
+        std::ofstream output(SettingsPath);
+        output << R"({"version":5,"low_battery_pause_percent":12})";
+    }
+    {
+        AppSettings settings(SettingsPath, LegacyPath);
+        std::string error;
+        assert(!settings.load(error));
+        assert(!error.empty());
+    }
+    pipensx::BatteryPausePolicy policy;
+    assert(!policy.update(0, 5, false, true));       // disabled
+    assert(!policy.update(15, 5, true, true));       // charging
+    assert(!policy.update(15, 16, false, true));     // above threshold
+    assert(!policy.update(15, 15, false, false));    // no active transfers
+    assert(policy.update(15, 15, false, true));      // triggers once
+    assert(!policy.update(15, 15, false, true));     // disarmed (hysteresis)
+    assert(!policy.update(15, 19, false, true));     // below threshold + 5
+    assert(!policy.update(15, 20, false, true));     // re-arms at +5%
+    assert(policy.update(15, 14, false, true));      // triggers again
+    assert(!policy.update(15, 14, true, false));     // charger re-arms
+    assert(policy.update(15, 14, false, true));      // unplugging below threshold triggers
+}
+
 int main() {
     cleanup();
     {
@@ -880,6 +918,7 @@ int main() {
     testDailyRefreshDue();
     testIsLocalToday();
     testSlowSkipHoursAndTracker();
+    testLowBatteryPausePolicy();
     cleanup();
     std::puts("app settings tests passed");
     return 0;

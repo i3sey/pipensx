@@ -129,6 +129,7 @@ bool parseSettings(const std::string& text, AppSettingsData& values,
     std::string theme = fileVersion < 4 ? "dark" : themeName(values.theme);
     uint64_t screenOnMinutes = fileVersion < 4 ? 0 : values.screenOnMinutes;
     uint64_t slowSkipHours = values.slowSkipHours;
+    uint64_t lowBatteryPausePercent = values.lowBatteryPausePercent;
     if (fileVersion < 4) values.keepScreenOnDuringTransfers = true;
     if (!readString(root, "language", values.language, error) ||
         !readString(root, "catalog_filter", catalog, error) ||
@@ -175,6 +176,7 @@ bool parseSettings(const std::string& text, AppSettingsData& values,
         !readBool(root, "live_seeding_enabled", values.liveSeedingEnabled, error) ||
         !readBool(root, "prefer_mse", values.preferMse, error) ||
         !readUnsigned(root, "slow_skip_hours", slowSkipHours, error) ||
+        !readUnsigned(root, "low_battery_pause_percent", lowBatteryPausePercent, error) ||
         !readBool(root, "seeding_notice_ack", values.seedingNoticeAcknowledged, error) ||
         !readString(root, "torbox_api_key", values.torboxApiKey, error) ||
         !readString(root, "realdebrid_api_key", values.realdebridApiKey,
@@ -219,6 +221,11 @@ bool parseSettings(const std::string& text, AppSettingsData& values,
         return false;
     }
     values.slowSkipHours = static_cast<uint32_t>(slowSkipHours);
+    if (!isSupportedBatteryPausePercent(lowBatteryPausePercent)) {
+        error = "Setting 'low_battery_pause_percent' must be 0, 10, 15 or 20.";
+        return false;
+    }
+    values.lowBatteryPausePercent = static_cast<uint32_t>(lowBatteryPausePercent);
     if (theme == "system") values.theme = AppTheme::System;
     else if (theme == "dark") values.theme = AppTheme::Dark;
     else if (theme == "light") values.theme = AppTheme::Light;
@@ -376,6 +383,7 @@ std::string serializeSettings(const AppSettingsData& values) {
     root["live_seeding_enabled"] = values.liveSeedingEnabled;
     root["prefer_mse"] = values.preferMse;
     root["slow_skip_hours"] = values.slowSkipHours;
+    root["low_battery_pause_percent"] = values.lowBatteryPausePercent;
     root["seeding_notice_ack"] = values.seedingNoticeAcknowledged;
     root["torbox_api_key"] = values.torboxApiKey;
     root["torrserver_url"] = values.torrserverUrl;
@@ -536,6 +544,7 @@ bool AppSettingsData::operator==(const AppSettingsData& other) const {
            showCompletedDownloads == other.showCompletedDownloads &&
            blankScreenDuringTransfers == other.blankScreenDuringTransfers &&
            sleepAfterDownloads == other.sleepAfterDownloads &&
+           lowBatteryPausePercent == other.lowBatteryPausePercent &&
            screenSaverEnabled == other.screenSaverEnabled &&
            keepScreenOnDuringTransfers == other.keepScreenOnDuringTransfers &&
            screenOnMinutes == other.screenOnMinutes &&

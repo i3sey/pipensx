@@ -471,7 +471,8 @@
     "details": "자세히",
     "result_installed": "설치됨 · {} 저장됨",
     "result_saved": "다운로드됨 · {} 저장됨",
-    "status_paused_slow_skip": "일시중지 (정체됨)"
+    "status_paused_slow_skip": "일시중지 (정체됨)",
+    "battery_auto_paused": "다운로드 일시중지 — 배터리 부족 ({}%)"
   },
   "files": {
     "title": "다운로드한 파일",
@@ -957,7 +958,10 @@
     "slow_skip_6h": "6시간",
     "slow_skip_12h": "12시간",
     "slow_skip_24h": "24시간",
-    "slow_skip_hours_note": "지정된 시간 동안 다운로드량이 늘지 않으면 일시중지하고 다음 대기 작업을 시작합니다."
+    "slow_skip_hours_note": "지정된 시간 동안 다운로드량이 늘지 않으면 일시중지하고 다음 대기 작업을 시작합니다.",
+    "low_battery_pause": "배터리 부족 시 일시중지",
+    "low_battery_pause_off": "끄기",
+    "low_battery_pause_note": "배터리 사용 중 지정 잔량 이하이면 다운로드를 일시중지합니다. 충전 연결 후에도 유지됩니다."
   },
   "about": {
     "version": "버전 {}",

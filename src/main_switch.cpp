@@ -1906,6 +1906,8 @@ int main(int argc, char** argv) {
         pipensx::TransferScreenTimer transferScreenTimer;
         pipensx::WakeInputGuard wakeInputGuard;
         pipensx::QueueSleepPolicy queueSleepPolicy;
+        pipensx::BatteryPausePolicy batteryPausePolicy;
+        uint64_t lastBatteryCheckMs = 0;
         bool queueSleepRequested = false;
         struct ResumeSignal {
             AppletHookCookie cookie{};
@@ -2103,6 +2105,32 @@ int main(int argc, char** argv) {
                 queueSleepRequested = queueSleepPolicy.update(
                     manager.powerSnapshot(), settings.get().sleepAfterDownloads,
                     activeTransfer);
+
+                const uint32_t lowBatteryThreshold =
+                    settings.get().lowBatteryPausePercent;
+                if (lowBatteryThreshold == 0) {
+                    batteryPausePolicy.update(0, 100, false, false);
+                } else if (lastBatteryCheckMs == 0 ||
+                           displayNowMs < lastBatteryCheckMs ||
+                           displayNowMs - lastBatteryCheckMs >= 5000) {
+                    lastBatteryCheckMs = displayNowMs;
+                    uint32_t batteryPercent = 100;
+                    bool charging = true;
+                    if (pipensx::switchReadBatteryStatus(batteryPercent,
+                                                         charging) &&
+                        batteryPausePolicy.update(lowBatteryThreshold,
+                                                  batteryPercent, charging,
+                                                  activeTransfer)) {
+                        log_msg("[power] low battery (%u%% <= %u%%); pausing "
+                                "downloads\n",
+                                static_cast<unsigned>(batteryPercent),
+                                static_cast<unsigned>(lowBatteryThreshold));
+                        manager.pauseAll();
+                        brls::Application::notify(tr(
+                            "pipensx/downloads/battery_auto_paused",
+                            batteryPercent));
+                    }
+                }
 
                 metadata.setImageNetwork(
                     activeTransfer
