@@ -17,6 +17,16 @@ inline constexpr char kCatalogGitLabBaseUrl[] =
     "https://gitlab.com/i3sey/catalog-data/-/raw/main/";
 inline constexpr char kCatalogGitVerseBaseUrl[] =
     "https://gitverse.ru/api/repos/i3sey/catalog-data/raw/branch/main/";
+// jsDelivr CDN fallback for small auxiliary JSON files (catalog_diff.json,
+// collection lists, switch_games_stats.json). Full *_catalog.json files
+// exceed jsDelivr's 20 MB per-file limit (HTTP 403), and pipensx-metadata is
+// served from GitHub Releases (HTTP 404 on /gh/), so jsDelivr is only used
+// here for verified sub-20 MB repository files.
+inline constexpr char kCatalogJsDelivrCollectionBaseUrl[] =
+    "https://cdn.jsdelivr.net/gh/Langegen/switch-game-collection@main/";
+inline constexpr char kCatalogJsDelivrStatsUrl[] =
+    "https://cdn.jsdelivr.net/gh/Langegen/switch-games@main/"
+    "switch_games_stats.json";
 
 inline std::vector<std::string> catalogAuxiliaryUrls(
     const std::string& file, const std::string& sourceUrl) {
@@ -32,6 +42,11 @@ inline std::vector<std::string> catalogAuxiliaryUrls(
         if (std::find(urls.begin(), urls.end(), url) == urls.end())
             urls.push_back(url);
     }
+    const std::string jsdelivr = file == "switch_games_stats.json"
+        ? std::string(kCatalogJsDelivrStatsUrl)
+        : std::string(kCatalogJsDelivrCollectionBaseUrl) + file;
+    if (std::find(urls.begin(), urls.end(), jsdelivr) == urls.end())
+        urls.push_back(jsdelivr);
     return urls;
 }
 

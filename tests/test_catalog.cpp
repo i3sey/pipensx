@@ -4228,6 +4228,43 @@ void testEtagHeaderParsing() {
     assert(CatalogService::parseEtagHeader("ETag: " + std::string(260, 'a') + "\r\n").empty());
 }
 
+void testJsDelivrAuxiliaryFallback() {
+    using pipensx::kCatalogDiffUrl;
+    using pipensx::kCatalogJsDelivrCollectionBaseUrl;
+    using pipensx::kCatalogJsDelivrStatsUrl;
+    using pipensx::kCatalogStatsUrl;
+    using pipensx::kDefaultCatalogUrl;
+    const auto diffUrls =
+        pipensx::catalogAuxiliaryUrls("catalog_diff.json", kDefaultCatalogUrl);
+    assert(diffUrls.front() == kCatalogDiffUrl);
+    assert(std::find(diffUrls.begin(), diffUrls.end(),
+                     std::string(kCatalogJsDelivrCollectionBaseUrl) +
+                         "catalog_diff.json") != diffUrls.end());
+
+    const auto statsUrls =
+        pipensx::catalogAuxiliaryUrls("switch_games_stats.json",
+                                      kDefaultCatalogUrl);
+    assert(statsUrls.front() == kCatalogStatsUrl);
+    assert(std::find(statsUrls.begin(), statsUrls.end(),
+                     kCatalogJsDelivrStatsUrl) != statsUrls.end());
+
+    const auto topUrls =
+        pipensx::catalogAuxiliaryUrls("top_100.json", kDefaultCatalogUrl);
+    assert(std::find(topUrls.begin(), topUrls.end(),
+                     std::string(kCatalogJsDelivrCollectionBaseUrl) +
+                         "top_100.json") != topUrls.end());
+
+    assert(CatalogService::isTrustedSource(
+        std::string(kCatalogJsDelivrCollectionBaseUrl) + "catalog_diff.json",
+        kCatalogDiffUrl));
+    assert(!CatalogService::isTrustedSource(
+        std::string(kCatalogJsDelivrCollectionBaseUrl) + "RU_catalog.json",
+        kDefaultCatalogUrl));
+    assert(!CatalogService::isTrustedSource(
+        "https://cdn.jsdelivr.net/gh/evil/repo@main/catalog_diff.json",
+        kCatalogDiffUrl));
+}
+
 int main() {
     testStorefrontTitles();
     {
@@ -4344,6 +4381,7 @@ int main() {
     testNormalizeImageUrl();
     testCatalogTlsCertificateErrorHint();
     testEtagHeaderParsing();
+    testJsDelivrAuxiliaryFallback();
     testTrackerCancellation();
     runLiveResolutionIfRequested();
     dht_engine_shutdown();

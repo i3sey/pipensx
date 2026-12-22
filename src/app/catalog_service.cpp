@@ -1508,6 +1508,9 @@ bool CatalogService::isTrustedSource(const std::string& url,
         for (const char* base : {kCatalogCollectionBaseUrl, kCatalogGitLabBaseUrl,
                                 kCatalogGitVerseBaseUrl})
             if (url == std::string(base) + file) return true;
+        if (file == "catalog_diff.json" &&
+            url == std::string(kCatalogJsDelivrCollectionBaseUrl) + file)
+            return true;
         if (url == sourceUrl || url == langegenCatalogApiUrl(file) ||
             url == kCatalogMirrorManifestUrl)
             return true;
