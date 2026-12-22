@@ -1086,6 +1086,7 @@ int main(int argc, char** argv) {
         manager.setKeepUncachedDebrid(settings.get().keepUncachedDebrid);
         manager.setTorrentingEnabled(settings.get().torrentingEnabled);
         manager.setLiveSeedingEnabled(settings.get().liveSeedingEnabled);
+        manager.setPreferMse(settings.get().preferMse);
         pipensx::ui::refreshPendingDebridAsync(&settings, &manager);
         metadata.setImageNetwork(
             manager.hasActiveTransfer()

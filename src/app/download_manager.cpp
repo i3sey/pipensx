@@ -3682,6 +3682,7 @@ void DownloadManager::runTask(RunnerSlot* slot, ClaimedTask claim) {
     std::unique_ptr<PackageCoordinator> coordinator;
     torrent_options_t options {};
     options.upload_enabled = liveSeedingEnabled_.load();
+    options.disable_mse = preferMse_.load() ? 0 : 1;
     options.defer_completed = mode == TransferMode::StreamInstall;
     {
         coordinator = std::make_unique<PackageCoordinator>(
@@ -3838,6 +3839,7 @@ void DownloadManager::runTask(RunnerSlot* slot, ClaimedTask claim) {
     bool downloadingSeen = false;
     while (!stopping_) {
         torrent_set_upload_enabled(torrent, liveSeedingEnabled_.load());
+        torrent_set_prefer_mse(torrent, preferMse_.load() ? 1 : 0);
         if (mode == TransferMode::StreamInstall && liveSeedingEnabled_.load())
             torrent_set_seed_cache_limit(torrent, coordinator->seedCacheBytes());
         {

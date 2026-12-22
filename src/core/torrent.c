@@ -206,6 +206,7 @@ struct torrent {
     uint64_t upload_token_time;
     uint32_t upload_tokens, upload_cursor;
     int upload_enabled, upload_only, defer_completed, install_committed;
+    int disable_mse;
     seed_cache_t *seed_cache;
     uint32_t available_pieces;
     uint64_t speed_bytes; /* accumulated since last speed update */
@@ -879,7 +880,7 @@ static void fill_ctx(torrent_t *t, peer_ctx_t *ctx) {
     ctx->bf_bytes    = (t->mi.num_pieces + 7) / 8;
     ctx->our_bf      = t->pm->available_bf;
     ctx->listen_port = t->listen_port;
-    ctx->use_mse     = 1; /* try MSE/PE first to reach encryption-required peers */
+    ctx->use_mse     = !t->disable_mse; /* try MSE/PE first to reach encryption-required peers */
     ctx->piece_length = (uint32_t)t->mi.piece_length;
     ctx->total_length = (uint64_t)t->mi.total_length;
     ctx->private_torrent = t->mi.is_private;
@@ -1049,6 +1050,10 @@ void torrent_set_seed_cache_limit(torrent_t *t, uint64_t bytes) {
 void torrent_set_upload_enabled(torrent_t *t, int enabled) {
     t->upload_enabled = !!enabled;
     if (!enabled) torrent_set_seed_cache_limit(t, 0);
+}
+
+void torrent_set_prefer_mse(torrent_t *t, int prefer_mse) {
+    if (t) t->disable_mse = !prefer_mse;
 }
 
 static void upload_tick(torrent_t *t, uint64_t now) {
@@ -2347,6 +2352,7 @@ torrent_t *torrent_create_ex(const metainfo_t *mi,
     t->listen_port = listen_port;
     t->startup_verifying = 1;
     t->upload_enabled = options && options->upload_enabled;
+    t->disable_mse = options && options->disable_mse;
     t->defer_completed = options && options->defer_completed;
     t->request_pipeline_limit = options && options->request_pipeline_limit
                               ? options->request_pipeline_limit

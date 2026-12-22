@@ -796,14 +796,17 @@ int main() {
     {
         AppSettings settings(SettingsPath, LegacyPath);
         assert(settings.get().liveSeedingEnabled && !settings.get().seedingNoticeAcknowledged);
+        assert(settings.get().preferMse);
         auto values = settings.get();
         values.liveSeedingEnabled = false;
+        values.preferMse = false;
         values.seedingNoticeAcknowledged = true;
         std::string error;
         assert(settings.update(values, error));
         AppSettings restored(SettingsPath, LegacyPath);
         assert(restored.load(error));
         assert(!restored.get().liveSeedingEnabled && restored.get().seedingNoticeAcknowledged);
+        assert(!restored.get().preferMse);
     }
     cleanup();
     testDisplaySettingsMigrationAndRestart();

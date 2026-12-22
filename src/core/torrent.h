@@ -32,6 +32,7 @@ typedef struct {
     const uint8_t *have_bitfield;
     uint32_t have_bitfield_len;
     int upload_enabled;
+    int disable_mse;
     int defer_completed;
     uint64_t seed_cache_bytes;
 } torrent_options_t;
@@ -99,6 +100,7 @@ int  torrent_tick(torrent_t *t);
 void torrent_enter_upload_only(torrent_t *t, int committed);
 void torrent_set_seed_cache_limit(torrent_t *t, uint64_t bytes);
 void torrent_set_upload_enabled(torrent_t *t, int enabled);
+void torrent_set_prefer_mse(torrent_t *t, int prefer_mse);
 
 /*
  * Web-seed (BEP-19) support. The application fetches whole pieces over HTTP and

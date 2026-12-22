@@ -34,6 +34,7 @@ inline void applyCompanionSettingsRuntime(const AppSettingsData& values,
     manager.setMaxActiveDownloads(values.maxActiveDownloads);
     manager.setTorrentingEnabled(values.torrentingEnabled);
     manager.setLiveSeedingEnabled(values.liveSeedingEnabled);
+    manager.setPreferMse(values.preferMse);
     manager.setInstallTarget(values.installLocation ==
                                      InstallLocation::SystemMemory
                                  ? install::InstallStorageTarget::Nand

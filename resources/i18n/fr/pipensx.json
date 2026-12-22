@@ -944,7 +944,11 @@
     "nca_verification_off": "Désactivée",
     "nca_verification_warn": "Avertir",
     "nca_verification_block": "Bloquer",
-    "nca_verification_note": "Vérifie la signature d'en-tête de chaque NCA (nécessite header_key dans sdmc:/switch/prod.keys) et le hash content-ID avant validation. Les forwarders locaux sont exemptés."
+    "nca_verification_note": "Vérifie la signature d'en-tête de chaque NCA (nécessite header_key dans sdmc:/switch/prod.keys) et le hash content-ID avant validation. Les forwarders locaux sont exemptés.",
+    "mse_encryption": "Chiffrement du protocole (MSE/PE)",
+    "mse_encryption_prefer": "Préférer",
+    "mse_encryption_disabled": "Désactivé",
+    "mse_encryption_note": "Essaie d’abord les échanges chiffrés, puis bascule en clair en cas de refus."
   },
   "about": {
     "version": "Version {}",

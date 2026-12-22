@@ -173,6 +173,7 @@ private:
         }
         manager_->setTorrentingEnabled(values.torrentingEnabled);
         manager_->setLiveSeedingEnabled(values.liveSeedingEnabled);
+        manager_->setPreferMse(values.preferMse);
         manager_->setTorboxApiKey(values.torboxApiKey);
         manager_->setTorrserverUrl(values.torrserverUrl);
         manager_->setRealdebridApiKey(values.realdebridApiKey);

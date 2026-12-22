@@ -438,6 +438,7 @@ public:
     void setTorrentingEnabled(bool enabled);
     bool torrentingEnabled() const;
     void setLiveSeedingEnabled(bool enabled) { liveSeedingEnabled_ = enabled; }
+    void setPreferMse(bool enabled) { preferMse_ = enabled; }
     void setAutorunWineRoot(std::string root);
     std::string autorunWineRoot() const;
     void setAutorunGamesRoot(std::string root);
@@ -738,6 +739,7 @@ private:
     // reach a tracker on a console where the user has torrenting disabled.
     std::atomic<bool> torrentingEnabled_{false};
     std::atomic<bool> liveSeedingEnabled_{true};
+    std::atomic<bool> preferMse_{true};
 
     mutable std::mutex mutex_;
     std::condition_variable condition_;

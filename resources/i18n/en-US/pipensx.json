@@ -944,7 +944,11 @@
     "nca_verification_off": "Off",
     "nca_verification_warn": "Warn",
     "nca_verification_block": "Block",
-    "nca_verification_note": "Checks each NCA header signature (requires header_key in sdmc:/switch/prod.keys) and content-ID hash before committing. Locally built forwarders are exempt."
+    "nca_verification_note": "Checks each NCA header signature (requires header_key in sdmc:/switch/prod.keys) and content-ID hash before committing. Locally built forwarders are exempt.",
+    "mse_encryption": "Protocol encryption (MSE/PE)",
+    "mse_encryption_prefer": "Prefer",
+    "mse_encryption_disabled": "Disabled",
+    "mse_encryption_note": "Tries encrypted peer handshakes first and falls back to plaintext if refused."
   },
   "about": {
     "version": "Version {}",

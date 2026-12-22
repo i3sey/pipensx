@@ -944,7 +944,11 @@
     "nca_verification_off": "끔",
     "nca_verification_warn": "경고",
     "nca_verification_block": "차단",
-    "nca_verification_note": "설치 확정 전 각 NCA 헤더 서명(sdmc:/switch/prod.keys의 header_key 필요)과 content-ID 해시를 검증합니다. 로컬 생성 포워더는 제외됩니다."
+    "nca_verification_note": "설치 확정 전 각 NCA 헤더 서명(sdmc:/switch/prod.keys의 header_key 필요)과 content-ID 해시를 검증합니다. 로컬 생성 포워더는 제외됩니다.",
+    "mse_encryption": "프로토콜 암호화 (MSE/PE)",
+    "mse_encryption_prefer": "선호",
+    "mse_encryption_disabled": "사용 안 함",
+    "mse_encryption_note": "암호화 핸드셰이크를 먼저 시도하고 거부되면 일반 연결로 전환합니다."
   },
   "about": {
     "version": "버전 {}",

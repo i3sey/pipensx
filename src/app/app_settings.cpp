@@ -172,6 +172,7 @@ bool parseSettings(const std::string& text, AppSettingsData& values,
                   error) ||
         !readBool(root, "keep_uncached_debrid", values.keepUncachedDebrid, error) ||
         !readBool(root, "live_seeding_enabled", values.liveSeedingEnabled, error) ||
+        !readBool(root, "prefer_mse", values.preferMse, error) ||
         !readBool(root, "seeding_notice_ack", values.seedingNoticeAcknowledged, error) ||
         !readString(root, "torbox_api_key", values.torboxApiKey, error) ||
         !readString(root, "realdebrid_api_key", values.realdebridApiKey,
@@ -366,6 +367,7 @@ std::string serializeSettings(const AppSettingsData& values) {
     root["torrenting_enabled"] = values.torrentingEnabled;
     root["keep_uncached_debrid"] = values.keepUncachedDebrid;
     root["live_seeding_enabled"] = values.liveSeedingEnabled;
+    root["prefer_mse"] = values.preferMse;
     root["seeding_notice_ack"] = values.seedingNoticeAcknowledged;
     root["torbox_api_key"] = values.torboxApiKey;
     root["torrserver_url"] = values.torrserverUrl;
@@ -541,6 +543,7 @@ bool AppSettingsData::operator==(const AppSettingsData& other) const {
            maxActiveDownloads == other.maxActiveDownloads &&
            torrentingEnabled == other.torrentingEnabled &&
            liveSeedingEnabled == other.liveSeedingEnabled &&
+           preferMse == other.preferMse &&
            seedingNoticeAcknowledged == other.seedingNoticeAcknowledged &&
            torboxApiKey == other.torboxApiKey &&
            torrserverUrl == other.torrserverUrl &&

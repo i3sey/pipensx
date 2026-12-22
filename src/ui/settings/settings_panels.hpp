@@ -702,6 +702,25 @@ public:
         liveSeeding_->setDetailTextColor(theme::textSecondary());
         content_->addView(liveSeeding_);
 
+        mseEncryption_ = new brls::SelectorCell();
+        mseEncryption_->init(
+            tr("pipensx/settings/mse_encryption"),
+            {tr("pipensx/settings/mse_encryption_prefer"),
+             tr("pipensx/settings/mse_encryption_disabled")},
+            settings_->get().preferMse ? 0 : 1,
+            [this](int selected) {
+                AppSettingsData values = settings_->get();
+                const bool previous = values.preferMse;
+                values.preferMse = (selected == 0);
+                if (!persistSettings(settings_, values, "prefer_mse")) {
+                    mseEncryption_->setSelection(previous ? 0 : 1, true);
+                    return;
+                }
+                if (manager_) manager_->setPreferMse(values.preferMse);
+            });
+        content_->addView(mseEncryption_);
+        addNote(content_, tr("pipensx/settings/mse_encryption_note"));
+
         addSection(content_, tr("pipensx/settings/section_install"));
         installLocation_ = new brls::SelectorCell();
         installLocation_->init(tr("pipensx/settings/install_location"),
@@ -800,6 +819,9 @@ public:
         showCompleted_->setOn(values.showCompletedDownloads, false);
         liveSeeding_->setOn(values.liveSeedingEnabled, false);
         liveSeeding_->setDetailTextColor(theme::textSecondary());
+        if (mseEncryption_) {
+            mseEncryption_->setSelection(values.preferMse ? 0 : 1, true);
+        }
         screenSaver_->setOn(values.screenSaverEnabled, false);
         sleepAfterDownloads_->setOn(values.sleepAfterDownloads, false);
         installLocation_->setSelection(
@@ -812,6 +834,7 @@ public:
             ncaVerification_->setSelection(idx, true);
         }
         if (manager_) {
+            manager_->setPreferMse(values.preferMse);
             manager_->setInstallTarget(
                 installTargetFor(values.installLocation));
             manager_->setNcaVerifyMode(
@@ -826,6 +849,7 @@ private:
     brls::SelectorCell* maxActiveDownloads_ = nullptr;
     brls::BooleanCell* showCompleted_ = nullptr;
     brls::BooleanCell* liveSeeding_ = nullptr;
+    brls::SelectorCell* mseEncryption_ = nullptr;
     brls::BooleanCell* screenSaver_ = nullptr;
     brls::BooleanCell* sleepAfterDownloads_ = nullptr;
     brls::SelectorCell* installLocation_ = nullptr;

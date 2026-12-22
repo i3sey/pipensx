@@ -944,7 +944,11 @@
     "nca_verification_off": "关闭",
     "nca_verification_warn": "警告",
     "nca_verification_block": "阻止",
-    "nca_verification_note": "在提交安装前校验每个 NCA 文件头签名（需要 sdmc:/switch/prod.keys 中的 header_key）和 content-ID 哈希。本地生成的快捷方式不受影响。"
+    "nca_verification_note": "在提交安装前校验每个 NCA 文件头签名（需要 sdmc:/switch/prod.keys 中的 header_key）和 content-ID 哈希。本地生成的快捷方式不受影响。",
+    "mse_encryption": "协议加密 (MSE/PE)",
+    "mse_encryption_prefer": "优先加密",
+    "mse_encryption_disabled": "已禁用",
+    "mse_encryption_note": "优先尝试加密握手，若被节点拒绝则回退到明文连接。"
   },
   "about": {
     "version": "版本 {}",

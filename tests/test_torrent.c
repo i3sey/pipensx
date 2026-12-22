@@ -1568,7 +1568,28 @@ static void test_schedule_requests_uses_first_requestable_block(void) {
     piece_mgr_destroy(t.pm);
 }
 
+static void test_prefer_mse_option(void) {
+    torrent_t t;
+    piece_mgr_t pm;
+    memset(&t, 0, sizeof(t));
+    memset(&pm, 0, sizeof(pm));
+    t.pm = &pm;
+    peer_ctx_t ctx;
+    memset(&ctx, 0, sizeof(ctx));
+    fill_ctx(&t, &ctx);
+    assert(ctx.use_mse == 1);
+    torrent_set_prefer_mse(&t, 0);
+    assert(t.disable_mse == 1);
+    fill_ctx(&t, &ctx);
+    assert(ctx.use_mse == 0);
+    torrent_set_prefer_mse(&t, 1);
+    assert(t.disable_mse == 0);
+    fill_ctx(&t, &ctx);
+    assert(ctx.use_mse == 1);
+}
+
 int main(void) {
+    test_prefer_mse_option();
     test_pex_routes_holepunch_to_source();
     test_utp_bind_failure_preserves_transport();
     test_metainfo_overflow_and_validation();

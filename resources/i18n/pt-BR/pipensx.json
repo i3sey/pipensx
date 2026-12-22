@@ -944,7 +944,11 @@
     "nca_verification_off": "Desativada",
     "nca_verification_warn": "Avisar",
     "nca_verification_block": "Bloquear",
-    "nca_verification_note": "Verifica a assinatura do cabeçalho de cada NCA (requer header_key em sdmc:/switch/prod.keys) e o hash content-ID antes de confirmar. Forwarders locais são isentos."
+    "nca_verification_note": "Verifica a assinatura do cabeçalho de cada NCA (requer header_key em sdmc:/switch/prod.keys) e o hash content-ID antes de confirmar. Forwarders locais são isentos.",
+    "mse_encryption": "Criptografia de protocolo (MSE/PE)",
+    "mse_encryption_prefer": "Preferir",
+    "mse_encryption_disabled": "Desativado",
+    "mse_encryption_note": "Tenta handshake criptografado primeiro e recai para texto simples se recusado."
   },
   "about": {
     "version": "Versão {}",

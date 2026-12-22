@@ -944,7 +944,11 @@
     "nca_verification_off": "Disattivata",
     "nca_verification_warn": "Avvisa",
     "nca_verification_block": "Blocca",
-    "nca_verification_note": "Verifica la firma dell'intestazione di ogni NCA (richiede header_key in sdmc:/switch/prod.keys) e l'hash content-ID prima del commit. I forwarder locali sono esclusi."
+    "nca_verification_note": "Verifica la firma dell'intestazione di ogni NCA (richiede header_key in sdmc:/switch/prod.keys) e l'hash content-ID prima del commit. I forwarder locali sono esclusi.",
+    "mse_encryption": "Crittografia protocollo (MSE/PE)",
+    "mse_encryption_prefer": "Preferisci",
+    "mse_encryption_disabled": "Disabilitato",
+    "mse_encryption_note": "Prova prima handshake crittografati e ripiega in chiaro se rifiutati."
   },
   "about": {
     "version": "Versione {}",

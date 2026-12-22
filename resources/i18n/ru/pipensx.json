@@ -944,7 +944,11 @@
     "nca_verification_off": "Выкл",
     "nca_verification_warn": "Предупреждать",
     "nca_verification_block": "Блокировать",
-    "nca_verification_note": "Проверяет подпись заголовка каждого NCA (нужен header_key в sdmc:/switch/prod.keys) и хэш content-ID до фиксации установки. Локальные форвардеры исключены."
+    "nca_verification_note": "Проверяет подпись заголовка каждого NCA (нужен header_key в sdmc:/switch/prod.keys) и хэш content-ID до фиксации установки. Локальные форвардеры исключены.",
+    "mse_encryption": "Шифрование протокола (MSE/PE)",
+    "mse_encryption_prefer": "Предпочитать",
+    "mse_encryption_disabled": "Отключено",
+    "mse_encryption_note": "Сначала пробует шифрованный обмен с пирами, при отказе переходит на открытый."
   },
   "about": {
     "version": "Версия {}",
