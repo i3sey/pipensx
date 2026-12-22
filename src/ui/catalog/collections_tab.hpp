@@ -452,35 +452,65 @@ public:
 
     void onFocusGained() override {
         brls::Box::onFocusGained();
-        setBackgroundColor(nvgLerpRGBA(baseColor_, theme::accent(), 0.14f));
+        focusAnimFrom_ = currentFocusMix();
+        focusAnimTarget_ = 1.0f;
+        focusAnimStartMs_ = now_ms();
+        setBackgroundColor(nvgLerpRGBA(baseColor_, theme::accent(), 0.14f * focusAnimFrom_));
         if (onFocus_)
             onFocus_();
     }
 
     void onFocusLost() override {
         brls::Box::onFocusLost();
-        setBackgroundColor(baseColor_);
+        focusAnimFrom_ = currentFocusMix();
+        focusAnimTarget_ = 0.0f;
+        focusAnimStartMs_ = now_ms();
     }
 
     void draw(NVGcontext* vg, float x, float y, float width, float height,
               brls::Style style, brls::FrameContext* ctx) override {
+        const float mix = currentFocusMix();
+        setBackgroundColor(nvgLerpRGBA(baseColor_, theme::accent(), 0.14f * mix));
         brls::Box::draw(vg, x, y, width, height, style, ctx);
-        if (!isFocused()) {
-            nvgSave(vg);
-            nvgBeginPath(vg);
+        nvgSave(vg);
+        nvgBeginPath(vg);
+        if (mix > 0.02f) {
+            nvgRoundedRect(vg, x + 1.0f, y + 1.0f,
+                           width - 2.0f, height - 2.0f, radius_);
+            nvgStrokeWidth(vg, 2.0f);
+            nvgStrokeColor(vg, a(nvgTransRGBA(theme::accent(),
+                                 static_cast<unsigned char>(mix * 220.0f))));
+        } else {
             nvgRoundedRect(vg, x + 0.5f, y + 0.5f,
                            width - 1.0f, height - 1.0f, radius_);
             nvgStrokeWidth(vg, 1.0f);
             nvgStrokeColor(vg, a(nvgTransRGBA(theme::meterBorder(), 44)));
-            nvgStroke(vg);
-            nvgRestore(vg);
         }
+        nvgStroke(vg);
+        nvgRestore(vg);
     }
 
 private:
+    static constexpr float kFocusFadeMs = 140.0f;
+
+    float currentFocusMix() const {
+        if (focusAnimStartMs_ == 0)
+            return focusAnimTarget_;
+        const uint64_t now = now_ms();
+        if (now < focusAnimStartMs_)
+            return focusAnimTarget_;
+        const float t = std::clamp(
+            static_cast<float>(now - focusAnimStartMs_) / kFocusFadeMs,
+            0.0f, 1.0f);
+        return focusAnimFrom_ + (focusAnimTarget_ - focusAnimFrom_) * t;
+    }
+
     float radius_ = 16.0f;
     NVGcolor baseColor_;
     std::function<void()> onFocus_;
+    float focusAnimFrom_ = 0.0f;
+    float focusAnimTarget_ = 0.0f;
+    uint64_t focusAnimStartMs_ = 0;
 };
 
 struct ResolvedCover {
@@ -706,7 +736,7 @@ public:
         heroInfo->addView(heroTitleLabel_);
 
         descLabel_ = new brls::Label();
-        descLabel_->setFontSize(15.5f);
+        descLabel_->setFontSize(16.0f);
         descLabel_->setTextColor(theme::textSecondary());
         descLabel_->setSingleLine(false);
         descLabel_->setMarginBottom(14);
@@ -1023,9 +1053,8 @@ private:
             }
         }
         if (likesLabel_ && likesPill_) {
-            const int64_t displayLikes = (isCommunity_ && liked && likes == 0) ? 1 : likes;
-            if ((isCommunity_ || published) && displayLikes > 0) {
-                likesLabel_->setText("♥ " + std::to_string(displayLikes));
+            if ((isCommunity_ || published) && likes > 0) {
+                likesLabel_->setText("♥ " + std::to_string(likes));
                 const bool accentLike = isCommunity_ && liked;
                 likesLabel_->setTextColor(
                     accentLike ? theme::accent() : theme::textSecondary());
@@ -1221,7 +1250,7 @@ private:
 
             auto* titleLabel = new brls::Label();
             titleLabel->setText(displayTitle);
-            titleLabel->setFontSize(20.5f);
+            titleLabel->setFontSize(22.0f);
             titleLabel->setTextColor(resolved ? theme::textPrimary()
                                               : theme::textSecondary());
             titleLabel->setSingleLine(true);
@@ -1269,7 +1298,7 @@ private:
 
                 auto* noteLabel = new brls::Label();
                 noteLabel->setText(std::string("«") + note + "»");
-                noteLabel->setFontSize(15.5f);
+                noteLabel->setFontSize(16.0f);
                 noteLabel->setTextColor(theme::accent());
                 noteLabel->setSingleLine(false);
                 noteLabel->setGrow(1.0f);
@@ -2047,7 +2076,7 @@ private:
     brls::Box* buildCoverStrip(const std::vector<std::string>& titleIds,
                                uint64_t imageGen) {
         constexpr size_t columns = 6;
-        constexpr float height = 114.0f;
+        constexpr float height = 125.0f;
         constexpr float gap = 8.0f;
         const auto covers = collections_detail::collectResolvedCovers(
             titleIds, resolvedEntries_, ctx_.metadata, columns);
@@ -2122,7 +2151,7 @@ private:
 
         auto* titleLabel = new brls::Label();
         titleLabel->setText(col.title);
-        titleLabel->setFontSize(20.5f);
+        titleLabel->setFontSize(22.0f);
         titleLabel->setTextColor(theme::textPrimary());
         titleLabel->setSingleLine(true);
         titleLabel->setGrow(1.0f);
@@ -2131,10 +2160,9 @@ private:
         titleLabel->setMarginRight(10.0f);
         titleRow->addView(titleLabel);
 
-        const int64_t displayLikes = (liked && col.likes == 0) ? 1 : col.likes;
-        if (displayLikes > 0) {
+        if (col.likes > 0) {
             auto* likes = new brls::Label();
-            likes->setText("♥ " + std::to_string(displayLikes));
+            likes->setText("♥ " + std::to_string(col.likes));
             likes->setTextColor(liked ? theme::accent() : theme::textSecondary());
             likes->setFontSize(15.0f);
             likes->setShrink(0.0f);
@@ -2148,7 +2176,7 @@ private:
             col.description.empty()
                 ? tr("pipensx/collections/no_description")
                 : col.description,
-            2, 15.5f,
+            2, 16.0f,
             col.description.empty() ? theme::textTertiary() : theme::textSecondary(),
             1.20f);
         desc->setMarginBottom(6.0f);
@@ -2181,7 +2209,7 @@ private:
 
         auto* titleLabel = new brls::Label();
         titleLabel->setText(std::string("★ ") + col.title);
-        titleLabel->setFontSize(20.5f);
+        titleLabel->setFontSize(22.0f);
         titleLabel->setTextColor(theme::textPrimary());
         titleLabel->setSingleLine(true);
         titleLabel->setGrow(1.0f);
@@ -2211,7 +2239,7 @@ private:
             col.description.empty()
                 ? tr("pipensx/collections/no_description")
                 : col.description,
-            2, 15.5f,
+            2, 16.0f,
             col.description.empty() ? theme::textTertiary() : theme::textSecondary(),
             1.20f);
         desc->setMarginBottom(6.0f);
