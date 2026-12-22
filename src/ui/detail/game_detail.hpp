@@ -27,6 +27,7 @@
 #include "app/game_metadata_service.hpp"
 #include "app/install_space.hpp"
 #include "app/installed_title_service.hpp"
+#include "app/native_install_service.hpp"
 #include "app/magnet_resolver.hpp"
 #include "app/torrent_metainfo_fetch.hpp"
 #include "app/switch_deploy.hpp"
@@ -1393,7 +1394,123 @@ private:
         }
     }
 
+    bool nativeBackgroundAvailable() const {
+        return settings_ &&
+               settings_->get().nativeBackgroundInstall &&
+               !settings_->get().torrserverUrl.empty() &&
+               !titleId_.empty() &&
+               !entry_.isAutorun() &&
+               !entry_.infoHash.empty();
+    }
+
+    void startNativeBackgroundInstall() {
+        if (busy_ || !settings_)
+            return;
+        ensureInstalledCache();
+        const bool updateOnly = cachedTitleInstalled_ && !cachedTitleArchived_;
+        const AppSettingsData values = settings_->get();
+        NativeHandoffRequest req;
+        req.torrserverUrl = values.torrserverUrl;
+        req.magnetUri = entry_.magnetUri;
+        req.infoHash = catalogLower(entry_.infoHash);
+        req.baseTitleId = titleId_;
+        req.updateOnly = updateOnly;
+        req.targetPatchVersion = latestVersionForEntry();
+        req.installLocation = values.installLocation;
+
+        setBusy(true);
+        operationMessage_.clear();
+        cancelled_->store(false);
+        setButtonStateIfChanged(primary_, brls::ButtonState::DISABLED,
+                                lastPrimaryState_);
+        setButtonStateIfChanged(secondary_, brls::ButtonState::DISABLED,
+                                lastSecondaryState_);
+        primary_->setText(tr("pipensx/native_install/stage_submitting"));
+        statusLabel_->setText(tr("pipensx/native_install/stage_submitting") +
+                              tr("pipensx/detail/cancel_hint"));
+
+        auto alive = alive_;
+        auto cancelled = cancelled_;
+        brls::async([this, alive, cancelled, req = std::move(req)] {
+            NativeInstallService svc;
+            auto onStage = [this, alive](NativeHandoffStage stage) {
+                std::string text;
+                switch (stage) {
+                    case NativeHandoffStage::SubmittingTorrent:
+                        text = tr("pipensx/native_install/stage_submitting");
+                        break;
+                    case NativeHandoffStage::FetchingFiles:
+                        text = tr("pipensx/native_install/stage_fetching");
+                        break;
+                    case NativeHandoffStage::PreparingMetadata:
+                        text = tr("pipensx/native_install/stage_preparing");
+                        break;
+                    case NativeHandoffStage::StartingSystemDownload:
+                        text = tr("pipensx/native_install/stage_starting");
+                        break;
+                }
+                brls::sync([this, alive, text = std::move(text)] {
+                    if (alive->load() && busy_) {
+                        primary_->setText(text);
+                        statusLabel_->setText(
+                            text + tr("pipensx/detail/cancel_hint"));
+                    }
+                });
+            };
+            NativeHandoffResult res = svc.handoff(req, *cancelled, onStage);
+            brls::sync([this, alive, res = std::move(res)]() mutable {
+                if (!alive->load())
+                    return;
+                setBusy(false);
+                if (res.ok) {
+                    operationMessage_ = tr(
+                        res.updateOnly
+                            ? "pipensx/native_install/handoff_update_started"
+                            : "pipensx/native_install/handoff_install_started");
+                    refreshButtons();
+                    auto* dlg = new brls::Dialog(operationMessage_);
+                    dlg->addButton(tr("pipensx/common/ok"), [] {});
+                    dlg->open();
+                } else {
+                    operationMessage_ = res.error.empty()
+                        ? tr("pipensx/native_install/handoff_failed")
+                        : res.error;
+                    refreshButtons();
+                    brls::Application::notify(operationMessage_);
+                }
+            });
+        });
+    }
+
     void chooseSourceAndStart(bool forcePicker) {
+        if (!forcePicker && nativeBackgroundAvailable()) {
+            if (torrserverModeActive(settings_) && !ultraNxAvailable()) {
+                startNativeBackgroundInstall();
+                return;
+            }
+            auto alive = alive_;
+            const bool hasUnx = ultraNxAvailable();
+            std::vector<std::string> choices;
+            choices.push_back(tr("pipensx/native_install/mode_background"));
+            if (hasUnx)
+                choices.push_back(tr("pipensx/ultranx/badge"));
+            choices.push_back(tr("pipensx/native_install/mode_in_app"));
+            auto* dropdown = new brls::Dropdown(
+                tr("pipensx/native_install/choose_mode_question"), choices,
+                [](int) {}, 0,
+                [this, alive, hasUnx](int idx) {
+                    if (!alive->load())
+                        return;
+                    if (idx == 0)
+                        startNativeBackgroundInstall();
+                    else if (hasUnx && idx == 1)
+                        launchUltraNx(false);
+                    else if ((hasUnx && idx == 2) || (!hasUnx && idx == 1))
+                        startInstall(false);
+                });
+            brls::Application::pushActivity(new brls::Activity(dropdown));
+            return;
+        }
         if (!ultraNxAvailable() || entry_.isAutorun()) {
             startInstall(forcePicker);
             return;

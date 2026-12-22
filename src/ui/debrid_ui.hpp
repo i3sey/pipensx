@@ -15,6 +15,7 @@
 #include "app/bug_report.hpp"
 #include "app/curl_https.hpp"
 #include "app/download_manager.hpp"
+#include "app/native_install_service.hpp"
 #include "app/torbox_pairing_server.hpp"
 #include "app/torbox_provider.hpp"
 #include "app/torrserver_provider.hpp"
@@ -457,6 +458,15 @@ private:
         if (provider_ == DebridProviderKind::TorrServer) {
             if (manager_)
                 manager_->setTorrserverUrl(key);
+            if (!key.empty()) {
+                brls::async([key] {
+                    NativeInstallService svc;
+                    if (svc.inspectInstallStatus().exefsInstalled) {
+                        std::string ignored;
+                        svc.syncConfig(key, ignored);
+                    }
+                });
+            }
         } else if (provider_ == DebridProviderKind::RealDebrid) {
             if (manager_)
                 manager_->setRealdebridApiKey(key);

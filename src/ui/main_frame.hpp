@@ -30,7 +30,7 @@
 namespace pipensx::ui {
 
 enum class NavIconType {
-    Home, Catalog, Collections, Ports, AutoRun, Downloads, Installed, Settings, Help, About, Homebrew, Retro
+    Home, Catalog, Collections, Ports, AutoRun, Downloads, Installed, Settings, Help, About, Homebrew, Retro, Sysmodules
 };
 
 inline const char* navTabTag(NavIconType icon) {
@@ -47,11 +47,12 @@ inline const char* navTabTag(NavIconType icon) {
         case NavIconType::About: return "about";
         case NavIconType::Homebrew: return "homebrew";
         case NavIconType::Retro: return "retro";
+        case NavIconType::Sysmodules: return "sysmodules";
     }
     return "unknown";
 }
 
-inline constexpr int kNavTabCount = 12;
+inline constexpr int kNavTabCount = 13;
 inline constexpr float kTopbarHeight = 72.0f;
 
 inline int navTabIndex(NavIconType icon) {
@@ -83,6 +84,7 @@ private:
     static void drawPorts(NVGcontext* vg, float gx, float gy, float s);
     static void drawRetro(NVGcontext* vg, float gx, float gy, float s);
     static void drawHomebrew(NVGcontext* vg, float gx, float gy, float s);
+    static void drawSysmodules(NVGcontext* vg, float gx, float gy, float s);
     static void drawAutoRun(NVGcontext* vg, float gx, float gy, float s);
     static void drawDownloads(NVGcontext* vg, float gx, float gy, float s);
     static void drawInstalled(NVGcontext* vg, float gx, float gy, float s);
@@ -216,6 +218,7 @@ inline void NavIcon::draw(NVGcontext* vg, float x, float y, float width,
         case NavIconType::Ports:     drawPorts(vg, gx, gy, s); break;
         case NavIconType::Retro:     drawRetro(vg, gx, gy, s); break;
         case NavIconType::Homebrew:  drawHomebrew(vg, gx, gy, s); break;
+        case NavIconType::Sysmodules: drawSysmodules(vg, gx, gy, s); break;
         case NavIconType::AutoRun:   drawAutoRun(vg, gx, gy, s); break;
         case NavIconType::Downloads: drawDownloads(vg, gx, gy, s); break;
         case NavIconType::Installed: drawInstalled(vg, gx, gy, s); break;
@@ -323,6 +326,33 @@ inline void NavIcon::drawHomebrew(NVGcontext* vg, float gx, float gy, float s) {
     nvgLineTo(vg, gx + 6, gy + 18);
     nvgMoveTo(vg, gx + 13, gy + 18);
     nvgLineTo(vg, gx + 18, gy + 18);
+    nvgStroke(vg);
+}
+
+inline void NavIcon::drawSysmodules(NVGcontext* vg, float gx, float gy, float s) {
+    // IC microchip with 8 pins and central die core.
+    const float inset = 6.0f;
+    nvgBeginPath(vg);
+    nvgRoundedRect(vg, gx + inset, gy + inset, s - 2.0f * inset, s - 2.0f * inset, 2.5f);
+    nvgStroke(vg);
+    nvgBeginPath(vg);
+    nvgRoundedRect(vg, gx + 9.5f, gy + 9.5f, s - 19.0f, s - 19.0f, 1.0f);
+    nvgFill(vg);
+    const float p1 = 9.0f;
+    const float p2 = s - 9.0f;
+    nvgBeginPath(vg);
+    // Top pins
+    nvgMoveTo(vg, gx + p1, gy + 2.0f); nvgLineTo(vg, gx + p1, gy + inset);
+    nvgMoveTo(vg, gx + p2, gy + 2.0f); nvgLineTo(vg, gx + p2, gy + inset);
+    // Bottom pins
+    nvgMoveTo(vg, gx + p1, gy + s - inset); nvgLineTo(vg, gx + p1, gy + s - 2.0f);
+    nvgMoveTo(vg, gx + p2, gy + s - inset); nvgLineTo(vg, gx + p2, gy + s - 2.0f);
+    // Left pins
+    nvgMoveTo(vg, gx + 2.0f, gy + p1); nvgLineTo(vg, gx + inset, gy + p1);
+    nvgMoveTo(vg, gx + 2.0f, gy + p2); nvgLineTo(vg, gx + inset, gy + p2);
+    // Right pins
+    nvgMoveTo(vg, gx + s - inset, gy + p1); nvgLineTo(vg, gx + s - 2.0f, gy + p1);
+    nvgMoveTo(vg, gx + s - inset, gy + p2); nvgLineTo(vg, gx + s - 2.0f, gy + p2);
     nvgStroke(vg);
 }
 

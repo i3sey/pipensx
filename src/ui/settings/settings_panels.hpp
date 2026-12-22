@@ -24,6 +24,7 @@
 #include "app/download_manager.hpp"
 #include "app/game_metadata_service.hpp"
 #include "app/installed_title_service.hpp"
+#include "app/native_install_service.hpp"
 #include "app/storage_manager.hpp"
 #include "app/update_service.hpp"
 #include "app/web_server.hpp"
@@ -889,6 +890,63 @@ public:
             addStatusRow(content_,
                          tr("pipensx/settings/source_torrenting"));
 
+        {
+            auto* spacer = new brls::Box();
+            spacer->setHeight(12);
+            spacer->setFocusable(false);
+            content_->addView(spacer);
+        }
+        addSection(content_, tr("pipensx/native_install/section_title"));
+        nativeBgToggle_ = new brls::BooleanCell();
+        nativeBgToggle_->setId("settings-native-bg-install");
+        nativeBgToggle_->init(
+            tr("pipensx/native_install/enable_toggle"),
+            settings_->get().nativeBackgroundInstall,
+            [this](bool enabled) {
+                auto values = settings_->get();
+                const bool previous = values.nativeBackgroundInstall;
+                values.nativeBackgroundInstall = enabled;
+                if (!persistSettings(settings_, values,
+                                     "native_background_install")) {
+                    nativeBgToggle_->setOn(previous, false);
+                    return;
+                }
+                if (enabled && values.torrserverUrl.empty()) {
+                    brls::Application::notify(
+                        tr("pipensx/native_install/need_torrserver_url"));
+                }
+                refreshDetail();
+            });
+        content_->addView(nativeBgToggle_);
+
+        nativeSysInstallCell_ = actionCell(
+            tr("pipensx/native_install/install_cell"),
+            tr("pipensx/settings/checking"),
+            [this] { onInstallNativeSysmodule(); });
+        nativeSysInstallCell_->setId("settings-native-sys-install");
+        content_->addView(nativeSysInstallCell_);
+
+        nativeSysUninstallCell_ = actionCell(
+            tr("pipensx/native_install/uninstall_cell"),
+            tr("pipensx/native_install/uninstall_detail"),
+            [this] { onUninstallNativeSysmodule(); });
+        nativeSysUninstallCell_->setId("settings-native-sys-uninstall");
+        nativeSysUninstallCell_->setVisibility(brls::Visibility::GONE);
+        content_->addView(nativeSysUninstallCell_);
+
+        nativeSysStatusValue_ =
+            addStatusRow(content_, tr("pipensx/native_install/status_row"));
+        nativeSysStatusValue_->setText(tr("pipensx/settings/checking"));
+
+        nativeSleepDownloadsCell_ = actionCell(
+            tr("pipensx/native_install/sleep_cell"),
+            tr("pipensx/settings/checking"),
+            [this] { onEnableSleepDownloads(); });
+        nativeSleepDownloadsCell_->setId("settings-native-sleep-downloads");
+        content_->addView(nativeSleepDownloadsCell_);
+
+        addNote(content_, tr("pipensx/native_install/section_hint"));
+
         if (ultraNxIndex_) {
             auto* spacer = new brls::Box();
             spacer->setHeight(12);
@@ -1007,11 +1065,15 @@ public:
 
     void onShown() override {
         applyValues();
+        refreshNativeStatusAsync();
     }
 
     void applyValues() override {
         if (keepUncached_ && settings_)
             keepUncached_->setOn(settings_->get().keepUncachedDebrid, false);
+        if (nativeBgToggle_ && settings_)
+            nativeBgToggle_->setOn(settings_->get().nativeBackgroundInstall,
+                                   false);
         if (ultraNxToggle_ && settings_)
             ultraNxToggle_->setOn(settings_->get().ultraNxEnabled, false);
         if (ultraNxPref_ && settings_)
@@ -1033,7 +1095,9 @@ public:
                     ? tr("pipensx/settings/debrid_not_linked", provider)
                     : tr("pipensx/settings/debrid_linked", provider));
         }
-        const bool showTorrServer = torrserverModeActive(settings_);
+        const bool showTorrServer = torrserverModeActive(settings_) ||
+                                    values.nativeBackgroundInstall ||
+                                    nativeInstallStatus_.exefsInstalled;
         const brls::Visibility torrserverVis =
             showTorrServer ? brls::Visibility::VISIBLE : brls::Visibility::GONE;
         if (torrserverUrl_) {
@@ -1086,6 +1150,7 @@ public:
                 cnt > 0 ? tr("pipensx/ultranx/index_count", cnt)
                         : tr("pipensx/ultranx/index_empty"));
         }
+        refreshNativeCells();
     }
 
 private:
@@ -1175,6 +1240,17 @@ private:
                                             "torrserver_url")) {
                             if (manager_)
                                 manager_->setTorrserverUrl(normalized);
+                            brls::async([this, alive, normalized] {
+                                NativeInstallService svc;
+                                if (svc.inspectInstallStatus().exefsInstalled) {
+                                    std::string ignored;
+                                    svc.syncConfig(normalized, ignored);
+                                }
+                                brls::sync([this, alive] {
+                                    if (alive->load())
+                                        refreshNativeStatusAsync();
+                                });
+                            });
                             brls::Application::notify(
                                 tr("pipensx/debrid/linked_notify"));
                         }
@@ -1182,6 +1258,293 @@ private:
                     });
                 });
             });
+    }
+
+    void refreshNativeCells() {
+        if (!nativeSysInstallCell_ || !nativeSysStatusValue_)
+            return;
+        if (nativeSleepDownloadsCell_) {
+            if (nativeBusy_) {
+                nativeSleepDownloadsCell_->setDetailText(
+                    tr("pipensx/native_install/working"));
+            } else if (!nativeStatusLoaded_) {
+                nativeSleepDownloadsCell_->setDetailText(
+                    tr("pipensx/settings/checking"));
+            } else {
+                nativeSleepDownloadsCell_->setDetailText(
+                    nativeInstallStatus_.sleepDownloadsEnabled
+                        ? tr("pipensx/native_install/sleep_enabled")
+                        : tr("pipensx/native_install/sleep_disabled"));
+            }
+        }
+        if (nativeBusy_) {
+            nativeSysInstallCell_->setDetailText(
+                tr("pipensx/native_install/working"));
+            return;
+        }
+        if (!nativeStatusLoaded_) {
+            nativeSysInstallCell_->setDetailText(tr("pipensx/settings/checking"));
+            nativeSysStatusValue_->setText(tr("pipensx/settings/checking"));
+            nativeSysStatusValue_->setTextColor(theme::textSecondary());
+            return;
+        }
+
+        const bool installed = nativeInstallStatus_.exefsInstalled;
+        const bool showUninstall = installed;
+        if (nativeSysUninstallCell_) {
+            if (!showUninstall &&
+                viewContains(nativeSysUninstallCell_,
+                             brls::Application::getCurrentFocus()))
+                brls::Application::giveFocus(nativeSysInstallCell_);
+            nativeSysUninstallCell_->setVisibility(
+                showUninstall ? brls::Visibility::VISIBLE
+                              : brls::Visibility::GONE);
+        }
+
+        if (!installed) {
+            nativeSysInstallCell_->setText(
+                tr("pipensx/native_install/install_cell"));
+            nativeSysInstallCell_->setDetailText(
+                nativeInstallStatus_.bundledAvailable
+                    ? tr("pipensx/native_install/not_installed")
+                    : tr("pipensx/native_install/bundle_missing"));
+            nativeSysStatusValue_->setText(
+                tr("pipensx/native_install/status_not_installed"));
+            nativeSysStatusValue_->setTextColor(theme::textSecondary());
+            return;
+        }
+
+        if (nativeInstallStatus_.updateAvailable) {
+            nativeSysInstallCell_->setText(
+                tr("pipensx/native_install/update_cell"));
+            nativeSysInstallCell_->setDetailText(
+                tr("pipensx/native_install/update_available"));
+        } else if (!nativeInstallStatus_.fullyInstalled()) {
+            nativeSysInstallCell_->setText(
+                tr("pipensx/native_install/repair_cell"));
+            nativeSysInstallCell_->setDetailText(
+                tr("pipensx/native_install/incomplete"));
+        } else {
+            nativeSysInstallCell_->setText(
+                tr("pipensx/native_install/reinstall_cell"));
+            nativeSysInstallCell_->setDetailText(
+                nativeLiveStatus_.reachable
+                    ? tr("pipensx/native_install/running_ver",
+                         nativeLiveStatus_.version.empty()
+                             ? std::string("OK")
+                             : nativeLiveStatus_.version)
+                    : tr("pipensx/native_install/restart_required_short"));
+        }
+
+        if (nativeLiveStatus_.reachable) {
+            std::string status = tr(
+                "pipensx/native_install/status_running",
+                nativeLiveStatus_.version.empty() ? std::string("OK")
+                                                  : nativeLiveStatus_.version,
+                nativeLiveStatus_.torrserverOk
+                    ? (nativeLiveStatus_.torrserverVersion.empty()
+                           ? std::string("TorrServer OK")
+                           : nativeLiveStatus_.torrserverVersion)
+                    : tr("pipensx/native_install/torrserver_offline"));
+            if (nativeLiveStatus_.activeStreams > 0 &&
+                nativeLiveStatus_.activeTotal > 0) {
+                const int pct = static_cast<int>(
+                    (nativeLiveStatus_.activeBytes * 100ULL) /
+                    nativeLiveStatus_.activeTotal);
+                status += " · " + std::to_string(pct) + "%";
+            }
+            nativeSysStatusValue_->setText(status);
+            nativeSysStatusValue_->setTextColor(
+                nativeLiveStatus_.torrserverOk ? theme::success()
+                                               : theme::warning());
+        } else {
+            nativeSysStatusValue_->setText(
+                tr("pipensx/native_install/status_stopped"));
+            nativeSysStatusValue_->setTextColor(theme::warning());
+        }
+    }
+
+    void refreshNativeStatusAsync() {
+        if (nativeProbeInFlight_)
+            return;
+        nativeProbeInFlight_ = true;
+        auto alive = alive_;
+        brls::async([this, alive] {
+            NativeInstallService svc;
+            NativeSysmoduleInstallStatus st = svc.inspectInstallStatus();
+            NativeSysmoduleLiveStatus live;
+            std::string err;
+            svc.probeLiveStatus(live, err);
+            brls::sync([this, alive, st = std::move(st),
+                        live = std::move(live)]() mutable {
+                if (!alive->load())
+                    return;
+                nativeProbeInFlight_ = false;
+                nativeStatusLoaded_ = true;
+                nativeInstallStatus_ = std::move(st);
+                nativeLiveStatus_ = std::move(live);
+                refreshDetail();
+            });
+        });
+    }
+
+    void onInstallNativeSysmodule() {
+        if (nativeBusy_)
+            return;
+        nativeBusy_ = true;
+        refreshNativeCells();
+        const std::string tsUrl = settings_->get().torrserverUrl;
+        auto alive = alive_;
+        brls::async([this, alive, tsUrl] {
+            NativeInstallService svc;
+            bool needsReboot = false;
+            std::string error;
+            const bool ok = svc.installSysmodule(tsUrl, needsReboot, error);
+            NativeSysmoduleInstallStatus st = svc.inspectInstallStatus();
+            NativeSysmoduleLiveStatus live;
+            std::string ignored;
+            svc.probeLiveStatus(live, ignored);
+            brls::sync([this, alive, ok, needsReboot, error = std::move(error),
+                        st = std::move(st), live = std::move(live)]() mutable {
+                if (!alive->load())
+                    return;
+                nativeBusy_ = false;
+                nativeStatusLoaded_ = true;
+                nativeInstallStatus_ = std::move(st);
+                nativeLiveStatus_ = std::move(live);
+                if (ok) {
+                    AppSettingsData values = settings_->get();
+                    if (!values.nativeBackgroundInstall) {
+                        values.nativeBackgroundInstall = true;
+                        if (persistSettings(settings_, values,
+                                            "native_background_install") &&
+                            nativeBgToggle_) {
+                            nativeBgToggle_->setOn(true, false);
+                        }
+                    }
+                    refreshDetail();
+                    auto* dlg = new brls::Dialog(tr(
+                        needsReboot
+                            ? "pipensx/native_install/installed_restart_body"
+                            : "pipensx/native_install/installed_ready_body"));
+                    dlg->addButton(tr("pipensx/common/ok"), [] {});
+                    dlg->open();
+                } else {
+                    refreshDetail();
+                    brls::Application::notify(
+                        error.empty()
+                            ? tr("pipensx/native_install/install_failed")
+                            : error);
+                }
+            });
+        });
+    }
+
+    void onUninstallNativeSysmodule() {
+        if (nativeBusy_)
+            return;
+        auto alive = alive_;
+        auto* dlg = new brls::Dialog(
+            tr("pipensx/native_install/uninstall_confirm_body"));
+        dlg->addButton(tr("pipensx/common/cancel"), [] {});
+        dlg->addButton(tr("pipensx/native_install/uninstall_cell"),
+                       [this, alive] {
+            if (!alive->load() || nativeBusy_)
+                return;
+            nativeBusy_ = true;
+            refreshNativeCells();
+            brls::async([this, alive] {
+                NativeInstallService svc;
+                std::string error;
+                const bool ok = svc.uninstallSysmodule(error);
+                NativeSysmoduleInstallStatus st = svc.inspectInstallStatus();
+                NativeSysmoduleLiveStatus live;
+                std::string ignored;
+                svc.probeLiveStatus(live, ignored);
+                brls::sync([this, alive, ok, error = std::move(error),
+                            st = std::move(st),
+                            live = std::move(live)]() mutable {
+                    if (!alive->load())
+                        return;
+                    nativeBusy_ = false;
+                    nativeStatusLoaded_ = true;
+                    nativeInstallStatus_ = std::move(st);
+                    nativeLiveStatus_ = std::move(live);
+                    if (ok) {
+                        AppSettingsData values = settings_->get();
+                        if (values.nativeBackgroundInstall) {
+                            values.nativeBackgroundInstall = false;
+                            if (persistSettings(settings_, values,
+                                                "native_background_install") &&
+                                nativeBgToggle_) {
+                                nativeBgToggle_->setOn(false, false);
+                            }
+                        }
+                        brls::Application::notify(tr(
+                            "pipensx/native_install/uninstalled_notify"));
+                    } else if (!error.empty()) {
+                        brls::Application::notify(error);
+                    }
+                    refreshDetail();
+                });
+            });
+        });
+        dlg->open();
+    }
+
+    void onEnableSleepDownloads() {
+        if (nativeBusy_)
+            return;
+        if (nativeStatusLoaded_ && nativeInstallStatus_.sleepDownloadsEnabled) {
+            brls::Application::notify(
+                tr("pipensx/native_install/sleep_already_enabled"));
+            return;
+        }
+        auto alive = alive_;
+        auto* dlg = new brls::Dialog(
+            tr("pipensx/native_install/sleep_confirm_body"));
+        dlg->addButton(tr("pipensx/common/cancel"), [] {});
+        dlg->addButton(tr("pipensx/native_install/sleep_cell"),
+                       [this, alive] {
+            if (!alive->load() || nativeBusy_)
+                return;
+            nativeBusy_ = true;
+            refreshNativeCells();
+            brls::async([this, alive] {
+                NativeInstallService svc;
+                bool needsReboot = false;
+                std::string error;
+                const bool ok = svc.enableSleepDownloads(needsReboot, error);
+                NativeSysmoduleInstallStatus st = svc.inspectInstallStatus();
+                brls::sync([this, alive, ok, needsReboot,
+                            error = std::move(error),
+                            st = std::move(st)]() mutable {
+                    if (!alive->load())
+                        return;
+                    nativeBusy_ = false;
+                    nativeStatusLoaded_ = true;
+                    nativeInstallStatus_ = std::move(st);
+                    refreshDetail();
+                    if (ok) {
+                        if (needsReboot) {
+                            auto* info = new brls::Dialog(tr(
+                                "pipensx/native_install/sleep_enabled_restart_body"));
+                            info->addButton(tr("pipensx/common/ok"), [] {});
+                            info->open();
+                        } else {
+                            brls::Application::notify(tr(
+                                "pipensx/native_install/sleep_already_enabled"));
+                        }
+                    } else {
+                        brls::Application::notify(
+                            error.empty()
+                                ? tr("pipensx/native_install/sleep_enable_failed")
+                                : error);
+                    }
+                });
+            });
+        });
+        dlg->open();
     }
 
     AppSettings* settings_;
@@ -1193,11 +1556,21 @@ private:
         std::make_shared<std::atomic<uint64_t>>(0);
     bool torrserverValidating_ = false;
     bool ultraNxRefreshing_ = false;
+    bool nativeProbeInFlight_ = false;
+    bool nativeStatusLoaded_ = false;
+    bool nativeBusy_ = false;
+    NativeSysmoduleInstallStatus nativeInstallStatus_;
+    NativeSysmoduleLiveStatus nativeLiveStatus_;
     brls::DetailCell* downloadSource_ = nullptr;
     brls::DetailCell* torrserverUrl_ = nullptr;
     brls::Label* torrserverUrlHint_ = nullptr;
     brls::BooleanCell* keepUncached_ = nullptr;
     brls::Label* keepUncachedHint_ = nullptr;
+    brls::BooleanCell* nativeBgToggle_ = nullptr;
+    brls::DetailCell* nativeSysInstallCell_ = nullptr;
+    brls::DetailCell* nativeSysUninstallCell_ = nullptr;
+    brls::DetailCell* nativeSleepDownloadsCell_ = nullptr;
+    brls::Label* nativeSysStatusValue_ = nullptr;
     brls::BooleanCell* ultraNxToggle_ = nullptr;
     brls::DetailCell* ultraNxAccount_ = nullptr;
     brls::DetailCell* ultraNxIndexCell_ = nullptr;

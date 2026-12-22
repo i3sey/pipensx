@@ -63,6 +63,7 @@ extern "C" {
 #include "ui/catalog/catalog_view.hpp"
 #include "ui/catalog/collections_tab.hpp"
 #include "ui/homebrew/homebrew_view.hpp"
+#include "ui/sysmodules/sysmodules_view.hpp"
 #include "ui/retro/retro_view.hpp"
 #include "ui/common/async_image.hpp"
 #include "ui/common/burn_in_saver.hpp"
@@ -288,6 +289,10 @@ public:
         tabs->addNavTab(tr("pipensx/nav/homebrew"), NavIconType::Homebrew,
                         [manager, settings, metadata] {
             return new pipensx::ui::HomebrewView(manager->rootPath(), "sdmc:", settings, metadata);
+        });
+        tabs->addNavTab(tr("pipensx/nav/sysmodules"), NavIconType::Sysmodules,
+                        [manager, settings] {
+            return new pipensx::ui::SysmodulesView(manager->rootPath(), "sdmc:", settings);
         });
         tabs->addNavTab(tr("pipensx/nav/autorun"), NavIconType::AutoRun,
                         [this, manager, catalog, metadata, installed,
