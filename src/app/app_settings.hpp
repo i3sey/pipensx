@@ -117,6 +117,7 @@ struct AppSettingsData {
     // freshness badge and the "not today" auto-refresh — distinct from
     // lastCatalogRefreshMs, which is monotonic now_ms() for the daily gate.
     uint64_t lastCatalogRefreshWallSec = 0;
+    uint64_t lastCollectionsRefreshWallSec = 0;
     uint64_t lastMetadataRefreshMs = 0;
     StreamSelection streamSelection = StreamSelection::AllFiles;
     InstallLocation installLocation = InstallLocation::SdCard;

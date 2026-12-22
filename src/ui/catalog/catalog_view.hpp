@@ -1782,6 +1782,38 @@ private:
             wallSec != 0 && isLocalToday(static_cast<int64_t>(wallSec)),
             snapshot > 0 && isLocalToday(snapshot));
         refreshSources(catalogDue, false, false);
+        refreshCollectionsIfDue();
+    }
+
+    void refreshCollectionsIfDue() {
+        if (!userCollections_ || !settings_)
+            return;
+        const uint64_t lastWall = settings_->get().lastCollectionsRefreshWallSec;
+        if (lastWall != 0 && isLocalToday(static_cast<int64_t>(lastWall)))
+            return;
+        if (collectionsRefreshInFlight_)
+            return;
+        collectionsRefreshInFlight_ = true;
+        auto alive = alive_;
+        UserCollectionsService* cols = userCollections_;
+        AppSettings* settings = settings_;
+        const std::string proxy = settings->get().proxyUrl;
+        brls::async([this, alive, cols, settings, proxy] {
+            std::string err;
+            const bool ok = cols->refreshCommunityIndex(proxy, err);
+            brls::sync([this, alive, settings, ok] {
+                if (!alive->load())
+                    return;
+                collectionsRefreshInFlight_ = false;
+                if (ok && settings) {
+                    AppSettingsData values = settings->get();
+                    values.lastCollectionsRefreshWallSec =
+                        static_cast<uint64_t>(time(nullptr));
+                    std::string saveErr;
+                    settings->update(values, saveErr);
+                }
+            });
+        });
     }
 
     void notifyRefreshResult(bool fetchCatalog, bool fetchMetadata,
@@ -2255,6 +2287,7 @@ private:
     std::unordered_set<std::string> favoriteHashes_;
     std::unordered_set<std::string> pendingInstalledHashes_;
     bool installedRefreshInFlight_ = false;
+    bool collectionsRefreshInFlight_ = false;
     bool liveStateInitialized_ = false;
     static constexpr uint64_t kStorageRefreshIntervalMs = 2000;
     StorageSpaceSnapshot storage_;

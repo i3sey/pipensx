@@ -933,6 +933,18 @@ int main() {
     testSlowSkipHoursAndTracker();
     testLowBatteryPausePolicy();
     cleanup();
+    cleanup();
+    {
+        AppSettings settings(SettingsPath, LegacyPath);
+        assert(settings.get().lastCollectionsRefreshWallSec == 0);
+        auto values = settings.get();
+        values.lastCollectionsRefreshWallSec = 1700000123;
+        std::string error;
+        assert(settings.update(values, error));
+        AppSettings restored(SettingsPath, LegacyPath);
+        assert(restored.load(error));
+        assert(restored.get().lastCollectionsRefreshWallSec == 1700000123);
+    }
     std::puts("app settings tests passed");
     return 0;
 }

@@ -645,6 +645,35 @@ UserCollectionsService::HttpResult defaultCurlTransport(
     curl_easy_setopt(curl, CURLOPT_HEADERDATA, &result.etag);
     curl_easy_setopt(curl, CURLOPT_USERAGENT, "pipensx-collections/1");
 
+    struct ProgressState {
+        const UserCollectionsService::ProgressCallback* cb = nullptr;
+        uint64_t lastMs = 0;
+        bool sentIndeterminate = false;
+    } progState{req.onProgress ? &req.onProgress : nullptr, 0, false};
+    if (progState.cb) {
+        curl_easy_setopt(curl, CURLOPT_NOPROGRESS, 0L);
+        curl_easy_setopt(curl, CURLOPT_XFERINFOFUNCTION,
+            +[](void* opaque, curl_off_t dltotal, curl_off_t dlnow, curl_off_t, curl_off_t) -> int {
+                auto* st = static_cast<ProgressState*>(opaque);
+                if (!st || !st->cb) return 0;
+                const uint64_t now = now_ms();
+                if (dltotal > 0) {
+                    const float p = std::clamp(
+                        static_cast<float>(dlnow) / static_cast<float>(dltotal),
+                        0.0f, 0.99f);
+                    if (now - st->lastMs >= 80 || dlnow == dltotal) {
+                        st->lastMs = now;
+                        (*st->cb)(p);
+                    }
+                } else if (!st->sentIndeterminate) {
+                    st->sentIndeterminate = true;
+                    (*st->cb)(-1.0f);
+                }
+                return 0;
+            });
+        curl_easy_setopt(curl, CURLOPT_XFERINFODATA, &progState);
+    }
+
     curlPinScheme(curl, req.url);
     curlApplyTrustedSsl(curl);
     if (!req.proxyUrl.empty()) {
@@ -1726,8 +1755,10 @@ std::optional<std::vector<std::string>> UserCollectionsService::resolveTitleIds(
 }
 
 bool UserCollectionsService::refreshCommunityIndex(const std::string& proxyUrl,
-                                                   std::string& outError) {
+                                                   std::string& outError,
+                                                   ProgressCallback progress) {
     outError.clear();
+    if (progress) progress(-1.0f);
     std::string baseUrl;
     std::string mirror;
     std::string etag;
@@ -1745,6 +1776,7 @@ bool UserCollectionsService::refreshCommunityIndex(const std::string& proxyUrl,
         req.method = "GET";
         req.url = url;
         req.proxyUrl = proxyUrl;
+        req.onProgress = progress;
         if (isPrimary && !etag.empty())
             req.headers.push_back("If-None-Match: " + etag);
 

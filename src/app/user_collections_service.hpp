@@ -61,12 +61,15 @@ public:
     static constexpr size_t kMaxCollectionsPerPubkey = 20;
     static constexpr size_t kMaxRequestBodyBytes = 32768;
 
+    using ProgressCallback = std::function<void(float progress)>;
+
     struct HttpRequest {
         std::string method;
         std::string url;
         std::string body;
         std::vector<std::string> headers;
         std::string proxyUrl;
+        ProgressCallback onProgress;
     };
 
     struct HttpResult {
@@ -226,8 +229,10 @@ public:
 
     // Fetches GET /v1/index.json (with If-None-Match ETag), falling back to
     // mirrorUrl on failure. Saves cache atomically on update.
+    // Optional `progress` receives -1 for indeterminate or 0..1 when Content-Length is known.
     bool refreshCommunityIndex(const std::string& proxyUrl,
-                               std::string& outError);
+                               std::string& outError,
+                               ProgressCallback progress = {});
 
     // Signs POST /v1/collections (or PUT /v1/collections/<remote_id> if already
     // published), handles HTTP 401 clock_skew auto-retry once, updates local

@@ -139,6 +139,8 @@ bool parseSettings(const std::string& text, AppSettingsData& values,
                       values.lastCatalogRefreshMs, error) ||
         !readUnsigned(root, "last_catalog_refresh_wall_sec",
                       values.lastCatalogRefreshWallSec, error) ||
+        !readUnsigned(root, "last_collections_refresh_wall_sec",
+                      values.lastCollectionsRefreshWallSec, error) ||
         !readUnsigned(root, "last_metadata_refresh_ms",
                       values.lastMetadataRefreshMs, error) ||
         !readString(root, "stream_selection", selection, error) ||
@@ -359,6 +361,7 @@ std::string serializeSettings(const AppSettingsData& values) {
     root["refresh_catalog_on_launch"] = values.refreshCatalogOnLaunch;
     root["last_catalog_refresh_ms"] = values.lastCatalogRefreshMs;
     root["last_catalog_refresh_wall_sec"] = values.lastCatalogRefreshWallSec;
+    root["last_collections_refresh_wall_sec"] = values.lastCollectionsRefreshWallSec;
     root["last_metadata_refresh_ms"] = values.lastMetadataRefreshMs;
     root["stream_selection"] = streamSelectionName(values.streamSelection);
     root["install_location"] = installLocationName(values.installLocation);
@@ -540,6 +543,7 @@ bool AppSettingsData::operator==(const AppSettingsData& other) const {
            refreshCatalogOnLaunch == other.refreshCatalogOnLaunch &&
            lastCatalogRefreshMs == other.lastCatalogRefreshMs &&
            lastCatalogRefreshWallSec == other.lastCatalogRefreshWallSec &&
+           lastCollectionsRefreshWallSec == other.lastCollectionsRefreshWallSec &&
            lastMetadataRefreshMs == other.lastMetadataRefreshMs &&
            streamSelection == other.streamSelection &&
            installLocation == other.installLocation &&

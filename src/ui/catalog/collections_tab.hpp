@@ -1714,6 +1714,58 @@ private:
     std::unordered_map<std::string, CatalogEntry> resolvedEntries_;
 };
 
+// Thin 3px horizontal progress bar for community catalog refreshes.
+// Draws a sliding indeterminate indicator when progress < 0, or a filled
+// percentage bar when progress is in [0, 1].
+class RefreshProgressBar : public brls::View {
+public:
+    RefreshProgressBar() {
+        setHeight(3.0f);
+        setWidthPercentage(100.0f);
+        setFocusable(false);
+        setShrink(0.0f);
+    }
+
+    void setProgress(float p) {
+        progress_ = p;
+    }
+
+    void draw(NVGcontext* vg, float x, float y, float width, float height,
+              brls::Style, brls::FrameContext*) override {
+        if (width <= 0.0f || height <= 0.0f)
+            return;
+        const float r = height * 0.5f;
+        nvgBeginPath(vg);
+        nvgRoundedRect(vg, x, y, width, height, r);
+        nvgFillColor(vg, nvgTransRGBA(theme::meterBorder(), 96));
+        nvgFill(vg);
+
+        if (progress_ >= 0.0f) {
+            const float clamped = std::clamp(progress_, 0.0f, 1.0f);
+            const float fillW = std::max(height, width * clamped);
+            nvgBeginPath(vg);
+            nvgRoundedRect(vg, x, y, fillW, height, r);
+            nvgFillColor(vg, theme::accent());
+            nvgFill(vg);
+        } else {
+            const float segW = std::max(32.0f, width * 0.28f);
+            const float cycle = std::fmod(static_cast<float>(now_ms()) / 950.0f, 1.0f);
+            const float offset = (width + segW) * cycle - segW;
+            const float drawX = std::max(x, x + offset);
+            const float drawEnd = std::min(x + width, x + offset + segW);
+            if (drawEnd > drawX) {
+                nvgBeginPath(vg);
+                nvgRoundedRect(vg, drawX, y, drawEnd - drawX, height, r);
+                nvgFillColor(vg, theme::accent());
+                nvgFill(vg);
+            }
+        }
+    }
+
+private:
+    float progress_ = -1.0f;
+};
+
 // Dedicated top-level Collections tab styled as a 2-column storefront gallery
 // with 4-tile cover collage previews and focus preservation across refreshes.
 // Performs zero SD or network I/O in its constructor.
@@ -1781,6 +1833,13 @@ public:
 
         addView(topBar);
 
+        progressBar_ = new RefreshProgressBar();
+        progressBar_->setMarginLeft(gridLeft);
+        progressBar_->setMarginRight(gridRight);
+        progressBar_->setMarginBottom(4.0f);
+        progressBar_->setVisibility(brls::Visibility::GONE);
+        addView(progressBar_);
+
         scroll_ = new StickScrollingFrame();
         scroll_->setGrow(1.0f);
         scroll_->setShrink(1.0f);
@@ -1822,7 +1881,10 @@ public:
             scroll_->setContentOffsetY(0.0f, false);
         if (!initialAutoRefreshStarted_ && ctx_.userCollections) {
             initialAutoRefreshStarted_ = true;
-            refreshCommunityAsync(/*silent=*/true);
+            const uint64_t lastWall =
+                ctx_.settings ? ctx_.settings->get().lastCollectionsRefreshWallSec : 0;
+            if (lastWall == 0 || !isLocalToday(static_cast<int64_t>(lastWall)))
+                refreshCommunityAsync(/*silent=*/true);
         }
     }
 
@@ -1892,6 +1954,12 @@ private:
     void setNetworkBusy(bool busy, const std::string& status = {}) {
         networkBusy_ = busy;
         lastStatus_ = status;
+        if (progressBar_) {
+            if (busy)
+                progressBar_->setProgress(-1.0f);
+            progressBar_->setVisibility(
+                busy ? brls::Visibility::VISIBLE : brls::Visibility::GONE);
+        }
         updateStatusLabel();
     }
 
@@ -2563,13 +2631,35 @@ private:
         setNetworkBusy(true, tr("pipensx/collections/refreshing"));
         const std::string proxy = currentProxyUrl();
         UserCollectionsService* cols = ctx_.userCollections;
+        AppSettings* settings = ctx_.settings;
         auto alive = alive_;
-        brls::async([this, alive, cols, proxy, silent] {
+        brls::async([this, alive, cols, settings, proxy, silent] {
             std::string err;
-            const bool ok = cols->refreshCommunityIndex(proxy, err);
-            brls::sync([this, alive, ok, err, silent] {
+            auto onProgress = [this, alive](float p) {
+                brls::sync([this, alive, p] {
+                    if (!alive->load() || !networkBusy_)
+                        return;
+                    if (progressBar_)
+                        progressBar_->setProgress(p);
+                    if (p >= 0.0f && statusLabel_) {
+                        const int pct = static_cast<int>(std::clamp(p, 0.0f, 1.0f) * 100.0f);
+                        statusLabel_->setText(
+                            tr("pipensx/collections/refreshing") + " " +
+                            std::to_string(pct) + "%");
+                    }
+                });
+            };
+            const bool ok = cols->refreshCommunityIndex(proxy, err, onProgress);
+            brls::sync([this, alive, settings, ok, err, silent] {
                 if (!alive->load())
                     return;
+                if (ok && settings) {
+                    AppSettingsData values = settings->get();
+                    values.lastCollectionsRefreshWallSec =
+                        static_cast<uint64_t>(time(nullptr));
+                    std::string saveErr;
+                    settings->update(values, saveErr);
+                }
                 setNetworkBusy(false, ok || silent ? std::string() : formatCollectionError(err));
                 if (!silent) {
                     brls::Application::notify(
@@ -2598,6 +2688,7 @@ private:
     std::string searchQuery_;
     std::vector<brls::Button*> topButtons_;
     brls::Label* statusLabel_ = nullptr;
+    RefreshProgressBar* progressBar_ = nullptr;
     StickScrollingFrame* scroll_ = nullptr;
     brls::Box* listBox_ = nullptr;
 
