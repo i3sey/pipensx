@@ -22,6 +22,7 @@
 #include "app/game_metadata_service.hpp"
 #include "app/native_install_service.hpp"
 #include "ui/common/async_image.hpp"
+#include "ui/common/stick_scrolling_frame.hpp"
 #include "ui/common/ui_helpers.hpp"
 #include "ui/i18n.hpp"
 #include "ui/theme.hpp"
@@ -44,16 +45,22 @@ public:
         headerRow->setJustifyContent(brls::JustifyContent::SPACE_BETWEEN);
         headerRow->setAlignItems(brls::AlignItems::CENTER);
         headerRow->setMarginBottom(6);
+        headerRow->setShrink(0.0f);
         headerRow->setFocusable(false);
 
         auto* title = new brls::Label();
         title->setText(tr("pipensx/eshop/downloads_title"));
         title->setFontSize(theme::kFontHeading);
         title->setSingleLine(true);
+        title->setGrow(1.0f);
+        title->setShrink(1.0f);
+        title->setMinWidth(0.0f);
+        title->setMarginRight(12);
         headerRow->addView(title);
 
         auto* pillsRow = new brls::Box(brls::Axis::ROW);
         pillsRow->setAlignItems(brls::AlignItems::CENTER);
+        pillsRow->setShrink(0.0f);
         pillsRow->setFocusable(false);
         sysPill_ = makeStatusPill(pillsRow, "Sysmodule");
         tsPill_ = makeStatusPill(pillsRow, "TorrServer");
@@ -66,47 +73,56 @@ public:
         subtitle->setFontSize(theme::kFontCaption);
         subtitle->setTextColor(theme::textSecondary());
         subtitle->setSingleLine(true);
+        subtitle->setShrink(0.0f);
         subtitle->setMarginBottom(14);
         addView(subtitle);
 
-        // Scrollable task list
-        scrollFrame_ = new brls::ScrollingFrame();
+        // Scrollable task list (CENTERED scrolling + right-stick support)
+        scrollFrame_ = new StickScrollingFrame();
         scrollFrame_->setGrow(1.0f);
+        scrollFrame_->setShrink(1.0f);
+        scrollFrame_->setMinHeight(0.0f);
         scrollFrame_->setMarginBottom(14);
 
         listContainer_ = new brls::Box(brls::Axis::COLUMN);
         listContainer_->setWidthPercentage(100);
-        listContainer_->setPadding(2, 4, 2, 4);
+        // Reserve right gutter for Borealis's scrolling indicator so it never
+        // overlaps task cards or their focus outlines.
+        listContainer_->setPadding(4, 24, 4, 4);
         listContainer_->setFocusable(false);
         scrollFrame_->setContentView(listContainer_);
         addView(scrollFrame_);
 
         // Bottom actions
-        auto* actions = new brls::Box(brls::Axis::ROW);
-        actions->setAlignItems(brls::AlignItems::CENTER);
-        actions->setFocusable(false);
+        actionsBox_ = new brls::Box(brls::Axis::ROW);
+        actionsBox_->setAlignItems(brls::AlignItems::CENTER);
+        actionsBox_->setShrink(0.0f);
+        actionsBox_->setFocusable(false);
 
         refreshBtn_ = new theme::Button();
-        refreshBtn_->setStyle(&brls::BUTTONSTYLE_PRIMARY);
+        refreshBtn_->setStyle(&brls::BUTTONSTYLE_DEFAULT);
         refreshBtn_->setText(tr("pipensx/common/refresh"));
         refreshBtn_->setHeight(44);
         refreshBtn_->setMarginRight(14);
+        refreshBtn_->setShrink(0.0f);
         refreshBtn_->registerClickAction([this](brls::View*) {
             refreshAsync();
             return true;
         });
-        actions->addView(refreshBtn_);
+        actionsBox_->addView(refreshBtn_);
 
         homeBtn_ = new theme::Button();
+        homeBtn_->setStyle(&brls::BUTTONSTYLE_DEFAULT);
         homeBtn_->setText(tr("pipensx/eshop/go_home"));
         homeBtn_->setHeight(44);
+        homeBtn_->setShrink(0.0f);
         homeBtn_->registerClickAction([](brls::View*) {
             requestReturnToHome();
             return true;
         });
-        actions->addView(homeBtn_);
+        actionsBox_->addView(homeBtn_);
 
-        addView(actions);
+        addView(actionsBox_);
 
         timer_.setCallback([this] { refreshAsync(); });
     }
@@ -118,6 +134,8 @@ public:
 
     void willAppear(bool resetState) override {
         brls::Box::willAppear(resetState);
+        if (cardOrder_.empty())
+            initialFocusClaimed_ = false;
         refreshAsync();
         timer_.start(2500);
     }
@@ -135,6 +153,21 @@ public:
         }
         return refreshBtn_ ? static_cast<brls::View*>(refreshBtn_)
                            : brls::Box::getDefaultFocus();
+    }
+
+    brls::View* getNextFocus(brls::FocusDirection direction,
+                             brls::View* currentView) override {
+        if (direction == brls::FocusDirection::UP &&
+            currentView == actionsBox_) {
+            if (!cardOrder_.empty()) {
+                auto it = cards_.find(cardOrder_.back());
+                if (it != cards_.end() && it->second.card)
+                    return it->second.card;
+            }
+            if (hasParent())
+                return getParent()->getNextFocus(direction, this);
+        }
+        return brls::Box::getNextFocus(direction, currentView);
     }
 
 private:
@@ -205,6 +238,7 @@ private:
         pill.box->setCornerRadius(theme::kRadiusSmall);
         pill.box->setPadding(5, 10, 5, 10);
         pill.box->setMarginLeft(8);
+        pill.box->setShrink(0.0f);
         pill.box->setFocusable(false);
 
         pill.label = new brls::Label();
@@ -212,6 +246,7 @@ private:
         pill.label->setFontSize(theme::kFontCaption);
         pill.label->setTextColor(theme::textSecondary());
         pill.label->setSingleLine(true);
+        pill.label->setShrink(0.0f);
         pill.box->addView(pill.label);
 
         parent->addView(pill.box);
@@ -371,6 +406,7 @@ private:
         w.card->setPadding(12, 16, 12, 14);
         w.card->setMarginBottom(10);
         w.card->setAlignItems(brls::AlignItems::CENTER);
+        w.card->setShrink(0.0f);
         w.card->setFocusable(true);
 
         std::string title;
@@ -387,6 +423,7 @@ private:
         coverWrap->setBackgroundColor(theme::track());
         coverWrap->setClipsToBounds(true);
         coverWrap->setMarginRight(14);
+        coverWrap->setShrink(0.0f);
         coverWrap->setFocusable(false);
 
         w.cover = new AsyncRgbaImage();
@@ -406,6 +443,8 @@ private:
         // Info column
         auto* col = new brls::Box(brls::Axis::COLUMN);
         col->setGrow(1.0f);
+        col->setShrink(1.0f);
+        col->setMinWidth(0.0f);
         col->setFocusable(false);
 
         // Top line: title + badges
@@ -413,6 +452,8 @@ private:
         topRow->setJustifyContent(brls::JustifyContent::SPACE_BETWEEN);
         topRow->setAlignItems(brls::AlignItems::CENTER);
         topRow->setMarginBottom(4);
+        topRow->setShrink(0.0f);
+        topRow->setMinWidth(0.0f);
         topRow->setFocusable(false);
 
         w.titleLabel = new brls::Label();
@@ -421,21 +462,26 @@ private:
         w.titleLabel->setTextColor(theme::textPrimary());
         w.titleLabel->setSingleLine(true);
         w.titleLabel->setGrow(1.0f);
+        w.titleLabel->setShrink(1.0f);
+        w.titleLabel->setMinWidth(0.0f);
         w.titleLabel->setMarginRight(10);
         topRow->addView(w.titleLabel);
 
         auto* badges = new brls::Box(brls::Axis::ROW);
         badges->setAlignItems(brls::AlignItems::CENTER);
+        badges->setShrink(0.0f);
         badges->setFocusable(false);
 
         w.sourceBadgeBox = new brls::Box();
         w.sourceBadgeBox->setCornerRadius(theme::kRadiusSmall);
         w.sourceBadgeBox->setPadding(2, 8, 2, 8);
         w.sourceBadgeBox->setMarginRight(6);
+        w.sourceBadgeBox->setShrink(0.0f);
         w.sourceBadgeBox->setFocusable(false);
         w.sourceBadge = new brls::Label();
         w.sourceBadge->setFontSize(theme::kFontCaption);
         w.sourceBadge->setSingleLine(true);
+        w.sourceBadge->setShrink(0.0f);
         w.sourceBadgeBox->addView(w.sourceBadge);
         badges->addView(w.sourceBadgeBox);
 
@@ -444,11 +490,13 @@ private:
         pkgBox->setCornerRadius(theme::kRadiusSmall);
         pkgBox->setPadding(2, 8, 2, 8);
         pkgBox->setMarginRight(8);
+        pkgBox->setShrink(0.0f);
         pkgBox->setFocusable(false);
         w.pkgBadge = new brls::Label();
         w.pkgBadge->setFontSize(theme::kFontCaption);
         w.pkgBadge->setTextColor(theme::textSecondary());
         w.pkgBadge->setSingleLine(true);
+        w.pkgBadge->setShrink(0.0f);
         pkgBox->addView(w.pkgBadge);
         badges->addView(pkgBox);
 
@@ -456,6 +504,7 @@ private:
         w.sizeLabel->setFontSize(theme::kFontCaption);
         w.sizeLabel->setTextColor(theme::textSecondary());
         w.sizeLabel->setSingleLine(true);
+        w.sizeLabel->setShrink(0.0f);
         badges->addView(w.sizeLabel);
 
         topRow->addView(badges);
@@ -466,11 +515,16 @@ private:
         metaRow->setJustifyContent(brls::JustifyContent::SPACE_BETWEEN);
         metaRow->setAlignItems(brls::AlignItems::CENTER);
         metaRow->setMarginBottom(6);
+        metaRow->setShrink(0.0f);
+        metaRow->setMinWidth(0.0f);
         metaRow->setFocusable(false);
 
         w.stageLabel = new brls::Label();
         w.stageLabel->setFontSize(theme::kFontCaption);
         w.stageLabel->setSingleLine(true);
+        w.stageLabel->setGrow(1.0f);
+        w.stageLabel->setShrink(1.0f);
+        w.stageLabel->setMinWidth(0.0f);
         w.stageLabel->setMarginRight(12);
         metaRow->addView(w.stageLabel);
 
@@ -478,6 +532,7 @@ private:
         w.metricsLabel->setFontSize(theme::kFontCaption);
         w.metricsLabel->setTextColor(theme::textSecondary());
         w.metricsLabel->setSingleLine(true);
+        w.metricsLabel->setShrink(0.0f);
         metaRow->addView(w.metricsLabel);
         col->addView(metaRow);
 
@@ -487,6 +542,7 @@ private:
         w.progressTrack->setCornerRadius(3);
         w.progressTrack->setBackgroundColor(theme::track());
         w.progressTrack->setClipsToBounds(true);
+        w.progressTrack->setShrink(0.0f);
         w.progressTrack->setFocusable(false);
 
         w.progressFill = new brls::Box();
@@ -517,16 +573,21 @@ private:
         return w;
     }
 
+    static void setLabelText(brls::Label* label, const std::string& text) {
+        if (label && label->getFullText() != text)
+            label->setText(text);
+    }
+
     void updateTaskCard(TaskCardWidgets& w,
                         const GroupedTask& g,
                         const NativeSysmoduleLiveStatus& live) {
         // Source badge
         if (g.direct) {
-            w.sourceBadge->setText("notUltraNX");
+            setLabelText(w.sourceBadge, "notUltraNX");
             w.sourceBadge->setTextColor(theme::accent());
             w.sourceBadgeBox->setBackgroundColor(nvgRGBA(45, 115, 220, 48));
         } else {
-            w.sourceBadge->setText("TorrServer");
+            setLabelText(w.sourceBadge, "TorrServer");
             w.sourceBadge->setTextColor(theme::success());
             w.sourceBadgeBox->setBackgroundColor(nvgRGBA(46, 170, 110, 48));
         }
@@ -541,9 +602,10 @@ private:
             pkg = tr("pipensx/eshop/pkg_base");
         if (g.isNsz)
             pkg += " · NSZ";
-        w.pkgBadge->setText(pkg);
+        setLabelText(w.pkgBadge, pkg);
 
-        w.sizeLabel->setText(g.totalSize > 0 ? formatBytes(g.totalSize) : "—");
+        setLabelText(w.sizeLabel,
+                     g.totalSize > 0 ? formatBytes(g.totalSize) : "—");
 
         const bool isActive =
             live.reachable && live.activeStreams > 0 &&
@@ -551,9 +613,9 @@ private:
             baseTidOf(live.activeTid) == g.baseTitleId;
 
         if (!isActive) {
-            w.stageLabel->setText(tr("pipensx/eshop/stage_queued"));
+            setLabelText(w.stageLabel, tr("pipensx/eshop/stage_queued"));
             w.stageLabel->setTextColor(theme::textSecondary());
-            w.metricsLabel->setText(toUpperHex(g.baseTitleId));
+            setLabelText(w.metricsLabel, toUpperHex(g.baseTitleId));
             w.progressFill->setWidthPercentage(0);
             w.progressFill->setBackgroundColor(theme::track());
             return;
@@ -565,9 +627,10 @@ private:
                 std::max(0.0f,
                          static_cast<float>(live.ffDone * 100.0 /
                                             static_cast<double>(live.ffTarget))));
-            w.stageLabel->setText(
-                tr("pipensx/eshop/stage_fast_forward",
-                   formatBytes(live.ffDone), formatBytes(live.ffTarget)));
+            setLabelText(w.stageLabel,
+                         tr("pipensx/eshop/stage_fast_forward",
+                            formatBytes(live.ffDone),
+                            formatBytes(live.ffTarget)));
             w.stageLabel->setTextColor(theme::warning());
             w.progressFill->setWidthPercentage(pct);
             w.progressFill->setBackgroundColor(theme::warning());
@@ -581,12 +644,13 @@ private:
                     m += " · " + formatEtaSeconds(remSec);
                 }
             }
-            w.metricsLabel->setText(m);
+            setLabelText(w.metricsLabel, m);
             return;
         }
 
         if (live.activePhase == "reconnecting") {
-            w.stageLabel->setText(
+            setLabelText(
+                w.stageLabel,
                 tr("pipensx/eshop/stage_reconnecting",
                    std::to_string(std::max<uint32_t>(1u, live.retryCount))));
             w.stageLabel->setTextColor(theme::warning());
@@ -596,17 +660,18 @@ private:
                     static_cast<float>(live.activeBytes * 100.0 /
                                        static_cast<double>(live.activeTotal)));
                 w.progressFill->setWidthPercentage(pct);
-                w.metricsLabel->setText(formatBytes(live.activeBytes) + " / " +
-                                        formatBytes(live.activeTotal));
+                setLabelText(w.metricsLabel, formatBytes(live.activeBytes) +
+                                                 " / " +
+                                                 formatBytes(live.activeTotal));
             } else {
-                w.metricsLabel->setText("");
+                setLabelText(w.metricsLabel, "");
             }
             w.progressFill->setBackgroundColor(theme::warning());
             return;
         }
 
         // Normal streaming
-        w.stageLabel->setText(tr("pipensx/eshop/downloads_streaming"));
+        setLabelText(w.stageLabel, tr("pipensx/eshop/downloads_streaming"));
         w.stageLabel->setTextColor(theme::accent());
         w.progressFill->setBackgroundColor(theme::accent());
 
@@ -629,45 +694,46 @@ private:
                     m += " · " + formatEtaSeconds(remSec);
                 }
             }
-            w.metricsLabel->setText(m);
+            setLabelText(w.metricsLabel, m);
         } else {
             w.progressFill->setWidthPercentage(0);
-            w.metricsLabel->setText(
+            setLabelText(
+                w.metricsLabel,
                 live.activeSpeedBps > 0 ? formatSpeed(live.activeSpeedBps) : "");
         }
     }
 
     void wireNavigation() {
-        if (!refreshBtn_)
+        if (!refreshBtn_ || cardOrder_.empty())
             return;
-        if (cardOrder_.empty()) {
-            refreshBtn_->setCustomNavigationRoute(brls::FocusDirection::UP,
-                                                  nullptr);
-            if (homeBtn_)
-                homeBtn_->setCustomNavigationRoute(brls::FocusDirection::UP,
-                                                   nullptr);
-            return;
-        }
+        // Wire explicit UP/DOWN routes between consecutive cards and from the
+        // last card down to the bottom actions. Never pass nullptr to
+        // setCustomNavigationRoute — Borealis inserts nullptr into
+        // customFocusByPtr and blocks navigation in that direction.
+        // Leave card 0's UP unset so pressing UP reaches the top tab bar.
+        // UP from refreshBtn_/homeBtn_ is handled in getNextFocus().
         for (size_t i = 0; i < cardOrder_.size(); ++i) {
             auto it = cards_.find(cardOrder_[i]);
             if (it == cards_.end() || !it->second.card)
                 continue;
             brls::Box* card = it->second.card;
-            if (i + 1 == cardOrder_.size()) {
-                card->setCustomNavigationRoute(brls::FocusDirection::DOWN,
-                                               refreshBtn_);
+            if (i > 0) {
+                auto prevIt = cards_.find(cardOrder_[i - 1]);
+                if (prevIt != cards_.end() && prevIt->second.card) {
+                    card->setCustomNavigationRoute(brls::FocusDirection::UP,
+                                                   prevIt->second.card);
+                }
+            }
+            if (i + 1 < cardOrder_.size()) {
+                auto nextIt = cards_.find(cardOrder_[i + 1]);
+                if (nextIt != cards_.end() && nextIt->second.card) {
+                    card->setCustomNavigationRoute(brls::FocusDirection::DOWN,
+                                                   nextIt->second.card);
+                }
             } else {
                 card->setCustomNavigationRoute(brls::FocusDirection::DOWN,
-                                               nullptr);
+                                               refreshBtn_);
             }
-        }
-        auto lastIt = cards_.find(cardOrder_.back());
-        if (lastIt != cards_.end() && lastIt->second.card) {
-            refreshBtn_->setCustomNavigationRoute(brls::FocusDirection::UP,
-                                                  lastIt->second.card);
-            if (homeBtn_)
-                homeBtn_->setCustomNavigationRoute(brls::FocusDirection::UP,
-                                                   lastIt->second.card);
         }
     }
 
@@ -756,15 +822,30 @@ private:
         }
 
         if (structureChanged) {
-            // Protect focus before removing any focused card.
+            // Do not destroy cards while a confirmation dialog or other
+            // overlay owns the activity stack (Borealis keeps the underlying
+            // focused card on focusStack).
+            if (activityStackHasOverlay(this))
+                return;
+
+            // Protect focus before removing any focused card, remembering
+            // which task/index was focused so we restore it cleanly.
             brls::View* focused = brls::Application::getCurrentFocus();
             bool focusInsideList = false;
-            for (const auto& kv : cards_) {
-                if (kv.second.card == focused) {
+            std::string focusedTid;
+            size_t focusedIdx = 0;
+            for (size_t i = 0; i < cardOrder_.size(); ++i) {
+                auto it = cards_.find(cardOrder_[i]);
+                if (it != cards_.end() && it->second.card == focused) {
                     focusInsideList = true;
+                    focusedTid = cardOrder_[i];
+                    focusedIdx = i;
                     break;
                 }
             }
+            const bool focusOnRefreshFallback =
+                !initialFocusClaimed_ && !focusInsideList &&
+                focused == refreshBtn_;
             if (focusInsideList && refreshBtn_) {
                 brls::Application::giveFocus(refreshBtn_);
             }
@@ -784,8 +865,28 @@ private:
                 }
             }
             wireNavigation();
-            if (focusInsideList && !cardOrder_.empty()) {
-                brls::Application::giveFocus(cards_[cardOrder_.front()].card);
+
+            if (!cardOrder_.empty()) {
+                initialFocusClaimed_ = true;
+                if (focusInsideList) {
+                    brls::Box* restore = nullptr;
+                    auto it = cards_.find(focusedTid);
+                    if (it != cards_.end() && it->second.card) {
+                        restore = it->second.card;
+                    } else {
+                        const size_t clamped =
+                            std::min(focusedIdx, cardOrder_.size() - 1);
+                        restore = cards_[cardOrder_[clamped]].card;
+                    }
+                    if (restore) {
+                        brls::Application::giveFocus(restore);
+                        scrollFrame_->revealFocusAfterLayout();
+                    }
+                } else if (focusOnRefreshFallback) {
+                    brls::Application::giveFocus(
+                        cards_[cardOrder_.front()].card);
+                    scrollFrame_->revealFocusAfterLayout();
+                }
             }
         }
 
@@ -802,13 +903,15 @@ private:
     GameMetadataService* metadata_ = nullptr;
     std::shared_ptr<std::atomic<bool>> alive_;
     bool probeInFlight_ = false;
+    bool initialFocusClaimed_ = false;
     brls::RepeatingTimer timer_;
 
     StatusPill sysPill_;
     StatusPill tsPill_;
     StatusPill unxPill_;
-    brls::ScrollingFrame* scrollFrame_ = nullptr;
+    StickScrollingFrame* scrollFrame_ = nullptr;
     brls::Box* listContainer_ = nullptr;
+    brls::Box* actionsBox_ = nullptr;
     brls::Label* emptyLabel_ = nullptr;
     std::vector<std::string> cardOrder_;
     std::map<std::string, TaskCardWidgets> cards_;
