@@ -501,6 +501,24 @@ public:
         wordmark->setLineHeight(1.0f);
         wordmark->setSingleLine(true);
         brand->addView(wordmark);
+        eshopBadge_ = new brls::Box(brls::Axis::ROW);
+        eshopBadge_->setFocusable(false);
+        eshopBadge_->setAlignItems(brls::AlignItems::CENTER);
+        eshopBadge_->setPadding(3, 8, 3, 8);
+        eshopBadge_->setMarginLeft(8);
+        eshopBadge_->setCornerRadius(theme::kRadiusSmall);
+        eshopBadge_->setBackgroundColor(theme::sidebarActive());
+        eshopBadge_->setBorderColor(nvgTransRGBA(theme::accent(), 90));
+        eshopBadge_->setBorderThickness(1.0f);
+        eshopBadge_->setVisibility(brls::Visibility::GONE);
+        auto* eshopBadgeLabel = new brls::Label();
+        eshopBadgeLabel->setText(tr("pipensx/eshop/badge"));
+        eshopBadgeLabel->setFontSize(13.0f);
+        eshopBadgeLabel->setLineHeight(1.0f);
+        eshopBadgeLabel->setSingleLine(true);
+        eshopBadgeLabel->setTextColor(theme::accent());
+        eshopBadge_->addView(eshopBadgeLabel);
+        brand->addView(eshopBadge_);
         topbar_->addView(brand);
 
         auto* navWrap = new brls::Box(brls::Axis::ROW);
@@ -514,6 +532,22 @@ public:
         topbar_->addView(navWrap);
 
         addView(topbar_);
+
+        eshopBanner_ = new brls::Box(brls::Axis::ROW);
+        eshopBanner_->setFocusable(false);
+        eshopBanner_->setShrink(0.0f);
+        eshopBanner_->setAlignItems(brls::AlignItems::CENTER);
+        eshopBanner_->setPadding(8, 22, 8, 22);
+        eshopBanner_->setBackgroundColor(nvgRGBA(217, 119, 6, 48));
+        eshopBanner_->setLineColor(theme::warning());
+        eshopBanner_->setLineBottom(1);
+        eshopBanner_->setVisibility(brls::Visibility::GONE);
+        eshopBannerLabel_ = new brls::Label();
+        eshopBannerLabel_->setFontSize(theme::kFontCaption);
+        eshopBannerLabel_->setTextColor(theme::warning());
+        eshopBannerLabel_->setSingleLine(true);
+        eshopBanner_->addView(eshopBannerLabel_);
+        addView(eshopBanner_);
 
         contentHost_ = new brls::Box(brls::Axis::COLUMN);
         contentHost_->setGrow(1.0f);
@@ -694,6 +728,23 @@ public:
     void setUpdateCountBadge(size_t count) {
         if (badgeTab_)
             badgeTab_->setBadgeCount(count);
+    }
+
+    void setEshopBadgeVisible(bool visible) {
+        if (eshopBadge_)
+            eshopBadge_->setVisibility(visible ? brls::Visibility::VISIBLE
+                                               : brls::Visibility::GONE);
+    }
+
+    void setEshopBanner(const std::string& message) {
+        if (!eshopBanner_ || !eshopBannerLabel_)
+            return;
+        if (message.empty()) {
+            eshopBanner_->setVisibility(brls::Visibility::GONE);
+        } else {
+            eshopBannerLabel_->setText(message);
+            eshopBanner_->setVisibility(brls::Visibility::VISIBLE);
+        }
     }
 
     // The selected install-storage indicator lives in the AppletFrame bottom
@@ -982,6 +1033,9 @@ private:
     }
 
     brls::Box* topbar_ = nullptr;
+    brls::Box* eshopBadge_ = nullptr;
+    brls::Box* eshopBanner_ = nullptr;
+    brls::Label* eshopBannerLabel_ = nullptr;
     brls::Box* nav_ = nullptr;
     brls::Box* contentHost_ = nullptr;
     brls::View* content_ = nullptr;

@@ -1,5 +1,6 @@
 #include "sysmodules_view.hpp"
 
+#include "app/eshop_override_service.hpp"
 #include "ui/common/stick_scrolling_frame.hpp"
 #include "ui/common/ui_helpers.hpp"
 #include "ui/i18n.hpp"
@@ -353,6 +354,8 @@ public:
         if (info_.bundledNative && settings_) {
             nativeBgBtn_ = makeButton(left, "", false,
                                       [this] { onToggleNativeBg(); });
+            eshopOverrideBtn_ = makeButton(left, "", false,
+                                           [this] { onToggleEshopOverride(); });
         }
         uninstallBtn_ = makeButton(left, tr("pipensx/installed/uninstall_action"), false,
                                    [this] { onUninstallClicked(); });
@@ -442,6 +445,9 @@ public:
             nativeDetailRow_ = addSpecRow(specCard,
                                           tr("pipensx/native_install/status_row"),
                                           "-");
+            eshopDetailRow_ = addSpecRow(specCard,
+                                         tr("pipensx/eshop/override_cell"),
+                                         "-");
         }
         content->addView(specCard);
 
@@ -468,6 +474,20 @@ public:
     void willAppear(bool resetState) override {
         brls::Box::willAppear(resetState);
         pollTimer_.start(150);
+        if (info_.bundledNative) {
+            auto job = job_;
+            brls::async([this, job] {
+                EshopOverrideService eshopSvc;
+                EshopOverrideStatus st = eshopSvc.inspect();
+                brls::sync([this, job, st = std::move(st)]() mutable {
+                    if (!job->alive.load())
+                        return;
+                    eshopStatus_ = std::move(st);
+                    eshopStatusLoaded_ = true;
+                    refreshControls();
+                });
+            });
+        }
     }
 
     void willDisappear(bool resetState) override {
@@ -534,7 +554,7 @@ private:
     }
 
     brls::View* firstVisibleControl() const {
-        brls::View* candidates[] = {installBtn_, liveBtn_, bootBtn_, nativeBgBtn_, uninstallBtn_, cancelBtn_};
+        brls::View* candidates[] = {installBtn_, liveBtn_, bootBtn_, nativeBgBtn_, eshopOverrideBtn_, uninstallBtn_, cancelBtn_};
         for (brls::View* v : candidates) {
             if (v && v->getVisibility() == brls::Visibility::VISIBLE && v->isFocusable())
                 return v;
@@ -632,6 +652,26 @@ private:
             }
         }
 
+        if (eshopDetailRow_) {
+            if (!eshopStatusLoaded_) {
+                eshopDetailRow_->setText(tr("pipensx/settings/checking"));
+                eshopDetailRow_->setTextColor(theme::textSecondary());
+            } else if (!info_.installed) {
+                eshopDetailRow_->setText(tr("pipensx/eshop/need_native_short"));
+                eshopDetailRow_->setTextColor(theme::textSecondary());
+            } else if (eshopStatus_.updateAvailable) {
+                eshopDetailRow_->setText(tr("pipensx/native_install/update_available"));
+                eshopDetailRow_->setTextColor(theme::warning());
+            } else if (eshopStatus_.fullyInstalled()) {
+                eshopDetailRow_->setText(
+                    tr("pipensx/eshop/status_active", eshopStatus_.targetTitleId));
+                eshopDetailRow_->setTextColor(theme::success());
+            } else {
+                eshopDetailRow_->setText(tr("pipensx/native_install/not_installed"));
+                eshopDetailRow_->setTextColor(theme::textSecondary());
+            }
+        }
+
         // Action buttons
         const bool showInstall = !busy_ && info_.inCatalog;
         if (installBtn_) {
@@ -666,6 +706,17 @@ private:
             nativeBgBtn_->setText(on ? tr("pipensx/sysmods/native_bg_on")
                                      : tr("pipensx/sysmods/native_bg_off"));
             setControlVisible(nativeBgBtn_, !busy_);
+        }
+
+        if (eshopOverrideBtn_) {
+            if (eshopStatus_.updateAvailable) {
+                eshopOverrideBtn_->setText(tr("pipensx/eshop/update_cell"));
+            } else if (eshopStatus_.fullyInstalled()) {
+                eshopOverrideBtn_->setText(tr("pipensx/eshop/remove_cell"));
+            } else {
+                eshopOverrideBtn_->setText(tr("pipensx/eshop/override_cell"));
+            }
+            setControlVisible(eshopOverrideBtn_, !busy_ && info_.installed);
         }
 
         setControlVisible(uninstallBtn_, !busy_ && info_.installed);
@@ -715,11 +766,21 @@ private:
                     break;
                 }
             }
-            brls::sync([this, job, mem, updated = std::move(updated)]() mutable {
+            EshopOverrideStatus eshopSt;
+            if (info_.bundledNative) {
+                EshopOverrideService eshopSvc;
+                eshopSt = eshopSvc.inspect();
+            }
+            brls::sync([this, job, mem, updated = std::move(updated),
+                        eshopSt = std::move(eshopSt)]() mutable {
                 if (!job->alive.load())
                     return;
                 memory_ = mem;
                 info_ = std::move(updated);
+                if (info_.bundledNative) {
+                    eshopStatus_ = std::move(eshopSt);
+                    eshopStatusLoaded_ = true;
+                }
                 refreshControls();
                 if (onMutated_)
                     onMutated_();
@@ -898,6 +959,92 @@ private:
         refreshControls();
     }
 
+    void onToggleEshopOverride() {
+        if (busy_)
+            return;
+        if (!info_.installed) {
+            brls::Application::notify(
+                tr("pipensx/eshop/need_native_sysmodule"));
+            return;
+        }
+        auto job = job_;
+        if (eshopStatus_.fullyInstalled() && !eshopStatus_.updateAvailable) {
+            auto* dlg = new brls::Dialog(tr("pipensx/eshop/confirm_remove_body"));
+            dlg->addButton(tr("pipensx/common/cancel"), [] {});
+            dlg->addButton(tr("pipensx/eshop/remove_cell"), [this, job] {
+                if (!job->alive.load() || busy_)
+                    return;
+                busy_ = true;
+                refreshControls();
+                brls::async([this, job] {
+                    EshopOverrideService svc;
+                    std::string err;
+                    const bool ok = svc.uninstall(err);
+                    EshopOverrideStatus st = svc.inspect();
+                    brls::sync([this, job, ok, err = std::move(err),
+                                st = std::move(st)]() mutable {
+                        if (!job->alive.load())
+                            return;
+                        busy_ = false;
+                        eshopStatus_ = std::move(st);
+                        eshopStatusLoaded_ = true;
+                        refreshControls();
+                        if (ok) {
+                            brls::Application::notify(
+                                tr("pipensx/eshop/removed_notify"));
+                        } else if (!err.empty()) {
+                            brls::Application::notify(err);
+                        }
+                    });
+                });
+            });
+            dlg->open();
+            return;
+        }
+
+        if (!eshopStatus_.bundledAvailable) {
+            brls::Application::notify(
+                tr("pipensx/native_install/bundle_missing"));
+            return;
+        }
+        auto* dlg = new brls::Dialog(tr("pipensx/eshop/confirm_install_body",
+                                        eshopStatus_.targetTitleId));
+        dlg->addButton(tr("pipensx/common/cancel"), [] {});
+        dlg->addButton(tr("pipensx/common/install"), [this, job] {
+            if (!job->alive.load() || busy_)
+                return;
+            busy_ = true;
+            refreshControls();
+            brls::async([this, job] {
+                EshopOverrideService svc;
+                std::string err;
+                const bool ok = svc.install(err);
+                EshopOverrideStatus st = svc.inspect();
+                brls::sync([this, job, ok, err = std::move(err),
+                            st = std::move(st)]() mutable {
+                    if (!job->alive.load())
+                        return;
+                    busy_ = false;
+                    eshopStatus_ = std::move(st);
+                    eshopStatusLoaded_ = true;
+                    refreshControls();
+                    if (ok) {
+                        auto* info = new brls::Dialog(tr(
+                            "pipensx/eshop/installed_ready_body",
+                            eshopStatus_.targetTitleId));
+                        info->addButton(tr("pipensx/common/ok"), [] {});
+                        info->open();
+                    } else {
+                        brls::Application::notify(
+                            err.empty() ? tr("pipensx/eshop/install_failed")
+                                        : err);
+                    }
+                });
+            });
+        });
+        dlg->open();
+    }
+
     void onUninstallClicked() {
         if (busy_)
             return;
@@ -963,12 +1110,16 @@ private:
     brls::Label* statusHeadline_ = nullptr;
     brls::Label* ramSummary_ = nullptr;
     brls::Label* nativeDetailRow_ = nullptr;
+    brls::Label* eshopDetailRow_ = nullptr;
     brls::Label* progressLabel_ = nullptr;
+    EshopOverrideStatus eshopStatus_;
+    bool eshopStatusLoaded_ = false;
 
     theme::Button* installBtn_ = nullptr;
     theme::Button* liveBtn_ = nullptr;
     theme::Button* bootBtn_ = nullptr;
     theme::Button* nativeBgBtn_ = nullptr;
+    theme::Button* eshopOverrideBtn_ = nullptr;
     theme::Button* uninstallBtn_ = nullptr;
     theme::Button* cancelBtn_ = nullptr;
 

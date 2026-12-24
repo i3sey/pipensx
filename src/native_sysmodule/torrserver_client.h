@@ -6,15 +6,18 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#define TS_DIRECT_URL_MAX 2048
+
 typedef struct {
     uint8_t is_patch;    // 0 = Application (...000), 1 = Patch (...800)
     char base_tid[17];   // lowercase 16-hex, e.g. 01009b90006dc000
     char title_id[17];   // lowercase 16-hex, e.g. 01009b90006dc000 or 01009b90006dc800
     uint32_t version;    // 0 for Base (or parsed), >0 for Patch (e.g. 458752)
-    char hash[41];       // 40-hex TorrServer infohash
-    uint32_t file_id;    // 1-based TorrServer file index
+    char hash[41];       // 40-hex TorrServer infohash (empty for direct URL)
+    uint32_t file_id;    // 1-based TorrServer file index (0 for direct URL)
     uint64_t file_size;
     bool is_nsz;
+    char direct_url[TS_DIRECT_URL_MAX]; // Optional direct http(s):// URL (e.g. notUltraNX)
 } TsTitleEntry;
 
 typedef size_t (*TsStreamChunkCb)(const uint8_t *data, size_t len, void *ctx);

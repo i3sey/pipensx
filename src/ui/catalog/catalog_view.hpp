@@ -156,7 +156,8 @@ private:
         info.selectable = row < result_->selectable.size() && result_->selectable[row] != 0;
         info.favorite = row < result_->favorite.size() && result_->favorite[row] != 0;
         info.installed = row < result_->installed.size() && result_->installed[row] != 0;
-        info.ultraNx = settings_ && settings_->get().ultraNxEnabled &&
+        info.ultraNx = settings_ &&
+                       settings_->get().ultraNxEnabled &&
                        !settings_->get().catalogUltraNxOnly &&
                        row < result_->ultraNx.size() && result_->ultraNx[row] != 0;
         return info;

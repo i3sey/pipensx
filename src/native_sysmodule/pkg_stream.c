@@ -88,7 +88,13 @@ typedef struct {
 } PfsCacheHeader;
 
 static void pfs_cache_path(const TsTitleEntry *entry, char *out, size_t out_sz) {
-    snprintf(out, out_sz, "%s/%.16s_%u.pfs", CACHE_DIR, entry->hash, entry->file_id);
+    if (entry->direct_url[0]) {
+        snprintf(out, out_sz, "%s/url_%s_%u.pfs", CACHE_DIR,
+                 entry->title_id, entry->version);
+    } else {
+        snprintf(out, out_sz, "%s/%.16s_%u.pfs", CACHE_DIR,
+                 entry->hash, entry->file_id);
+    }
 }
 
 static bool pfs_cache_load(PkgSession *s, const TsTitleEntry *entry) {
@@ -185,9 +191,12 @@ static void pfs_cache_save(const PkgSession *s) {
 bool pkg_session_open(PkgSession *s, const TsConfig *cfg, const TsTitleEntry *entry) {
     memset(s, 0, sizeof(*s));
     s->title = *entry;
-    ts_build_play_path(entry->hash, entry->file_id, s->play_path, sizeof(s->play_path));
-
-    ts_wake_torrent(cfg, entry->hash);
+    if (entry->direct_url[0]) {
+        snprintf(s->play_path, sizeof(s->play_path), "%s", entry->direct_url);
+    } else {
+        ts_build_play_path(entry->hash, entry->file_id, s->play_path, sizeof(s->play_path));
+        ts_wake_torrent(cfg, entry->hash);
+    }
 
     if (pfs_cache_load(s, entry)) {
         return true;

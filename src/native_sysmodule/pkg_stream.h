@@ -22,7 +22,7 @@ typedef struct {
 
 typedef struct {
     TsTitleEntry title;
-    char play_path[128];
+    char play_path[TS_DIRECT_URL_MAX];
 
     PkgPfsEntry entries[PKG_MAX_ENTRIES];
     uint32_t entry_count;

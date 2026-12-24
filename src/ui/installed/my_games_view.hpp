@@ -11,46 +11,49 @@ namespace pipensx::ui {
 class MyGamesView : public brls::Box, public SubTabHost {
 public:
     using Factory = std::function<brls::View*(size_t)>;
-    explicit MyGamesView(Factory factory)
-        : brls::Box(brls::Axis::COLUMN), factory_(std::move(factory)) {
-        auto* menuWrap = new brls::Box(brls::Axis::ROW);
-        menuWrap->setShrink(0);
-        menuWrap->setPadding(8, 32, 4, 32);
+    explicit MyGamesView(Factory factory, bool switchGamesOnly = false)
+        : brls::Box(brls::Axis::COLUMN), factory_(std::move(factory)),
+          switchGamesOnly_(switchGamesOnly) {
+        if (!switchGamesOnly_) {
+            auto* menuWrap = new brls::Box(brls::Axis::ROW);
+            menuWrap->setShrink(0);
+            menuWrap->setPadding(8, 32, 4, 32);
 
-        auto* menu = new brls::Box(brls::Axis::ROW);
-        menu->setGrow(1);
-        menu->setAlignItems(brls::AlignItems::CENTER);
-        menu->setPadding(4, 4, 4, 4);
-        menu->setCornerRadius(theme::isCustom() ? theme::kRadiusLarge : 10);
-        menu->setBackgroundColor(theme::panel());
+            auto* menu = new brls::Box(brls::Axis::ROW);
+            menu->setGrow(1);
+            menu->setAlignItems(brls::AlignItems::CENTER);
+            menu->setPadding(4, 4, 4, 4);
+            menu->setCornerRadius(theme::isCustom() ? theme::kRadiusLarge : 10);
+            menu->setBackgroundColor(theme::panel());
 
-        const float tabRadius = theme::navigationRadius();
-        const std::array<const char*, 4> keys = {
-            "pipensx/nav/games", "pipensx/nav/ports",
-            "pipensx/nav/homebrew", "pipensx/nav/retro"};
-        for (size_t i = 0; i < buttons_.size(); ++i) {
-            auto* button = new theme::Button();
-            button->setStyle(&brls::BUTTONSTYLE_BORDERLESS);
-            button->setText(tr(keys[i]));
-            button->setFontSize(theme::kFontSmall);
-            button->setHeight(36);
-            button->setWidth(0);
-            button->setMinWidth(0);
-            button->setGrow(1);
-            button->setShrink(1);
-            button->setPadding(0, 8, 0, 8);
-            button->setMarginRight(i + 1 == buttons_.size() ? 0 : 6);
-            button->setCornerRadius(tabRadius);
-            button->setHighlightCornerRadius(tabRadius);
-            button->registerClickAction([this, i](brls::View*) {
-                select(i);
-                return true;
-            });
-            buttons_[i] = button;
-            menu->addView(button);
+            const float tabRadius = theme::navigationRadius();
+            const std::array<const char*, 4> keys = {
+                "pipensx/nav/games", "pipensx/nav/ports",
+                "pipensx/nav/homebrew", "pipensx/nav/retro"};
+            for (size_t i = 0; i < buttons_.size(); ++i) {
+                auto* button = new theme::Button();
+                button->setStyle(&brls::BUTTONSTYLE_BORDERLESS);
+                button->setText(tr(keys[i]));
+                button->setFontSize(theme::kFontSmall);
+                button->setHeight(36);
+                button->setWidth(0);
+                button->setMinWidth(0);
+                button->setGrow(1);
+                button->setShrink(1);
+                button->setPadding(0, 8, 0, 8);
+                button->setMarginRight(i + 1 == buttons_.size() ? 0 : 6);
+                button->setCornerRadius(tabRadius);
+                button->setHighlightCornerRadius(tabRadius);
+                button->registerClickAction([this, i](brls::View*) {
+                    select(i);
+                    return true;
+                });
+                buttons_[i] = button;
+                menu->addView(button);
+            }
+            menuWrap->addView(menu);
+            addView(menuWrap);
         }
-        menuWrap->addView(menu);
-        addView(menuWrap);
         host_ = new brls::Box(brls::Axis::COLUMN);
         host_->setGrow(1);
         addView(host_);
@@ -64,6 +67,8 @@ public:
     }
 
     void cycleSubTab(int delta) override {
+        if (switchGamesOnly_)
+            return;
         const size_t n = buttons_.size();
         const size_t cur = active_ < n ? active_ : 0;
         const int next = (static_cast<int>(cur) + delta % static_cast<int>(n) +
@@ -73,6 +78,8 @@ public:
     }
 
     brls::View* getDefaultFocus() override {
+        if (switchGamesOnly_ && pages_[0])
+            return pages_[0]->getDefaultFocus();
         if (active_ < buttons_.size() && buttons_[active_])
             return buttons_[active_];
         return brls::Box::getDefaultFocus();
@@ -102,6 +109,8 @@ private:
         active_ = index;
         host_->addView(pages_[index]);
         for (size_t i = 0; i < buttons_.size(); ++i) {
+            if (!buttons_[i])
+                continue;
             const bool selected = (i == index);
             buttons_[i]->setBackgroundColor(selected
                 ? theme::sidebarActive() : brls::TRANSPARENT);
@@ -117,6 +126,7 @@ private:
     }
 
     Factory factory_;
+    bool switchGamesOnly_ = false;
     std::array<brls::View*, 4> pages_{};
     std::array<theme::Button*, 4> buttons_{};
     brls::Box* host_ = nullptr;

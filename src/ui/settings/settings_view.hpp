@@ -191,6 +191,10 @@ private:
     // same post-choice step (the provider link screen) when the picked source
     // still has no key. B pops back to Settings without changing anything.
     void openDownloadSource() {
+        if (isEshopAppletMode()) {
+            showFullAppOnlyDialog();
+            return;
+        }
         auto alive = alive_;
         FirstRunView::push(settings_, manager_,
             [this, alive](DebridProviderKind provider, bool torrenting) {

@@ -22,6 +22,7 @@
 #include "app/catalog_service.hpp"
 #include "app/catalog_urls.hpp"
 #include "app/download_manager.hpp"
+#include "app/eshop_override_service.hpp"
 #include "app/game_metadata_service.hpp"
 #include "app/installed_title_service.hpp"
 #include "app/native_install_service.hpp"
@@ -945,6 +946,21 @@ public:
         nativeSleepDownloadsCell_->setId("settings-native-sleep-downloads");
         content_->addView(nativeSleepDownloadsCell_);
 
+        eshopOverrideCell_ = actionCell(
+            tr("pipensx/eshop/override_cell"),
+            tr("pipensx/settings/checking"),
+            [this] { onInstallEshopOverride(); });
+        eshopOverrideCell_->setId("settings-eshop-override");
+        content_->addView(eshopOverrideCell_);
+
+        eshopRemoveCell_ = actionCell(
+            tr("pipensx/eshop/remove_cell"),
+            tr("pipensx/eshop/remove_detail"),
+            [this] { onRemoveEshopOverride(); });
+        eshopRemoveCell_->setId("settings-eshop-remove");
+        eshopRemoveCell_->setVisibility(brls::Visibility::GONE);
+        content_->addView(eshopRemoveCell_);
+
         addNote(content_, tr("pipensx/native_install/section_hint"));
 
         if (ultraNxIndex_) {
@@ -1263,6 +1279,48 @@ private:
     void refreshNativeCells() {
         if (!nativeSysInstallCell_ || !nativeSysStatusValue_)
             return;
+        if (eshopOverrideCell_) {
+            const bool showEshopRemove =
+                nativeStatusLoaded_ && !nativeBusy_ &&
+                (eshopStatus_.installed || eshopStatus_.installedOnStaleTitleId);
+            if (eshopRemoveCell_) {
+                if (!showEshopRemove &&
+                    viewContains(eshopRemoveCell_,
+                                 brls::Application::getCurrentFocus()))
+                    brls::Application::giveFocus(eshopOverrideCell_);
+                eshopRemoveCell_->setVisibility(
+                    showEshopRemove ? brls::Visibility::VISIBLE
+                                    : brls::Visibility::GONE);
+            }
+            if (nativeBusy_) {
+                eshopOverrideCell_->setDetailText(
+                    tr("pipensx/native_install/working"));
+            } else if (!nativeStatusLoaded_) {
+                eshopOverrideCell_->setDetailText(
+                    tr("pipensx/settings/checking"));
+            } else if (!nativeInstallStatus_.exefsInstalled) {
+                eshopOverrideCell_->setText(tr("pipensx/eshop/override_cell"));
+                eshopOverrideCell_->setDetailText(
+                    tr("pipensx/eshop/need_native_short"));
+            } else if (!eshopStatus_.bundledAvailable) {
+                eshopOverrideCell_->setText(tr("pipensx/eshop/override_cell"));
+                eshopOverrideCell_->setDetailText(
+                    tr("pipensx/native_install/bundle_missing"));
+            } else if (eshopStatus_.updateAvailable) {
+                eshopOverrideCell_->setText(tr("pipensx/eshop/update_cell"));
+                eshopOverrideCell_->setDetailText(
+                    tr("pipensx/native_install/update_available"));
+            } else if (eshopStatus_.fullyInstalled()) {
+                eshopOverrideCell_->setText(tr("pipensx/eshop/override_cell"));
+                eshopOverrideCell_->setDetailText(
+                    tr("pipensx/eshop/status_active",
+                       eshopStatus_.targetTitleId));
+            } else {
+                eshopOverrideCell_->setText(tr("pipensx/eshop/override_cell"));
+                eshopOverrideCell_->setDetailText(
+                    tr("pipensx/native_install/not_installed"));
+            }
+        }
         if (nativeSleepDownloadsCell_) {
             if (nativeBusy_) {
                 nativeSleepDownloadsCell_->setDetailText(
@@ -1375,14 +1433,18 @@ private:
             NativeSysmoduleLiveStatus live;
             std::string err;
             svc.probeLiveStatus(live, err);
+            EshopOverrideService eshopSvc;
+            EshopOverrideStatus eshopSt = eshopSvc.inspect();
             brls::sync([this, alive, st = std::move(st),
-                        live = std::move(live)]() mutable {
+                        live = std::move(live),
+                        eshopSt = std::move(eshopSt)]() mutable {
                 if (!alive->load())
                     return;
                 nativeProbeInFlight_ = false;
                 nativeStatusLoaded_ = true;
                 nativeInstallStatus_ = std::move(st);
                 nativeLiveStatus_ = std::move(live);
+                eshopStatus_ = std::move(eshopSt);
                 refreshDetail();
             });
         });
@@ -1547,6 +1609,95 @@ private:
         dlg->open();
     }
 
+    void onInstallEshopOverride() {
+        if (nativeBusy_)
+            return;
+        if (!nativeStatusLoaded_)
+            return;
+        if (!nativeInstallStatus_.exefsInstalled) {
+            brls::Application::notify(
+                tr("pipensx/eshop/need_native_sysmodule"));
+            return;
+        }
+        if (!eshopStatus_.bundledAvailable) {
+            brls::Application::notify(
+                tr("pipensx/native_install/bundle_missing"));
+            return;
+        }
+        auto alive = alive_;
+        auto* dlg = new brls::Dialog(tr("pipensx/eshop/confirm_install_body",
+                                        eshopStatus_.targetTitleId));
+        dlg->addButton(tr("pipensx/common/cancel"), [] {});
+        dlg->addButton(tr("pipensx/common/install"), [this, alive] {
+            if (!alive->load() || nativeBusy_)
+                return;
+            nativeBusy_ = true;
+            refreshNativeCells();
+            brls::async([this, alive] {
+                EshopOverrideService svc;
+                std::string error;
+                const bool ok = svc.install(error);
+                EshopOverrideStatus st = svc.inspect();
+                brls::sync([this, alive, ok, error = std::move(error),
+                            st = std::move(st)]() mutable {
+                    if (!alive->load())
+                        return;
+                    nativeBusy_ = false;
+                    eshopStatus_ = std::move(st);
+                    refreshDetail();
+                    if (ok) {
+                        auto* info = new brls::Dialog(tr(
+                            "pipensx/eshop/installed_ready_body",
+                            eshopStatus_.targetTitleId));
+                        info->addButton(tr("pipensx/common/ok"), [] {});
+                        info->open();
+                    } else {
+                        brls::Application::notify(
+                            error.empty() ? tr("pipensx/eshop/install_failed")
+                                          : error);
+                    }
+                });
+            });
+        });
+        dlg->open();
+    }
+
+    void onRemoveEshopOverride() {
+        if (nativeBusy_)
+            return;
+        auto alive = alive_;
+        auto* dlg =
+            new brls::Dialog(tr("pipensx/eshop/confirm_remove_body"));
+        dlg->addButton(tr("pipensx/common/cancel"), [] {});
+        dlg->addButton(tr("pipensx/eshop/remove_cell"), [this, alive] {
+            if (!alive->load() || nativeBusy_)
+                return;
+            nativeBusy_ = true;
+            refreshNativeCells();
+            brls::async([this, alive] {
+                EshopOverrideService svc;
+                std::string error;
+                const bool ok = svc.uninstall(error);
+                EshopOverrideStatus st = svc.inspect();
+                brls::sync([this, alive, ok, error = std::move(error),
+                            st = std::move(st)]() mutable {
+                    if (!alive->load())
+                        return;
+                    nativeBusy_ = false;
+                    eshopStatus_ = std::move(st);
+                    refreshDetail();
+                    if (ok) {
+                        brls::Application::notify(
+                            tr("pipensx/eshop/removed_notify"));
+                    } else if (!error.empty()) {
+                        brls::Application::notify(error);
+                    }
+                });
+            });
+        });
+        dlg->open();
+    }
+
     AppSettings* settings_;
     DownloadManager* manager_ = nullptr;
     std::function<void()> onChangeSource_;
@@ -1561,6 +1712,7 @@ private:
     bool nativeBusy_ = false;
     NativeSysmoduleInstallStatus nativeInstallStatus_;
     NativeSysmoduleLiveStatus nativeLiveStatus_;
+    EshopOverrideStatus eshopStatus_;
     brls::DetailCell* downloadSource_ = nullptr;
     brls::DetailCell* torrserverUrl_ = nullptr;
     brls::Label* torrserverUrlHint_ = nullptr;
@@ -1570,6 +1722,8 @@ private:
     brls::DetailCell* nativeSysInstallCell_ = nullptr;
     brls::DetailCell* nativeSysUninstallCell_ = nullptr;
     brls::DetailCell* nativeSleepDownloadsCell_ = nullptr;
+    brls::DetailCell* eshopOverrideCell_ = nullptr;
+    brls::DetailCell* eshopRemoveCell_ = nullptr;
     brls::Label* nativeSysStatusValue_ = nullptr;
     brls::BooleanCell* ultraNxToggle_ = nullptr;
     brls::DetailCell* ultraNxAccount_ = nullptr;
@@ -1594,8 +1748,13 @@ public:
         addSection(content_, tr("pipensx/settings/section_web"));
         webToggle_ = new brls::BooleanCell();
         webToggle_->init(tr("pipensx/settings/web_toggle"),
-            settings_->get().webServerEnabled,
+            isEshopAppletMode() ? false : settings_->get().webServerEnabled,
             [this](bool enabled) {
+                if (isEshopAppletMode()) {
+                    webToggle_->setOn(false, false);
+                    showFullAppOnlyDialog();
+                    return;
+                }
                 AppSettingsData values = settings_->get();
                 bool previous = values.webServerEnabled;
                 values.webServerEnabled = enabled;
@@ -2247,7 +2406,8 @@ private:
         payload.orphanDownloadBytes = pipensx::orphanDownloadBytes(
             manager->downloadRoot(), activeData);
         std::string systemError;
-        if (!install::scanSystemInstallGarbage(
+        if (!isEshopAppletMode() &&
+            !install::scanSystemInstallGarbage(
                 manager->rootPath(), active, payload.systemInstall,
                 systemError)) {
             diagnostic_error("storage", "system_scan", "error=%s",
@@ -2684,6 +2844,10 @@ private:
 
     void clearSystemInstall(const install::SystemCleanupOptions& options,
                             bool ticketsOnly) {
+        if (isEshopAppletMode()) {
+            showFullAppOnlyDialog();
+            return;
+        }
         std::string gateError;
         if (!manager_->beginSystemCleanup(gateError)) {
             brls::Application::notify(

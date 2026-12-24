@@ -5,6 +5,7 @@
 #include "app/catalog_refresh.hpp"
 #include "app/companion_settings.hpp"
 #include "app/download_manager.hpp"
+#include "app/eshop_override_service.hpp"
 #include "app/identity_service.hpp"
 #include "app/user_collections_service.hpp"
 #include "app/game_metadata_service.hpp"
@@ -74,6 +75,7 @@ extern "C" {
 #include "ui/i18n.hpp"
 #include "ui/main_frame.hpp"
 #include "ui/downloads/downloads_view.hpp"
+#include "ui/downloads/native_downloads_view.hpp"
 #include "ui/downloads/task_files_activity.hpp"
 #include "ui/installed/installed_view.hpp"
 #include "ui/installed/my_games_view.hpp"
@@ -314,7 +316,9 @@ public:
         });
         tabs->addSeparator();
         tabs->addNavTab(tr("pipensx/nav/downloads"), NavIconType::Downloads,
-                        [manager, metadata, settings, deploy, catalog] {
+                        [manager, metadata, settings, deploy, catalog]() -> brls::View* {
+            if (isEshopAppletMode())
+                return new pipensx::ui::NativeDownloadsView(settings);
             return new MainView(manager, metadata, settings, deploy, catalog);
         });
         tabs->addNavTab(tr("pipensx/nav/installed"), NavIconType::Installed,
@@ -350,7 +354,7 @@ public:
                     tabs->setUpdateCountBadge(count);
                 });
                 return view;
-            });
+            }, isEshopAppletMode());
         }, true);
         tabs->addNavTab(tr("pipensx/nav/settings"), NavIconType::Settings,
                         [this, settings, manager, catalog, metadata,
@@ -363,8 +367,9 @@ public:
                 tabs->setNavTabVisible(NavIconType::Home, show);
             }, {}, ultraNxIndex,
                                     [tabs](bool ultraNxOnly) {
-                tabs->setNavTabVisible(NavIconType::Ports, !ultraNxOnly);
-                tabs->setNavTabVisible(NavIconType::Retro, !ultraNxOnly);
+                const bool show = !isEshopAppletMode() && !ultraNxOnly;
+                tabs->setNavTabVisible(NavIconType::Ports, show);
+                tabs->setNavTabVisible(NavIconType::Retro, show);
             });
         });
         tabs->addNavTab(tr("pipensx/nav/help"), NavIconType::Help,
@@ -374,13 +379,24 @@ public:
         tabs->addNavTab(tr("pipensx/nav/about"), NavIconType::About, [] {
             return new AboutView();
         });
-        const bool showPortsAndRetro = !settings->get().catalogUltraNxOnly;
+        const bool eshopMode = isEshopAppletMode();
+        const bool showPortsAndRetro =
+            !eshopMode && !settings->get().catalogUltraNxOnly;
         tabs->setNavTabVisible(NavIconType::Home,
                                settings->get().showHomeTab);
         tabs->setNavTabVisible(NavIconType::Ports, showPortsAndRetro);
         tabs->setNavTabVisible(NavIconType::Retro, showPortsAndRetro);
         tabs->setNavTabVisible(NavIconType::AutoRun, false);
+        if (eshopMode) {
+            tabs->setNavTabVisible(NavIconType::Homebrew, false);
+            tabs->setNavTabVisible(NavIconType::Sysmodules, false);
+            tabs->setNavTabVisible(NavIconType::Help, false);
+            tabs->setNavTabVisible(NavIconType::About, false);
+            tabs->setEshopBadgeVisible(true);
+        }
         tabs_ = tabs;
+        if (eshopMode)
+            refreshEshopBannerAsync();
         refreshUpdateBadge();
         frame_ = new brls::AppletFrame(tabs);
         frame_->setTitle(tr("pipensx/app/title"));
@@ -389,6 +405,39 @@ public:
         frame_->registerAction("", brls::BUTTON_B,
                                [](brls::View*) { return false; },
                                /*hidden=*/true);
+    }
+
+    void refreshEshopBannerAsync() {
+        if (!tabs_ || !settings_ || !isEshopAppletMode())
+            return;
+        const pipensx::AppSettingsData vals = settings_->get();
+        const std::string tsUrl = vals.torrserverUrl;
+        const bool unxReady =
+            vals.ultraNxEnabled &&
+            (!vals.ultraNxAccessToken.empty() ||
+             (!vals.ultraNxUsername.empty() && !vals.ultraNxPassword.empty()));
+        auto alive = alive_;
+        brls::async([this, alive, tsUrl, unxReady] {
+            pipensx::NativeInstallService svc;
+            const auto st = svc.inspectInstallStatus();
+            pipensx::NativeSysmoduleLiveStatus live;
+            std::string err;
+            svc.probeLiveStatus(live, err);
+            std::string banner;
+            if (!st.exefsInstalled) {
+                banner = tr("pipensx/eshop/banner_sysmodule_missing");
+            } else if (!live.reachable) {
+                banner = tr("pipensx/eshop/banner_sysmodule_stopped");
+            } else if (tsUrl.empty() && !unxReady) {
+                banner = tr("pipensx/eshop/banner_torrserver_missing");
+            } else if (!tsUrl.empty() && !live.torrserverOk && !unxReady) {
+                banner = tr("pipensx/eshop/banner_torrserver_offline");
+            }
+            brls::sync([this, alive, banner = std::move(banner)] {
+                if (alive->load() && tabs_)
+                    tabs_->setEshopBanner(banner);
+            });
+        });
     }
 
     // The installed scan runs off-thread so the first frame is not blocked.
@@ -569,7 +618,8 @@ public:
         // Live on every screen, hint hidden on the shell so the bar stays
         // Y Search + ZR Favourites. Single press opens Web QR; triple press
         // opens Bug Report QR codes (BUG-007).
-        registerAction(tr("pipensx/app/web_qr"), brls::BUTTON_BACK,
+        registerAction(isEshopAppletMode() ? "" : tr("pipensx/app/web_qr"),
+            brls::BUTTON_BACK,
             [this](brls::View*) {
                 const uint64_t now = now_ms();
                 if (now >= lastMinusPressMs_ && (now - lastMinusPressMs_) <= 450) {
@@ -590,6 +640,10 @@ public:
                     if (!alive->load() || minusPressSeq_ != seq)
                         return;
                     minusPressCount_ = 0;
+                    if (isEshopAppletMode()) {
+                        pipensx::ui::showFullAppOnlyDialog();
+                        return;
+                    }
                     const pipensx::AppSettingsData& values = settings_->get();
                     const std::string url = pipensx::ui::webCompanionUrl(
                         webServer_, values.webServerEnabled);
@@ -639,13 +693,16 @@ private:
 
 int main(int argc, char** argv) {
     // A library applet must only terminate after qlaunch asks it to close.
-    // Keep this path before logging, settings, and custom signal handlers so
-    // the unsupported mode uses only libnx's normal applet lifecycle.
+    // Album applet launches stay blocked; only an explicit --eshop-mode launch
+    // from our bundled eShop exefs.nsp enters the thin native-only mode.
     const bool applicationMode = isApplicationMode();
-    if (!applicationMode) {
+    const bool eshopFlag = pipensx::parseEshopModeFlag(argc, argv);
+    if (!applicationMode && !eshopFlag) {
         showApplicationModeRequired();
         return 0;
     }
+    const bool eshopMode = !applicationMode && eshopFlag;
+    pipensx::ui::setEshopAppletMode(eshopMode);
 
     switch_crashlog_install();
     switch_crashlog_stage("creating application directories");
@@ -811,19 +868,24 @@ int main(int argc, char** argv) {
     bool nsReady = false;
     bool esReady = false;
     try {
-        log_msg("[startup] applet_type=%d operation_mode=%d\n",
-                (int)appletGetAppletType(), (int)appletGetOperationMode());
+        log_msg("[startup] eshop_mode=%d applet_type=%d operation_mode=%d\n",
+                eshopMode ? 1 : 0, (int)appletGetAppletType(),
+                (int)appletGetOperationMode());
 
         // Our own sockets pass MSG_NOSIGNAL, and every curl handle now sets
         // CURLOPT_NOSIGNAL — which also stops libcurl asking the system to
         // ignore SIGPIPE. Do it here instead, as main_pc.c already does.
         signal(SIGPIPE, SIG_IGN);
 
-        startupStage("NCZ decode arena");
-        const bool nczArenaOk = pipensx::install::reserveNczDecodeArena();
-        log_msg("[startup] ncz_decode_arena ok=%d bytes=%zu\n",
-                nczArenaOk ? 1 : 0,
-                pipensx::install::nczDecodeArenaCapacity());
+        if (!eshopMode) {
+            startupStage("NCZ decode arena");
+            const bool nczArenaOk = pipensx::install::reserveNczDecodeArena();
+            log_msg("[startup] ncz_decode_arena ok=%d bytes=%zu\n",
+                    nczArenaOk ? 1 : 0,
+                    pipensx::install::nczDecodeArenaCapacity());
+        } else {
+            log_msg("[startup] skipping NCZ decode arena in eShop mode\n");
+        }
 
         startupStage("curl_global_init");
         CURLcode curlResult = curl_global_init(CURL_GLOBAL_DEFAULT);
@@ -843,10 +905,12 @@ int main(int argc, char** argv) {
         if (R_FAILED(rc))
             throw std::runtime_error("nsInitialize failed");
         nsReady = true;
-        rc = esInitialize();
-        if (R_FAILED(rc))
-            throw std::runtime_error("esInitialize failed");
-        esReady = true;
+        if (!eshopMode) {
+            rc = esInitialize();
+            if (R_FAILED(rc))
+                throw std::runtime_error("esInitialize failed");
+            esReady = true;
+        }
 
         startupStage("Borealis Application::init");
         // Must precede init(): the platform captures the locale in its
@@ -975,7 +1039,8 @@ int main(int argc, char** argv) {
 
         startupStage("DownloadManager construction");
         dht_engine_set_cache_path("sdmc:/switch/pipensx/dht.cache");
-        DownloadManager manager("sdmc:/switch/pipensx");
+        DownloadManager manager("sdmc:/switch/pipensx",
+                                /*startWorker=*/!eshopMode);
         SwitchDeployService deploy(manager, "sdmc:/switch/pipensx",
                                    "sdmc:/switch");
         PortUninstallService portUninstall(manager, "sdmc:/switch/pipensx",
@@ -1086,7 +1151,8 @@ int main(int argc, char** argv) {
         manager.setKeepUncachedDebrid(settings.get().keepUncachedDebrid);
         manager.setTorrentingEnabled(settings.get().torrentingEnabled);
         manager.setLiveSeedingEnabled(settings.get().liveSeedingEnabled);
-        pipensx::ui::refreshPendingDebridAsync(&settings, &manager);
+        if (!eshopMode)
+            pipensx::ui::refreshPendingDebridAsync(&settings, &manager);
         metadata.setImageNetwork(
             manager.hasActiveTransfer()
                 ? GameMetadataService::ImageNetwork::Throttled
@@ -1375,7 +1441,7 @@ int main(int argc, char** argv) {
                 std::shared_ptr<const std::vector<pipensx::CatalogEntry>> e) {
                 webServer.updateCatalog(std::move(e));
             });
-        if (settings.get().webServerEnabled)
+        if (!eshopMode && settings.get().webServerEnabled)
             webServer.start();
 
         startupStage("GameUpdateService load");
@@ -2410,7 +2476,8 @@ int main(int argc, char** argv) {
             const bool resumed = resumeSignal.resumed;
             resumeSignal.resumed = false;
             if (resumed)
-                pipensx::ui::refreshPendingDebridAsync(&settings, &manager);
+                if (!eshopMode)
+            pipensx::ui::refreshPendingDebridAsync(&settings, &manager);
             if (hasInput || resumed) lastInputMs = displayNowMs;
             if (saverOpen && ((hasInput && !wakeInputGuard.blocking()) || resumed)) {
                 wakeInputGuard.begin(displayNowMs);

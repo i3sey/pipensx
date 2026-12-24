@@ -497,8 +497,11 @@ static void send_pipensx_status(mbedtls_ssl_context *ssl, const TsConfig *cfg, b
 
 static void handle_pipensx_task(mbedtls_ssl_context *ssl, const TsConfig *cfg,
                                 const char *body, bool is_head) {
-    TsTitleEntry entry;
-    memset(&entry, 0, sizeof(entry));
+    TsTitleEntry *entry = (TsTitleEntry *)calloc(1, sizeof(TsTitleEntry));
+    if (!entry) {
+        send_json(ssl, 500, "{\"ok\":false,\"error\":\"out of memory\"}", is_head);
+        return;
+    }
     char btid[32] = {0}, tid[32] = {0}, hash[64] = {0};
     uint64_t ver = 0, fid = 0, fsz = 0;
 
@@ -506,6 +509,8 @@ static void handle_pipensx_task(mbedtls_ssl_context *ssl, const TsConfig *cfg,
     bool have_tid = json_get_string(body, "title_id", tid, sizeof(tid));
     bool have_hash = json_get_string(body, "hash", hash, sizeof(hash));
     bool have_fid = json_get_u64(body, "file_id", &fid);
+    bool have_url = json_get_string(body, "direct_url",
+                                    entry->direct_url, sizeof(entry->direct_url));
     json_get_u64(body, "version", &ver);
     json_get_u64(body, "file_size", &fsz);
     bool is_patch = json_get_bool(body, "is_patch", false);
@@ -513,46 +518,59 @@ static void handle_pipensx_task(mbedtls_ssl_context *ssl, const TsConfig *cfg,
     bool clear_family = json_get_bool(body, "clear_family", false);
     bool prepare = json_get_bool(body, "prepare", true);
 
-    if (!have_btid || !have_tid || !have_hash || !have_fid ||
+    bool is_direct_url = have_url &&
+        (strncmp(entry->direct_url, "https://", 8) == 0 ||
+         strncmp(entry->direct_url, "http://", 7) == 0);
+    bool is_torrserver = have_hash && strlen(hash) == 40 && have_fid && fid > 0;
+
+    if (!have_btid || !have_tid ||
         strlen(btid) != 16 || !is_hex16(btid) ||
         strlen(tid) != 16 || !is_hex16(tid) ||
-        strlen(hash) != 40 || fid == 0) {
+        (!is_direct_url && !is_torrserver)) {
+        free(entry);
         send_json(ssl, 400, "{\"ok\":false,\"error\":\"invalid task parameters\"}", is_head);
         return;
     }
 
     for (int i = 0; i < 16; i++) {
-        entry.base_tid[i] = (char)tolower((unsigned char)btid[i]);
-        entry.title_id[i] = (char)tolower((unsigned char)tid[i]);
+        entry->base_tid[i] = (char)tolower((unsigned char)btid[i]);
+        entry->title_id[i] = (char)tolower((unsigned char)tid[i]);
     }
-    for (int i = 0; i < 40; i++) {
-        entry.hash[i] = (char)tolower((unsigned char)hash[i]);
+    if (is_direct_url) {
+        entry->hash[0] = '\0';
+        entry->file_id = 0;
+    } else {
+        entry->direct_url[0] = '\0';
+        for (int i = 0; i < 40; i++) {
+            entry->hash[i] = (char)tolower((unsigned char)hash[i]);
+        }
+        entry->file_id = (uint32_t)fid;
     }
-    entry.is_patch = is_patch ? 1 : 0;
-    entry.version = (uint32_t)ver;
-    entry.file_id = (uint32_t)fid;
-    entry.file_size = fsz;
-    entry.is_nsz = is_nsz;
+    entry->is_patch = is_patch ? 1 : 0;
+    entry->version = (uint32_t)ver;
+    entry->file_size = fsz;
+    entry->is_nsz = is_nsz;
 
-    if (!ts_upsert_pinned_task(&entry, clear_family)) {
+    if (!ts_upsert_pinned_task(entry, clear_family)) {
+        free(entry);
         send_json(ssl, 500, "{\"ok\":false,\"error\":\"failed to save task\"}", is_head);
         return;
     }
-    invalidate_sessions(clear_family ? entry.base_tid : entry.title_id, clear_family);
+    invalidate_sessions(clear_family ? entry->base_tid : entry->title_id, clear_family);
 
     bool prepared = false;
     size_t cnmt_sz = 0;
     bool has_tik = false;
     if (prepare) {
-        SessionSlot *slot = acquire_session(cfg, entry.title_id);
+        SessionSlot *slot = acquire_session(cfg, entry->title_id);
         if (slot) {
-            if (entry.is_nsz) {
+            if (entry->is_nsz) {
                 uint64_t max_win = pkg_ncz_max_window(&slot->sess, cfg);
                 if (max_win > PKG_MAX_NCZ_WINDOW) {
                     unsigned long long win_mb =
                         (unsigned long long)((max_win + (1024 * 1024 - 1)) / (1024 * 1024));
                     sys_log("[nim] accepting large NSZ tid=%s: ZSTD window=%llu MiB (using paged SD-backed window)\n",
-                            entry.title_id, win_mb);
+                            entry->title_id, win_mb);
                 }
             }
             prepared = true;
@@ -560,12 +578,15 @@ static void handle_pipensx_task(mbedtls_ssl_context *ssl, const TsConfig *cfg,
             has_tik = (slot->sess.tik_buf != NULL && slot->sess.tik_size > 0);
             release_session(slot);
         } else {
-            send_json(ssl, 502,
-                      "{\"ok\":false,\"prepared\":false,\"error\":\"unable to read NSP/NSZ metadata from TorrServer\"}",
-                      is_head);
+            const char *err_json = is_direct_url
+                ? "{\"ok\":false,\"prepared\":false,\"error\":\"unable to read NSP/NSZ metadata from direct URL\"}"
+                : "{\"ok\":false,\"prepared\":false,\"error\":\"unable to read NSP/NSZ metadata from TorrServer\"}";
+            free(entry);
+            send_json(ssl, 502, err_json, is_head);
             return;
         }
     }
+    free(entry);
 
     char out[256];
     snprintf(out, sizeof(out),
@@ -887,22 +908,32 @@ static void handle_request(mbedtls_ssl_context *ssl, NetBioCtx *nb, const TsConf
         return;
     }
     if (strcmp(path, "/pipensx/tasks") == 0) {
-        TsTitleEntry list[16];
+        TsTitleEntry *list = (TsTitleEntry *)calloc(16, sizeof(TsTitleEntry));
+        char *out = (char *)malloc(8192);
+        if (!list || !out) {
+            free(list);
+            free(out);
+            send_json(ssl, 500, "{\"tasks\":[]}", is_head);
+            return;
+        }
         size_t n = ts_copy_pinned_tasks(list, 16);
-        char out[4096];
-        size_t pos = (size_t)snprintf(out, sizeof(out), "{\"tasks\":[");
-        for (size_t i = 0; i < n && pos + 256 < sizeof(out); i++) {
-            if (i > 0) pos += (size_t)snprintf(out + pos, sizeof(out) - pos, ",");
+        size_t pos = (size_t)snprintf(out, 8192, "{\"tasks\":[");
+        for (size_t i = 0; i < n && pos + 512 < 8192; i++) {
+            if (i > 0) pos += (size_t)snprintf(out + pos, 8192 - pos, ",");
             pos += (size_t)snprintf(
-                out + pos, sizeof(out) - pos,
+                out + pos, 8192 - pos,
                 "{\"base_tid\":\"%s\",\"title_id\":\"%s\",\"is_patch\":%s,"
-                "\"version\":%u,\"hash\":\"%s\",\"file_id\":%u,\"file_size\":%llu,\"is_nsz\":%s}",
+                "\"version\":%u,\"hash\":\"%s\",\"file_id\":%u,\"file_size\":%llu,"
+                "\"is_nsz\":%s,\"direct\":%s}",
                 list[i].base_tid, list[i].title_id, list[i].is_patch ? "true" : "false",
                 list[i].version, list[i].hash, list[i].file_id,
-                (unsigned long long)list[i].file_size, list[i].is_nsz ? "true" : "false");
+                (unsigned long long)list[i].file_size, list[i].is_nsz ? "true" : "false",
+                list[i].direct_url[0] ? "true" : "false");
         }
-        snprintf(out + pos, sizeof(out) - pos, "]}");
+        snprintf(out + pos, 8192 - pos, "]}");
         send_json(ssl, 200, out, is_head);
+        free(list);
+        free(out);
         return;
     }
 
@@ -1080,8 +1111,15 @@ static void handle_request(mbedtls_ssl_context *ssl, NetBioCtx *nb, const TsConf
         }
         const PkgPfsEntry *ent = pkg_find_cid(&slot->sess, cid);
         PkgNcaMeta meta;
-        if (!ent || !pkg_prepare_nca(&slot->sess, cfg, ent, &meta)) {
-            sys_log("[nim] CID %s not found/prepare failed in tid=%s\n", cid, tid);
+        if (!ent) {
+            sys_log("[nim] CID %s missing from package tid=%s (entries=%u)\n",
+                    cid, tid, slot->sess.entry_count);
+            release_session(slot);
+            send_http_resp(ssl, 404, "Not Found", "text/plain", NULL, NULL, 0, is_head);
+            return;
+        }
+        if (!pkg_prepare_nca(&slot->sess, cfg, ent, &meta)) {
+            sys_log("[nim] CID %s prepare failed in tid=%s\n", cid, tid);
             release_session(slot);
             send_http_resp(ssl, 404, "Not Found", "text/plain", NULL, NULL, 0, is_head);
             return;

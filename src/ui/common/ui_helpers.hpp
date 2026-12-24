@@ -173,6 +173,54 @@ inline bool isApplicationMode() {
            type == AppletType_SystemApplication;
 }
 
+inline bool& eshopAppletModeFlag() {
+    static bool enabled = false;
+    return enabled;
+}
+
+inline bool isEshopAppletMode() {
+    return eshopAppletModeFlag();
+}
+
+inline void setEshopAppletMode(bool enabled) {
+    eshopAppletModeFlag() = enabled;
+}
+
+inline void requestReturnToHome() {
+#ifdef __SWITCH__
+    if (!isApplicationMode())
+        appletRequestExitToSelf();
+#endif
+    brls::Application::quit();
+}
+
+inline void showFullAppOnlyDialog() {
+    auto* dlg = new brls::Dialog(tr("pipensx/eshop/full_app_only_body"));
+    dlg->addButton(tr("pipensx/common/ok"), [] {});
+    if (isEshopAppletMode()) {
+        dlg->addButton(tr("pipensx/eshop/go_home"), [] {
+            requestReturnToHome();
+        });
+    }
+    dlg->open();
+}
+
+inline void showNativeHandoffStartedDialog(bool updateOnly) {
+    const std::string msg = tr(
+        updateOnly ? "pipensx/native_install/handoff_update_started"
+                   : "pipensx/native_install/handoff_install_started");
+    auto* dlg = new brls::Dialog(msg);
+    if (isEshopAppletMode()) {
+        dlg->addButton(tr("pipensx/eshop/continue_browsing"), [] {});
+        dlg->addButton(tr("pipensx/eshop/go_home"), [] {
+            requestReturnToHome();
+        });
+    } else {
+        dlg->addButton(tr("pipensx/common/ok"), [] {});
+    }
+    dlg->open();
+}
+
 inline void showApplicationModeRequired() {
     consoleInit(nullptr);
     std::printf("\npipensx requires application mode.\n\n");

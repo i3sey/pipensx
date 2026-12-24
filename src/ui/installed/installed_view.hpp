@@ -599,6 +599,10 @@ private:
             });
             if (!portsOnly_ && archive_) {
                 add(tr("pipensx/installed/archive_action"), [this, title] {
+                    if (isEshopAppletMode()) {
+                        showFullAppOnlyDialog();
+                        return;
+                    }
                     beginArchiveInspection(title);
                 });
             }
@@ -941,6 +945,63 @@ private:
             ultraNxIndex_ && ultraNxIndex_->find(titleId) &&
             ultraNxIndex_->find(titleId)->hasUpdate &&
             !ultraNxIndex_->find(titleId)->updateVersionDecimal().empty();
+        if (isEshopAppletMode()) {
+            const auto vals = settings_ ? settings_->get() : AppSettingsData{};
+            const bool unxAuthed =
+                !vals.ultraNxAccessToken.empty() ||
+                (!vals.ultraNxUsername.empty() && !vals.ultraNxPassword.empty());
+            const bool canUnx = unxEligible && unxAuthed;
+            const bool canTs = settings_ && !vals.torrserverUrl.empty() &&
+                               catalogBundle != nullptr;
+            if (!canUnx && !canTs) {
+                if (unxEligible && !unxAuthed) {
+                    brls::Application::notify(
+                        tr("pipensx/ultranx/sign_in_required"));
+                    return;
+                }
+                if (!settings_ || vals.torrserverUrl.empty()) {
+                    auto* dlg = new brls::Dialog(
+                        tr("pipensx/eshop/torrserver_missing_body"));
+                    dlg->addButton(tr("pipensx/common/ok"), [] {});
+                    dlg->open();
+                    return;
+                }
+                brls::Application::notify(
+                    tr("pipensx/installed/update_no_bundle"));
+                return;
+            }
+            if (canUnx && (!canTs || vals.catalogUltraNxOnly ||
+                           vals.ultraNxPreference ==
+                               UltraNxSourcePreference::PreferUltraNx)) {
+                startNativeUltraNxUpdate(titleId, *ultraNxIndex_->find(titleId));
+                return;
+            }
+            if (canTs && (!canUnx || vals.ultraNxPreference ==
+                                         UltraNxSourcePreference::PreferTorrent)) {
+                startNativeBackgroundUpdate(titleId, foundVersion,
+                                            *catalogBundle);
+                return;
+            }
+            auto alive = alive_;
+            const UltraNxGameFiles unxGame = *ultraNxIndex_->find(titleId);
+            const CatalogEntry bundleCopy = *catalogBundle;
+            auto* dlg = new brls::Dialog(
+                tr("pipensx/ultranx/choose_source_question"));
+            dlg->addButton(tr("pipensx/ultranx/badge"),
+                           [this, alive, titleId, unxGame] {
+                if (alive->load())
+                    startNativeUltraNxUpdate(titleId, unxGame);
+            });
+            dlg->addButton("TorrServer",
+                           [this, alive, titleId, foundVersion, bundleCopy] {
+                if (alive->load())
+                    startNativeBackgroundUpdate(titleId, foundVersion,
+                                                bundleCopy);
+            });
+            dlg->addButton(tr("pipensx/common/cancel"), [] {});
+            dlg->open();
+            return;
+        }
 
         if (nativeBgEligible && catalogBundle) {
             const CatalogEntry bundleCopy = *catalogBundle;
@@ -1047,6 +1108,88 @@ private:
         reload();
     }
 
+    void startNativeUltraNxUpdate(const std::string& titleId,
+                                  const UltraNxGameFiles& game) {
+        if (!settings_ || nativeUpdateInFlight_)
+            return;
+        nativeUpdateInFlight_ = true;
+        const AppSettingsData vals = settings_->get();
+        NativeUltraNxHandoffRequest req;
+        req.creds.username = vals.ultraNxUsername;
+        req.creds.password = vals.ultraNxPassword;
+        req.creds.accessToken = vals.ultraNxAccessToken;
+        req.game = game;
+        req.baseTitleId = titleId;
+        req.updateOnly = true;
+        req.installLocation = vals.installLocation;
+        auto alive = alive_;
+        AppSettings* settingsPtr = settings_;
+        req.onTokenUpdated = [alive, settingsPtr](const std::string& newToken) {
+            brls::sync([alive, settingsPtr, newToken] {
+                if (!alive->load() || !settingsPtr || newToken.empty())
+                    return;
+                AppSettingsData d = settingsPtr->get();
+                if (d.ultraNxAccessToken != newToken) {
+                    d.ultraNxAccessToken = newToken;
+                    std::string saveErr;
+                    settingsPtr->update(d, saveErr);
+                }
+            });
+        };
+
+        if (status_)
+            status_->setText(tr("pipensx/native_install/stage_fetching"));
+        brls::Application::notify(
+            tr("pipensx/native_install/stage_fetching"));
+
+        auto cancelled = std::make_shared<std::atomic<bool>>(false);
+        brls::async([this, alive, cancelled, req = std::move(req)]() mutable {
+            NativeInstallService svc;
+            auto onStage = [this, alive](NativeHandoffStage stage) {
+                std::string text;
+                switch (stage) {
+                    case NativeHandoffStage::SubmittingTorrent:
+                        text = tr("pipensx/native_install/stage_submitting");
+                        break;
+                    case NativeHandoffStage::FetchingFiles:
+                        text = tr("pipensx/native_install/stage_fetching");
+                        break;
+                    case NativeHandoffStage::PreparingMetadata:
+                        text = tr("pipensx/native_install/stage_preparing");
+                        break;
+                    case NativeHandoffStage::StartingSystemDownload:
+                        text = tr("pipensx/native_install/stage_starting");
+                        break;
+                }
+                brls::sync([this, alive, text = std::move(text)] {
+                    if (alive->load() && status_)
+                        status_->setText(text);
+                });
+            };
+            NativeHandoffResult res =
+                svc.handoffUltraNx(req, *cancelled, onStage);
+            brls::sync([this, alive, res = std::move(res)]() mutable {
+                if (!alive->load())
+                    return;
+                nativeUpdateInFlight_ = false;
+                if (res.ok) {
+                    const std::string msg =
+                        tr("pipensx/native_install/handoff_update_started");
+                    if (status_)
+                        status_->setText(msg);
+                    showNativeHandoffStartedDialog(true);
+                } else {
+                    const std::string err = res.error.empty()
+                        ? tr("pipensx/native_install/handoff_failed")
+                        : res.error;
+                    if (status_)
+                        status_->setText(err);
+                    brls::Application::notify(err);
+                }
+            });
+        });
+    }
+
     void startNativeBackgroundUpdate(const std::string& titleId,
                                      const std::string& foundVersion,
                                      const CatalogEntry& entry) {
@@ -1103,9 +1246,7 @@ private:
                         tr("pipensx/native_install/handoff_update_started");
                     if (status_)
                         status_->setText(msg);
-                    auto* dlg = new brls::Dialog(msg);
-                    dlg->addButton(tr("pipensx/common/ok"), [] {});
-                    dlg->open();
+                    showNativeHandoffStartedDialog(true);
                 } else {
                     const std::string err = res.error.empty()
                         ? tr("pipensx/native_install/handoff_failed")
@@ -1125,6 +1266,10 @@ private:
     // base (F7) and never re-downloads an installed base. Titles whose
     // update package cannot be identified are reported, not guessed.
     void queueAllUpdates() {
+        if (isEshopAppletMode()) {
+            showFullAppOnlyDialog();
+            return;
+        }
         if (refreshing_ || uninstallInFlight_ || updateAllInFlight_)
             return;
         std::vector<UpdateQueueTarget> targets;

@@ -60,6 +60,10 @@ static inline bool appletMainLoop(void) {
     return true;
 }
 
+static inline Result appletRequestExitToSelf(void) {
+    return 0;
+}
+
 static inline void svcSleepThread(int64_t nanoseconds) {
     (void)nanoseconds;
 }
