@@ -557,17 +557,19 @@ private:
 
         if (g.pinned) {
             const std::string baseTid = g.baseTitleId;
-            const std::string dispName = title;
-            w.card->registerClickAction([this, baseTid, dispName](brls::View*) {
+            auto triggerRemove = [this, baseTid](brls::View*) {
+                auto it = cards_.find(baseTid);
+                const std::string dispName =
+                    (it != cards_.end() && !it->second.displayName.empty())
+                        ? it->second.displayName
+                        : toUpperHex(baseTid);
                 confirmRemoveTask(baseTid, dispName);
                 return true;
-            });
+            };
+            w.card->registerClickAction(triggerRemove);
             w.card->registerAction(
                 tr("pipensx/eshop/remove_task_hint"), brls::BUTTON_X,
-                [this, baseTid, dispName](brls::View*) {
-                    confirmRemoveTask(baseTid, dispName);
-                    return true;
-                });
+                triggerRemove);
         }
 
         return w;
@@ -581,6 +583,23 @@ private:
     void updateTaskCard(TaskCardWidgets& w,
                         const GroupedTask& g,
                         const NativeSysmoduleLiveStatus& live) {
+        // Refresh game title & cover art in place once metadata/catalog load.
+        std::string title;
+        std::string coverUrl;
+        resolveGameIdentity(g.baseTitleId, title, coverUrl);
+        if (title != w.displayName) {
+            w.displayName = title;
+            setLabelText(w.titleLabel, title);
+        }
+        if (metadata_ && !coverUrl.empty() && coverUrl != w.coverUrl) {
+            w.coverUrl = coverUrl;
+            if (w.cover && w.imgState) {
+                const uint64_t gen = w.imgState->generation.fetch_add(1) + 1;
+                loadImageInto(w.cover, metadata_, coverUrl, w.imgState, gen,
+                              160, GameMetadataService::ImagePriority::Visible);
+            }
+        }
+
         // Source badge
         if (g.direct) {
             setLabelText(w.sourceBadge, "notUltraNX");
