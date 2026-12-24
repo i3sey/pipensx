@@ -425,14 +425,18 @@ private:
             };
             fill(games, true, Slot::Kicker::Popular, 2, true);
             fill(games, false, Slot::Kicker::New, 2, true);
-            fill(ports, true, Slot::Kicker::Ports, 1, true);
-            fill(autoruns, false, Slot::Kicker::AutoRun, 1, true);
-            fill(ports, false, Slot::Kicker::Ports, 1, true);
+            if (!isEshopAppletMode()) {
+                fill(ports, true, Slot::Kicker::Ports, 1, true);
+                fill(autoruns, false, Slot::Kicker::AutoRun, 1, true);
+                fill(ports, false, Slot::Kicker::Ports, 1, true);
+            }
             fill(games, true, Slot::Kicker::Popular, kMaxSlots, false);
             fill(games, false, Slot::Kicker::New, kMaxSlots, false);
-            fill(autoruns, false, Slot::Kicker::AutoRun, kMaxSlots, false);
-            fill(ports, true, Slot::Kicker::Ports, kMaxSlots, false);
-            fill(ports, false, Slot::Kicker::Ports, kMaxSlots, false);
+            if (!isEshopAppletMode()) {
+                fill(autoruns, false, Slot::Kicker::AutoRun, kMaxSlots, false);
+                fill(ports, true, Slot::Kicker::Ports, kMaxSlots, false);
+                fill(ports, false, Slot::Kicker::Ports, kMaxSlots, false);
+            }
 
             brls::sync([this, alive, seq, catalogGeneration, metadataGeneration,
                         computed = std::move(computed)]() mutable {

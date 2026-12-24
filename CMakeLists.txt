@@ -220,6 +220,7 @@ set(APP_SERVICE_SOURCES
     src/app/pending_debrid.cpp
     src/app/torrserver_provider.cpp
     src/app/native_install_service.cpp
+    src/app/eshop_override_service.cpp
     src/app/sysmodule_manager.cpp
     src/app/realdebrid_client.cpp
     src/app/realdebrid_provider.cpp
@@ -273,6 +274,22 @@ target_sources(autorun_forwarder PRIVATE vendor/autorun-forwarder/hbl/source/tra
 set_target_properties(autorun_forwarder PROPERTIES C_STANDARD 11)
 target_compile_definitions(autorun_forwarder PRIVATE VERSION="3.0.0")
 target_link_options(autorun_forwarder PRIVATE -Wl,-wrap,exit)
+
+program_target(pipensx_eshop_loader
+    "src/eshop_loader/main.c")
+target_sources(pipensx_eshop_loader PRIVATE src/eshop_loader/trampoline.s)
+set_target_properties(pipensx_eshop_loader PROPERTIES C_STANDARD 11)
+target_compile_definitions(pipensx_eshop_loader PRIVATE
+    __SWITCH__
+    VERSION="${PIPENSX_VERSION}"
+)
+target_compile_options(pipensx_eshop_loader PRIVATE
+    -Wall
+    -Wextra
+    -ffunction-sections
+    -fdata-sections
+)
+target_link_options(pipensx_eshop_loader PRIVATE -Wl,-wrap,exit)
 
 # Sysmodule probe (docs/plans/SYSMODULE_PLAN.md, ESHOP_APPLET_PLAN.md §5.4):
 # a daemon that answers the background-download and half-awake hypotheses on
@@ -589,6 +606,39 @@ add_custom_target(sync_autorun_forwarder ALL
     VERBATIM
 )
 
+set(ESHOP_LOADER_1042_DIR ${CMAKE_BINARY_DIR}/eshop-loader-1042)
+set(ESHOP_LOADER_100B_DIR ${CMAKE_BINARY_DIR}/eshop-loader-100b)
+add_custom_target(sync_eshop_loader ALL
+    COMMAND ${CMAKE_COMMAND} -E make_directory "${ESHOP_LOADER_1042_DIR}"
+    COMMAND ${CMAKE_COMMAND} -E make_directory "${ESHOP_LOADER_100B_DIR}"
+    COMMAND ${CMAKE_COMMAND} -E make_directory "${ROMFS_DIR}/eshop-override"
+    COMMAND ${NX_ELF2NSO_EXE} $<TARGET_FILE:pipensx_eshop_loader> "${ESHOP_LOADER_1042_DIR}/main"
+    COMMAND ${NX_NPDMTOOL_EXE}
+        "${CMAKE_CURRENT_SOURCE_DIR}/src/eshop_loader/eshop_1042.json"
+        "${ESHOP_LOADER_1042_DIR}/main.npdm"
+    COMMAND ${NX_BUILD_PFS0_EXE} "${ESHOP_LOADER_1042_DIR}"
+        "${ROMFS_DIR}/eshop-override/exefs-1042.nsp"
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different
+        "${ESHOP_LOADER_1042_DIR}/main" "${ESHOP_LOADER_100B_DIR}/main"
+    COMMAND ${NX_NPDMTOOL_EXE}
+        "${CMAKE_CURRENT_SOURCE_DIR}/src/eshop_loader/eshop_100b.json"
+        "${ESHOP_LOADER_100B_DIR}/main.npdm"
+    COMMAND ${NX_BUILD_PFS0_EXE} "${ESHOP_LOADER_100B_DIR}"
+        "${ROMFS_DIR}/eshop-override/exefs-100b.nsp"
+    DEPENDS
+        pipensx_eshop_loader
+        "${CMAKE_CURRENT_SOURCE_DIR}/src/eshop_loader/eshop_1042.json"
+        "${CMAKE_CURRENT_SOURCE_DIR}/src/eshop_loader/eshop_100b.json"
+    BYPRODUCTS
+        "${ROMFS_DIR}/eshop-override/exefs-1042.nsp"
+        "${ROMFS_DIR}/eshop-override/exefs-100b.nsp"
+        "${ESHOP_LOADER_1042_DIR}/main"
+        "${ESHOP_LOADER_1042_DIR}/main.npdm"
+        "${ESHOP_LOADER_100B_DIR}/main"
+        "${ESHOP_LOADER_100B_DIR}/main.npdm"
+    VERBATIM
+)
+
 set(NATIVE_SYSMODULE_TITLE_ID 4200000000004155)
 set(NATIVE_SYSMODULE_EXEFS_DIR ${CMAKE_BINARY_DIR}/native-sysmodule-exefs)
 add_custom_target(sync_native_sysmodule ALL
@@ -663,6 +713,7 @@ file(REMOVE_RECURSE ${ROMFS_DIR}/catalog)
 set(PIPENSX_NRO_DEPENDS pipensx)
 list(APPEND PIPENSX_NRO_DEPENDS sync_update_helper)
 list(APPEND PIPENSX_NRO_DEPENDS sync_autorun_forwarder)
+list(APPEND PIPENSX_NRO_DEPENDS sync_eshop_loader)
 list(APPEND PIPENSX_NRO_DEPENDS sync_native_sysmodule)
 list(APPEND PIPENSX_NRO_DEPENDS sync_i18n)
 list(APPEND PIPENSX_NRO_DEPENDS sync_web)

@@ -3,6 +3,7 @@
 #include "app_settings.hpp"
 #include "debrid_provider.hpp"
 #include "torrserver_provider.hpp"
+#include "ultranx_client.hpp"
 
 #include <atomic>
 #include <cstdint>
@@ -54,10 +55,11 @@ struct NativeInstallTaskSpec {
     std::string baseTitleId; // 16 lowercase hex, e.g. 01009b90006dc000
     std::string titleId;     // 16 lowercase hex, e.g. 01009b90006dc800
     uint32_t version = 0;
-    std::string hash;        // 40 lowercase hex infohash
-    uint32_t fileId = 0;     // 1-based TorrServer file index
+    std::string hash;        // 40 lowercase hex infohash (empty for directUrl)
+    uint32_t fileId = 0;     // 1-based TorrServer file index (0 for directUrl)
     uint64_t fileSize = 0;
     bool isNsz = false;
+    std::string directUrl;   // Direct http(s):// URL (e.g. notUltraNX)
     std::string displayPath;
 };
 
@@ -94,6 +96,16 @@ struct NativeHandoffRequest {
     bool updateOnly = false;
     std::string targetPatchVersion;
     InstallLocation installLocation = InstallLocation::SdCard;
+};
+
+struct NativeUltraNxHandoffRequest {
+    UltraNxCredentials creds;
+    UltraNxGameFiles game;
+    std::string baseTitleId;
+    bool updateOnly = false;
+    InstallLocation installLocation = InstallLocation::SdCard;
+    UltraNxTransport transport;
+    UltraNxTokenCallback onTokenUpdated;
 };
 
 struct NativeHandoffResult {
@@ -182,6 +194,14 @@ public:
     NativeHandoffResult handoff(const NativeHandoffRequest& req,
                                 std::atomic<bool>& cancelled,
                                 const NativeHandoffProgress& progress = {}) const;
+
+    // Full end-to-end handoff via notUltraNX direct HTTPS URLs (no TorrServer
+    // required): resolve Base/Patch download URLs -> register + pre-warm
+    // sysmodule -> trigger Horizon OS nim download.
+    NativeHandoffResult handoffUltraNx(
+        const NativeUltraNxHandoffRequest& req,
+        std::atomic<bool>& cancelled,
+        const NativeHandoffProgress& progress = {}) const;
 
 private:
     std::string sdPath(const std::string& rel) const;

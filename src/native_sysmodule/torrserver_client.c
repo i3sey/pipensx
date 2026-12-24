@@ -2,6 +2,10 @@
 #include "log.h"
 
 #include <switch.h>
+#include <mbedtls/ctr_drbg.h>
+#include <mbedtls/entropy.h>
+#include <mbedtls/net_sockets.h>
+#include <mbedtls/ssl.h>
 
 #include <arpa/inet.h>
 #include <ctype.h>
@@ -18,12 +22,16 @@
 #define CACHE_DIR       "sdmc:/switch/torrserver-cache"
 #define INDEX_CACHE     "sdmc:/switch/torrserver-cache/index_v2.txt"
 #define TASKS_CACHE     "sdmc:/switch/torrserver-cache/tasks.txt"
-#define MAX_TITLES      256
-#define MAX_PINNED      64
+#define MAX_TITLES      64
+#define MAX_PINNED      16
 #define MAX_KNOWN_HASH  256
 #define MAX_JSON_BODY   (1 * 1024 * 1024)
 
 static Mutex g_ts_mutex;
+static Mutex g_tls_rng_mutex;
+static mbedtls_entropy_context g_tls_entropy;
+static mbedtls_ctr_drbg_context g_tls_drbg;
+static bool g_tls_rng_ready = false;
 static TsTitleEntry g_titles[MAX_TITLES];
 static size_t g_title_cnt = 0;
 
@@ -45,8 +53,24 @@ static bool g_cache_loaded = false;
 static uint64_t g_last_refresh_tick = 0;
 static volatile bool g_ncz_streaming = false;
 
+static int tls_client_random(void *p_rng, unsigned char *output, size_t output_len) {
+    (void)p_rng;
+    mutexLock(&g_tls_rng_mutex);
+    int r = mbedtls_ctr_drbg_random(&g_tls_drbg, output, output_len);
+    mutexUnlock(&g_tls_rng_mutex);
+    return r;
+}
+
 void ts_client_init(void) {
     mutexInit(&g_ts_mutex);
+    mutexInit(&g_tls_rng_mutex);
+    mbedtls_entropy_init(&g_tls_entropy);
+    mbedtls_ctr_drbg_init(&g_tls_drbg);
+    const char *pers = "pipensx-native-tls-cli";
+    if (mbedtls_ctr_drbg_seed(&g_tls_drbg, mbedtls_entropy_func, &g_tls_entropy,
+                              (const unsigned char *)pers, strlen(pers)) == 0) {
+        g_tls_rng_ready = true;
+    }
 }
 
 void ts_set_ncz_streaming(bool active) {
@@ -513,6 +537,407 @@ void ts_build_play_path(const char *hash, uint32_t file_id, char *path_out, size
     snprintf(path_out, path_sz, "/play/%s/%u", hash, file_id);
 }
 
+static bool is_direct_url(const char *path) {
+    return path && (strncmp(path, "https://", 8) == 0 ||
+                    strncmp(path, "http://", 7) == 0);
+}
+
+static bool parse_direct_url(const char *url, bool *is_https_out,
+                             char *host_out, size_t host_sz,
+                             uint16_t *port_out,
+                             char *req_path_out, size_t req_path_sz) {
+    if (!url) return false;
+    bool is_https = false;
+    const char *p = NULL;
+    if (strncmp(url, "https://", 8) == 0) {
+        is_https = true;
+        p = url + 8;
+    } else if (strncmp(url, "http://", 7) == 0) {
+        is_https = false;
+        p = url + 7;
+    } else {
+        return false;
+    }
+    const char *slash = strchr(p, '/');
+    const char *host_end = slash ? slash : (p + strlen(p));
+    const char *colon = NULL;
+    for (const char *c = p; c < host_end; c++) {
+        if (*c == ':') { colon = c; break; }
+    }
+    size_t hlen = colon ? (size_t)(colon - p) : (size_t)(host_end - p);
+    if (hlen == 0 || hlen >= host_sz) return false;
+    memcpy(host_out, p, hlen);
+    host_out[hlen] = '\0';
+
+    uint16_t port = is_https ? 443 : 80;
+    if (colon) {
+        long pv = strtol(colon + 1, NULL, 10);
+        if (pv <= 0 || pv > 65535) return false;
+        port = (uint16_t)pv;
+    }
+    if (slash) {
+        snprintf(req_path_out, req_path_sz, "%s", slash);
+    } else {
+        snprintf(req_path_out, req_path_sz, "/");
+    }
+    *is_https_out = is_https;
+    *port_out = port;
+    return true;
+}
+
+static bool tls_send_all(mbedtls_ssl_context *ssl, const uint8_t *buf, size_t len) {
+    size_t sent = 0;
+    while (sent < len) {
+        int r = mbedtls_ssl_write(ssl, buf + sent, len - sent);
+        if (r == MBEDTLS_ERR_SSL_WANT_READ || r == MBEDTLS_ERR_SSL_WANT_WRITE)
+            continue;
+        if (r <= 0) return false;
+        sent += (size_t)r;
+    }
+    return true;
+}
+
+static ssize_t url_io_recv(bool is_https, int fd, mbedtls_ssl_context *ssl,
+                           uint8_t *buf, size_t len) {
+    if (!is_https) {
+        while (1) {
+            ssize_t r = recv(fd, buf, len, 0);
+            if (r < 0 && errno == EINTR) continue;
+            return r;
+        }
+    }
+    while (1) {
+        int r = mbedtls_ssl_read(ssl, buf, len);
+        if (r == MBEDTLS_ERR_SSL_WANT_READ || r == MBEDTLS_ERR_SSL_WANT_WRITE)
+            continue;
+        if (r == MBEDTLS_ERR_SSL_PEER_CLOSE_NOTIFY)
+            return 0;
+        return (ssize_t)r;
+    }
+}
+
+static bool ts_http_perform_url(const TsConfig *cfg, const char *initial_url,
+                                const char *range_hdr,
+                                TsStreamChunkCb stream_cb, void *stream_ctx,
+                                HttpResp *resp_out) {
+    char *cur_url = (char *)malloc(TS_DIRECT_URL_MAX);
+    char *req_path = (char *)malloc(TS_DIRECT_URL_MAX);
+    char *location = (char *)malloc(TS_DIRECT_URL_MAX);
+    if (!cur_url || !req_path || !location) {
+        free(cur_url);
+        free(req_path);
+        free(location);
+        return false;
+    }
+    snprintf(cur_url, TS_DIRECT_URL_MAX, "%s", initial_url);
+
+    for (int hop = 0; hop < 4; hop++) {
+        bool is_https = false;
+        char host[128] = {0};
+        uint16_t port = 443;
+        req_path[0] = '\0';
+        location[0] = '\0';
+        if (!parse_direct_url(cur_url, &is_https, host, sizeof(host),
+                              &port, req_path, TS_DIRECT_URL_MAX)) {
+            sys_log("[url-http] bad url: %.96s\n", cur_url);
+            free(cur_url);
+            free(req_path);
+            free(location);
+            return false;
+        }
+
+        char ip[64] = {0};
+        if (!dns_resolve_ipv4_lan(host, ip, sizeof(ip))) {
+            free(cur_url);
+            free(req_path);
+            free(location);
+            return false;
+        }
+
+        int fd = socket(AF_INET, SOCK_STREAM, 0);
+        if (fd < 0) {
+            sys_log("[url-http] socket() fail errno=%d\n", errno);
+            free(cur_url);
+            free(req_path);
+            free(location);
+            return false;
+        }
+
+        struct timeval tv_rx = { .tv_sec = cfg->timeout_sec > 0 ? cfg->timeout_sec : 45, .tv_usec = 0 };
+        struct timeval tv_tx = { .tv_sec = 15, .tv_usec = 0 };
+        setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv_rx, sizeof(tv_rx));
+        setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv_tx, sizeof(tv_tx));
+        int rcvbuf = 0x40000;
+        int sndbuf = 0x10000;
+        setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &rcvbuf, sizeof(rcvbuf));
+        setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &sndbuf, sizeof(sndbuf));
+        int nd = 1;
+        setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &nd, sizeof(nd));
+
+        struct sockaddr_in sa;
+        memset(&sa, 0, sizeof(sa));
+        sa.sin_family = AF_INET;
+        sa.sin_port = htons(port);
+        inet_aton(ip, &sa.sin_addr);
+
+        if (connect(fd, (struct sockaddr *)&sa, sizeof(sa)) != 0) {
+            sys_log("[url-http] connect %s:%u (%s) fail errno=%d\n", host, port, ip, errno);
+            close(fd);
+            free(cur_url);
+            free(req_path);
+            free(location);
+            return false;
+        }
+
+        mbedtls_net_context net;
+        mbedtls_ssl_context ssl;
+        mbedtls_ssl_config conf;
+        bool tls_init = false;
+        if (is_https) {
+            if (!g_tls_rng_ready) {
+                sys_log("[url-http] TLS RNG not ready\n");
+                close(fd);
+                free(cur_url);
+                free(req_path);
+                free(location);
+                return false;
+            }
+            mbedtls_net_init(&net);
+            mbedtls_ssl_init(&ssl);
+            mbedtls_ssl_config_init(&conf);
+            tls_init = true;
+            net.fd = fd;
+
+            int rc = mbedtls_ssl_config_defaults(&conf,
+                                                 MBEDTLS_SSL_IS_CLIENT,
+                                                 MBEDTLS_SSL_TRANSPORT_STREAM,
+                                                 MBEDTLS_SSL_PRESET_DEFAULT);
+            if (rc == 0) {
+                mbedtls_ssl_conf_authmode(&conf, MBEDTLS_SSL_VERIFY_NONE);
+                mbedtls_ssl_conf_rng(&conf, tls_client_random, NULL);
+                rc = mbedtls_ssl_setup(&ssl, &conf);
+            }
+            if (rc == 0) {
+                rc = mbedtls_ssl_set_hostname(&ssl, host);
+            }
+            if (rc == 0) {
+                mbedtls_ssl_set_bio(&ssl, &net, mbedtls_net_send, mbedtls_net_recv, NULL);
+                while ((rc = mbedtls_ssl_handshake(&ssl)) != 0) {
+                    if (rc != MBEDTLS_ERR_SSL_WANT_READ && rc != MBEDTLS_ERR_SSL_WANT_WRITE)
+                        break;
+                }
+            }
+            if (rc != 0) {
+                sys_log("[url-http] TLS handshake %s failed -0x%04x\n", host, -rc);
+                mbedtls_ssl_free(&ssl);
+                mbedtls_ssl_config_free(&conf);
+                close(fd);
+                free(cur_url);
+                free(req_path);
+                free(location);
+                return false;
+            }
+        }
+
+        char *req = (char *)malloc(4096);
+        if (!req) {
+            if (tls_init) { mbedtls_ssl_free(&ssl); mbedtls_ssl_config_free(&conf); }
+            close(fd);
+            free(cur_url);
+            free(req_path);
+            free(location);
+            return false;
+        }
+        int rn = snprintf(req, 4096,
+                          "GET %s HTTP/1.1\r\n"
+                          "Host: %s\r\n"
+                          "User-Agent: pipensx-native-sys/0.1\r\n"
+                          "Accept: */*\r\n"
+                          "Connection: close\r\n",
+                          req_path, host);
+        if (range_hdr && range_hdr[0]) {
+            rn += snprintf(req + rn, 4096 - rn, "Range: bytes=%s\r\n", range_hdr);
+        }
+        rn += snprintf(req + rn, 4096 - rn, "\r\n");
+
+        bool ok = (rn > 0 && rn < 4096) &&
+                  (is_https ? tls_send_all(&ssl, (const uint8_t *)req, (size_t)rn)
+                            : sock_send_all(fd, (const uint8_t *)req, (size_t)rn));
+        free(req);
+        if (!ok) {
+            sys_log("[url-http] send fail %s\n", host);
+            if (tls_init) { mbedtls_ssl_free(&ssl); mbedtls_ssl_config_free(&conf); }
+            close(fd);
+            free(cur_url);
+            free(req_path);
+            free(location);
+            return false;
+        }
+
+        char *hbuf = (char *)malloc(16384);
+        if (!hbuf) {
+            if (tls_init) { mbedtls_ssl_free(&ssl); mbedtls_ssl_config_free(&conf); }
+            close(fd);
+            free(cur_url);
+            free(req_path);
+            free(location);
+            return false;
+        }
+        size_t hpos = 0;
+        char *hdr_end = NULL;
+        while (hpos < 16383) {
+            ssize_t r = url_io_recv(is_https, fd, &ssl, (uint8_t *)hbuf + hpos, 16383 - hpos);
+            if (r <= 0) break;
+            hpos += (size_t)r;
+            hbuf[hpos] = '\0';
+            hdr_end = strstr(hbuf, "\r\n\r\n");
+            if (hdr_end) break;
+        }
+        if (!hdr_end) {
+            sys_log("[url-http] no hdr_end %s (hpos=%zu)\n", host, hpos);
+            free(hbuf);
+            if (tls_init) { mbedtls_ssl_free(&ssl); mbedtls_ssl_config_free(&conf); }
+            close(fd);
+            free(cur_url);
+            free(req_path);
+            free(location);
+            return false;
+        }
+
+        size_t hdr_bytes = (size_t)(hdr_end - hbuf) + 4;
+        *hdr_end = '\0';
+        long status = 0;
+        const char *sp = strchr(hbuf, ' ');
+        if (sp) status = strtol(sp + 1, NULL, 10);
+
+        int64_t clen = -1;
+        char *line = strstr(hbuf, "\r\n");
+        while (line) {
+            line += 2;
+            char *next = strstr(line, "\r\n");
+            if (next) *next = '\0';
+            if (strncasecmp(line, "Content-Length:", 15) == 0) {
+                clen = strtoll(line + 15, NULL, 10);
+            } else if (strncasecmp(line, "Location:", 9) == 0) {
+                const char *v = line + 9;
+                while (*v == ' ' || *v == '\t') v++;
+                snprintf(location, TS_DIRECT_URL_MAX, "%s", v);
+            }
+            line = next;
+        }
+
+        if ((status == 301 || status == 302 || status == 303 ||
+             status == 307 || status == 308) && is_direct_url(location)) {
+            free(hbuf);
+            if (tls_init) { mbedtls_ssl_free(&ssl); mbedtls_ssl_config_free(&conf); }
+            close(fd);
+            snprintf(cur_url, TS_DIRECT_URL_MAX, "%s", location);
+            continue;
+        }
+        if (status != 200 && status != 206) {
+            sys_log("[url-http] %s HTTP %ld (clen=%lld)\n",
+                    host, status, (long long)clen);
+        }
+
+        if (resp_out) {
+            resp_out->status = status;
+            resp_out->content_len = clen;
+        }
+
+        size_t extra_len = hpos - hdr_bytes;
+        uint8_t *extra = (uint8_t *)(hbuf + hdr_bytes);
+
+        if (stream_cb && (status == 200 || status == 206)) {
+            uint64_t read_total = 0;
+            uint64_t t_start = armGetSystemTick();
+            uint64_t t_last_log = t_start;
+            if (extra_len > 0) {
+                if (stream_cb(extra, extra_len, stream_ctx) != extra_len) ok = false;
+                read_total += extra_len;
+            }
+            uint8_t *sbuf = (uint8_t *)malloc(65536);
+            while (ok && sbuf && (clen < 0 || (int64_t)read_total < clen)) {
+                ssize_t r = url_io_recv(is_https, fd, &ssl, sbuf, 65536);
+                if (r <= 0) {
+                    if (clen >= 0 && (int64_t)read_total < clen) {
+                        sys_log("[url-http] short read r=%zd read=%llu/%lld\n",
+                                r, (unsigned long long)read_total, (long long)clen);
+                        ok = false;
+                    }
+                    break;
+                }
+                size_t handled = stream_cb(sbuf, (size_t)r, stream_ctx);
+                read_total += (uint64_t)r;
+                if (handled != (size_t)r) {
+                    ok = false;
+                    break;
+                }
+                uint64_t now = armGetSystemTick();
+                if (armTicksToNs(now - t_last_log) >= 5000000000ULL) {
+                    uint64_t dt_ms = armTicksToNs(now - t_start) / 1000000ULL;
+                    uint64_t kbps = dt_ms ? (read_total * 1000ULL / dt_ms / 1024ULL) : 0;
+                    sys_log("[url-in] in=%llu B dt=%llums rate=%lluKB/s\n",
+                            (unsigned long long)read_total,
+                            (unsigned long long)dt_ms,
+                            (unsigned long long)kbps);
+                    t_last_log = now;
+                }
+            }
+            free(sbuf);
+        } else if (resp_out) {
+            MemBuf *mb = &resp_out->body;
+            mb->cap = (clen > 0 && clen < MAX_JSON_BODY) ? ((size_t)clen + 16) : 32768;
+            mb->data = (char *)malloc(mb->cap);
+            mb->size = 0;
+            if (mb->data && extra_len > 0) {
+                if (extra_len + 1 > mb->cap) {
+                    char *nb = (char *)realloc(mb->data, extra_len + 16);
+                    if (nb) { mb->data = nb; mb->cap = extra_len + 16; }
+                }
+                if (extra_len < mb->cap) {
+                    memcpy(mb->data, extra, extra_len);
+                    mb->size = extra_len;
+                }
+            }
+            while (mb->data && (clen < 0 || (int64_t)mb->size < clen)) {
+                if (mb->size + 16384 + 1 > mb->cap) {
+                    size_t ncap = mb->cap * 2;
+                    if (ncap > MAX_JSON_BODY) ncap = MAX_JSON_BODY;
+                    if (mb->size + 1 >= ncap) break;
+                    char *nb = (char *)realloc(mb->data, ncap);
+                    if (!nb) break;
+                    mb->data = nb;
+                    mb->cap = ncap;
+                }
+                ssize_t r = url_io_recv(is_https, fd, &ssl,
+                                        (uint8_t *)mb->data + mb->size,
+                                        mb->cap - mb->size - 1);
+                if (r <= 0) break;
+                mb->size += (size_t)r;
+            }
+            if (mb->data) mb->data[mb->size] = '\0';
+        }
+
+        free(hbuf);
+        if (tls_init) {
+            mbedtls_ssl_close_notify(&ssl);
+            mbedtls_ssl_free(&ssl);
+            mbedtls_ssl_config_free(&conf);
+        }
+        close(fd);
+        free(cur_url);
+        free(req_path);
+        free(location);
+        return ok;
+    }
+
+    sys_log("[url-http] too many redirects\n");
+    free(cur_url);
+    free(req_path);
+    free(location);
+    return false;
+}
+
 bool ts_http_range_fetch(const TsConfig *cfg, const char *path,
                          uint64_t start, size_t len,
                          uint8_t *out_buf, size_t *out_read) {
@@ -524,7 +949,9 @@ bool ts_http_range_fetch(const TsConfig *cfg, const char *path,
 
     HttpResp resp;
     memset(&resp, 0, sizeof(resp));
-    bool ok = ts_http_perform(cfg, "GET", path, NULL, range_hdr, NULL, NULL, &resp);
+    bool ok = is_direct_url(path)
+        ? ts_http_perform_url(cfg, path, range_hdr, NULL, NULL, &resp)
+        : ts_http_perform(cfg, "GET", path, NULL, range_hdr, NULL, NULL, &resp);
     if (ok && (resp.status == 200 || resp.status == 206) && resp.body.data) {
         size_t copy = resp.body.size < len ? resp.body.size : len;
         memcpy(out_buf, resp.body.data, copy);
@@ -548,7 +975,9 @@ bool ts_http_stream_range(const TsConfig *cfg, const char *path,
     }
     HttpResp resp;
     memset(&resp, 0, sizeof(resp));
-    bool ok = ts_http_perform(cfg, "GET", path, NULL, range_hdr, cb, ctx, &resp);
+    bool ok = is_direct_url(path)
+        ? ts_http_perform_url(cfg, path, range_hdr, cb, ctx, &resp)
+        : ts_http_perform(cfg, "GET", path, NULL, range_hdr, cb, ctx, &resp);
     free(resp.body.data);
     return ok && (resp.status == 200 || resp.status == 206);
 }
@@ -1024,10 +1453,17 @@ static void save_tasks_file_locked(void) {
     if (!f) return;
     for (size_t i = 0; i < g_pinned_cnt; i++) {
         const TsTitleEntry *e = &g_pinned[i];
-        fprintf(f, "TASK %u %s %s %u %s %u %llu %d\n",
-                (unsigned)e->is_patch, e->base_tid, e->title_id, e->version,
-                e->hash, e->file_id, (unsigned long long)e->file_size,
-                e->is_nsz ? 1 : 0);
+        if (e->direct_url[0]) {
+            fprintf(f, "URLTASK %u %s %s %u %llu %d %s\n",
+                    (unsigned)e->is_patch, e->base_tid, e->title_id, e->version,
+                    (unsigned long long)e->file_size, e->is_nsz ? 1 : 0,
+                    e->direct_url);
+        } else {
+            fprintf(f, "TASK %u %s %s %u %s %u %llu %d\n",
+                    (unsigned)e->is_patch, e->base_tid, e->title_id, e->version,
+                    e->hash, e->file_id, (unsigned long long)e->file_size,
+                    e->is_nsz ? 1 : 0);
+        }
     }
     fclose(f);
     if (rename(tmp, TASKS_CACHE) != 0) {
@@ -1058,28 +1494,53 @@ static void load_tasks_file_locked(bool force) {
     FILE *f = fopen(TASKS_CACHE, "r");
     if (!f) return;
     g_pinned_cnt = 0;
-    char line[512];
-    while (fgets(line, sizeof(line), f)) {
+    char *line = (char *)malloc(4096);
+    TsTitleEntry *e = (TsTitleEntry *)malloc(sizeof(TsTitleEntry));
+    if (!line || !e) {
+        free(line);
+        free(e);
+        fclose(f);
+        return;
+    }
+    while (fgets(line, 4096, f)) {
         if (strncmp(line, "TASK ", 5) == 0) {
-            TsTitleEntry e;
-            memset(&e, 0, sizeof(e));
+            memset(e, 0, sizeof(*e));
             char btid[32] = {0}, tid[32] = {0}, h[64] = {0};
             unsigned long long sz = 0;
             int is_p = 0, nsz = 0;
             if (sscanf(line + 5, "%d %16s %16s %u %40s %u %llu %d",
-                       &is_p, btid, tid, &e.version,
-                       h, &e.file_id, &sz, &nsz) == 8 &&
-                strlen(btid) == 16 && strlen(tid) == 16 && strlen(h) == 40 && e.file_id > 0) {
-                e.is_patch = (uint8_t)(is_p != 0);
-                lower_copy(e.base_tid, sizeof(e.base_tid), btid);
-                lower_copy(e.title_id, sizeof(e.title_id), tid);
-                lower_copy(e.hash, sizeof(e.hash), h);
-                e.file_size = (uint64_t)sz;
-                e.is_nsz = (nsz != 0);
-                upsert_pinned_locked(&e);
+                       &is_p, btid, tid, &e->version,
+                       h, &e->file_id, &sz, &nsz) == 8 &&
+                strlen(btid) == 16 && strlen(tid) == 16 && strlen(h) == 40 && e->file_id > 0) {
+                e->is_patch = (uint8_t)(is_p != 0);
+                lower_copy(e->base_tid, sizeof(e->base_tid), btid);
+                lower_copy(e->title_id, sizeof(e->title_id), tid);
+                lower_copy(e->hash, sizeof(e->hash), h);
+                e->file_size = (uint64_t)sz;
+                e->is_nsz = (nsz != 0);
+                upsert_pinned_locked(e);
+            }
+        } else if (strncmp(line, "URLTASK ", 8) == 0) {
+            memset(e, 0, sizeof(*e));
+            char btid[32] = {0}, tid[32] = {0};
+            unsigned long long sz = 0;
+            int is_p = 0, nsz = 0;
+            if (sscanf(line + 8, "%d %16s %16s %u %llu %d %2047s",
+                       &is_p, btid, tid, &e->version,
+                       &sz, &nsz, e->direct_url) == 7 &&
+                strlen(btid) == 16 && strlen(tid) == 16 &&
+                is_direct_url(e->direct_url)) {
+                e->is_patch = (uint8_t)(is_p != 0);
+                lower_copy(e->base_tid, sizeof(e->base_tid), btid);
+                lower_copy(e->title_id, sizeof(e->title_id), tid);
+                e->file_size = (uint64_t)sz;
+                e->is_nsz = (nsz != 0);
+                upsert_pinned_locked(e);
             }
         }
     }
+    free(line);
+    free(e);
     fclose(f);
     g_tasks_loaded = true;
     g_tasks_mtime = st.st_mtime;
@@ -1094,33 +1555,48 @@ void ts_reload_tasks_file(bool force) {
 }
 
 bool ts_upsert_pinned_task(const TsTitleEntry *entry, bool clear_family) {
-    if (!entry || strlen(entry->base_tid) != 16 || strlen(entry->title_id) != 16 ||
-        strlen(entry->hash) != 40 || entry->file_id == 0) {
+    if (!entry || strlen(entry->base_tid) != 16 || strlen(entry->title_id) != 16)
         return false;
+    bool has_url = is_direct_url(entry->direct_url);
+    bool has_ts = (strlen(entry->hash) == 40 && entry->file_id > 0);
+    if (!has_url && !has_ts)
+        return false;
+
+    TsTitleEntry *norm = (TsTitleEntry *)calloc(1, sizeof(TsTitleEntry));
+    if (!norm) return false;
+    norm->is_patch = entry->is_patch ? 1 : 0;
+    lower_copy(norm->base_tid, sizeof(norm->base_tid), entry->base_tid);
+    lower_copy(norm->title_id, sizeof(norm->title_id), entry->title_id);
+    norm->version = entry->version;
+    if (has_url) {
+        snprintf(norm->direct_url, sizeof(norm->direct_url), "%s", entry->direct_url);
+    } else {
+        lower_copy(norm->hash, sizeof(norm->hash), entry->hash);
+        norm->file_id = entry->file_id;
     }
-    TsTitleEntry norm;
-    memset(&norm, 0, sizeof(norm));
-    norm.is_patch = entry->is_patch ? 1 : 0;
-    lower_copy(norm.base_tid, sizeof(norm.base_tid), entry->base_tid);
-    lower_copy(norm.title_id, sizeof(norm.title_id), entry->title_id);
-    norm.version = entry->version;
-    lower_copy(norm.hash, sizeof(norm.hash), entry->hash);
-    norm.file_id = entry->file_id;
-    norm.file_size = entry->file_size;
-    norm.is_nsz = entry->is_nsz;
+    norm->file_size = entry->file_size;
+    norm->is_nsz = entry->is_nsz;
 
     mutexLock(&g_ts_mutex);
     load_tasks_file_locked(false);
     if (clear_family) {
-        clear_pinned_family_locked(norm.base_tid);
+        clear_pinned_family_locked(norm->base_tid);
     }
-    upsert_pinned_locked(&norm);
+    upsert_pinned_locked(norm);
     save_tasks_file_locked();
     mutexUnlock(&g_ts_mutex);
-    sys_log("[ts-tasks] pinned %s base=%s tid=%s v%u hash=%.8s.. #%u %lluB %s (clear_family=%d)\n",
-            norm.is_patch ? "PATCH" : "APP", norm.base_tid, norm.title_id, norm.version,
-            norm.hash, norm.file_id, (unsigned long long)norm.file_size,
-            norm.is_nsz ? "NSZ" : "NSP", (int)clear_family);
+    if (has_url) {
+        sys_log("[ts-tasks] pinned %s base=%s tid=%s v%u URL %lluB %s (clear_family=%d)\n",
+                norm->is_patch ? "PATCH" : "APP", norm->base_tid, norm->title_id, norm->version,
+                (unsigned long long)norm->file_size, norm->is_nsz ? "NSZ" : "NSP",
+                (int)clear_family);
+    } else {
+        sys_log("[ts-tasks] pinned %s base=%s tid=%s v%u hash=%.8s.. #%u %lluB %s (clear_family=%d)\n",
+                norm->is_patch ? "PATCH" : "APP", norm->base_tid, norm->title_id, norm->version,
+                norm->hash, norm->file_id, (unsigned long long)norm->file_size,
+                norm->is_nsz ? "NSZ" : "NSP", (int)clear_family);
+    }
+    free(norm);
     return true;
 }
 

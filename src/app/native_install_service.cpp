@@ -12,6 +12,7 @@ extern "C" {
 
 #ifdef __SWITCH__
 #include <switch.h>
+#include <switch-ipcext.h>
 #endif
 
 #include <algorithm>
@@ -1213,19 +1214,31 @@ bool NativeInstallService::upsertTasksFile(
         std::istringstream in(existing);
         std::string line;
         while (std::getline(in, line)) {
-            if (line.rfind("TASK ", 0) != 0)
-                continue;
-            std::istringstream ls(line.substr(5));
-            NativeInstallTaskSpec e;
-            int isP = 0, isN = 0;
-            if (ls >> isP >> e.baseTitleId >> e.titleId >> e.version >>
-                e.hash >> e.fileId >> e.fileSize >> isN) {
-                e.isPatch = (isP != 0);
-                e.isNsz = (isN != 0);
-                e.baseTitleId = lowerAscii(e.baseTitleId);
-                e.titleId = lowerAscii(e.titleId);
-                e.hash = lowerAscii(e.hash);
-                current.push_back(std::move(e));
+            if (line.rfind("TASK ", 0) == 0) {
+                std::istringstream ls(line.substr(5));
+                NativeInstallTaskSpec e;
+                int isP = 0, isN = 0;
+                if (ls >> isP >> e.baseTitleId >> e.titleId >> e.version >>
+                    e.hash >> e.fileId >> e.fileSize >> isN) {
+                    e.isPatch = (isP != 0);
+                    e.isNsz = (isN != 0);
+                    e.baseTitleId = lowerAscii(e.baseTitleId);
+                    e.titleId = lowerAscii(e.titleId);
+                    e.hash = lowerAscii(e.hash);
+                    current.push_back(std::move(e));
+                }
+            } else if (line.rfind("URLTASK ", 0) == 0) {
+                std::istringstream ls(line.substr(8));
+                NativeInstallTaskSpec e;
+                int isP = 0, isN = 0;
+                if (ls >> isP >> e.baseTitleId >> e.titleId >> e.version >>
+                    e.fileSize >> isN >> e.directUrl) {
+                    e.isPatch = (isP != 0);
+                    e.isNsz = (isN != 0);
+                    e.baseTitleId = lowerAscii(e.baseTitleId);
+                    e.titleId = lowerAscii(e.titleId);
+                    current.push_back(std::move(e));
+                }
             }
         }
     }
@@ -1264,10 +1277,16 @@ bool NativeInstallService::upsertTasksFile(
 
     std::ostringstream out;
     for (const NativeInstallTaskSpec& e : current) {
-        out << "TASK " << (e.isPatch ? 1 : 0) << ' ' << e.baseTitleId << ' '
-            << e.titleId << ' ' << e.version << ' ' << e.hash << ' '
-            << e.fileId << ' ' << e.fileSize << ' ' << (e.isNsz ? 1 : 0)
-            << '\n';
+        if (!e.directUrl.empty()) {
+            out << "URLTASK " << (e.isPatch ? 1 : 0) << ' ' << e.baseTitleId
+                << ' ' << e.titleId << ' ' << e.version << ' ' << e.fileSize
+                << ' ' << (e.isNsz ? 1 : 0) << ' ' << e.directUrl << '\n';
+        } else {
+            out << "TASK " << (e.isPatch ? 1 : 0) << ' ' << e.baseTitleId << ' '
+                << e.titleId << ' ' << e.version << ' ' << e.hash << ' '
+                << e.fileId << ' ' << e.fileSize << ' ' << (e.isNsz ? 1 : 0)
+                << '\n';
+        }
     }
     const std::string body = out.str();
     if (!writeFileAtomic(path, body.data(), body.size(), error))
@@ -1296,8 +1315,12 @@ bool NativeInstallService::registerTasks(
         payload["title_id"] = lowerAscii(t.titleId);
         payload["is_patch"] = t.isPatch;
         payload["version"] = t.version;
-        payload["hash"] = lowerAscii(t.hash);
-        payload["file_id"] = t.fileId;
+        if (!t.directUrl.empty()) {
+            payload["direct_url"] = t.directUrl;
+        } else {
+            payload["hash"] = lowerAscii(t.hash);
+            payload["file_id"] = t.fileId;
+        }
         payload["file_size"] = t.fileSize;
         payload["is_nsz"] = t.isNsz;
         payload["clear_family"] = (i == 0 && clearFamily);
@@ -1336,6 +1359,152 @@ bool NativeInstallService::registerTasks(
     return true;
 }
 
+#ifdef __SWITCH__
+struct BackedUpPatchMeta {
+    NcmStorageId storage = NcmStorageId_SdCard;
+    NcmContentMetaKey key{};
+    std::vector<uint8_t> bytes;
+};
+
+struct SupersededPatchBackup {
+    std::vector<BackedUpPatchMeta> entries;
+    std::vector<NsExtContentStorageMetaKey> origNsRecords;
+    bool nsRecordPruned = false;
+};
+
+void cancelStaleNativeDownload(u64 tid) {
+    const Result dlRc = nsCancelApplicationDownload(tid);
+    const Result deltaRc = nsCancelApplicationApplyDelta(tid);
+    log_msg("[native_install] cancel stale tid=%016llx dl=0x%08x delta=0x%08x\n",
+            static_cast<unsigned long long>(tid), dlRc, deltaRc);
+}
+
+void stripSupersededPatchesForNativeUpdate(u64 baseTid,
+                                           SupersededPatchBackup& backup) {
+    const u64 patchTid = baseTid | 0x800ULL;
+    const NcmStorageId storages[2] = {NcmStorageId_SdCard,
+                                      NcmStorageId_BuiltInUser};
+
+    for (NcmStorageId sid : storages) {
+        NcmContentMetaDatabase db{};
+        if (R_FAILED(ncmOpenContentMetaDatabase(&db, sid)))
+            continue;
+        s32 total = 0;
+        s32 written = 0;
+        std::vector<NcmContentMetaKey> keys(16);
+        const Result listRc = ncmContentMetaDatabaseList(
+            &db, &total, &written, keys.data(), static_cast<s32>(keys.size()),
+            NcmContentMetaType_Patch, 0, patchTid, patchTid,
+            NcmContentInstallType_Unknown);
+        log_msg("[native_install] scan patch tid=%016llx storage=%u rc=0x%08x total=%d written=%d\n",
+                static_cast<unsigned long long>(patchTid),
+                static_cast<unsigned>(sid), listRc, total, written);
+        if (R_SUCCEEDED(listRc) && written > 0) {
+            bool modified = false;
+            for (s32 i = 0; i < written; ++i) {
+                u64 metaSize = 0;
+                if (R_FAILED(ncmContentMetaDatabaseGetSize(&db, &metaSize,
+                                                           &keys[i])) ||
+                    metaSize == 0 || metaSize > 1024 * 1024)
+                    continue;
+                BackedUpPatchMeta item;
+                item.storage = sid;
+                item.key = keys[i];
+                item.bytes.resize(static_cast<size_t>(metaSize));
+                u64 outSize = 0;
+                if (R_FAILED(ncmContentMetaDatabaseGet(
+                        &db, &keys[i], &outSize, item.bytes.data(),
+                        item.bytes.size())) ||
+                    outSize == 0)
+                    continue;
+                item.bytes.resize(static_cast<size_t>(outSize));
+                if (R_SUCCEEDED(ncmContentMetaDatabaseRemove(&db, &keys[i]))) {
+                    backup.entries.push_back(std::move(item));
+                    modified = true;
+                }
+            }
+            if (modified)
+                ncmContentMetaDatabaseCommit(&db);
+        }
+        ncmContentMetaDatabaseClose(&db);
+    }
+
+    if (backup.entries.empty())
+        return;
+
+    // Prune the removed Patch keys from ns's application record too so both
+    // ns and nim agree that no older patch is installed (prevents nim from
+    // requesting stripped DeltaFragment NCAs that are absent in scene NSPs).
+    std::vector<NsExtContentStorageMetaKey> kept;
+    u64 offset = 0;
+    while (true) {
+        std::vector<NsExtContentStorageMetaKey> page(32);
+        u32 got = 0;
+        const Result rc = nsextListApplicationRecordContentMeta(
+            offset, baseTid, page.data(), page.size(), &got);
+        if (R_FAILED(rc) || got == 0)
+            break;
+        for (u32 i = 0; i < got; ++i) {
+            backup.origNsRecords.push_back(page[i]);
+            const bool isOldPatch =
+                page[i].meta_key.type == NcmContentMetaType_Patch &&
+                page[i].meta_key.id == patchTid;
+            if (!isOldPatch)
+                kept.push_back(page[i]);
+        }
+        offset += got;
+        if (got < page.size())
+            break;
+    }
+
+    if (!kept.empty() && kept.size() < backup.origNsRecords.size()) {
+        const Result delRc = nsextDeleteApplicationRecord(baseTid);
+        if (R_SUCCEEDED(delRc)) {
+            const Result pushRc = nsextPushApplicationRecord(
+                baseTid, NsExtApplicationEvent_Present, kept.data(),
+                kept.size());
+            if (R_SUCCEEDED(pushRc)) {
+                backup.nsRecordPruned = true;
+            } else {
+                // Restore immediately if pushing the pruned list failed.
+                nsextPushApplicationRecord(
+                    baseTid, NsExtApplicationEvent_Present,
+                    backup.origNsRecords.data(), backup.origNsRecords.size());
+            }
+        }
+    }
+
+    log_msg("[native_install] stripped %zu superseded patch meta(s) for "
+            "%016llx (ns_pruned=%d)\n",
+            backup.entries.size(), static_cast<unsigned long long>(baseTid),
+            backup.nsRecordPruned ? 1 : 0);
+}
+
+void restoreSupersededPatches(u64 baseTid, const SupersededPatchBackup& backup) {
+    if (backup.entries.empty())
+        return;
+    for (const auto& item : backup.entries) {
+        NcmContentMetaDatabase db{};
+        if (R_FAILED(ncmOpenContentMetaDatabase(&db, item.storage)))
+            continue;
+        if (R_SUCCEEDED(ncmContentMetaDatabaseSet(
+                &db, &item.key, item.bytes.data(), item.bytes.size()))) {
+            ncmContentMetaDatabaseCommit(&db);
+        }
+        ncmContentMetaDatabaseClose(&db);
+    }
+    if (backup.nsRecordPruned && !backup.origNsRecords.empty()) {
+        nsextDeleteApplicationRecord(baseTid);
+        nsextPushApplicationRecord(baseTid, NsExtApplicationEvent_Present,
+                                   backup.origNsRecords.data(),
+                                   backup.origNsRecords.size());
+    }
+    log_msg("[native_install] restored %zu superseded patch meta(s) for "
+            "%016llx\n",
+            backup.entries.size(), static_cast<unsigned long long>(baseTid));
+}
+#endif
+
 bool NativeInstallService::triggerSystemDownload(
     const std::string& baseTitleId,
     bool updateOnly,
@@ -1350,6 +1519,14 @@ bool NativeInstallService::triggerSystemDownload(
     tid &= ~0xFFFULL;
 
 #ifdef __SWITCH__
+    // Clear any previously aborted/stalled download or delta task so ns does
+    // not reject the new request with 0x00010410.
+    cancelStaleNativeDownload(tid);
+
+    SupersededPatchBackup patchBackup;
+    if (updateOnly)
+        stripSupersededPatchesForNativeUpdate(tid, patchBackup);
+
     // Horizon OS ns/nim requires IsAnyInternetRequestAccepted == 1 when the
     // task is queued, and then the NifmRequest MUST be closed immediately so
     // it does not keep nim background downloads paused.
@@ -1409,6 +1586,8 @@ bool NativeInstallService::triggerSystemDownload(
         nifmRequestClose(&nifmReq);
 
     if (R_FAILED(rc)) {
+        if (updateOnly && !patchBackup.entries.empty())
+            restoreSupersededPatches(tid, patchBackup);
         char buf[160];
         std::snprintf(buf, sizeof(buf),
                       updateOnly
@@ -1560,6 +1739,148 @@ NativeHandoffResult NativeInstallService::handoff(
         progress(NativeHandoffStage::StartingSystemDownload);
     if (!triggerSystemDownload(req.baseTitleId, req.updateOnly,
                                req.installLocation, res.error)) {
+        return res;
+    }
+
+    res.ok = true;
+    return res;
+}
+
+NativeHandoffResult NativeInstallService::handoffUltraNx(
+    const NativeUltraNxHandoffRequest& req,
+    std::atomic<bool>& cancelled,
+    const NativeHandoffProgress& progress) const {
+    NativeHandoffResult res;
+    res.updateOnly = req.updateOnly;
+
+    if (!req.creds.hasAuth()) {
+        res.error = "notUltraNX account is not signed in.";
+        return res;
+    }
+    const std::string baseTid = lowerAscii(req.baseTitleId);
+    if (!isHexString(baseTid, 16)) {
+        res.error = "Game Title ID is missing.";
+        return res;
+    }
+
+    const bool wantBase = !req.updateOnly;
+    if (wantBase && !req.game.hasBase) {
+        res.error = "Base game package is not available on notUltraNX.";
+        return res;
+    }
+    if (req.updateOnly && !req.game.hasUpdate) {
+        res.error = "Update package is not available on notUltraNX.";
+        return res;
+    }
+
+    // 1. Make sure native install sysmodule is running (TorrServer not required).
+    NativeSysmoduleLiveStatus live;
+    std::string liveErr;
+    if (!probeLiveStatus(live, liveErr)) {
+        res.error = "Native install sysmodule is not running. Install it in "
+                    "Settings -> Source and restart the console.";
+        if (!liveErr.empty())
+            res.error += " (" + liveErr + ")";
+        return res;
+    }
+
+    if (cancelled.load()) {
+        res.error = "Cancelled.";
+        return res;
+    }
+
+    // 2. Resolve direct HTTPS download URL(s) from notUltraNX.
+    if (progress)
+        progress(NativeHandoffStage::FetchingFiles);
+
+    UltraNxClient client(req.creds, req.transport, req.onTokenUpdated);
+    auto isNszExt = [](const std::string& ext) {
+        std::string lo = lowerAscii(ext);
+        if (!lo.empty() && lo[0] == '.')
+            lo.erase(lo.begin());
+        return lo == "nsz";
+    };
+
+    if (wantBase && req.game.hasBase) {
+        std::string url;
+        if (!client.resolveDownloadUrl(baseTid, "base", url, res.error))
+            return res;
+        NativeInstallTaskSpec spec;
+        spec.isPatch = false;
+        spec.baseTitleId = baseTid;
+        spec.titleId = baseTid;
+        spec.version = 0;
+        spec.fileSize = req.game.baseSize;
+        spec.isNsz = isNszExt(req.game.baseExtension);
+        spec.directUrl = std::move(url);
+        spec.displayPath = "notUltraNX base";
+        res.tasks.push_back(std::move(spec));
+    }
+
+    if (cancelled.load()) {
+        res.error = "Cancelled.";
+        return res;
+    }
+
+    if (req.game.hasUpdate) {
+        std::string url;
+        std::string updErr;
+        if (client.resolveDownloadUrl(baseTid, "update", url, updErr)) {
+            uint64_t tidVal = std::strtoull(baseTid.c_str(), nullptr, 16);
+            tidVal = (tidVal & ~0xFFFULL) | 0x800ULL;
+            char patchBuf[17];
+            std::snprintf(patchBuf, sizeof(patchBuf), "%016llx",
+                          static_cast<unsigned long long>(tidVal));
+            uint32_t ver = 0;
+            const std::string dec = req.game.updateVersionDecimal();
+            if (!dec.empty())
+                ver = static_cast<uint32_t>(std::strtoul(dec.c_str(), nullptr, 10));
+            NativeInstallTaskSpec spec;
+            spec.isPatch = true;
+            spec.baseTitleId = baseTid;
+            spec.titleId = patchBuf;
+            spec.version = ver;
+            spec.fileSize = req.game.updateSize;
+            spec.isNsz = isNszExt(req.game.updateExtension);
+            spec.directUrl = std::move(url);
+            spec.displayPath = "notUltraNX update";
+            res.tasks.push_back(std::move(spec));
+        } else if (req.updateOnly) {
+            res.error = updErr;
+            return res;
+        }
+    }
+
+    if (res.tasks.empty()) {
+        res.error = req.updateOnly
+                        ? "No matching update found on notUltraNX."
+                        : "No matching game package found on notUltraNX.";
+        return res;
+    }
+
+    if (cancelled.load()) {
+        res.error = "Cancelled.";
+        return res;
+    }
+
+    // 3. Register task(s) with sysmodule and pre-warm PFS0 + CNMT cache.
+    if (progress)
+        progress(NativeHandoffStage::PreparingMetadata);
+    if (!registerTasks(res.tasks, /*clearFamily=*/true, /*prepare=*/true,
+                       res.error)) {
+        return res;
+    }
+
+    if (cancelled.load()) {
+        res.error = "Cancelled.";
+        return res;
+    }
+
+    // 4. Hand off to Horizon OS nim.
+    if (progress)
+        progress(NativeHandoffStage::StartingSystemDownload);
+    if (!triggerSystemDownload(baseTid, req.updateOnly, req.installLocation,
+                               res.error)) {
         return res;
     }
 

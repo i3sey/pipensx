@@ -316,6 +316,89 @@ void testSleepDownloadsSystemSettings() {
     fs::remove_all(tmp, ec);
 }
 
+void testUltraNxHandoff() {
+    const fs::path tmp =
+        fs::temp_directory_path() / "pipensx_native_unx_test";
+    std::error_code ec;
+    fs::remove_all(tmp, ec);
+    fs::create_directories(tmp);
+
+    std::vector<NativeHttpRequest> posted;
+    NativeHttpTransport mockNative =
+        [&](const NativeHttpRequest& req, NativeHttpResponse& resp,
+            std::string&) -> bool {
+        if (req.path == "/pipensx/status") {
+            resp.status = 200;
+            resp.body =
+                R"({"ok":true,"version":"0.1.0","protocol":1,"torrserver_url":"","torrserver_ok":false,"indexed_titles":0,"pinned_tasks":0,"active_streams":0})";
+            return true;
+        }
+        if (req.path == "/pipensx/task") {
+            posted.push_back(req);
+            resp.status = 200;
+            resp.body = R"({"ok":true,"prepared":true,"cnmt_size":512,"has_tik":true})";
+            return true;
+        }
+        resp.status = 404;
+        return true;
+    };
+
+    UltraNxTransport mockUnx =
+        [](const UltraNxHttpRequest& req, UltraNxHttpResponse& resp,
+           std::string&) -> bool {
+        if (req.url.find("/games/download/01009B90006DC000/base") != std::string::npos) {
+            resp.status = 302;
+            resp.location = "https://cdn.ultranx.ru/files/base.nsz?sig=abc";
+            return true;
+        }
+        if (req.url.find("/games/download/01009B90006DC000/update") != std::string::npos) {
+            resp.status = 302;
+            resp.location = "https://cdn.ultranx.ru/files/upd.nsp?sig=def";
+            return true;
+        }
+        resp.status = 404;
+        return true;
+    };
+
+    NativeInstallService svc(tmp.string(), (tmp / "romfs").string(), mockNative);
+    NativeUltraNxHandoffRequest req;
+    req.creds.accessToken = "jwt-token";
+    req.baseTitleId = "01009B90006DC000";
+    req.game.titleId = "01009B90006DC000";
+    req.game.hasBase = true;
+    req.game.baseSize = 123456;
+    req.game.baseExtension = "nsz";
+    req.game.hasUpdate = true;
+    req.game.updateSize = 65432;
+    req.game.updateVersion = "v131072";
+    req.game.updateExtension = "nsp";
+    req.transport = mockUnx;
+
+    std::atomic<bool> cancelled{false};
+    NativeHandoffResult res = svc.handoffUltraNx(req, cancelled);
+    assert(res.ok);
+    assert(res.tasks.size() == 2);
+    assert(!res.tasks[0].isPatch);
+    assert(res.tasks[0].isNsz);
+    assert(res.tasks[0].directUrl == "https://cdn.ultranx.ru/files/base.nsz?sig=abc");
+    assert(res.tasks[1].isPatch);
+    assert(res.tasks[1].titleId == "01009b90006dc800");
+    assert(res.tasks[1].version == 131072);
+    assert(!res.tasks[1].isNsz);
+    assert(res.tasks[1].directUrl == "https://cdn.ultranx.ru/files/upd.nsp?sig=def");
+
+    assert(posted.size() == 2);
+    assert(posted[0].body.find("\"direct_url\":\"https://cdn.ultranx.ru/files/base.nsz?sig=abc\"") != std::string::npos);
+    assert(posted[1].body.find("\"direct_url\":\"https://cdn.ultranx.ru/files/upd.nsp?sig=def\"") != std::string::npos);
+
+    const std::string tasksTxt =
+        readText(tmp / "switch/torrserver-cache/tasks.txt");
+    assert(tasksTxt.find("URLTASK 0 01009b90006dc000 01009b90006dc000 0 123456 1 https://cdn.ultranx.ru/files/base.nsz?sig=abc") != std::string::npos);
+    assert(tasksTxt.find("URLTASK 1 01009b90006dc000 01009b90006dc800 131072 65432 0 https://cdn.ultranx.ru/files/upd.nsp?sig=def") != std::string::npos);
+
+    fs::remove_all(tmp, ec);
+}
+
 } // namespace
 
 int main() {
@@ -324,6 +407,7 @@ int main() {
     testSelectNativePackages();
     testInstallLifecycleAndHandoff();
     testSleepDownloadsSystemSettings();
+    testUltraNxHandoff();
     std::cout << "test_native_install: OK\n";
     return 0;
 }
