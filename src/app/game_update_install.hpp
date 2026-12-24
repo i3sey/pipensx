@@ -263,4 +263,51 @@ std::string formatUpdateFailureHint(UpdateFailureHint hint,
                                     const std::string& targetXyz,
                                     uint32_t requiredSystemVersion);
 
+// Formats a Horizon OS triple as "major.minor.micro". Returns empty if major==0.
+std::string formatHosTriple(unsigned major, unsigned minor, unsigned micro);
+
+// Maps an NCA keyGeneration byte (Switch MasterKey generation, 0..22+) to
+// the minimum HOS version encoded as required_system_version. Returns 0 for
+// keyGeneration <= 1 (MasterKey 00 / HOS 1.0.0).
+uint32_t minHosVersionForKeyGeneration(uint8_t keyGeneration);
+
+// Highest NCA keyGeneration byte that the given console HOS can decrypt.
+// Returns 0 when hosMajor == 0 (unknown / PC host).
+uint8_t maxKeyGenerationForHos(unsigned hosMajor, unsigned hosMinor,
+                               unsigned hosMicro);
+
+// Conservatively extracts a required HOS version from free-text catalog
+// firmware notes (e.g. "FW 19.0.1+", "HOS 20.0.0", "OFW 18.1.0"). Returns 0
+// when no firmware version is stated.
+uint32_t parseRequiredHosFromNote(const std::string& note);
+
+enum class HosCompatVerdict {
+    Ok,
+    // CNMT required_system_version > console HOS, but MasterKey is supported:
+    // in-app install zeroes CNMT version (warn + confirm); eShop nim enforces
+    // it (warn/block).
+    WarnCnmtVersion,
+    // NCA keyGeneration > console HOS max MasterKey: console cannot decrypt.
+    BlockKeyGeneration,
+};
+
+struct HosCompatibilityResult {
+    HosCompatVerdict verdict = HosCompatVerdict::Ok;
+    uint32_t requiredSystemVersion = 0;
+    uint8_t requiredKeyGeneration = 0;
+    std::string requiredHosText;
+    std::string consoleHosText;
+};
+
+// Evaluates pre-flight HOS compatibility against the running console triple.
+// When hosMajor == 0 (PC / unknown), returns Ok.
+HosCompatibilityResult evaluateHosCompatibility(
+    uint32_t cnmtRequiredSystemVersion,
+    uint8_t ncaKeyGeneration,
+    unsigned hosMajor, unsigned hosMinor, unsigned hosMicro);
+
+// Queries the running Switch HOS version via hosversionGet(). Sets all three
+// outputs to 0 on non-Switch builds.
+void queryConsoleHosVersion(unsigned& major, unsigned& minor, unsigned& micro);
+
 } // namespace pipensx

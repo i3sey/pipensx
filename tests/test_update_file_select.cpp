@@ -1,3 +1,4 @@
+#include "app/download_source_policy.hpp"
 #include "app/game_update_install.hpp"
 #include "app/nx_file_types.hpp"
 
@@ -855,6 +856,155 @@ void testGameTitleContainingModWordNotTreatedAsMod() {
 
 } // namespace
 
+void testHosCompatibilityAndKeyGeneration() {
+    using pipensx::HosCompatVerdict;
+    using pipensx::evaluateHosCompatibility;
+    using pipensx::makeRequiredSystemVersion;
+    using pipensx::maxKeyGenerationForHos;
+    using pipensx::minHosVersionForKeyGeneration;
+    using pipensx::parseRequiredHosFromNote;
+
+    // MasterKey -> min HOS mapping
+    assert(minHosVersionForKeyGeneration(0) == 0);
+    assert(minHosVersionForKeyGeneration(1) == 0);
+    assert(minHosVersionForKeyGeneration(18) ==
+           makeRequiredSystemVersion(17, 0, 0));
+    assert(minHosVersionForKeyGeneration(19) ==
+           makeRequiredSystemVersion(18, 0, 0));
+    assert(minHosVersionForKeyGeneration(20) ==
+           makeRequiredSystemVersion(19, 0, 0));
+    assert(minHosVersionForKeyGeneration(21) ==
+           makeRequiredSystemVersion(20, 0, 0));
+
+    // Console HOS -> max supported keyGeneration
+    assert(maxKeyGenerationForHos(18, 1, 0) == 19);
+    assert(maxKeyGenerationForHos(19, 0, 1) == 20);
+    assert(maxKeyGenerationForHos(20, 0, 0) == 21);
+
+    // Hard block on NCA keyGeneration > console max
+    const auto blocked = evaluateHosCompatibility(
+        makeRequiredSystemVersion(19, 0, 0), /*ncaKeyGen=*/20, 18, 1, 0);
+    assert(blocked.verdict == HosCompatVerdict::BlockKeyGeneration);
+    assert(blocked.requiredHosText == "19.0.0");
+    assert(blocked.consoleHosText == "18.1.0");
+
+    // Warn on CNMT required_system_version > console HOS when keygen fits
+    const auto warned = evaluateHosCompatibility(
+        makeRequiredSystemVersion(19, 0, 1), /*ncaKeyGen=*/19, 18, 1, 0);
+    assert(warned.verdict == HosCompatVerdict::WarnCnmtVersion);
+    assert(warned.requiredHosText == "19.0.1");
+    assert(warned.consoleHosText == "18.1.0");
+
+    // OK when console satisfies both
+    const auto ok = evaluateHosCompatibility(
+        makeRequiredSystemVersion(18, 1, 0), /*ncaKeyGen=*/19, 19, 0, 1);
+    assert(ok.verdict == HosCompatVerdict::Ok);
+
+    // Note parser extracts firmware requirements conservatively
+    assert(parseRequiredHosFromNote("FW 19.0.1+ / 60fps") ==
+           makeRequiredSystemVersion(19, 0, 1));
+    assert(parseRequiredHosFromNote("HOS 20.0.0") ==
+           makeRequiredSystemVersion(20, 0, 0));
+    assert(parseRequiredHosFromNote("60fps docked 1080p") == 0);
+}
+
+void testDownloadSourcePolicy() {
+    using pipensx::AppSettingsData;
+    using pipensx::DebridProviderKind;
+    using pipensx::InstallSourceAction;
+    using pipensx::InstallSourceContext;
+    using pipensx::UltraNxSourcePreference;
+    using pipensx::planInstallSources;
+    using pipensx::primarySourceDisplayName;
+
+    // Real backend display names (never generic "Torrent")
+    {
+        AppSettingsData s;
+        s.torrentingEnabled = true;
+        assert(std::string(primarySourceDisplayName(s)) == "P2P");
+        s.torrentingEnabled = false;
+        s.debridProvider = DebridProviderKind::TorrServer;
+        assert(std::string(primarySourceDisplayName(s)) == "TorrServer");
+        s.debridProvider = DebridProviderKind::TorBox;
+        assert(std::string(primarySourceDisplayName(s)) == "TorBox");
+        s.debridProvider = DebridProviderKind::RealDebrid;
+        assert(std::string(primarySourceDisplayName(s)) == "Real-Debrid");
+        s.debridProvider = DebridProviderKind::AllDebrid;
+        assert(std::string(primarySourceDisplayName(s)) == "AllDebrid");
+    }
+
+    // Direct P2P without eShop or notUltraNX -> single P2P in-app, NO eShop option
+    {
+        InstallSourceContext ctx;
+        ctx.settings.torrentingEnabled = true;
+        ctx.settings.nativeBackgroundInstall = false;
+        ctx.hasTitleId = true;
+        ctx.hasCatalogTorrent = true;
+        const auto plan = planInstallSources(ctx);
+        assert(plan.options.size() == 1);
+        assert(plan.options[0].action == InstallSourceAction::InAppPrimary);
+        assert(plan.options[0].backendName == "P2P");
+        assert(!plan.hasEshopOption());
+    }
+
+    // Debrid (TorBox) without eShop or notUltraNX -> single TorBox in-app, NO eShop
+    {
+        InstallSourceContext ctx;
+        ctx.settings.torrentingEnabled = false;
+        ctx.settings.debridProvider = DebridProviderKind::TorBox;
+        ctx.settings.nativeBackgroundInstall = false;
+        ctx.hasTitleId = true;
+        ctx.hasCatalogTorrent = true;
+        const auto plan = planInstallSources(ctx);
+        assert(plan.options.size() == 1);
+        assert(plan.options[0].action == InstallSourceAction::InAppPrimary);
+        assert(plan.options[0].backendName == "TorBox");
+        assert(!plan.hasEshopOption());
+    }
+
+    // Full app: TorrServer + notUltraNX + nativeBackgroundInstall + Ask
+    // -> offers all 4 with real backend names & eShop vs In-app
+    {
+        InstallSourceContext ctx;
+        ctx.settings.torrentingEnabled = false;
+        ctx.settings.debridProvider = DebridProviderKind::TorrServer;
+        ctx.settings.torrserverUrl = "http://192.168.1.10:8090";
+        ctx.settings.nativeBackgroundInstall = true;
+        ctx.settings.ultraNxEnabled = true;
+        ctx.settings.ultraNxPreference = UltraNxSourcePreference::Ask;
+        ctx.hasTitleId = true;
+        ctx.hasCatalogTorrent = true;
+        ctx.ultraNxAvailableForTitle = true;
+        ctx.ultraNxAuthenticated = true;
+        const auto plan = planInstallSources(ctx);
+        assert(plan.options.size() == 4);
+        assert(plan.options[0].action == InstallSourceAction::NativeEshopUltraNx);
+        assert(plan.options[0].backendName == "notUltraNX");
+        assert(plan.options[1].action == InstallSourceAction::InAppUltraNx);
+        assert(plan.options[2].action == InstallSourceAction::NativeEshopTorrServer);
+        assert(plan.options[2].backendName == "TorrServer");
+        assert(plan.options[3].action == InstallSourceAction::InAppPrimary);
+        assert(plan.options[3].backendName == "TorrServer");
+    }
+
+    // eShop mode: TorrServer + notUltraNX + Ask -> offers both eShop sources
+    {
+        InstallSourceContext ctx;
+        ctx.eshopMode = true;
+        ctx.settings.torrserverUrl = "http://192.168.1.10:8090";
+        ctx.settings.ultraNxEnabled = true;
+        ctx.settings.ultraNxPreference = UltraNxSourcePreference::Ask;
+        ctx.hasTitleId = true;
+        ctx.hasCatalogTorrent = true;
+        ctx.ultraNxAvailableForTitle = true;
+        ctx.ultraNxAuthenticated = true;
+        const auto plan = planInstallSources(ctx);
+        assert(plan.options.size() == 2);
+        assert(plan.options[0].action == InstallSourceAction::NativeEshopUltraNx);
+        assert(plan.options[1].action == InstallSourceAction::NativeEshopTorrServer);
+    }
+}
+
 int main() {
     testExactVersionTagIsTheUpdate();
     testModBundleWithOlderVersionTagIsExcluded();
@@ -908,6 +1058,8 @@ int main() {
     testPackageInstallRank();
     testGameTitleContainingPatchWordNotTreatedAsUpdate();
     testGameTitleContainingModWordNotTreatedAsMod();
+    testHosCompatibilityAndKeyGeneration();
+    testDownloadSourcePolicy();
     std::puts("update file selection tests passed");
     return 0;
 }

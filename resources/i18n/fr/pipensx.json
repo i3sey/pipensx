@@ -1486,7 +1486,7 @@
     "pref_title": "Source préférée",
     "pref_ask": "Demander à chaque fois",
     "pref_ultranx": "Toujours notUltraNX si disponible",
-    "pref_torrent": "Toujours torrent si disponible",
+    "pref_torrent": "Toujours la source principale (TorrServer / Debrid / P2P)",
     "choose_source_question": "Choisir la source de téléchargement",
     "source_torrent": "Torrent"
   },
@@ -1632,7 +1632,10 @@
     "sleep_confirm_body": "Restaurer les paramètres [bgtc] half-awake dans atmosphere/config/system_settings.ini ?\n\nCela active la planification en veille sans débloquer la télémétrie (prepo, olsc, ntc, npns, account et systemupdate restent bloqués). Une sauvegarde .bak est créée.",
     "sleep_already_enabled": "Les services en veille ([bgtc]) sont déjà activés.",
     "sleep_enabled_restart_body": "Paramètres [bgtc] restaurés dans system_settings.ini (la télémétrie reste bloquée ; sauvegarde dans system_settings.ini.bak).\n\nRedémarrez la Switch pour appliquer.",
-    "sleep_enable_failed": "Impossible de mettre à jour system_settings.ini."
+    "sleep_enable_failed": "Impossible de mettre à jour system_settings.ini.",
+    "button_preparing": "Préparation…",
+    "source_option_eshop": "{} (eShop)",
+    "source_option_in_app": "{} (Dans l'app)"
   },
   "sysmods": {
     "title": "Sysmods",
@@ -1746,5 +1749,11 @@
     "pkg_update": "Mise à jour",
     "pkg_base_update": "Base + Mise à jour",
     "not_signed_in": "Non connecté"
+  },
+  "hos": {
+    "block_keygen_body": "Nécessite HOS {}, votre console est sous HOS {}.\n\nLa clé de chiffrement NCA ne peut pas être déchiffrée sur ce firmware. Mettez à jour Horizon OS avant d'installer.",
+    "warn_in_app_body": "Cette version déclare HOS {} minimum alors que votre console est sous HOS {}.\n\nL'installation dans l'app contournera la vérification CNMT, mais le titre peut échouer au lancement s'il nécessite des services plus récents. Continuer ?",
+    "warn_eshop_body": "Nécessite HOS {}, votre console est sous HOS {}.\n\nL'installation native en arrière-plan (eShop) applique cette vérification — Horizon OS peut refuser l'installation ou le lancement. Continuer quand même ?",
+    "continue_anyway": "Installer quand même"
   }
 }

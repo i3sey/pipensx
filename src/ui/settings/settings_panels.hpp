@@ -981,9 +981,40 @@ public:
         content_->addView(downloadSource_);
         addNote(content_, tr("pipensx/settings/source_hint"));
 
+        auto makeEshopChip = []() {
+            auto* chip = new brls::Box(brls::Axis::ROW);
+            chip->setFocusable(false);
+            chip->setShrink(0.0f);
+            chip->setAlignSelf(brls::AlignSelf::CENTER);
+            chip->setAlignItems(brls::AlignItems::CENTER);
+            chip->setPadding(2, 8, 2, 8);
+            chip->setMarginLeft(8);
+            chip->setCornerRadius(6.0f);
+            chip->setBackgroundColor(theme::sidebarActive());
+            chip->setBorderColor(nvgTransRGBA(theme::accent(), 90));
+            chip->setBorderThickness(1.0f);
+            auto* lbl = new brls::Label();
+            lbl->setText(tr("pipensx/eshop/badge"));
+            lbl->setFontSize(12.0f);
+            lbl->setLineHeight(1.0f);
+            lbl->setSingleLine(true);
+            lbl->setTextColor(theme::accent());
+            chip->addView(lbl);
+            return chip;
+        };
+
         torrserverUrl_ = actionCell(tr("pipensx/settings/torrserver_url"), "",
             [this] { editTorrserverUrl(); });
         torrserverUrl_->setId("settings-torrserver-url");
+        if (torrserverUrl_->title) {
+            torrserverUrl_->title->setGrow(0.0f);
+            torrserverUrl_->title->setMarginRight(0.0f);
+            torrserverUrl_->addView(makeEshopChip(), 1);
+            auto* flexSpacer = new brls::Box();
+            flexSpacer->setGrow(1.0f);
+            flexSpacer->setFocusable(false);
+            torrserverUrl_->addView(flexSpacer, 2);
+        }
         content_->addView(torrserverUrl_);
         torrserverUrlHint_ =
             addNote(content_, tr("pipensx/settings/torrserver_url_hint"));
@@ -1092,7 +1123,17 @@ public:
             spacer->setHeight(12);
             spacer->setFocusable(false);
             content_->addView(spacer);
-            addSection(content_, tr("pipensx/ultranx/section_title"));
+            auto* unxHeader = new brls::Box(brls::Axis::ROW);
+            unxHeader->setFocusable(false);
+            unxHeader->setAlignItems(brls::AlignItems::CENTER);
+            unxHeader->setMarginTop(14);
+            unxHeader->setMarginBottom(8);
+            auto* unxTitle = new brls::Label();
+            unxTitle->setText(tr("pipensx/ultranx/section_title"));
+            unxTitle->setFontSize(25);
+            unxHeader->addView(unxTitle);
+            unxHeader->addView(makeEshopChip());
+            content_->addView(unxHeader);
             ultraNxToggle_ = new brls::BooleanCell();
             ultraNxToggle_->setId("settings-ultranx-enabled");
             ultraNxToggle_->init(

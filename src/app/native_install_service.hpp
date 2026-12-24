@@ -2,6 +2,7 @@
 
 #include "app_settings.hpp"
 #include "debrid_provider.hpp"
+#include "game_update_install.hpp"
 #include "torrserver_provider.hpp"
 #include "ultranx_client.hpp"
 
@@ -113,6 +114,7 @@ struct NativeHandoffRequest {
     bool updateOnly = false;
     std::string targetPatchVersion;
     InstallLocation installLocation = InstallLocation::SdCard;
+    bool ignoreHosWarning = false;
 };
 
 struct NativeUltraNxHandoffRequest {
@@ -123,6 +125,7 @@ struct NativeUltraNxHandoffRequest {
     InstallLocation installLocation = InstallLocation::SdCard;
     UltraNxTransport transport;
     UltraNxTokenCallback onTokenUpdated;
+    bool ignoreHosWarning = false;
 };
 
 struct NativeHandoffResult {
@@ -130,6 +133,10 @@ struct NativeHandoffResult {
     bool updateOnly = false;
     std::vector<NativeInstallTaskSpec> tasks;
     std::string error;
+    uint32_t requiredSystemVersion = 0;
+    uint8_t requiredKeyGeneration = 0;
+    HosCompatibilityResult hosCheck;
+    bool needsHosConfirmation = false;
 };
 
 // Pure helpers (unit-tested on PC).
@@ -209,7 +216,9 @@ public:
     bool registerTasks(const std::vector<NativeInstallTaskSpec>& tasks,
                        bool clearFamily,
                        bool prepare,
-                       std::string& error) const;
+                       std::string& error,
+                       uint32_t* outRequiredSystemVersion = nullptr,
+                       uint8_t* outRequiredKeyGeneration = nullptr) const;
 
     // Trigger Horizon OS native background download (cmd 85 for updateOnly,
     // cmd 82 DownloadApplication for full install).

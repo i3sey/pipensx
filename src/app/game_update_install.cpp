@@ -8,6 +8,10 @@
 #include <map>
 #include <unordered_set>
 
+#ifdef __SWITCH__
+#include <switch.h>
+#endif
+
 namespace pipensx {
 namespace {
 
@@ -759,6 +763,194 @@ std::string formatUpdateFailureHint(UpdateFailureHint hint,
     default:
         return {};
     }
+}
+
+std::string formatHosTriple(unsigned major, unsigned minor, unsigned micro) {
+    if (major == 0)
+        return {};
+    return std::to_string(major) + "." + std::to_string(minor) + "." +
+           std::to_string(micro);
+}
+
+uint32_t minHosVersionForKeyGeneration(uint8_t keyGeneration) {
+    // Horizon OS NCA keyGeneration -> minimum HOS version table.
+    // keyGeneration 0 and 1 both correspond to MasterKey 00 (HOS 1.0.0).
+    switch (keyGeneration) {
+        case 0:
+        case 1:  return 0;
+        case 2:  return makeRequiredSystemVersion(2, 0, 0);
+        case 3:  return makeRequiredSystemVersion(3, 0, 0);
+        case 4:  return makeRequiredSystemVersion(3, 0, 1);
+        case 5:  return makeRequiredSystemVersion(4, 0, 0);
+        case 6:  return makeRequiredSystemVersion(5, 0, 0);
+        case 7:  return makeRequiredSystemVersion(6, 0, 0);
+        case 8:  return makeRequiredSystemVersion(6, 2, 0);
+        case 9:  return makeRequiredSystemVersion(7, 0, 0);
+        case 10: return makeRequiredSystemVersion(8, 1, 0);
+        case 11: return makeRequiredSystemVersion(9, 0, 0);
+        case 12: return makeRequiredSystemVersion(9, 1, 0);
+        case 13: return makeRequiredSystemVersion(12, 1, 0);
+        case 14: return makeRequiredSystemVersion(13, 0, 0);
+        case 15: return makeRequiredSystemVersion(14, 0, 0);
+        case 16: return makeRequiredSystemVersion(15, 0, 0);
+        case 17: return makeRequiredSystemVersion(16, 0, 0);
+        case 18: return makeRequiredSystemVersion(17, 0, 0);
+        case 19: return makeRequiredSystemVersion(18, 0, 0);
+        case 20: return makeRequiredSystemVersion(19, 0, 0);
+        case 21: return makeRequiredSystemVersion(20, 0, 0);
+        case 22: return makeRequiredSystemVersion(21, 0, 0);
+        default:
+            // Forward-compatible mapping for future major HOS releases.
+            return makeRequiredSystemVersion(
+                static_cast<unsigned>(keyGeneration - 1), 0, 0);
+    }
+}
+
+uint8_t maxKeyGenerationForHos(unsigned hosMajor, unsigned hosMinor,
+                               unsigned hosMicro) {
+    if (hosMajor == 0)
+        return 0;
+    const uint32_t current =
+        makeRequiredSystemVersion(hosMajor, hosMinor, hosMicro);
+    uint8_t best = 1;
+    // Check known generations 2..32 and pick the highest whose min HOS <= current.
+    for (uint8_t kg = 2; kg <= 32; ++kg) {
+        const uint32_t minHos = minHosVersionForKeyGeneration(kg);
+        if (minHos != 0 && minHos <= current)
+            best = kg;
+    }
+    return best;
+}
+
+uint32_t parseRequiredHosFromNote(const std::string& note) {
+    if (note.empty())
+        return 0;
+    std::string lower = note;
+    std::transform(lower.begin(), lower.end(), lower.begin(),
+                   [](unsigned char c) {
+                       return static_cast<char>(std::tolower(c));
+                   });
+    // Look for firmware keyword anchors ("fw", "hos", "ofw", "cfw", "firmware",
+    // "прошивка", "система") followed within a short window by X.Y or X.Y.Z.
+    static constexpr const char* kAnchors[] = {
+        "hos", "ofw", "cfw", "fw", "firmware", "system",
+        "\xd0\xbf\xd1\x80\xd0\xbe\xd1\x88\xd0\xb8\xd0\xb2\xd0\xba", // прошивк
+        "\xd1\x81\xd0\xb8\xd1\x81\xd1\x82\xd0\xb5\xd0\xbc",         // систем
+    };
+
+    auto parseTripleAt = [&](size_t start, size_t limit) -> uint32_t {
+        for (size_t i = start; i < limit; ++i) {
+            if (!std::isdigit(static_cast<unsigned char>(lower[i])))
+                continue;
+            // Ensure not mid-number or mid-word (e.g. "60fps" or "1080p").
+            if (i > 0 && std::isalnum(static_cast<unsigned char>(lower[i - 1])))
+                continue;
+            size_t p = i;
+            unsigned maj = 0, min = 0, mic = 0;
+            while (p < lower.size() &&
+                   std::isdigit(static_cast<unsigned char>(lower[p]))) {
+                maj = maj * 10 + static_cast<unsigned>(lower[p] - '0');
+                ++p;
+            }
+            if (maj < 1 || maj > 63 || p >= lower.size() || lower[p] != '.')
+                continue;
+            ++p;
+            if (p >= lower.size() ||
+                !std::isdigit(static_cast<unsigned char>(lower[p])))
+                continue;
+            while (p < lower.size() &&
+                   std::isdigit(static_cast<unsigned char>(lower[p]))) {
+                min = min * 10 + static_cast<unsigned>(lower[p] - '0');
+                ++p;
+            }
+            if (min > 63)
+                continue;
+            if (p < lower.size() && lower[p] == '.' && p + 1 < lower.size() &&
+                std::isdigit(static_cast<unsigned char>(lower[p + 1]))) {
+                ++p;
+                while (p < lower.size() &&
+                       std::isdigit(static_cast<unsigned char>(lower[p]))) {
+                    mic = mic * 10 + static_cast<unsigned>(lower[p] - '0');
+                    ++p;
+                }
+                if (mic > 15)
+                    continue;
+            }
+            return makeRequiredSystemVersion(maj, min, mic);
+        }
+        return 0;
+    };
+
+    uint32_t best = 0;
+    for (const char* anchor : kAnchors) {
+        const std::string needle(anchor);
+        size_t pos = 0;
+        while ((pos = lower.find(needle, pos)) != std::string::npos) {
+            const bool wordStart =
+                pos == 0 ||
+                !std::isalnum(static_cast<unsigned char>(lower[pos - 1]));
+            const size_t after = pos + needle.size();
+            if (wordStart) {
+                const size_t windowEnd =
+                    std::min(lower.size(), after + 24);
+                const uint32_t parsed = parseTripleAt(after, windowEnd);
+                if (parsed > best)
+                    best = parsed;
+            }
+            pos = after;
+        }
+    }
+    return best;
+}
+
+HosCompatibilityResult evaluateHosCompatibility(
+    uint32_t cnmtRequiredSystemVersion,
+    uint8_t ncaKeyGeneration,
+    unsigned hosMajor, unsigned hosMinor, unsigned hosMicro) {
+    HosCompatibilityResult out;
+    if (hosMajor == 0)
+        return out;
+
+    out.consoleHosText = formatHosTriple(hosMajor, hosMinor, hosMicro);
+
+    // 1. NCA keyGeneration exceeding console max MasterKey is a hard block:
+    // the console cannot decrypt the NCA at all.
+    const uint8_t maxKg = maxKeyGenerationForHos(hosMajor, hosMinor, hosMicro);
+    if (ncaKeyGeneration > 1 && ncaKeyGeneration > maxKg) {
+        out.verdict = HosCompatVerdict::BlockKeyGeneration;
+        out.requiredKeyGeneration = ncaKeyGeneration;
+        out.requiredSystemVersion =
+            minHosVersionForKeyGeneration(ncaKeyGeneration);
+        out.requiredHosText =
+            formatRequiredHosVersion(out.requiredSystemVersion);
+        return out;
+    }
+
+    // 2. CNMT required_system_version > console HOS: warn (in-app zeroes it,
+    // while eShop native nim enforces it).
+    if (updateRequiresNewerHos(cnmtRequiredSystemVersion, hosMajor, hosMinor,
+                               hosMicro)) {
+        out.verdict = HosCompatVerdict::WarnCnmtVersion;
+        out.requiredSystemVersion = cnmtRequiredSystemVersion;
+        out.requiredHosText =
+            formatRequiredHosVersion(cnmtRequiredSystemVersion);
+        return out;
+    }
+
+    return out;
+}
+
+void queryConsoleHosVersion(unsigned& major, unsigned& minor, unsigned& micro) {
+#ifdef __SWITCH__
+    const u32 ver = hosversionGet();
+    major = HOSVER_MAJOR(ver);
+    minor = HOSVER_MINOR(ver);
+    micro = HOSVER_MICRO(ver);
+#else
+    major = 0;
+    minor = 0;
+    micro = 0;
+#endif
 }
 
 } // namespace pipensx

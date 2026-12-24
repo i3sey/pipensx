@@ -521,37 +521,81 @@ public:
         brand->addView(eshopBadge_);
         topbar_->addView(brand);
 
-        auto makeShoulderBadge = [](const char* text) {
-            auto* badge = new brls::Box();
-            badge->setFocusable(false);
-            badge->setWidth(24.0f);
-            badge->setHeight(20.0f);
-            badge->setCornerRadius(5.0f);
-            badge->setBackgroundColor(nvgTransRGBA(theme::meterBorder(), 56));
-            badge->setAlignItems(brls::AlignItems::CENTER);
-            badge->setJustifyContent(brls::JustifyContent::CENTER);
-            badge->setShrink(0.0f);
+        // BUG-089: Native Switch NintendoExt shoulder bumper glyphs (\uE0E4 /
+        // \uE0E5) without a bulky box on Switch; compact asymmetric NanoVG
+        // bumper outline fallback on PC.
+        class ShoulderBumperView : public brls::View {
+        public:
+            explicit ShoulderBumperView(bool isLeft) : isLeft_(isLeft) {
+                setFocusable(false);
+                setShrink(0.0f);
+                setWidth(22.0f);
+                setHeight(15.0f);
+                setAlignSelf(brls::AlignSelf::CENTER);
+            }
+
+            void draw(NVGcontext* vg, float x, float y, float width,
+                      float height, brls::Style, brls::FrameContext*) override {
+                const NVGcolor fg = a(theme::textTertiary());
+                const NVGcolor fill = a(nvgTransRGBA(theme::textTertiary(), 28));
+                const float rOuter = 6.5f;
+                const float rInner = 2.5f;
+                const float rTL = isLeft_ ? rOuter : rInner;
+                const float rTR = isLeft_ ? rInner : rOuter;
+                const float rBR = rInner;
+                const float rBL = rInner;
+
+                nvgBeginPath(vg);
+                nvgRoundedRectVarying(vg, x + 0.75f, y + 0.75f,
+                                      width - 1.5f, height - 1.5f,
+                                      rTL, rTR, rBR, rBL);
+                nvgFillColor(vg, fill);
+                nvgFill(vg);
+                nvgStrokeColor(vg, fg);
+                nvgStrokeWidth(vg, 1.35f);
+                nvgStroke(vg);
+
+                nvgFontSize(vg, 10.5f);
+                nvgFontFaceId(vg, brls::Application::getDefaultFont());
+                nvgTextAlign(vg, NVG_ALIGN_CENTER | NVG_ALIGN_MIDDLE);
+                nvgFillColor(vg, fg);
+                nvgText(vg, x + width * 0.5f, y + height * 0.5f + 0.5f,
+                        isLeft_ ? "L" : "R", nullptr);
+            }
+
+        private:
+            bool isLeft_;
+        };
+
+        auto makeShoulderBadge = [](bool isLeft) -> brls::View* {
+#ifdef __SWITCH__
             auto* lbl = new brls::Label();
-            lbl->setText(text);
-            lbl->setFontSize(12.0f);
+            lbl->setFocusable(false);
+            lbl->setShrink(0.0f);
+            lbl->setAlignSelf(brls::AlignSelf::CENTER);
+            lbl->setText(isLeft ? "\uE0E4" : "\uE0E5");
+            lbl->setFontSize(19.0f);
+            lbl->setLineHeight(1.0f);
             lbl->setTextColor(theme::textTertiary());
             lbl->setSingleLine(true);
-            badge->addView(lbl);
-            return badge;
+            return lbl;
+#else
+            return new ShoulderBumperView(isLeft);
+#endif
         };
         auto* navWrap = new brls::Box(brls::Axis::ROW);
         navWrap->setGrow(1.0f);
         navWrap->setAlignItems(brls::AlignItems::CENTER);
         navWrap->setJustifyContent(brls::JustifyContent::CENTER);
-        auto* leftBadge = makeShoulderBadge("L");
-        leftBadge->setMarginRight(6.0f);
+        auto* leftBadge = makeShoulderBadge(true);
+        leftBadge->setMarginRight(8.0f);
         navWrap->addView(leftBadge);
         nav_ = new brls::Box(brls::Axis::ROW);
         nav_->setAlignItems(brls::AlignItems::CENTER);
         nav_->setMinWidth(0);
         navWrap->addView(nav_);
-        auto* rightBadge = makeShoulderBadge("R");
-        rightBadge->setMarginLeft(6.0f);
+        auto* rightBadge = makeShoulderBadge(false);
+        rightBadge->setMarginLeft(8.0f);
         navWrap->addView(rightBadge);
         topbar_->addView(navWrap);
 

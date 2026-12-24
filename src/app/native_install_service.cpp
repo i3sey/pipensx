@@ -1430,8 +1430,14 @@ bool NativeInstallService::registerTasks(
     const std::vector<NativeInstallTaskSpec>& tasks,
     bool clearFamily,
     bool prepare,
-    std::string& error) const {
+    std::string& error,
+    uint32_t* outRequiredSystemVersion,
+    uint8_t* outRequiredKeyGeneration) const {
     error.clear();
+    if (outRequiredSystemVersion)
+        *outRequiredSystemVersion = 0;
+    if (outRequiredKeyGeneration)
+        *outRequiredKeyGeneration = 0;
     if (tasks.empty()) {
         error = "No installable NSP/NSZ package selected.";
         return false;
@@ -1485,6 +1491,29 @@ bool NativeInstallService::registerTasks(
                         std::to_string(resp.status) + ").";
             }
             return false;
+        }
+        if (outRequiredSystemVersion || outRequiredKeyGeneration) {
+            Json okJson = Json::parse(resp.body, nullptr, false);
+            if (!okJson.is_discarded() && okJson.is_object()) {
+                if (outRequiredSystemVersion &&
+                    okJson.contains("required_system_version") &&
+                    okJson["required_system_version"].is_number_unsigned()) {
+                    const uint32_t v =
+                        okJson["required_system_version"].get<uint32_t>();
+                    if (v > *outRequiredSystemVersion)
+                        *outRequiredSystemVersion = v;
+                }
+                if (outRequiredKeyGeneration &&
+                    okJson.contains("key_generation") &&
+                    okJson["key_generation"].is_number_unsigned()) {
+                    const uint32_t kg =
+                        okJson["key_generation"].get<uint32_t>();
+                    if (kg <= 255 &&
+                        static_cast<uint8_t>(kg) > *outRequiredKeyGeneration) {
+                        *outRequiredKeyGeneration = static_cast<uint8_t>(kg);
+                    }
+                }
+            }
         }
     }
     return true;
@@ -1856,8 +1885,29 @@ NativeHandoffResult NativeInstallService::handoff(
     if (progress)
         progress(NativeHandoffStage::PreparingMetadata);
     if (!registerTasks(res.tasks, /*clearFamily=*/true, /*prepare=*/true,
-                       res.error)) {
+                       res.error, &res.requiredSystemVersion,
+                       &res.requiredKeyGeneration)) {
         return res;
+    }
+
+    {
+        unsigned hosMaj = 0, hosMin = 0, hosMic = 0;
+        queryConsoleHosVersion(hosMaj, hosMin, hosMic);
+        res.hosCheck = evaluateHosCompatibility(
+            res.requiredSystemVersion, res.requiredKeyGeneration,
+            hosMaj, hosMin, hosMic);
+        if (res.hosCheck.verdict == HosCompatVerdict::BlockKeyGeneration) {
+            res.error = "Requires HOS " + res.hosCheck.requiredHosText +
+                        ", console has " + res.hosCheck.consoleHosText + ".";
+            return res;
+        }
+        if (res.hosCheck.verdict == HosCompatVerdict::WarnCnmtVersion &&
+            !req.ignoreHosWarning) {
+            res.needsHosConfirmation = true;
+            res.error = "Requires HOS " + res.hosCheck.requiredHosText +
+                        ", console has " + res.hosCheck.consoleHosText + ".";
+            return res;
+        }
     }
 
     if (cancelled.load()) {
@@ -1998,8 +2048,29 @@ NativeHandoffResult NativeInstallService::handoffUltraNx(
     if (progress)
         progress(NativeHandoffStage::PreparingMetadata);
     if (!registerTasks(res.tasks, /*clearFamily=*/true, /*prepare=*/true,
-                       res.error)) {
+                       res.error, &res.requiredSystemVersion,
+                       &res.requiredKeyGeneration)) {
         return res;
+    }
+
+    {
+        unsigned hosMaj = 0, hosMin = 0, hosMic = 0;
+        queryConsoleHosVersion(hosMaj, hosMin, hosMic);
+        res.hosCheck = evaluateHosCompatibility(
+            res.requiredSystemVersion, res.requiredKeyGeneration,
+            hosMaj, hosMin, hosMic);
+        if (res.hosCheck.verdict == HosCompatVerdict::BlockKeyGeneration) {
+            res.error = "Requires HOS " + res.hosCheck.requiredHosText +
+                        ", console has " + res.hosCheck.consoleHosText + ".";
+            return res;
+        }
+        if (res.hosCheck.verdict == HosCompatVerdict::WarnCnmtVersion &&
+            !req.ignoreHosWarning) {
+            res.needsHosConfirmation = true;
+            res.error = "Requires HOS " + res.hosCheck.requiredHosText +
+                        ", console has " + res.hosCheck.consoleHosText + ".";
+            return res;
+        }
     }
 
     if (cancelled.load()) {

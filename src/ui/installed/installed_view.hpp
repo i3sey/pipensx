@@ -26,6 +26,7 @@
 #include "ui/catalog/catalog_helpers.hpp"
 #include "ui/common/async_image.hpp"
 #include "ui/common/ui_helpers.hpp"
+#include "ui/common/install_preflight_ui.hpp"
 #include "ui/detail/game_detail.hpp"
 #include "ui/i18n.hpp"
 #include "ui/theme.hpp"
@@ -524,7 +525,6 @@ public:
 
     void willAppear(bool resetState) override {
         brls::Box::willAppear(resetState);
-        setAncestorActionHidden(this, brls::BUTTON_BACK, true);
         const size_t updateCount =
             dataSource_ ? dataSource_->updateTitles().size() : 0;
         setAncestorActionHidden(this, brls::BUTTON_X, updateCount == 0);
@@ -534,7 +534,6 @@ public:
 
     void willDisappear(bool resetState) override {
         updatePollTimer_.stop();
-        setAncestorActionHidden(this, brls::BUTTON_BACK, false);
         brls::Box::willDisappear(resetState);
     }
 
@@ -934,10 +933,6 @@ private:
         if (needReview)
             brls::Application::notify(
                 tr("pipensx/installed/update_preflight_mods", titleId));
-        const bool nativeBgEligible =
-            !needReview && settings_ &&
-            settings_->get().nativeBackgroundInstall &&
-            !settings_->get().torrserverUrl.empty();
         const CatalogEntry* catalogBundle =
             catalogEntryForTitle(titleId, foundVersion);
         const bool unxEligible =
@@ -945,130 +940,105 @@ private:
             ultraNxIndex_ && ultraNxIndex_->find(titleId) &&
             ultraNxIndex_->find(titleId)->hasUpdate &&
             !ultraNxIndex_->find(titleId)->updateVersionDecimal().empty();
-        if (isEshopAppletMode()) {
-            const auto vals = settings_ ? settings_->get() : AppSettingsData{};
-            const bool unxAuthed =
-                !vals.ultraNxAccessToken.empty() ||
-                (!vals.ultraNxUsername.empty() && !vals.ultraNxPassword.empty());
-            const bool canUnx = unxEligible && unxAuthed;
-            const bool canTs = settings_ && !vals.torrserverUrl.empty() &&
-                               catalogBundle != nullptr;
-            if (!canUnx && !canTs) {
-                if (unxEligible && !unxAuthed) {
-                    brls::Application::notify(
-                        tr("pipensx/ultranx/sign_in_required"));
-                    return;
-                }
-                if (!settings_ || vals.torrserverUrl.empty()) {
-                    auto* dlg = new brls::Dialog(
-                        tr("pipensx/eshop/torrserver_missing_body"));
-                    dlg->addButton(tr("pipensx/common/ok"), [] {});
-                    dlg->open();
-                    return;
-                }
+        const auto vals = settings_ ? settings_->get() : AppSettingsData{};
+        const bool unxAuthed =
+            !vals.ultraNxAccessToken.empty() ||
+            (!vals.ultraNxUsername.empty() && !vals.ultraNxPassword.empty());
+
+        InstallSourceContext ctx;
+        ctx.settings = vals;
+        ctx.eshopMode = isEshopAppletMode();
+        ctx.forcePicker = needReview;
+        ctx.hasTitleId = !titleId.empty();
+        ctx.isAutorun = false;
+        ctx.hasCatalogTorrent = catalogBundle != nullptr;
+        ctx.ultraNxAvailableForTitle = unxEligible;
+        ctx.ultraNxAuthenticated = unxAuthed;
+
+        const InstallSourcePlan plan = planInstallSources(ctx);
+        if (plan.options.empty()) {
+            if (plan.needsUltraNxSignIn) {
+                brls::Application::notify(
+                    tr("pipensx/ultranx/sign_in_required"));
+            } else if (plan.needsTorrServerUrl) {
+                auto* dlg = new brls::Dialog(
+                    tr("pipensx/eshop/torrserver_missing_body"));
+                dlg->addButton(tr("pipensx/common/ok"), [] {});
+                dlg->open();
+            } else {
                 brls::Application::notify(
                     tr("pipensx/installed/update_no_bundle"));
-                return;
             }
-            if (canUnx && (!canTs || vals.catalogUltraNxOnly ||
-                           vals.ultraNxPreference ==
-                               UltraNxSourcePreference::PreferUltraNx)) {
-                startNativeUltraNxUpdate(titleId, *ultraNxIndex_->find(titleId));
-                return;
-            }
-            if (canTs && (!canUnx || vals.ultraNxPreference ==
-                                         UltraNxSourcePreference::PreferTorrent)) {
-                startNativeBackgroundUpdate(titleId, foundVersion,
-                                            *catalogBundle);
-                return;
-            }
-            auto alive = alive_;
-            const UltraNxGameFiles unxGame = *ultraNxIndex_->find(titleId);
-            const CatalogEntry bundleCopy = *catalogBundle;
-            auto* dlg = new brls::Dialog(
-                tr("pipensx/ultranx/choose_source_question"));
-            dlg->addButton(tr("pipensx/ultranx/badge"),
-                           [this, alive, titleId, unxGame] {
-                if (alive->load())
-                    startNativeUltraNxUpdate(titleId, unxGame);
-            });
-            dlg->addButton("TorrServer",
-                           [this, alive, titleId, foundVersion, bundleCopy] {
-                if (alive->load())
-                    startNativeBackgroundUpdate(titleId, foundVersion,
-                                                bundleCopy);
-            });
-            dlg->addButton(tr("pipensx/common/cancel"), [] {});
-            dlg->open();
             return;
         }
 
-        if (nativeBgEligible && catalogBundle) {
-            const CatalogEntry bundleCopy = *catalogBundle;
-            if (!unxEligible && torrserverModeActive(settings_)) {
-                startNativeBackgroundUpdate(titleId, foundVersion, bundleCopy);
-                return;
-            }
-            std::vector<std::string> choices;
-            choices.push_back(tr("pipensx/native_install/mode_background"));
-            std::optional<UltraNxGameFiles> unxGame;
-            if (unxEligible) {
-                unxGame = ultraNxIndex_->find(titleId);
-                choices.push_back(tr("pipensx/ultranx/update_via_ultranx",
-                                     unxGame->updateVersion,
-                                     formatBytes(unxGame->updateSize)));
-            }
-            choices.push_back(tr("pipensx/native_install/mode_in_app"));
-            auto* dropdown = new brls::Dropdown(
-                tr("pipensx/ultranx/update_source_title"), choices,
-                [](int) {}, 0,
-                [this, titleId, foundVersion, bundleCopy, unxGame](int idx) {
-                    if (idx == 0) {
-                        startNativeBackgroundUpdate(titleId, foundVersion,
-                                                    bundleCopy);
-                    } else if (unxGame && idx == 1) {
-                        enqueueUltraNxUpdateForTitle(titleId, *unxGame);
-                    } else if ((unxGame && idx == 2) ||
-                               (!unxGame && idx == 1)) {
-                        openCatalogPage(titleId, /*autoInstall=*/true,
-                                        foundVersion);
+        const uint32_t notedHos = catalogBundle
+            ? parseRequiredHosFromNote(catalogBundle->performance)
+            : 0;
+        const std::optional<UltraNxGameFiles> unxGame =
+            unxEligible ? ultraNxIndex_->find(titleId) : std::nullopt;
+        const std::optional<CatalogEntry> bundleCopy =
+            catalogBundle ? std::optional<CatalogEntry>(*catalogBundle)
+                          : std::nullopt;
+        auto alive = alive_;
+
+        auto runAction = [this, alive, titleId, foundVersion, needReview,
+                          notedHos, unxGame, bundleCopy](
+                             InstallSourceAction action) {
+            const bool isEshopBg =
+                action == InstallSourceAction::NativeEshopUltraNx ||
+                action == InstallSourceAction::NativeEshopTorrServer;
+            checkHosCompatibilityAndProceed(
+                notedHos, /*ncaKeyGeneration=*/0, isEshopBg,
+                [this, alive, action, titleId, foundVersion, needReview,
+                 unxGame, bundleCopy] {
+                    if (!alive->load())
+                        return;
+                    switch (action) {
+                        case InstallSourceAction::NativeEshopUltraNx:
+                            if (unxGame)
+                                startNativeUltraNxUpdate(titleId, *unxGame);
+                            break;
+                        case InstallSourceAction::NativeEshopTorrServer:
+                            if (bundleCopy)
+                                startNativeBackgroundUpdate(
+                                    titleId, foundVersion, *bundleCopy);
+                            break;
+                        case InstallSourceAction::InAppUltraNx:
+                            if (unxGame)
+                                enqueueUltraNxUpdateForTitle(titleId, *unxGame);
+                            break;
+                        case InstallSourceAction::InAppPrimary:
+                            openCatalogPage(titleId, /*autoInstall=*/!needReview,
+                                            foundVersion);
+                            break;
                     }
                 });
-            brls::Application::pushActivity(new brls::Activity(dropdown));
+        };
+
+        if (plan.options.size() == 1) {
+            runAction(plan.options.front().action);
             return;
         }
-        if (unxEligible) {
-            if (auto unx = ultraNxIndex_->find(titleId); unx) {
-                auto enqueueUnxUpdate = [this, titleId, game = *unx]() {
-                    enqueueUltraNxUpdateForTitle(titleId, game);
-                };
-                const auto vals = settings_->get();
-                if (!catalogBundle || vals.catalogUltraNxOnly ||
-                    vals.ultraNxPreference ==
-                        UltraNxSourcePreference::PreferUltraNx) {
-                    enqueueUnxUpdate();
-                    return;
-                }
-                std::vector<std::string> choices = {
-                    tr("pipensx/ultranx/update_via_ultranx",
-                       unx->updateVersion, formatBytes(unx->updateSize)),
-                    tr("pipensx/ultranx/update_via_catalog"),
-                };
-                auto* dropdown = new brls::Dropdown(
-                    tr("pipensx/ultranx/update_source_title"), choices,
-                    [](int) {}, 0,
-                    [this, titleId, foundVersion, enqueueUnxUpdate](int idx) {
-                        if (idx == 0)
-                            enqueueUnxUpdate();
-                        else if (idx == 1)
-                            openCatalogPage(titleId, /*autoInstall=*/true,
-                                            foundVersion);
-                    });
-                brls::Application::pushActivity(new brls::Activity(dropdown));
-                return;
-            }
+
+        const bool showDeliveryMode = !ctx.eshopMode && plan.hasEshopOption();
+        std::vector<std::string> choices;
+        choices.reserve(plan.options.size());
+        for (const auto& opt : plan.options) {
+            choices.push_back(
+                formatInstallSourceOptionLabel(opt, showDeliveryMode));
         }
-        openCatalogPage(titleId, /*autoInstall=*/!needReview, foundVersion);
+
+        auto options = plan.options;
+        auto* dropdown = new brls::Dropdown(
+            tr("pipensx/ultranx/update_source_title"), choices, [](int) {}, 0,
+            [runAction = std::move(runAction),
+             options = std::move(options)](int idx) {
+                if (idx < 0 || static_cast<size_t>(idx) >= options.size())
+                    return;
+                runAction(options[static_cast<size_t>(idx)].action);
+            });
+        brls::Application::pushActivity(new brls::Activity(dropdown));
     }
 
     void enqueueUltraNxUpdateForTitle(const std::string& titleId,
@@ -1109,7 +1079,8 @@ private:
     }
 
     void startNativeUltraNxUpdate(const std::string& titleId,
-                                  const UltraNxGameFiles& game) {
+                                  const UltraNxGameFiles& game,
+                                  bool ignoreHosWarning = false) {
         if (!settings_ || nativeUpdateInFlight_)
             return;
         nativeUpdateInFlight_ = true;
@@ -1122,6 +1093,7 @@ private:
         req.baseTitleId = titleId;
         req.updateOnly = true;
         req.installLocation = vals.installLocation;
+        req.ignoreHosWarning = ignoreHosWarning;
         auto alive = alive_;
         AppSettings* settingsPtr = settings_;
         req.onTokenUpdated = [alive, settingsPtr](const std::string& newToken) {
@@ -1168,7 +1140,10 @@ private:
             };
             NativeHandoffResult res =
                 svc.handoffUltraNx(req, *cancelled, onStage);
-            brls::sync([this, alive, res = std::move(res)]() mutable {
+            const std::string retryTid = req.baseTitleId;
+            const UltraNxGameFiles retryGame = req.game;
+            brls::sync([this, alive, retryTid, retryGame,
+                        res = std::move(res)]() mutable {
                 if (!alive->load())
                     return;
                 nativeUpdateInFlight_ = false;
@@ -1184,7 +1159,15 @@ private:
                         : res.error;
                     if (status_)
                         status_->setText(err);
-                    brls::Application::notify(err);
+                    if (!handleNativeHandoffHosResult(
+                            res, [this, alive, retryTid, retryGame] {
+                                if (alive->load())
+                                    startNativeUltraNxUpdate(
+                                        retryTid, retryGame,
+                                        /*ignoreHosWarning=*/true);
+                            })) {
+                        brls::Application::notify(err);
+                    }
                 }
             });
         });
@@ -1192,7 +1175,8 @@ private:
 
     void startNativeBackgroundUpdate(const std::string& titleId,
                                      const std::string& foundVersion,
-                                     const CatalogEntry& entry) {
+                                     const CatalogEntry& entry,
+                                     bool ignoreHosWarning = false) {
         if (!settings_ || nativeUpdateInFlight_)
             return;
         nativeUpdateInFlight_ = true;
@@ -1205,6 +1189,7 @@ private:
         req.updateOnly = true;
         req.targetPatchVersion = foundVersion;
         req.installLocation = vals.installLocation;
+        req.ignoreHosWarning = ignoreHosWarning;
 
         if (status_)
             status_->setText(tr("pipensx/native_install/stage_submitting"));
@@ -1213,7 +1198,8 @@ private:
 
         auto alive = alive_;
         auto cancelled = std::make_shared<std::atomic<bool>>(false);
-        brls::async([this, alive, cancelled, req = std::move(req)] {
+        brls::async([this, alive, cancelled, titleId, foundVersion, entry,
+                     req = std::move(req)] {
             NativeInstallService svc;
             auto onStage = [this, alive](NativeHandoffStage stage) {
                 std::string text;
@@ -1237,7 +1223,8 @@ private:
                 });
             };
             NativeHandoffResult res = svc.handoff(req, *cancelled, onStage);
-            brls::sync([this, alive, res = std::move(res)]() mutable {
+            brls::sync([this, alive, titleId, foundVersion, entry,
+                        res = std::move(res)]() mutable {
                 if (!alive->load())
                     return;
                 nativeUpdateInFlight_ = false;
@@ -1253,7 +1240,15 @@ private:
                         : res.error;
                     if (status_)
                         status_->setText(err);
-                    brls::Application::notify(err);
+                    if (!handleNativeHandoffHosResult(
+                            res, [this, alive, titleId, foundVersion, entry] {
+                                if (alive->load())
+                                    startNativeBackgroundUpdate(
+                                        titleId, foundVersion, entry,
+                                        /*ignoreHosWarning=*/true);
+                            })) {
+                        brls::Application::notify(err);
+                    }
                 }
             });
         });

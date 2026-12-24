@@ -1486,7 +1486,7 @@
     "pref_title": "Источник по умолчанию",
     "pref_ask": "Спрашивать каждый раз",
     "pref_ultranx": "Всегда notUltraNX, если доступен",
-    "pref_torrent": "Всегда торрент, если доступен",
+    "pref_torrent": "Всегда основной источник (TorrServer / Дебрид / P2P)",
     "choose_source_question": "Откуда скачать игру?",
     "source_torrent": "Торрент"
   },
@@ -1632,7 +1632,10 @@
     "sleep_confirm_body": "Вернуть заводские параметры [bgtc] (half-awake) в atmosphere/config/system_settings.ini?\n\nЭто включит фоновый планировщик во сне, не разблокируя телеметрию (prepo, olsc, ntc, npns, account и systemupdate останутся выключенными). Копия сохранится в .bak.",
     "sleep_already_enabled": "Фоновые службы сна ([bgtc]) уже включены.",
     "sleep_enabled_restart_body": "Параметры [bgtc] в system_settings.ini восстановлены (блокировка телеметрии не тронута; резервная копия сохранена в system_settings.ini.bak).\n\nПерезагрузите Switch для применения.",
-    "sleep_enable_failed": "Не удалось обновить system_settings.ini."
+    "sleep_enable_failed": "Не удалось обновить system_settings.ini.",
+    "button_preparing": "Подготовка…",
+    "source_option_eshop": "{} (eShop)",
+    "source_option_in_app": "{} (В приложении)"
   },
   "sysmods": {
     "title": "Сис-модули",
@@ -1746,5 +1749,11 @@
     "pkg_update": "Обновление",
     "pkg_base_update": "База + Обновление",
     "not_signed_in": "Не выполнен вход"
+  },
+  "hos": {
+    "block_keygen_body": "Требуется HOS {}, у вас HOS {}.\n\nКлюч шифрования NCA не поддерживается текущей прошивкой. Обновите Horizon OS перед установкой.",
+    "warn_in_app_body": "Для этого релиза заявлена прошивка HOS {}, а у вас установлена HOS {}.\n\nУстановка внутри приложения обойдёт проверку CNMT, но игра может не запуститься, если ей нужны новые системные функции. Продолжить?",
+    "warn_eshop_body": "Требуется HOS {}, у вас HOS {}.\n\nФоновая установка в режиме eShop проверяет версию прошивки — Horizon OS может отклонить установку или запуск. Всё равно продолжить?",
+    "continue_anyway": "Всё равно установить"
   }
 }

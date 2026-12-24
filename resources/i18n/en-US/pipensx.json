@@ -1486,7 +1486,7 @@
     "pref_title": "Preferred source",
     "pref_ask": "Ask every time",
     "pref_ultranx": "Always notUltraNX when available",
-    "pref_torrent": "Always torrent when available",
+    "pref_torrent": "Always primary source (TorrServer / Debrid / P2P)",
     "choose_source_question": "Choose download source",
     "source_torrent": "Torrent"
   },
@@ -1632,7 +1632,10 @@
     "sleep_confirm_body": "Restore factory [bgtc] half-awake settings in atmosphere/config/system_settings.ini?\n\nThis enables sleep-mode background scheduling without unblocking telemetry (prepo, olsc, ntc, npns, account, systemupdate remain disabled). A .bak copy is saved automatically.",
     "sleep_already_enabled": "Background sleep services ([bgtc]) are already enabled.",
     "sleep_enabled_restart_body": "Restored [bgtc] half-awake settings in system_settings.ini (telemetry blocks were kept untouched; backup saved to system_settings.ini.bak).\n\nRestart your Switch to apply.",
-    "sleep_enable_failed": "Unable to update system_settings.ini."
+    "sleep_enable_failed": "Unable to update system_settings.ini.",
+    "button_preparing": "Preparing…",
+    "source_option_eshop": "{} (eShop)",
+    "source_option_in_app": "{} (In-app)"
   },
   "sysmods": {
     "title": "Sysmods",
@@ -1746,5 +1749,11 @@
     "pkg_update": "Update",
     "pkg_base_update": "Base + Update",
     "not_signed_in": "Not signed in"
+  },
+  "hos": {
+    "block_keygen_body": "Requires HOS {}, your console has HOS {}.\n\nThe NCA encryption key cannot be decrypted on this firmware. Update Horizon OS before installing.",
+    "warn_in_app_body": "This release declares minimum HOS {}, while your console has HOS {}.\n\nIn-app install will bypass the CNMT firmware check, but the title may still fail to launch if it needs newer system services. Continue?",
+    "warn_eshop_body": "Requires HOS {}, your console has HOS {}.\n\nNative eShop background install enforces this firmware check — Horizon OS may reject the install or refuse to launch it. Continue anyway?",
+    "continue_anyway": "Install anyway"
   }
 }

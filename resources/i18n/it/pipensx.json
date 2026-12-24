@@ -1486,7 +1486,7 @@
     "pref_title": "Sorgente preferita",
     "pref_ask": "Chiedi ogni volta",
     "pref_ultranx": "Sempre notUltraNX se disponibile",
-    "pref_torrent": "Sempre torrent se disponibile",
+    "pref_torrent": "Sempre sorgente principale (TorrServer / Debrid / P2P)",
     "choose_source_question": "Scegli sorgente di download",
     "source_torrent": "Torrent"
   },
@@ -1632,7 +1632,10 @@
     "sleep_confirm_body": "Ripristinare i valori [bgtc] half-awake in atmosphere/config/system_settings.ini?\n\nAbilita la pianificazione in sospensione senza sbloccare la telemetria (prepo, olsc, ntc, npns, account e systemupdate restano bloccati). Viene salvata una copia .bak.",
     "sleep_already_enabled": "I servizi in sospensione ([bgtc]) sono già attivi.",
     "sleep_enabled_restart_body": "Impostazioni [bgtc] ripristinate in system_settings.ini (telemetria invariata; backup in system_settings.ini.bak).\n\nRiavvia la Switch per applicare.",
-    "sleep_enable_failed": "Impossibile aggiornare system_settings.ini."
+    "sleep_enable_failed": "Impossibile aggiornare system_settings.ini.",
+    "button_preparing": "Preparazione…",
+    "source_option_eshop": "{} (eShop)",
+    "source_option_in_app": "{} (Nell'app)"
   },
   "sysmods": {
     "title": "Sysmods",
@@ -1746,5 +1749,11 @@
     "pkg_update": "Aggiornamento",
     "pkg_base_update": "Base + Aggiornamento",
     "not_signed_in": "Non connesso"
+  },
+  "hos": {
+    "block_keygen_body": "Richiede HOS {}, la tua console ha HOS {}.\n\nLa chiave di cifratura NCA non può essere decifrata su questo firmware. Aggiorna Horizon OS prima di installare.",
+    "warn_in_app_body": "Questa release dichiara HOS {} minimo mentre la console ha HOS {}.\n\nL'installazione nell'app aggirerà il controllo CNMT, ma il titolo potrebbe non avviarsi se richiede servizi più recenti. Continuare?",
+    "warn_eshop_body": "Richiede HOS {}, la tua console ha HOS {}.\n\nL'installazione nativa in background (eShop) applica questo controllo: Horizon OS potrebbe rifiutarla o non avviarla. Continuare comunque?",
+    "continue_anyway": "Installa comunque"
   }
 }

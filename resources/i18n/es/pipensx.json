@@ -1486,7 +1486,7 @@
     "pref_title": "Fuente preferida",
     "pref_ask": "Preguntar siempre",
     "pref_ultranx": "Usar notUltraNX si está disponible",
-    "pref_torrent": "Usar torrent si está disponible",
+    "pref_torrent": "Siempre fuente principal (TorrServer / Debrid / P2P)",
     "choose_source_question": "Elegir fuente de descarga",
     "source_torrent": "Torrent"
   },
@@ -1632,7 +1632,10 @@
     "sleep_confirm_body": "¿Restaurar los ajustes [bgtc] half-awake en atmosphere/config/system_settings.ini?\n\nEsto habilita las descargas en reposo sin desbloquear la telemetría (prepo, olsc, ntc, npns, account y systemupdate siguen bloqueados). Se guarda una copia .bak.",
     "sleep_already_enabled": "Los servicios en reposo ([bgtc]) ya están activados.",
     "sleep_enabled_restart_body": "Ajustes [bgtc] restaurados en system_settings.ini (la telemetría sigue bloqueada; copia en system_settings.ini.bak).\n\nReinicia la Switch para aplicar.",
-    "sleep_enable_failed": "No se pudo actualizar system_settings.ini."
+    "sleep_enable_failed": "No se pudo actualizar system_settings.ini.",
+    "button_preparing": "Preparando…",
+    "source_option_eshop": "{} (eShop)",
+    "source_option_in_app": "{} (En la app)"
   },
   "sysmods": {
     "title": "Sysmods",
@@ -1746,5 +1749,11 @@
     "pkg_update": "Actualización",
     "pkg_base_update": "Base + Actualización",
     "not_signed_in": "Sin sesión"
+  },
+  "hos": {
+    "block_keygen_body": "Requiere HOS {}, tu consola tiene HOS {}.\n\nLa clave de cifrado NCA no se puede descifrar en este firmware. Actualiza Horizon OS antes de instalar.",
+    "warn_in_app_body": "Esta versión declara HOS {} mínimo y tu consola tiene HOS {}.\n\nLa instalación en la app omitirá la comprobación CNMT, pero el título podría no iniciar si requiere servicios más nuevos. ¿Continuar?",
+    "warn_eshop_body": "Requiere HOS {}, tu consola tiene HOS {}.\n\nLa instalación nativa en segundo plano (eShop) aplica esta comprobación y Horizon OS podría rechazarla o no iniciarla. ¿Continuar de todos modos?",
+    "continue_anyway": "Instalar de todos modos"
   }
 }

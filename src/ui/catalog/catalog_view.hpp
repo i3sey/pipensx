@@ -1228,8 +1228,116 @@ private:
         CatalogView* owner_;
     };
 
+    class GenreSheetActivity : public brls::Activity {
+    public:
+        GenreSheetActivity(CatalogView* owner,
+                           std::shared_ptr<std::atomic<bool>> ownerAlive)
+            : owner_(owner), ownerAlive_(std::move(ownerAlive)) {}
+
+        ~GenreSheetActivity() override { notifyDismissed(); }
+
+        brls::View* createContentView() override {
+            auto* root = new brls::Box();
+            root->setWidthPercentage(100);
+            root->setHeightPercentage(100);
+            root->setAlignItems(brls::AlignItems::CENTER);
+            root->setJustifyContent(brls::JustifyContent::CENTER);
+            root->registerAction(tr("pipensx/common/close"), brls::BUTTON_B,
+                [](brls::View*) {
+                    brls::Application::popActivity(
+                        brls::TransitionAnimation::FADE);
+                    return true;
+                });
+
+            auto* backdrop = new brls::Box();
+            backdrop->setPositionType(brls::PositionType::ABSOLUTE);
+            backdrop->setPositionTop(0);
+            backdrop->setPositionLeft(0);
+            backdrop->setWidthPercentage(100);
+            backdrop->setHeightPercentage(100);
+            backdrop->setBackgroundColor(theme::overlay());
+            backdrop->setFocusable(false);
+            backdrop->addGestureRecognizer(new brls::TapGestureRecognizer(
+                [](brls::TapGestureStatus status, brls::Sound*) {
+                    if (status.state == brls::GestureState::END)
+                        brls::Application::popActivity(
+                            brls::TransitionAnimation::FADE);
+                }));
+            root->addView(backdrop);
+
+            auto* panel = new brls::Box(brls::Axis::COLUMN);
+            panel->setWidth(680);
+            panel->setHeight(560);
+            panel->setBackgroundColor(theme::panel());
+            panel->setCornerRadius(theme::kRadiusLarge);
+            panel->setPadding(16, 16, 16, 16);
+
+            auto* title = new brls::Label();
+            title->setText(tr("pipensx/catalog/genres_title"));
+            title->setFontSize(theme::kFontBody);
+            title->setMarginBottom(12);
+            panel->addView(title);
+
+            recycler_ = new SmoothRecyclerFrame();
+            recycler_->setGrow(1);
+            recycler_->setPadding(4, 0, 4, 0);
+            recycler_->estimatedRowHeight =
+                brls::Application::getStyle()["brls/dropdown/listItemHeight"];
+            // Reserve right margin for SmoothRecyclerFrame's scrollbar track
+            // (11..17px from right edge) + focus outline stroke so the bar
+            // never overlaps the highlight ring or RadioCell checkmark.
+            recycler_->registerCell("GenreRow", [] {
+                auto* cell = new brls::RadioCell();
+                cell->setMarginLeft(6);
+                cell->setMarginRight(24);
+                return cell;
+            });
+            if (ownerAlive_->load()) {
+                dataSource_ = new GenreSheetDataSource(owner_);
+                recycler_->setDataSource(dataSource_, true);
+            }
+            panel->addView(recycler_);
+            root->addView(panel);
+            return root;
+        }
+
+        void onContentAvailable() override {
+            if (!recycler_)
+                return;
+            if (ownerAlive_->load()) {
+                owner_->genreRecycler_ = recycler_;
+                owner_->genreDataSource_ = dataSource_;
+            }
+            recycler_->reloadData();
+            recycler_->selectRowAt(brls::IndexPath(0, 0), false);
+            brls::Application::giveFocus(recycler_);
+        }
+
+        void willDisappear(bool resetState) override {
+            brls::Activity::willDisappear(resetState);
+            notifyDismissed();
+        }
+
+        bool isTranslucent() override { return true; }
+
+    private:
+        void notifyDismissed() {
+            if (dismissed_)
+                return;
+            dismissed_ = true;
+            if (ownerAlive_ && ownerAlive_->load() && owner_)
+                owner_->onGenreSheetClosed();
+        }
+
+        CatalogView* owner_ = nullptr;
+        std::shared_ptr<std::atomic<bool>> ownerAlive_;
+        SmoothRecyclerFrame* recycler_ = nullptr;
+        GenreSheetDataSource* dataSource_ = nullptr;
+        bool dismissed_ = false;
+    };
+
     void toggleGenreRow(int row) {
-        if (!genreSheet_)
+        if (!genreSheetOpen_)
             return;
         if (row <= 0) {
             genreFilters_.clear();
@@ -1256,14 +1364,9 @@ private:
             genreDataSource_->repaintCell(cell);
     }
 
-    void closeGenreSheet() {
-        if (!genreSheet_)
-            return;
-        removeView(genreSheet_);
-        genreSheet_ = nullptr;
+    void onGenreSheetClosed() {
+        genreSheetOpen_ = false;
         genreRecycler_ = nullptr;
-        // Owned by the recycler (setDataSource(..., true)): removeView freed
-        // both, so deleting here would be a double free.
         genreDataSource_ = nullptr;
         genreSheetGenres_.clear();
         if (filterGenres_)
@@ -1271,7 +1374,7 @@ private:
     }
 
     void openGenreSheet() {
-        if (genreSheet_)
+        if (genreSheetOpen_)
             return;
         if (publishedBrowse_) {
             genreSheetGenres_ = publishedBrowse_->genres;
@@ -1281,63 +1384,10 @@ private:
                                  catalogFoldForSearch(ui::catalogGenreLabel(b));
                       });
         }
-        genreSheet_ = new brls::Box();
-        genreSheet_->setPositionType(brls::PositionType::ABSOLUTE);
-        genreSheet_->setPositionTop(0);
-        genreSheet_->setPositionLeft(0);
-        genreSheet_->setWidthPercentage(100);
-        genreSheet_->setHeightPercentage(100);
-        genreSheet_->setAlignItems(brls::AlignItems::CENTER);
-        genreSheet_->setJustifyContent(brls::JustifyContent::CENTER);
-        genreSheet_->registerAction(tr("pipensx/common/close"), brls::BUTTON_B,
-            [this](brls::View*) {
-                closeGenreSheet();
-                return true;
-            });
-
-        auto* backdrop = new brls::Box();
-        backdrop->setPositionType(brls::PositionType::ABSOLUTE);
-        backdrop->setPositionTop(0);
-        backdrop->setPositionLeft(0);
-        backdrop->setWidthPercentage(100);
-        backdrop->setHeightPercentage(100);
-        backdrop->setBackgroundColor(theme::overlay());
-        backdrop->setFocusable(false);
-        backdrop->addGestureRecognizer(new brls::TapGestureRecognizer(
-            [this](brls::TapGestureStatus status, brls::Sound*) {
-                if (status.state == brls::GestureState::END)
-                    closeGenreSheet();
-            }));
-        genreSheet_->addView(backdrop);
-
-        auto* panel = new brls::Box(brls::Axis::COLUMN);
-        panel->setWidth(680);
-        panel->setHeight(560);
-        panel->setBackgroundColor(theme::panel());
-        panel->setCornerRadius(theme::kRadiusLarge);
-        panel->setPadding(16, 16, 16, 16);
-        auto* title = new brls::Label();
-        title->setText(tr("pipensx/catalog/genres_title"));
-        title->setFontSize(theme::kFontBody);
-        title->setMarginBottom(12);
-        panel->addView(title);
-        auto* recycler = new SmoothRecyclerFrame();
-        recycler->setGrow(1);
-        recycler->estimatedRowHeight =
-            brls::Application::getStyle()["brls/dropdown/listItemHeight"];
-        recycler->registerCell("GenreRow",
-                               [] { return new brls::RadioCell(); });
-        genreDataSource_ = new GenreSheetDataSource(this);
-        // Explicit single ownership: the recycler deletes the source on
-        // teardown (this matches CatalogDataSource above).
-        recycler->setDataSource(genreDataSource_, true);
-        panel->addView(recycler);
-        genreRecycler_ = recycler;
-        genreSheet_->addView(panel);
-        addView(genreSheet_);
-        genreRecycler_->reloadData();
-        genreRecycler_->selectRowAt(brls::IndexPath(0, 0), false);
-        brls::Application::giveFocus(genreRecycler_);
+        genreSheetOpen_ = true;
+        brls::Application::pushActivity(
+            new GenreSheetActivity(this, alive_),
+            brls::TransitionAnimation::FADE);
     }
 
     bool playerFilterUsable() const {
@@ -2200,7 +2250,7 @@ private:
     brls::Button* filterGenres_ = nullptr;
     brls::Button* filterUltraNx_ = nullptr;
     brls::Label* count_ = nullptr;
-    brls::Box* genreSheet_ = nullptr;
+    bool genreSheetOpen_ = false;
     brls::RecyclerFrame* genreRecycler_ = nullptr;
     GenreSheetDataSource* genreDataSource_ = nullptr;
     std::vector<std::string> genreSheetGenres_;

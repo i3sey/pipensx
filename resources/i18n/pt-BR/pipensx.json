@@ -1486,7 +1486,7 @@
     "pref_title": "Fonte preferida",
     "pref_ask": "Perguntar sempre",
     "pref_ultranx": "Sempre notUltraNX se disponível",
-    "pref_torrent": "Sempre torrent se disponível",
+    "pref_torrent": "Sempre fonte principal (TorrServer / Debrid / P2P)",
     "choose_source_question": "Escolher fonte de download",
     "source_torrent": "Torrent"
   },
@@ -1632,7 +1632,10 @@
     "sleep_confirm_body": "Restaurar as opções [bgtc] half-awake em atmosphere/config/system_settings.ini?\n\nAtiva o agendamento em repouso sem desbloquear telemetria (prepo, olsc, ntc, npns, account e systemupdate permanecem bloqueados). Um backup .bak é salvo.",
     "sleep_already_enabled": "Os serviços em repouso ([bgtc]) já estão ativados.",
     "sleep_enabled_restart_body": "Configurações [bgtc] restauradas em system_settings.ini (telemetria mantida bloqueada; backup em system_settings.ini.bak).\n\nReinicie o Switch para aplicar.",
-    "sleep_enable_failed": "Não foi possível atualizar system_settings.ini."
+    "sleep_enable_failed": "Não foi possível atualizar system_settings.ini.",
+    "button_preparing": "Preparando…",
+    "source_option_eshop": "{} (eShop)",
+    "source_option_in_app": "{} (No app)"
   },
   "sysmods": {
     "title": "Sysmods",
@@ -1746,5 +1749,11 @@
     "pkg_update": "Atualização",
     "pkg_base_update": "Base + Atualização",
     "not_signed_in": "Desconectado"
+  },
+  "hos": {
+    "block_keygen_body": "Requer HOS {}, seu console está no HOS {}.\n\nA chave de criptografia NCA não pode ser descriptografada neste firmware. Atualize o Horizon OS antes de instalar.",
+    "warn_in_app_body": "Este lançamento declara HOS {} mínimo, mas seu console está no HOS {}.\n\nA instalação no app vai ignorar a verificação CNMT, mas o título pode falhar ao iniciar se precisar de serviços mais novos. Continuar?",
+    "warn_eshop_body": "Requer HOS {}, seu console está no HOS {}.\n\nA instalação nativa em segundo plano (eShop) exige esta verificação — o Horizon OS pode rejeitar a instalação ou impedir a abertura. Continuar mesmo assim?",
+    "continue_anyway": "Instalar mesmo assim"
   }
 }

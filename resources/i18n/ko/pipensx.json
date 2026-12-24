@@ -1486,7 +1486,7 @@
     "pref_title": "선호 소스",
     "pref_ask": "매번 묻기",
     "pref_ultranx": "가능하면 항상 notUltraNX",
-    "pref_torrent": "가능하면 항상 토렌트",
+    "pref_torrent": "항상 기본 소스 (TorrServer / Debrid / P2P)",
     "choose_source_question": "다운로드 소스 선택",
     "source_torrent": "토렌트"
   },
@@ -1632,7 +1632,10 @@
     "sleep_confirm_body": "atmosphere/config/system_settings.ini의 [bgtc] half-awake 설정을 기본값으로 복원할까요?\n\n텔레메트리 차단은 유지하면서 절전 모드 백그라운드 스케줄러만 활성화합니다. .bak 백업이 자동 저장됩니다.",
     "sleep_already_enabled": "절전 백그라운드 서비스([bgtc])가 이미 활성화되어 있습니다.",
     "sleep_enabled_restart_body": "system_settings.ini의 [bgtc] 설정을 복원했습니다 (텔레메트리 차단은 유지됨, 백업: system_settings.ini.bak).\n\n적용하려면 Switch를 재시작하세요.",
-    "sleep_enable_failed": "system_settings.ini를 업데이트할 수 없습니다."
+    "sleep_enable_failed": "system_settings.ini를 업데이트할 수 없습니다.",
+    "button_preparing": "준비 중…",
+    "source_option_eshop": "{} (eShop)",
+    "source_option_in_app": "{} (앱 내)"
   },
   "sysmods": {
     "title": "시스모듈",
@@ -1746,5 +1749,11 @@
     "pkg_update": "업데이트",
     "pkg_base_update": "본편 + 업데이트",
     "not_signed_in": "로그인 안 됨"
+  },
+  "hos": {
+    "block_keygen_body": "HOS {} 버전이 필요하지만 현재 콘솔은 HOS {}입니다.\n\n이 펌웨어에서는 NCA 암호화 키를 복호화할 수 없습니다. 설치 전에 Horizon OS를 업데이트하세요.",
+    "warn_in_app_body": "이 릴리스는 최소 HOS {} 버전을 요구하지만 현재 콘솔은 HOS {}입니다.\n\n앱 내 설치는 CNMT 펌웨어 검사를 우회하지만 최신 시스템 서비스가 필요하면 실행되지 않을 수 있습니다. 계속할까요?",
+    "warn_eshop_body": "HOS {} 버전이 필요하지만 현재 콘솔은 HOS {}입니다.\n\neShop 네이티브 백그라운드 설치는 이 펌웨어 검사를 적용하므로 Horizon OS가 설치나 실행을 거부할 수 있습니다. 그래도 계속할까요?",
+    "continue_anyway": "그래도 설치"
   }
 }

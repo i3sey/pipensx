@@ -43,6 +43,7 @@
 #include "ui/common/description_text.hpp"
 #include "ui/common/detail_fact_row.hpp"
 #include "ui/common/detail_title.hpp"
+#include "ui/common/install_preflight_ui.hpp"
 #include "ui/common/qr_view.hpp"
 #include "ui/common/stick_scrolling_frame.hpp"
 #include "ui/common/ui_helpers.hpp"
@@ -404,6 +405,25 @@ private:
         }
         left->addView(actions);
 
+        // BUG-090: Group collection action with the rest of the game actions
+        // under the poster, full width of the left action stack, above the SD
+        // storage meter.
+        if (userCollections_ && !primaryCatalogTitleId(entry_).empty()) {
+            collectionBtn_ = new brls::Button();
+            collectionBtn_->setStyle(&brls::BUTTONSTYLE_DEFAULT);
+            collectionBtn_->setFontSize(theme::kFontSmall);
+            collectionBtn_->setHeight(42);
+            collectionBtn_->setMarginTop(8);
+            collectionBtn_->setPadding(0, 12, 0, 12);
+            collectionBtn_->setShrink(0.0f);
+            collectionBtn_->setText(tr("pipensx/collections/add_to_title"));
+            collectionBtn_->registerClickAction([this](brls::View*) {
+                onAddToCollection();
+                return true;
+            });
+            left->addView(collectionBtn_);
+        }
+
         // The release size cannot predict the selected update or NSZ footprint.
         sizeMeter_ = new StorageMeter(true);
         sizeMeter_->setHeader(storageMeterHeader(
@@ -439,31 +459,6 @@ private:
         right->setPadding(0, 32, 36, 0);
 
         buildFactsTable(right);
-
-        if (userCollections_ && !primaryCatalogTitleId(entry_).empty()) {
-            auto* colRow = new brls::Box(brls::Axis::ROW);
-            colRow->setMarginTop(14);
-            colRow->setAlignItems(brls::AlignItems::CENTER);
-            collectionBtn_ = new brls::Button();
-            collectionBtn_->setStyle(&brls::BUTTONSTYLE_DEFAULT);
-            collectionBtn_->setFontSize(theme::kFontSmall);
-            collectionBtn_->setHeight(42);
-            collectionBtn_->setPadding(0, 16, 0, 16);
-            collectionBtn_->setShrink(0.0f);
-            collectionBtn_->setText(tr("pipensx/collections/add_to_title"));
-            collectionBtn_->setCustomNavigationRoute(
-                brls::FocusDirection::UP, primary_);
-            collectionBtn_->setCustomNavigationRoute(
-                brls::FocusDirection::LEFT,
-                favorite_ ? static_cast<brls::View*>(favorite_)
-                          : static_cast<brls::View*>(primary_));
-            collectionBtn_->registerClickAction([this](brls::View*) {
-                onAddToCollection();
-                return true;
-            });
-            colRow->addView(collectionBtn_);
-            right->addView(colRow);
-        }
 
         const std::vector<std::string>& screenshots = presentation_.screenshots;
         if (!screenshots.empty()) {
@@ -502,9 +497,7 @@ private:
                 // description has one; a dead end at a column's bottom is what
                 // anyone expects anyway.
                 image->setCustomNavigationRoute(
-                    brls::FocusDirection::UP,
-                    collectionBtn_ ? static_cast<brls::View*>(collectionBtn_)
-                                   : static_cast<brls::View*>(primary_));
+                    brls::FocusDirection::UP, primary_);
                 // O6: A opens the fullscreen pager at this shot.
                 image->registerClickAction(
                     [this, i](brls::View*) {
@@ -1233,53 +1226,7 @@ private:
                 showFullAppOnlyDialog();
                 return;
             }
-            const bool hasUnx = ultraNxAvailable() && ultraNxAuthenticated();
-            const bool hasTs = settings_ &&
-                               !settings_->get().torrserverUrl.empty() &&
-                               !entry_.infoHash.empty();
-            if (!hasUnx && !hasTs) {
-                if (ultraNxAvailable() && !ultraNxAuthenticated()) {
-                    brls::Application::notify(
-                        tr("pipensx/ultranx/sign_in_required"));
-                    return;
-                }
-                auto* dlg = new brls::Dialog(
-                    tr("pipensx/eshop/torrserver_missing_body"));
-                dlg->addButton(tr("pipensx/common/ok"), [] {});
-                dlg->open();
-                return;
-            }
-            if (hasUnx && !hasTs) {
-                startNativeUltraNxInstall();
-                return;
-            }
-            if (!hasUnx && hasTs) {
-                startNativeBackgroundInstall();
-                return;
-            }
-            const auto vals = settings_->get();
-            if (vals.catalogUltraNxOnly ||
-                vals.ultraNxPreference == UltraNxSourcePreference::PreferUltraNx) {
-                startNativeUltraNxInstall();
-                return;
-            }
-            if (vals.ultraNxPreference == UltraNxSourcePreference::PreferTorrent) {
-                startNativeBackgroundInstall();
-                return;
-            }
-            auto alive = alive_;
-            auto* dlg = new brls::Dialog(
-                tr("pipensx/ultranx/choose_source_question"));
-            dlg->addButton(tr("pipensx/ultranx/badge"), [this, alive] {
-                if (alive->load())
-                    startNativeUltraNxInstall();
-            });
-            dlg->addButton("TorrServer", [this, alive] {
-                if (alive->load())
-                    startNativeBackgroundInstall();
-            });
-            dlg->addButton(tr("pipensx/common/cancel"), [] {});
-            dlg->open();
+            chooseSourceAndStart(/*forcePicker=*/false);
             return;
         }
         const DownloadTask* task = currentTask();
@@ -1430,7 +1377,7 @@ private:
                (!vals.ultraNxUsername.empty() && !vals.ultraNxPassword.empty());
     }
 
-    void startNativeUltraNxInstall() {
+    void startNativeUltraNxInstall(bool ignoreHosWarning = false) {
         if (busy_ || !settings_ || !ultraNxIndex_)
             return;
         auto found = ultraNxIndex_->find(titleId_);
@@ -1447,6 +1394,7 @@ private:
         req.baseTitleId = titleId_;
         req.updateOnly = updateOnly;
         req.installLocation = values.installLocation;
+        req.ignoreHosWarning = ignoreHosWarning;
         auto alive = alive_;
         AppSettings* settingsPtr = settings_;
         req.onTokenUpdated = [alive, settingsPtr](const std::string& newToken) {
@@ -1469,7 +1417,7 @@ private:
                                 lastPrimaryState_);
         setButtonStateIfChanged(secondary_, brls::ButtonState::DISABLED,
                                 lastSecondaryState_);
-        primary_->setText(tr("pipensx/native_install/stage_fetching"));
+        primary_->setText(tr("pipensx/native_install/button_preparing"));
         statusLabel_->setText(tr("pipensx/native_install/stage_fetching") +
                               tr("pipensx/detail/cancel_hint"));
 
@@ -1494,7 +1442,8 @@ private:
                 }
                 brls::sync([this, alive, text = std::move(text)] {
                     if (alive->load() && busy_) {
-                        primary_->setText(text);
+                        primary_->setText(
+                            tr("pipensx/native_install/button_preparing"));
                         statusLabel_->setText(
                             text + tr("pipensx/detail/cancel_hint"));
                     }
@@ -1518,7 +1467,13 @@ private:
                         ? tr("pipensx/native_install/handoff_failed")
                         : res.error;
                     refreshButtons();
-                    brls::Application::notify(operationMessage_);
+                    if (!handleNativeHandoffHosResult(res, [this, alive] {
+                            if (alive->load())
+                                startNativeUltraNxInstall(
+                                    /*ignoreHosWarning=*/true);
+                        })) {
+                        brls::Application::notify(operationMessage_);
+                    }
                 }
             });
         });
@@ -1567,7 +1522,7 @@ private:
                !entry_.infoHash.empty();
     }
 
-    void startNativeBackgroundInstall() {
+    void startNativeBackgroundInstall(bool ignoreHosWarning = false) {
         if (busy_ || !settings_)
             return;
         ensureInstalledCache();
@@ -1581,6 +1536,7 @@ private:
         req.updateOnly = updateOnly;
         req.targetPatchVersion = latestVersionForEntry();
         req.installLocation = values.installLocation;
+        req.ignoreHosWarning = ignoreHosWarning;
 
         setBusy(true);
         operationMessage_.clear();
@@ -1589,7 +1545,7 @@ private:
                                 lastPrimaryState_);
         setButtonStateIfChanged(secondary_, brls::ButtonState::DISABLED,
                                 lastSecondaryState_);
-        primary_->setText(tr("pipensx/native_install/stage_submitting"));
+        primary_->setText(tr("pipensx/native_install/button_preparing"));
         statusLabel_->setText(tr("pipensx/native_install/stage_submitting") +
                               tr("pipensx/detail/cancel_hint"));
 
@@ -1615,7 +1571,8 @@ private:
                 }
                 brls::sync([this, alive, text = std::move(text)] {
                     if (alive->load() && busy_) {
-                        primary_->setText(text);
+                        primary_->setText(
+                            tr("pipensx/native_install/button_preparing"));
                         statusLabel_->setText(
                             text + tr("pipensx/detail/cancel_hint"));
                     }
@@ -1638,70 +1595,97 @@ private:
                         ? tr("pipensx/native_install/handoff_failed")
                         : res.error;
                     refreshButtons();
-                    brls::Application::notify(operationMessage_);
+                    if (!handleNativeHandoffHosResult(res, [this, alive] {
+                            if (alive->load())
+                                startNativeBackgroundInstall(
+                                    /*ignoreHosWarning=*/true);
+                        })) {
+                        brls::Application::notify(operationMessage_);
+                    }
                 }
             });
         });
     }
 
-    void chooseSourceAndStart(bool forcePicker) {
-        if (!forcePicker && nativeBackgroundAvailable()) {
-            if (torrserverModeActive(settings_) && !ultraNxAvailable()) {
-                startNativeBackgroundInstall();
-                return;
-            }
-            auto alive = alive_;
-            const bool hasUnx = ultraNxAvailable();
-            std::vector<std::string> choices;
-            choices.push_back(tr("pipensx/native_install/mode_background"));
-            if (hasUnx)
-                choices.push_back(tr("pipensx/ultranx/badge"));
-            choices.push_back(tr("pipensx/native_install/mode_in_app"));
-            auto* dropdown = new brls::Dropdown(
-                tr("pipensx/native_install/choose_mode_question"), choices,
-                [](int) {}, 0,
-                [this, alive, hasUnx](int idx) {
-                    if (!alive->load())
-                        return;
-                    if (idx == 0)
-                        startNativeBackgroundInstall();
-                    else if (hasUnx && idx == 1)
-                        launchUltraNx(false);
-                    else if ((hasUnx && idx == 2) || (!hasUnx && idx == 1))
-                        startInstall(false);
-                });
-            brls::Application::pushActivity(new brls::Activity(dropdown));
-            return;
-        }
-        if (!ultraNxAvailable() || entry_.isAutorun()) {
-            startInstall(forcePicker);
-            return;
-        }
-        const auto vals = settings_->get();
-        if (vals.catalogUltraNxOnly ||
-            vals.ultraNxPreference == UltraNxSourcePreference::PreferUltraNx) {
-            launchUltraNx(forcePicker);
-            return;
-        }
-        if (vals.ultraNxPreference == UltraNxSourcePreference::PreferTorrent) {
-            startInstall(forcePicker);
-            return;
-        }
+    void executeInstallSourceAction(InstallSourceAction action,
+                                    bool forcePicker) {
+        const uint32_t notedHos = parseRequiredHosFromNote(entry_.performance);
+        const bool isEshopBg =
+            action == InstallSourceAction::NativeEshopUltraNx ||
+            action == InstallSourceAction::NativeEshopTorrServer;
         auto alive = alive_;
-        auto* dialog =
-            new brls::Dialog(tr("pipensx/ultranx/choose_source_question"));
-        dialog->addButton(tr("pipensx/ultranx/badge"),
-                          [this, alive, forcePicker] {
-            if (alive->load())
-                launchUltraNx(forcePicker);
-        });
-        dialog->addButton(tr("pipensx/ultranx/source_torrent"),
-                          [this, alive, forcePicker] {
-            if (alive->load())
-                startInstall(forcePicker);
-        });
-        dialog->addButton(tr("pipensx/common/cancel"), [] {});
-        dialog->open();
+        checkHosCompatibilityAndProceed(
+            notedHos, /*ncaKeyGeneration=*/0, isEshopBg,
+            [this, alive, action, forcePicker] {
+                if (!alive->load())
+                    return;
+                switch (action) {
+                    case InstallSourceAction::NativeEshopUltraNx:
+                        startNativeUltraNxInstall();
+                        break;
+                    case InstallSourceAction::NativeEshopTorrServer:
+                        startNativeBackgroundInstall();
+                        break;
+                    case InstallSourceAction::InAppUltraNx:
+                        launchUltraNx(forcePicker);
+                        break;
+                    case InstallSourceAction::InAppPrimary:
+                        startInstall(forcePicker);
+                        break;
+                }
+            });
+    }
+
+    void chooseSourceAndStart(bool forcePicker) {
+        InstallSourceContext ctx;
+        if (settings_)
+            ctx.settings = settings_->get();
+        ctx.eshopMode = isEshopAppletMode();
+        ctx.forcePicker = forcePicker;
+        ctx.hasTitleId = !titleId_.empty();
+        ctx.isAutorun = entry_.isAutorun();
+        ctx.hasCatalogTorrent = !entry_.infoHash.empty();
+        ctx.ultraNxAvailableForTitle = ultraNxAvailable();
+        ctx.ultraNxAuthenticated = ultraNxAuthenticated();
+
+        const InstallSourcePlan plan = planInstallSources(ctx);
+        if (plan.options.empty()) {
+            if (plan.needsUltraNxSignIn) {
+                brls::Application::notify(
+                    tr("pipensx/ultranx/sign_in_required"));
+            } else if (plan.needsTorrServerUrl || plan.noEshopSource) {
+                auto* dlg = new brls::Dialog(
+                    tr("pipensx/eshop/torrserver_missing_body"));
+                dlg->addButton(tr("pipensx/common/ok"), [] {});
+                dlg->open();
+            }
+            return;
+        }
+        if (plan.options.size() == 1) {
+            executeInstallSourceAction(plan.options.front().action, forcePicker);
+            return;
+        }
+
+        const bool showDeliveryMode = !ctx.eshopMode && plan.hasEshopOption();
+        std::vector<std::string> choices;
+        choices.reserve(plan.options.size());
+        for (const auto& opt : plan.options) {
+            choices.push_back(
+                formatInstallSourceOptionLabel(opt, showDeliveryMode));
+        }
+
+        auto alive = alive_;
+        auto options = plan.options;
+        auto* dropdown = new brls::Dropdown(
+            tr("pipensx/ultranx/choose_source_question"), choices, [](int) {}, 0,
+            [this, alive, options = std::move(options), forcePicker](int idx) {
+                if (!alive->load() || idx < 0 ||
+                    static_cast<size_t>(idx) >= options.size())
+                    return;
+                executeInstallSourceAction(
+                    options[static_cast<size_t>(idx)].action, forcePicker);
+            });
+        brls::Application::pushActivity(new brls::Activity(dropdown));
     }
 
     // One-tap: resolve the magnet inline, then import immediately (no second
@@ -2596,28 +2580,37 @@ private:
         return tr("pipensx/detail/mods_detected", titleId_);
     }
 
-    // B6: append the actionable hint to a raw backend error. Signature-
-    // patch markers win (they name the fix); installed mods come next
-    // (BOTW-style stale-mod break); firmware/system wording falls back to
-    // the HOS hint. Unknown errors pass through unchanged.
+    // B6 / BUG-096: append the actionable hint to a raw backend error using
+    // classifyUpdateFailure (sigpatches -> HOS version -> installed mods).
     std::string withUpdateFailureHint(const std::string& error) const {
         if (error.empty() || titleId_.empty())
             return error;
+        unsigned hosMaj = 0, hosMin = 0, hosMic = 0;
+        queryConsoleHosVersion(hosMaj, hosMin, hosMic);
+        const uint32_t notedHos = parseRequiredHosFromNote(entry_.performance);
+        const UpdateFailureHint hint = classifyUpdateFailure(
+            error, hasModsForTitle(), notedHos, hosMaj, hosMin, hosMic);
+        switch (hint) {
+            case UpdateFailureHint::SigPatches:
+                return error + "\n" +
+                       tr("pipensx/detail/update_failure_sigpatch_hint");
+            case UpdateFailureHint::NeedsNewHos: {
+                const std::string req = formatRequiredHosVersion(notedHos);
+                const std::string cur = formatHosTriple(hosMaj, hosMin, hosMic);
+                if (!req.empty() && !cur.empty()) {
+                    return error + "\n" +
+                           tr("pipensx/hos/block_keygen_body", req, cur);
+                }
+                return error + "\n" +
+                       tr("pipensx/detail/update_failure_hos_hint");
+            }
+            case UpdateFailureHint::ModConflict:
+                return error + "\n" +
+                       tr("pipensx/detail/update_failure_mods_hint", titleId_);
+            case UpdateFailureHint::None:
+                break;
+        }
         const std::string lower = catalogLower(error);
-        const bool sigPatch =
-            lower.find("0291") != std::string::npos ||
-            lower.find("0x291") != std::string::npos ||
-            lower.find("sys-patch") != std::string::npos ||
-            lower.find("syspatch") != std::string::npos ||
-            lower.find("sigpatch") != std::string::npos ||
-            lower.find("sig-patch") != std::string::npos ||
-            lower.find("signature patch") != std::string::npos;
-        if (sigPatch)
-            return error + "\n" +
-                   tr("pipensx/detail/update_failure_sigpatch_hint");
-        if (hasModsForTitle())
-            return error + "\n" +
-                   tr("pipensx/detail/update_failure_mods_hint", titleId_);
         if (lower.find("firmware") != std::string::npos ||
             lower.find("system update") != std::string::npos ||
             lower.find("required_system") != std::string::npos ||

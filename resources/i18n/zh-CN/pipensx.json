@@ -1486,7 +1486,7 @@
     "pref_title": "首选来源",
     "pref_ask": "每次询问",
     "pref_ultranx": "可用时始终使用 notUltraNX",
-    "pref_torrent": "可用时始终使用种子",
+    "pref_torrent": "始终使用主要来源 (TorrServer / Debrid / P2P)",
     "choose_source_question": "选择下载来源",
     "source_torrent": "种子"
   },
@@ -1632,7 +1632,10 @@
     "sleep_confirm_body": "将 atmosphere/config/system_settings.ini 中的 [bgtc] half-awake 参数恢复为默认值？\n\n仅启用休眠后台调度，不会解除遥测拦截（prepo、olsc、ntc、npns、account、systemupdate 保持禁用）。系统会自动保存 .bak 备份。",
     "sleep_already_enabled": "休眠后台服务 ([bgtc]) 已处于启用状态。",
     "sleep_enabled_restart_body": "已恢复 system_settings.ini 中的 [bgtc] 设置（遥测拦截保持不变，备份位于 system_settings.ini.bak）。\n\n请重启 Switch 以生效。",
-    "sleep_enable_failed": "无法更新 system_settings.ini。"
+    "sleep_enable_failed": "无法更新 system_settings.ini。",
+    "button_preparing": "准备中…",
+    "source_option_eshop": "{} (eShop)",
+    "source_option_in_app": "{} (应用内)"
   },
   "sysmods": {
     "title": "系统模块",
@@ -1746,5 +1749,11 @@
     "pkg_update": "更新",
     "pkg_base_update": "本体 + 更新",
     "not_signed_in": "未登录"
+  },
+  "hos": {
+    "block_keygen_body": "需要 HOS {}，当前主机为 HOS {}。\n\n此固件无法解密 NCA 加密密钥。请先更新 Horizon OS 再安装。",
+    "warn_in_app_body": "此版本声明最低需要 HOS {}，而当前主机为 HOS {}。\n\n应用内安装会跳过 CNMT 固件检查，但如果游戏需要较新的系统服务，仍可能无法启动。是否继续？",
+    "warn_eshop_body": "需要 HOS {}，当前主机为 HOS {}。\n\neShop 原生后台安装会强制执行此固件检查，Horizon OS 可能会拒绝安装或无法启动。仍要继续吗？",
+    "continue_anyway": "仍要安装"
   }
 }
