@@ -1267,36 +1267,53 @@ private:
 
             auto* panel = new brls::Box(brls::Axis::COLUMN);
             panel->setWidth(680);
-            panel->setHeight(560);
+            panel->setHeight(590);
             panel->setBackgroundColor(theme::panel());
             panel->setCornerRadius(theme::kRadiusLarge);
-            panel->setPadding(16, 16, 16, 16);
+            panel->setPadding(16, 16, 12, 16);
 
             auto* title = new brls::Label();
             title->setText(tr("pipensx/catalog/genres_title"));
             title->setFontSize(theme::kFontBody);
-            title->setMarginBottom(12);
+            title->setMarginLeft(6);
+            title->setMarginBottom(10);
             panel->addView(title);
 
             recycler_ = new SmoothRecyclerFrame();
             recycler_->setGrow(1);
-            recycler_->setPadding(4, 0, 4, 0);
+            // RecyclerFrame lays out detached cells using
+            // (width - paddingLeft - paddingRight), ignoring cell margins.
+            // Reserve 32px on the right so SmoothRecyclerFrame's scrollbar
+            // track (11..17px from the right edge) sits cleanly outside the
+            // RadioCell focus ring and checkmark with visual breathing room.
+            recycler_->setPadding(6, 32, 6, 6);
             recycler_->estimatedRowHeight =
                 brls::Application::getStyle()["brls/dropdown/listItemHeight"];
-            // Reserve right margin for SmoothRecyclerFrame's scrollbar track
-            // (11..17px from right edge) + focus outline stroke so the bar
-            // never overlaps the highlight ring or RadioCell checkmark.
-            recycler_->registerCell("GenreRow", [] {
-                auto* cell = new brls::RadioCell();
-                cell->setMarginLeft(6);
-                cell->setMarginRight(24);
-                return cell;
-            });
+            recycler_->registerCell("GenreRow",
+                                    [] { return new brls::RadioCell(); });
             if (ownerAlive_->load()) {
                 dataSource_ = new GenreSheetDataSource(owner_);
                 recycler_->setDataSource(dataSource_, true);
             }
             panel->addView(recycler_);
+
+            auto* footer = new brls::Box(brls::Axis::ROW);
+            footer->setWidthPercentage(100);
+            footer->setJustifyContent(brls::JustifyContent::FLEX_END);
+            footer->setAlignItems(brls::AlignItems::CENTER);
+            footer->setMarginTop(8);
+            footer->setPaddingTop(8);
+            footer->setLineColor(
+                brls::Application::getTheme()["brls/applet_frame/separator"]);
+            footer->setLineTop(1.0f);
+            footer->setFocusable(false);
+
+            auto* hints = new brls::Hints();
+            hints->setAddUnableAButtonAction(false);
+            hints->setFocusable(false);
+            footer->addView(hints);
+            panel->addView(footer);
+
             root->addView(panel);
             return root;
         }
@@ -1311,6 +1328,7 @@ private:
             recycler_->reloadData();
             recycler_->selectRowAt(brls::IndexPath(0, 0), false);
             brls::Application::giveFocus(recycler_);
+            brls::Application::getGlobalHintsUpdateEvent()->fire();
         }
 
         void willDisappear(bool resetState) override {
