@@ -399,6 +399,66 @@ void testUltraNxHandoff() {
     fs::remove_all(tmp, ec);
 }
 
+void testLiveStatusProgressAndPinnedTasks() {
+    // Extended status payload with fast-forward progress and speed
+    NativeSysmoduleLiveStatus live;
+    const std::string statusJson =
+        R"({"ok":true,"version":"1.10.0","protocol":1,"torrserver_url":"http://ts.local","torrserver_ok":true,"indexed_titles":3,"pinned_tasks":2,"active_streams":1,"active_tid":"01002b30028f6000","active_bytes":999030784,"active_total":1177206784,"active_phase":"fast_forward","active_speed_bps":3500000,"ff_done":450000000,"ff_target":999030784,"retry_count":2})";
+    assert(parseNativeLiveStatusJson(statusJson, live));
+    assert(live.reachable);
+    assert(live.activePhase == "fast_forward");
+    assert(live.activeSpeedBps == 3500000ULL);
+    assert(live.ffDone == 450000000ULL);
+    assert(live.ffTarget == 999030784ULL);
+    assert(live.retryCount == 2u);
+
+    // Pinned tasks JSON parsing + fetch + remove
+    const fs::path tmp =
+        fs::temp_directory_path() / "pipensx_native_tasks_test";
+    std::error_code ec;
+    fs::remove_all(tmp, ec);
+    writeText(tmp / "switch/torrserver-cache/tasks.txt",
+              "URLTASK 0 01002b30028f6000 01002b30028f6000 0 1177206784 1 https://cdn/celeste.nsz\n"
+              "TASK 1 01009b90006dc000 01009b90006dc800 458752 4a6716fbc6c2f9d7c9323dcbdfef4eb5d1a5af31 469 251396680 0\n");
+
+    std::string deletedBody;
+    NativeHttpTransport mockHttp =
+        [&](const NativeHttpRequest& req, NativeHttpResponse& resp,
+            std::string&) -> bool {
+        if (req.method == "GET" && req.path == "/pipensx/tasks") {
+            resp.status = 200;
+            resp.body =
+                R"({"tasks":[{"base_tid":"01002b30028f6000","title_id":"01002b30028f6000","is_patch":false,"version":0,"hash":"","file_id":0,"file_size":1177206784,"is_nsz":true,"direct":true},{"base_tid":"01009b90006dc000","title_id":"01009b90006dc800","is_patch":true,"version":458752,"hash":"4a6716fbc6c2f9d7c9323dcbdfef4eb5d1a5af31","file_id":469,"file_size":251396680,"is_nsz":false,"direct":false}]})";
+            return true;
+        }
+        if (req.method == "POST" && req.path == "/pipensx/task/delete") {
+            deletedBody = req.body;
+            resp.status = 200;
+            resp.body = R"({"ok":true,"removed":true})";
+            return true;
+        }
+        resp.status = 404;
+        return true;
+    };
+
+    NativeInstallService svc(tmp.string(), (tmp / "romfs").string(), mockHttp);
+    std::vector<NativePinnedTask> tasks;
+    std::string err;
+    assert(svc.fetchPinnedTasks(tasks, err));
+    assert(tasks.size() == 2);
+    assert(tasks[0].baseTitleId == "01002b30028f6000" && tasks[0].direct && tasks[0].isNsz);
+    assert(tasks[1].baseTitleId == "01009b90006dc000" && tasks[1].isPatch && !tasks[1].direct);
+
+    assert(svc.removePinnedTask("01002B30028F6000", err));
+    assert(deletedBody.find("\"base_tid\":\"01002b30028f6000\"") != std::string::npos);
+    const std::string afterTxt =
+        readText(tmp / "switch/torrserver-cache/tasks.txt");
+    assert(afterTxt.find("01002b30028f6000") == std::string::npos);
+    assert(afterTxt.find("01009b90006dc000") != std::string::npos);
+
+    fs::remove_all(tmp, ec);
+}
+
 } // namespace
 
 int main() {
@@ -408,6 +468,7 @@ int main() {
     testInstallLifecycleAndHandoff();
     testSleepDownloadsSystemSettings();
     testUltraNxHandoff();
+    testLiveStatusProgressAndPinnedTasks();
     std::cout << "test_native_install: OK\n";
     return 0;
 }

@@ -318,7 +318,7 @@ public:
         tabs->addNavTab(tr("pipensx/nav/downloads"), NavIconType::Downloads,
                         [manager, metadata, settings, deploy, catalog]() -> brls::View* {
             if (isEshopAppletMode())
-                return new pipensx::ui::NativeDownloadsView(settings);
+                return new pipensx::ui::NativeDownloadsView(settings, catalog, metadata);
             return new MainView(manager, metadata, settings, deploy, catalog);
         });
         tabs->addNavTab(tr("pipensx/nav/installed"), NavIconType::Installed,

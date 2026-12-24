@@ -868,6 +868,39 @@ bool parseNativeLiveStatusJson(const std::string& json,
     out.activeTid = root.value("active_tid", std::string());
     out.activeBytes = root.value("active_bytes", static_cast<uint64_t>(0));
     out.activeTotal = root.value("active_total", static_cast<uint64_t>(0));
+    out.activePhase = root.value("active_phase", std::string());
+    out.activeSpeedBps = root.value("active_speed_bps", static_cast<uint64_t>(0));
+    out.ffDone = root.value("ff_done", static_cast<uint64_t>(0));
+    out.ffTarget = root.value("ff_target", static_cast<uint64_t>(0));
+    out.retryCount = root.value("retry_count", static_cast<uint32_t>(0));
+    return true;
+}
+
+bool parseNativePinnedTasksJson(const std::string& json,
+                                std::vector<NativePinnedTask>& out) {
+    out.clear();
+    Json root = Json::parse(json, nullptr, false);
+    if (root.is_discarded() || !root.is_object())
+        return false;
+    if (!root.contains("tasks") || !root["tasks"].is_array())
+        return false;
+    for (const auto& item : root["tasks"]) {
+        if (!item.is_object())
+            continue;
+        NativePinnedTask t;
+        t.baseTitleId = lowerAscii(item.value("base_tid", std::string()));
+        t.titleId = lowerAscii(item.value("title_id", std::string()));
+        if (t.baseTitleId.empty() || t.titleId.empty())
+            continue;
+        t.isPatch = item.value("is_patch", false);
+        t.version = item.value("version", static_cast<uint32_t>(0));
+        t.hash = lowerAscii(item.value("hash", std::string()));
+        t.fileId = item.value("file_id", static_cast<uint32_t>(0));
+        t.fileSize = item.value("file_size", static_cast<uint64_t>(0));
+        t.isNsz = item.value("is_nsz", false);
+        t.direct = item.value("direct", false);
+        out.push_back(std::move(t));
+    }
     return true;
 }
 
@@ -1196,6 +1229,104 @@ bool NativeInstallService::reloadSysmodule(NativeSysmoduleLiveStatus& out,
     }
     if (!parseNativeLiveStatusJson(resp.body, out)) {
         error = "Sysmodule returned an unexpected reload payload.";
+        return false;
+    }
+    return true;
+}
+
+bool NativeInstallService::fetchPinnedTasks(
+    std::vector<NativePinnedTask>& out,
+    std::string& error) const {
+    out.clear();
+    error.clear();
+    NativeHttpRequest req;
+    req.method = "GET";
+    req.path = "/pipensx/tasks";
+    req.timeoutSeconds = 6;
+    NativeHttpResponse resp;
+    if (!http_(req, resp, error))
+        return false;
+    if (resp.status != 200) {
+        error = "Sysmodule returned HTTP " + std::to_string(resp.status) + ".";
+        return false;
+    }
+    if (!parseNativePinnedTasksJson(resp.body, out)) {
+        error = "Sysmodule returned an unexpected tasks payload.";
+        return false;
+    }
+    return true;
+}
+
+bool NativeInstallService::removeTasksFileFamily(
+    const std::string& baseTitleId,
+    std::string& error) const {
+    const std::string targetBase = lowerAscii(trimAscii(baseTitleId));
+    if (!isHexString(targetBase, 16))
+        return true;
+    const std::string path = sdPath("switch/torrserver-cache/tasks.txt");
+    std::string existing;
+    if (!readFileAll(path, existing))
+        return true;
+
+    std::istringstream in(existing);
+    std::ostringstream out;
+    std::string line;
+    bool changed = false;
+    while (std::getline(in, line)) {
+        if (!line.empty() && line.back() == '\r')
+            line.pop_back();
+        std::string btid;
+        if (line.rfind("TASK ", 0) == 0) {
+            std::istringstream ls(line.substr(5));
+            int isP = 0;
+            ls >> isP >> btid;
+        } else if (line.rfind("URLTASK ", 0) == 0) {
+            std::istringstream ls(line.substr(8));
+            int isP = 0;
+            ls >> isP >> btid;
+        }
+        if (!btid.empty() && lowerAscii(btid) == targetBase) {
+            changed = true;
+            continue;
+        }
+        if (!line.empty())
+            out << line << '\n';
+    }
+    if (!changed)
+        return true;
+    const std::string body = out.str();
+    if (!writeFileAtomic(path, body.data(), body.size(), error))
+        return false;
+    commitSd();
+    return true;
+}
+
+bool NativeInstallService::removePinnedTask(
+    const std::string& baseTitleId,
+    std::string& error) const {
+    error.clear();
+    const std::string normBase = lowerAscii(trimAscii(baseTitleId));
+    if (!isHexString(normBase, 16)) {
+        error = "Invalid Title ID.";
+        return false;
+    }
+    removeTasksFileFamily(normBase, error);
+
+    Json payload;
+    payload["base_tid"] = normBase;
+    NativeHttpRequest req;
+    req.method = "POST";
+    req.path = "/pipensx/task/delete";
+    req.body = payload.dump();
+    req.timeoutSeconds = 6;
+    NativeHttpResponse resp;
+    std::string httpErr;
+    if (!http_(req, resp, httpErr)) {
+        error = httpErr;
+        return false;
+    }
+    if (resp.status != 200) {
+        error = "Sysmodule returned HTTP " + std::to_string(resp.status) + ".";
         return false;
     }
     return true;

@@ -1734,6 +1734,17 @@
     "installed_ready_body": "{}에 대한 eShop 대체가 설치되었습니다. 재부팅 없이 HOME에서 Nintendo eShop을 열 수 있습니다(원래 eShop은 R 버튼 길게 누르기).",
     "install_failed": "eShop 대체 설치에 실패했습니다.",
     "confirm_remove_body": "eShop 애플릿 대체를 제거하고 원래 Nintendo eShop 버튼으로 복원할까요?",
-    "removed_notify": "Nintendo eShop 버튼이 복원되었습니다."
+    "removed_notify": "Nintendo eShop 버튼이 복원되었습니다.",
+    "downloads_empty": "진행 중이거나 대기 중인 네이티브 다운로드가 없습니다.",
+    "stage_fast_forward": "NCZ 위치 맞추는 중: {} / {}",
+    "stage_reconnecting": "다시 연결 중 (시도 {})...",
+    "stage_queued": "대기 중 — HOME에서 관리",
+    "remove_task_hint": "제거",
+    "confirm_remove_task": "네이티브 다운로드 대기열에서 \"{}\"을(를) 제거할까요? 진행 중인 Horizon OS 다운로드는 HOME에서 취소할 수 있습니다.",
+    "task_removed": "대기열에서 제거되었습니다.",
+    "pkg_base": "본편",
+    "pkg_update": "업데이트",
+    "pkg_base_update": "본편 + 업데이트",
+    "not_signed_in": "로그인 안 됨"
   }
 }

@@ -29,13 +29,15 @@
 #define PZ_EVICT_FLUSH_SZ   (1024U * 1024U)
 
 // Batch prefetch tuning (validated against balatro_patch.zst simulation & hardware):
-// 10M+4M split (1024 cold pages), gap=24 KiB (6 pages), max_span=256 KiB (64 pages)
-// cuts SD IPCs by ~58% vs baseline 4 KiB on-demand reads (66,669 -> ~27,855).
-#define PZ_PF_GAP_PAGES     6U
-#define PZ_PF_MAX_SPAN_PG   64U
-#define PZ_PF_BATCH_BYTES   (PZ_PF_MAX_SPAN_PG * PZ_COLD_PAGE_SZ)
-#define PZ_PF_MAX_PAGES     4096U
-#define PZ_PF_MAX_PINNED    1024U
+// For <= 32 MiB windows: 10M+4M split (1024 cold pages), gap=24 KiB (6 pages).
+// For > 32 MiB windows (e.g. 128 MiB solid NCZ): 6M+8M split (2048 cold pages),
+// gap=4 KiB (1 page) to prevent read amplification on sparse cold misses.
+#define PZ_PF_GAP_PAGES       6U
+#define PZ_PF_GAP_PAGES_LARGE 1U
+#define PZ_PF_MAX_SPAN_PG     64U
+#define PZ_PF_BATCH_BYTES     (PZ_PF_MAX_SPAN_PG * PZ_COLD_PAGE_SZ)
+#define PZ_PF_MAX_PAGES       4096U
+#define PZ_PF_MAX_PINNED      1024U
 
 #define PZ_HT_EMPTY         0xFFFFU
 #define PZ_FLAG_VALID       0x01U
@@ -138,10 +140,11 @@ static uint8_t g_pz_zero_page[PZ_COLD_PAGE_SZ] __attribute__((aligned(0x1000)));
 #ifdef __SWITCH__
 // Unified zero-fragmentation static arena inside the sysmodule's BSS:
 // - Windows <= 14 MiB get the full 14 MiB hot RAM ring (zero SD).
-// - Larger windows split 12 MiB hot ring + 2 MiB FA-LRU cold cache (or 10M+4M if configured).
+// - Windows 14..32 MiB split 10 MiB hot ring + 4 MiB FA-LRU cold cache (1024 pages).
+// - Windows > 32 MiB (e.g. 64/128 MiB solid NCZ) split 6 MiB hot ring + 8 MiB cold cache (2048 pages).
 #define PZ_STATIC_ARENA_BYTES    (14U * 1024U * 1024U)
-#define PZ_STATIC_MAX_COLD_PAGES 1024U
-#define PZ_STATIC_HT_SIZE        2048U
+#define PZ_STATIC_MAX_COLD_PAGES 2048U
+#define PZ_STATIC_HT_SIZE        4096U
 static uint8_t g_pz_static_arena[PZ_STATIC_ARENA_BYTES] __attribute__((aligned(0x1000)));
 static PzCacheMeta g_pz_static_meta[PZ_STATIC_MAX_COLD_PAGES];
 static uint16_t g_pz_static_ht[PZ_STATIC_HT_SIZE];
@@ -779,7 +782,13 @@ void zstd_paged_prefetch_flush(void) {
         }
     }
 
-    // Coalesce sorted misses into batch reads (gap<=16 KiB, span<=256 KiB, no ring wrap).
+    // Coalesce sorted misses into batch reads (span<=256 KiB, no ring wrap).
+    // For very large windows (>32 MiB), tighten gap tolerance to 1 page to avoid
+    // over-fetching gigabytes of unused gap pages between sparse cold misses.
+    const uint32_t gap_pages =
+        (pz->stats.declared_window > (32ULL * 1024U * 1024U))
+            ? PZ_PF_GAP_PAGES_LARGE
+            : PZ_PF_GAP_PAGES;
     uint16_t i = 0;
     while (i < mc) {
         uint32_t start = miss[i];
@@ -788,7 +797,7 @@ void zstd_paged_prefetch_flush(void) {
         uint16_t j = (uint16_t)(i + 1);
         while (j < mc) {
             uint32_t cand = miss[j];
-            if (cand > end + 1U + PZ_PF_GAP_PAGES) break;
+            if (cand > end + 1U + gap_pages) break;
             if ((uint32_t)(cand - start + 1U) > PZ_PF_MAX_SPAN_PG) break;
             uint64_t span_bytes = (uint64_t)(cand - start + 1U) * PZ_COLD_PAGE_SZ;
             if (start_foff + span_bytes > pz->sd_ring_cap) break;
@@ -953,9 +962,14 @@ static bool pz_setup_window(PagedZstd *pz, uint64_t window_size) {
             pz->stats.actual_ram_ring = need;
             return true;
         }
-        // Split unified 14 MiB arena: default 10 MiB ring + 4 MiB cold cache (1024 pages).
-        size_t r = 10U * 1024U * 1024U;
-        if (pz->cfg.max_ram_ring_bytes >= 8U * 1024U * 1024U &&
+        // Split unified 14 MiB arena dynamically by declared window size:
+        // - > 32 MiB (64M/128M solid NCZ): 6 MiB hot ring + 8 MiB cold cache (2048 pages).
+        // - 14..32 MiB: 10 MiB hot ring + 4 MiB cold cache (1024 pages).
+        size_t r = (window_size > (32ULL * 1024U * 1024U))
+                       ? (6U * 1024U * 1024U)
+                       : (10U * 1024U * 1024U);
+        if (window_size <= (32ULL * 1024U * 1024U) &&
+            pz->cfg.max_ram_ring_bytes >= 8U * 1024U * 1024U &&
             pz->cfg.max_ram_ring_bytes <= 12U * 1024U * 1024U) {
             r = (pz->cfg.max_ram_ring_bytes / (1024U * 1024U)) * (1024U * 1024U);
         }

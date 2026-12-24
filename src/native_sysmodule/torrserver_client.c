@@ -847,7 +847,11 @@ static bool ts_http_perform_url(const TsConfig *cfg, const char *initial_url,
         size_t extra_len = hpos - hdr_bytes;
         uint8_t *extra = (uint8_t *)(hbuf + hdr_bytes);
 
-        if (stream_cb && (status == 200 || status == 206)) {
+        bool range_nonzero = (range_hdr && range_hdr[0] && strncmp(range_hdr, "0-", 2) != 0);
+        if (range_nonzero && status == 200) {
+            sys_log("[url-http] %s ignored Range=%s (got HTTP 200)\n", host, range_hdr);
+            ok = false;
+        } else if (stream_cb && (status == 200 || status == 206)) {
             uint64_t read_total = 0;
             uint64_t t_start = armGetSystemTick();
             uint64_t t_last_log = t_start;

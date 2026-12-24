@@ -48,6 +48,23 @@ struct NativeSysmoduleLiveStatus {
     std::string activeTid;
     uint64_t activeBytes = 0;
     uint64_t activeTotal = 0;
+    std::string activePhase; // "idle", "streaming", "fast_forward", "reconnecting"
+    uint64_t activeSpeedBps = 0;
+    uint64_t ffDone = 0;
+    uint64_t ffTarget = 0;
+    uint32_t retryCount = 0;
+};
+
+struct NativePinnedTask {
+    std::string baseTitleId;
+    std::string titleId;
+    bool isPatch = false;
+    uint32_t version = 0;
+    std::string hash;
+    uint32_t fileId = 0;
+    uint64_t fileSize = 0;
+    bool isNsz = false;
+    bool direct = false; // true = notUltraNX / direct URL, false = TorrServer
 };
 
 struct NativeInstallTaskSpec {
@@ -143,6 +160,10 @@ std::vector<NativeInstallTaskSpec> selectNativePackages(
 bool parseNativeLiveStatusJson(const std::string& json,
                                NativeSysmoduleLiveStatus& out);
 
+// Parse a /pipensx/tasks JSON payload.
+bool parseNativePinnedTasksJson(const std::string& json,
+                                std::vector<NativePinnedTask>& out);
+
 class NativeInstallService {
 public:
     explicit NativeInstallService(
@@ -173,6 +194,15 @@ public:
 
     bool reloadSysmodule(NativeSysmoduleLiveStatus& out,
                          std::string& error) const;
+
+    // Query currently pinned tasks from the running sysmodule (/pipensx/tasks).
+    bool fetchPinnedTasks(std::vector<NativePinnedTask>& out,
+                          std::string& error) const;
+
+    // Remove all pinned entries for `baseTitleId` from both the running
+    // sysmodule (/pipensx/task/delete) and SD tasks.txt.
+    bool removePinnedTask(const std::string& baseTitleId,
+                          std::string& error) const;
 
     // Persist pinned task(s) to SD tasks.txt and push them to the running
     // sysmodule (optionally pre-warming PFS0+CNMT metadata before nim starts).
@@ -209,6 +239,8 @@ private:
     bool upsertTasksFile(const std::vector<NativeInstallTaskSpec>& tasks,
                          bool clearFamily,
                          std::string& error) const;
+    bool removeTasksFileFamily(const std::string& baseTitleId,
+                               std::string& error) const;
     bool commitSd() const;
 
     std::string sdRoot_;

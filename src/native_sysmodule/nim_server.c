@@ -476,11 +476,26 @@ static void send_pipensx_status(mbedtls_ssl_context *ssl, const TsConfig *cfg, b
     active_total = g_active_total;
     mutexUnlock(&g_stat_mutex);
 
+    PkgStreamProgress prog;
+    memset(&prog, 0, sizeof(prog));
+    if (active_streams > 0) {
+        pkg_stream_get_progress(&prog);
+    }
+    const char *phase_str = "idle";
+    if (active_streams > 0) {
+        switch (prog.phase) {
+        case PKG_PHASE_FAST_FORWARD: phase_str = "fast_forward"; break;
+        case PKG_PHASE_RECONNECTING: phase_str = "reconnecting"; break;
+        case PKG_PHASE_STREAMING:
+        default:                     phase_str = "streaming"; break;
+        }
+    }
+
     char url_esc[320] = {0}, ver_esc[96] = {0};
     json_escape(cfg->url, url_esc, sizeof(url_esc));
     json_escape(ts_ver, ver_esc, sizeof(ver_esc));
 
-    char out[1024];
+    char out[1280];
     snprintf(out, sizeof(out),
              "{\"ok\":true,\"name\":\"pipensx-native-sysmodule\","
              "\"version\":\"%s\",\"protocol\":1,"
@@ -488,10 +503,15 @@ static void send_pipensx_status(mbedtls_ssl_context *ssl, const TsConfig *cfg, b
              "\"torrserver_version\":\"%s\","
              "\"indexed_titles\":%zu,\"pinned_tasks\":%zu,"
              "\"active_streams\":%d,\"active_tid\":\"%s\","
-             "\"active_bytes\":%llu,\"active_total\":%llu}",
+             "\"active_bytes\":%llu,\"active_total\":%llu,"
+             "\"active_phase\":\"%s\",\"active_speed_bps\":%llu,"
+             "\"ff_done\":%llu,\"ff_target\":%llu,\"retry_count\":%u}",
              PIPENSX_VERSION, url_esc, ts_ok ? "true" : "false", ver_esc,
              idx_cnt, pin_cnt, active_streams, active_tid,
-             (unsigned long long)active_bytes, (unsigned long long)active_total);
+             (unsigned long long)active_bytes, (unsigned long long)active_total,
+             phase_str, (unsigned long long)prog.speed_bps,
+             (unsigned long long)prog.ff_done, (unsigned long long)prog.ff_target,
+             prog.retry_count);
     send_json(ssl, 200, out, is_head);
 }
 
@@ -905,6 +925,22 @@ static void handle_request(mbedtls_ssl_context *ssl, NetBioCtx *nb, const TsConf
     }
     if (strcmp(path, "/pipensx/task") == 0) {
         handle_pipensx_task(ssl, cfg, body, is_head);
+        return;
+    }
+    if (strcmp(path, "/pipensx/task/delete") == 0) {
+        char btid[32] = {0};
+        if (!json_get_string(body, "base_tid", btid, sizeof(btid)) ||
+            strlen(btid) != 16 || !is_hex16(btid)) {
+            send_json(ssl, 400, "{\"ok\":false,\"error\":\"invalid base_tid\"}", is_head);
+            return;
+        }
+        for (int i = 0; i < 16; i++) {
+            btid[i] = (char)tolower((unsigned char)btid[i]);
+        }
+        bool cleared = ts_clear_pinned_family(btid);
+        invalidate_sessions(btid, true);
+        send_json(ssl, 200, cleared ? "{\"ok\":true,\"removed\":true}"
+                                    : "{\"ok\":true,\"removed\":false}", is_head);
         return;
     }
     if (strcmp(path, "/pipensx/tasks") == 0) {

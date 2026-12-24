@@ -1734,6 +1734,17 @@
     "installed_ready_body": "Подмена eShop установлена для {}. Перезагрузка не нужна — откройте Nintendo eShop с экрана HOME (удерживайте R для оригинального eShop).",
     "install_failed": "Не удалось установить подмену eShop.",
     "confirm_remove_body": "Удалить подмену апплета и вернуть оригинальную кнопку Nintendo eShop?",
-    "removed_notify": "Кнопка Nintendo eShop восстановлена."
+    "removed_notify": "Кнопка Nintendo eShop восстановлена.",
+    "downloads_empty": "Нет активных или запланированных нативных загрузок.",
+    "stage_fast_forward": "Догоняем смещение NCZ: {} / {}",
+    "stage_reconnecting": "Переподключение (попытка {})...",
+    "stage_queued": "В очереди — управляется на HOME",
+    "remove_task_hint": "Удалить",
+    "confirm_remove_task": "Удалить «{}» из очереди нативных загрузок? Активную загрузку Horizon OS всё ещё можно отменить на экране HOME.",
+    "task_removed": "Удалено из очереди.",
+    "pkg_base": "База",
+    "pkg_update": "Обновление",
+    "pkg_base_update": "База + Обновление",
+    "not_signed_in": "Не выполнен вход"
   }
 }

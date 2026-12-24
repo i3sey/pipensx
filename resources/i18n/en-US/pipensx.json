@@ -1734,6 +1734,17 @@
     "installed_ready_body": "eShop replacement installed for {}. No reboot required — open Nintendo eShop from HOME (hold R for the original eShop).",
     "install_failed": "Failed to install eShop replacement.",
     "confirm_remove_body": "Remove the eShop applet override and restore the original Nintendo eShop button?",
-    "removed_notify": "Nintendo eShop button restored."
+    "removed_notify": "Nintendo eShop button restored.",
+    "downloads_empty": "No active or queued native downloads.",
+    "stage_fast_forward": "Catching up NCZ: {} / {}",
+    "stage_reconnecting": "Reconnecting (retry {})...",
+    "stage_queued": "Queued — managed on HOME",
+    "remove_task_hint": "Remove",
+    "confirm_remove_task": "Remove \"{}\" from the native download queue? Active Horizon OS downloads can still be cancelled from HOME.",
+    "task_removed": "Removed from native queue.",
+    "pkg_base": "Base",
+    "pkg_update": "Update",
+    "pkg_base_update": "Base + Update",
+    "not_signed_in": "Not signed in"
   }
 }

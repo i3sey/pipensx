@@ -670,6 +670,31 @@ static u8 g_pipe_tx_stack[PIPE_STACK_SZ] __attribute__((aligned(0x1000)));
 static uint8_t g_pipe_pop_in[65536] __attribute__((aligned(0x1000)));
 static uint8_t g_pipe_pop_out[65536] __attribute__((aligned(0x1000)));
 
+#include <stdatomic.h>
+
+static _Atomic int g_prog_phase = PKG_PHASE_IDLE;
+static _Atomic uint64_t g_prog_speed_bps = 0;
+static _Atomic uint64_t g_prog_ff_done = 0;
+static _Atomic uint64_t g_prog_ff_target = 0;
+static _Atomic uint32_t g_prog_retries = 0;
+
+static void pkg_prog_reset(void) {
+    atomic_store_explicit(&g_prog_phase, PKG_PHASE_IDLE, memory_order_relaxed);
+    atomic_store_explicit(&g_prog_speed_bps, 0, memory_order_relaxed);
+    atomic_store_explicit(&g_prog_ff_done, 0, memory_order_relaxed);
+    atomic_store_explicit(&g_prog_ff_target, 0, memory_order_relaxed);
+    atomic_store_explicit(&g_prog_retries, 0, memory_order_relaxed);
+}
+
+void pkg_stream_get_progress(PkgStreamProgress *out) {
+    if (!out) return;
+    out->phase = (PkgStreamPhase)atomic_load_explicit(&g_prog_phase, memory_order_relaxed);
+    out->speed_bps = atomic_load_explicit(&g_prog_speed_bps, memory_order_relaxed);
+    out->ff_done = atomic_load_explicit(&g_prog_ff_done, memory_order_relaxed);
+    out->ff_target = atomic_load_explicit(&g_prog_ff_target, memory_order_relaxed);
+    out->retry_count = atomic_load_explicit(&g_prog_retries, memory_order_relaxed);
+}
+
 typedef struct {
     const TsConfig *cfg;
     const char *play_path;
@@ -677,18 +702,95 @@ typedef struct {
     uint64_t end;
     SpscRing *in_ring;
     bool http_ok;
+    bool aborted;
+    uint64_t received;
+    uint32_t retry_count;
 } HttpRxArgs;
+
+static bool spsc_is_aborted(SpscRing *r) {
+    mutexLock(&r->mtx);
+    bool ab = r->abort;
+    mutexUnlock(&r->mtx);
+    return ab;
+}
 
 static size_t http_rx_cb(const uint8_t *data, size_t len, void *ctx) {
     HttpRxArgs *a = (HttpRxArgs *)ctx;
-    if (!spsc_push(a->in_ring, data, len)) return 0;
+    if (!spsc_push(a->in_ring, data, len)) {
+        a->aborted = true;
+        return 0;
+    }
+    a->received += len;
+    if (atomic_load_explicit(&g_prog_phase, memory_order_relaxed) == PKG_PHASE_RECONNECTING) {
+        uint64_t ff_tgt = atomic_load_explicit(&g_prog_ff_target, memory_order_relaxed);
+        atomic_store_explicit(&g_prog_phase,
+                              ff_tgt > 0 ? PKG_PHASE_FAST_FORWARD : PKG_PHASE_STREAMING,
+                              memory_order_relaxed);
+    }
     return len;
 }
 
 static void http_rx_thread_fn(void *arg) {
     HttpRxArgs *a = (HttpRxArgs *)arg;
-    a->http_ok = ts_http_stream_range(a->cfg, a->play_path, a->start, a->end,
-                                      http_rx_cb, a);
+    const int kMaxConsecRetries = 5;
+    const int kMaxTotalRetries = 12;
+    int consec_fail = 0;
+    int total_retries = 0;
+
+    for (;;) {
+        uint64_t cur_start = a->start + a->received;
+        if (cur_start > a->end) {
+            a->http_ok = true;
+            break;
+        }
+        uint64_t before = a->received;
+        bool ok = ts_http_stream_range(a->cfg, a->play_path, cur_start, a->end,
+                                       http_rx_cb, a);
+        if (ok) {
+            a->http_ok = true;
+            break;
+        }
+        if (a->aborted || spsc_is_aborted(a->in_ring)) {
+            a->http_ok = false;
+            break;
+        }
+        uint64_t got_this_try = a->received - before;
+        if (got_this_try >= (1024ULL * 1024ULL)) {
+            consec_fail = 0;
+        }
+        consec_fail++;
+        total_retries++;
+        if (consec_fail > kMaxConsecRetries || total_retries > kMaxTotalRetries) {
+            sys_log("[url-retry] giving up after %d retries (consec=%d) at pos=%llu/%llu\n",
+                    total_retries - 1, consec_fail - 1,
+                    (unsigned long long)(a->start + a->received),
+                    (unsigned long long)a->end);
+            a->http_ok = false;
+            break;
+        }
+        a->retry_count = (uint32_t)total_retries;
+        atomic_store_explicit(&g_prog_retries, a->retry_count, memory_order_relaxed);
+        atomic_store_explicit(&g_prog_phase, PKG_PHASE_RECONNECTING, memory_order_relaxed);
+        atomic_store_explicit(&g_prog_speed_bps, 0, memory_order_relaxed);
+        ts_dns_clear_cache();
+
+        uint32_t wait_ms = (uint32_t)consec_fail * 500U;
+        if (wait_ms > 3000U) wait_ms = 3000U;
+        sys_log("[url-retry] attempt=%d/%d (consec=%d) pos=%llu/%llu got=%llu B wait=%ums\n",
+                total_retries, kMaxTotalRetries, consec_fail,
+                (unsigned long long)(a->start + a->received),
+                (unsigned long long)a->end,
+                (unsigned long long)got_this_try, wait_ms);
+        for (uint32_t slept = 0; slept < wait_ms; slept += 100U) {
+            if (spsc_is_aborted(a->in_ring)) {
+                a->aborted = true;
+                a->http_ok = false;
+                spsc_set_eof(a->in_ring);
+                return;
+            }
+            svcSleepThread(100000000ULL);
+        }
+    }
     spsc_set_eof(a->in_ring);
 }
 
@@ -728,6 +830,8 @@ typedef struct {
     uint64_t t_write_ticks;
     uint64_t t_start;
     uint64_t t_last_log;
+    uint64_t t_spd_tick;
+    uint64_t spd_bytes;
 } RawStreamCtx;
 
 static size_t raw_stream_cb(const uint8_t *data, size_t len, void *ctx) {
@@ -738,6 +842,15 @@ static size_t raw_stream_cb(const uint8_t *data, size_t len, void *ctx) {
     if (!ok) return 0;
     rc->sent_bytes += len;
     uint64_t now = armGetSystemTick();
+    uint64_t spd_dt_ns = armTicksToNs(now - rc->t_spd_tick);
+    if (spd_dt_ns >= 1000000000ULL) {
+        uint64_t delta = rc->sent_bytes - rc->spd_bytes;
+        uint64_t bps = (delta * 1000000000ULL) / spd_dt_ns;
+        atomic_store_explicit(&g_prog_phase, PKG_PHASE_STREAMING, memory_order_relaxed);
+        atomic_store_explicit(&g_prog_speed_bps, bps, memory_order_relaxed);
+        rc->t_spd_tick = now;
+        rc->spd_bytes = rc->sent_bytes;
+    }
     if (armTicksToNs(now - rc->t_last_log) >= 5000000000ULL) {
         uint64_t dt_ms = armTicksToNs(now - rc->t_start) / 1000000ULL;
         uint64_t kbps = dt_ms ? (rc->sent_bytes * 1000ULL / dt_ms / 1024ULL) : 0;
@@ -767,6 +880,8 @@ typedef struct {
     uint64_t t_push_ticks;
     uint64_t t_start;
     uint64_t t_last_log;
+    uint64_t t_spd_tick;
+    uint64_t spd_bytes;
 } SolidStreamCtx;
 
 static bool solid_emit_cb(uint8_t *data, size_t len, void *ctx) {
@@ -806,6 +921,26 @@ static bool solid_emit_cb(uint8_t *data, size_t len, void *ctx) {
     }
 
     uint64_t now = armGetSystemTick();
+    if (sc->cur_nca_off < sc->range_start) {
+        atomic_store_explicit(&g_prog_phase, PKG_PHASE_FAST_FORWARD, memory_order_relaxed);
+        atomic_store_explicit(&g_prog_ff_done, sc->cur_nca_off, memory_order_relaxed);
+        atomic_store_explicit(&g_prog_ff_target, sc->range_start, memory_order_relaxed);
+    } else {
+        atomic_store_explicit(&g_prog_phase, PKG_PHASE_STREAMING, memory_order_relaxed);
+        atomic_store_explicit(&g_prog_ff_done, 0, memory_order_relaxed);
+        atomic_store_explicit(&g_prog_ff_target, 0, memory_order_relaxed);
+    }
+    uint64_t spd_dt_ns = armTicksToNs(now - sc->t_spd_tick);
+    if (spd_dt_ns >= 1000000000ULL) {
+        uint64_t cur_metric = (sc->cur_nca_off < sc->range_start)
+                                  ? sc->cur_nca_off
+                                  : sc->sent_bytes;
+        uint64_t delta = (cur_metric >= sc->spd_bytes) ? (cur_metric - sc->spd_bytes) : 0;
+        uint64_t bps = (delta * 1000000000ULL) / spd_dt_ns;
+        atomic_store_explicit(&g_prog_speed_bps, bps, memory_order_relaxed);
+        sc->t_spd_tick = now;
+        sc->spd_bytes = cur_metric;
+    }
     if (armTicksToNs(now - sc->t_last_log) >= 5000000000ULL) {
         uint64_t dt_ms = armTicksToNs(now - sc->t_start) / 1000000ULL;
         uint64_t kbps = dt_ms ? (sc->sent_bytes * 1000ULL / dt_ms / 1024ULL) : 0;
@@ -839,6 +974,8 @@ bool pkg_stream_nca(const PkgSession *s, const TsConfig *cfg,
 
     if (!meta->is_ncz) {
         uint64_t t0 = armGetSystemTick();
+        pkg_prog_reset();
+        atomic_store_explicit(&g_prog_phase, PKG_PHASE_STREAMING, memory_order_relaxed);
         RawStreamCtx rc = {
             .write_fn = write_fn,
             .write_ctx = write_ctx,
@@ -846,11 +983,14 @@ bool pkg_stream_nca(const PkgSession *s, const TsConfig *cfg,
             .t_write_ticks = 0,
             .t_start = t0,
             .t_last_log = t0,
+            .t_spd_tick = t0,
+            .spd_bytes = 0,
         };
         bool ok = ts_http_stream_range(cfg, s->play_path,
                                        meta->entry->abs_offset + range_start,
                                        meta->entry->abs_offset + range_end,
                                        raw_stream_cb, &rc);
+        pkg_prog_reset();
         uint64_t dt_ms = armTicksToNs(armGetSystemTick() - rc.t_start) / 1000000ULL;
         uint64_t kbps = dt_ms ? (rc.sent_bytes * 1000ULL / dt_ms / 1024ULL) : 0;
         sys_log("[prof-out] DONE raw sent=%llu B dt=%llums rate=%lluKB/s write=%llums ok=%d\n",
@@ -887,6 +1027,15 @@ bool pkg_stream_nca(const PkgSession *s, const TsConfig *cfg,
         sc.range_end = range_end;
         sc.t_start = t0;
         sc.t_last_log = t0;
+        sc.t_spd_tick = t0;
+        pkg_prog_reset();
+        if (body_ra > 0x4000) {
+            atomic_store_explicit(&g_prog_phase, PKG_PHASE_FAST_FORWARD, memory_order_relaxed);
+            atomic_store_explicit(&g_prog_ff_done, start_nca_off, memory_order_relaxed);
+            atomic_store_explicit(&g_prog_ff_target, body_ra, memory_order_relaxed);
+        } else {
+            atomic_store_explicit(&g_prog_phase, PKG_PHASE_STREAMING, memory_order_relaxed);
+        }
 
         // Check if a parked decoder can serve this Range retry directly from RAM/SD.
         if (!cfg->use_park && g_park.valid) {
@@ -1081,9 +1230,10 @@ bool pkg_stream_nca(const PkgSession *s, const TsConfig *cfg,
         bool completed_eof = (sc.finished && range_end + 1 >= meta->total_size) ||
                              (!sc.zstd_err && !sc.tx_err && rx_args.http_ok &&
                               resume_http_pos + total_consumed > entry_end);
-        // Park decoder across Range retries when interrupted by socket/lo-watchdog disconnect.
-        if (cfg->use_park && sc.tx_err && !sc.zstd_err && !completed_eof &&
-            (resume_http_pos + total_consumed) <= entry_end) {
+        // Park decoder across Range retries when interrupted by either downstream
+        // socket/lo-watchdog disconnect (sc.tx_err) OR upstream HTTP/TLS drop (!rx_args.http_ok).
+        if (cfg->use_park && (sc.tx_err || !rx_args.http_ok) && !sc.zstd_err &&
+            !completed_eof && (resume_http_pos + total_consumed) <= entry_end) {
             g_park.valid = true;
             snprintf(g_park.title_id, sizeof(g_park.title_id), "%s", s->title.title_id);
             snprintf(g_park.cid, sizeof(g_park.cid), "%s", meta->entry->cid);
@@ -1092,12 +1242,14 @@ bool pkg_stream_nca(const PkgSession *s, const TsConfig *cfg,
             g_park.nca_off = 0x4000 + paged_zstd_hist_written(sc.pz);
             g_park.last_tick = armGetSystemTick();
             g_park.pz = sc.pz;
-            sys_log("[pkg-park] parked cid=%s nca_off=%llu http_pos=%llu\n",
+            sys_log("[pkg-park] parked cid=%s nca_off=%llu http_pos=%llu (txerr=%d http_ok=%d)\n",
                     g_park.cid, (unsigned long long)g_park.nca_off,
-                    (unsigned long long)g_park.http_pos);
+                    (unsigned long long)g_park.http_pos,
+                    (int)sc.tx_err, (int)rx_args.http_ok);
         } else {
             paged_zstd_destroy(sc.pz);
         }
+        pkg_prog_reset();
         return (sc.finished || (!sc.zstd_err && !sc.tx_err && rx_args.http_ok)) &&
                !sc.zstd_err && !sc.tx_err;
     }

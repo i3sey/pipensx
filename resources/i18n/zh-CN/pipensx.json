@@ -1734,6 +1734,17 @@
     "installed_ready_body": "已为 {} 安装 eShop 替换。无需重启，直接从 HOME 打开 Nintendo eShop 即可（按住 R 键打开原版 eShop）。",
     "install_failed": "安装 eShop 替换失败。",
     "confirm_remove_body": "移除 eShop 小程序替换并恢复原版 Nintendo eShop 按钮？",
-    "removed_notify": "已恢复 Nintendo eShop 按钮。"
+    "removed_notify": "已恢复 Nintendo eShop 按钮。",
+    "downloads_empty": "没有正在进行或排队的原生下载。",
+    "stage_fast_forward": "正在追赶 NCZ 进度：{} / {}",
+    "stage_reconnecting": "正在重连（第 {} 次）...",
+    "stage_queued": "已排队 — 请在 HOME 菜单管理",
+    "remove_task_hint": "移除",
+    "confirm_remove_task": "从原生下载队列中移除“{}”？正在进行的 Horizon OS 下载仍可在 HOME 菜单取消。",
+    "task_removed": "已从原生队列移除。",
+    "pkg_base": "本体",
+    "pkg_update": "更新",
+    "pkg_base_update": "本体 + 更新",
+    "not_signed_in": "未登录"
   }
 }
