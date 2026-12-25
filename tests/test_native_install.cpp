@@ -253,6 +253,135 @@ void testInstallLifecycleAndHandoff() {
     fs::remove_all(tmp, ec);
 }
 
+void testSysmmcHostsDefaultInheritanceAndBackupRestore() {
+    const fs::path tmp =
+        fs::temp_directory_path() / "pipensx_test_native_sysmmc_backup";
+    std::error_code ec;
+    fs::remove_all(tmp, ec);
+
+    const fs::path sd = tmp / "sd";
+    const fs::path romfs = tmp / "romfs";
+
+    writeText(romfs / "native-install/exefs.nsp", "FAKE_EXEFS_V1");
+    writeText(romfs / "native-install/toolbox.json", "{\"name\":\"pipensx\"}\n");
+    writeText(romfs / "native-install/hosts-emummc.txt",
+              "127.0.0.1 atum.hac.lp1.d4c.nintendo.net\n");
+    writeText(romfs / "native-install/patches/disable_ca_verification/TESTCA.ips",
+              "PATCHEOF");
+    writeText(romfs / "native-install/patches/ignore_blank_client_pki/TESTPKI1.ips",
+              "PATCHEOF");
+
+    // Pre-existing user default.txt (catch-all block) + UltraNX-style system_settings.ini.
+    const std::string userDefaultHosts =
+        "# user anti-ban block\n"
+        "0.0.0.0 *nintendo*\n";
+    writeText(sd / "atmosphere/hosts/default.txt", userDefaultHosts);
+
+    const std::string ultraIni =
+        "[atmosphere]\n"
+        "enable_dns_mitm=u8!0x0\n"
+        "dmnt_cheats_enabled_by_default=u8!0x0\n"
+        "\n"
+        "[bgtc]\n"
+        "enable_halfawake=u32!0x0\n"
+        "minimum_interval_normal=u32!0x7FFFFFFF\n"
+        "\n"
+        "[ns.notification]\n"
+        "enable_download_task_list=u8!0x0\n"
+        "\n"
+        "[prepo]\n"
+        "transmission_interval_min=u32!0x7FFFFFFF\n";
+    writeText(sd / "atmosphere/config/system_settings.ini", ultraIni);
+
+    assert(!systemSettingsHasDnsMitmEnabled(ultraIni));
+    assert(!systemSettingsHasHalfAwakeEnabled(ultraIni));
+    const std::string prepared = prepareNativeSystemSettings(ultraIni);
+    assert(systemSettingsHasDnsMitmEnabled(prepared));
+    assert(systemSettingsHasHalfAwakeEnabled(prepared));
+    assert(prepared.find("[ns.notification]\nenable_download_task_list=u8!0x0\n") !=
+           std::string::npos);
+    assert(prepared.find("[prepo]\ntransmission_interval_min=u32!0x7FFFFFFF\n") !=
+           std::string::npos);
+    assert(prepareNativeSystemSettings(prepared) == prepared);
+    // Empty INI stays empty (uses factory defaults).
+    assert(prepareNativeSystemSettings("").empty());
+
+    NativeHttpTransport offlineHttp = [](const NativeHttpRequest&,
+                                         NativeHttpResponse&,
+                                         std::string& err) -> bool {
+        err = "offline";
+        return false;
+    };
+
+    NativeInstallService svc(sd.string(), romfs.string(), offlineHttp, {},
+                             SwitchMmcTarget::SysMmc);
+
+    const auto stBefore = svc.inspectInstallStatus();
+    assert(stBefore.activeMmcIsSysmmc);
+    assert(!stBefore.hostsConfigured);
+    assert(!stBefore.sleepDownloadsEnabled);
+    assert(!stBefore.dnsMitmEnabled);
+    assert(!stBefore.systemSettingsBackupPresent);
+
+    bool needsReboot = false;
+    std::string err;
+    assert(svc.installSysmodule("http://torrserver.home", needsReboot, err));
+    assert(needsReboot);
+
+    // Must write sysmmc.txt (NOT emummc.txt), preserve default.txt rules BELOW
+    // our 127.0.0.1 nim block so first-match-wins routes nim to 127.0.0.1.
+    assert(!fs::exists(sd / "atmosphere/hosts/emummc.txt"));
+    const std::string sysHosts = readText(sd / "atmosphere/hosts/sysmmc.txt");
+    const size_t nimPos = sysHosts.find("127.0.0.1 atum.hac.lp1.d4c.nintendo.net");
+    const size_t blockPos = sysHosts.find("0.0.0.0 *nintendo*");
+    assert(nimPos != std::string::npos);
+    assert(blockPos != std::string::npos);
+    assert(nimPos < blockPos);
+
+    // system_settings.ini patched automatically + one-time .bak saved!
+    const auto stInstalled = svc.inspectInstallStatus();
+    assert(stInstalled.fullyInstalled());
+    assert(stInstalled.sleepDownloadsEnabled);
+    assert(stInstalled.dnsMitmEnabled);
+    assert(stInstalled.systemSettingsBackupPresent);
+    assert(!stInstalled.updateAvailable);
+    assert(readText(sd / "atmosphere/config/system_settings.ini.bak") == ultraIni);
+
+    // Adding a new bundled IPS patch triggers updateAvailable even if exefs.nsp
+    // did not change.
+    writeText(romfs / "native-install/patches/ignore_blank_client_pki/TESTPKI2.ips",
+              "PATCH2EOF");
+    assert(svc.inspectInstallStatus().updateAvailable);
+    assert(svc.installSysmodule("http://torrserver.home", needsReboot, err));
+    assert(needsReboot);
+    assert(!svc.inspectInstallStatus().updateAvailable);
+    assert(fs::exists(sd / "atmosphere/exefs_patches/ignore_blank_client_pki/TESTPKI2.ips"));
+
+    // Manual restore restores exact original INI and removes .bak.
+    assert(svc.restoreSystemSettingsBackup(needsReboot, err));
+    assert(needsReboot);
+    assert(readText(sd / "atmosphere/config/system_settings.ini") == ultraIni);
+    assert(!fs::exists(sd / "atmosphere/config/system_settings.ini.bak"));
+    assert(!svc.inspectInstallStatus().systemSettingsBackupPresent);
+
+    // ensureAtmosphereConfigs re-applies system_settings.ini with backup.
+    assert(svc.ensureAtmosphereConfigs(needsReboot, err));
+    assert(needsReboot);
+    assert(svc.inspectInstallStatus().sleepDownloadsEnabled);
+    assert(svc.inspectInstallStatus().dnsMitmEnabled);
+    assert(svc.inspectInstallStatus().systemSettingsBackupPresent);
+
+    // Uninstall removes seeded sysmmc.txt (so default.txt takes over again) AND
+    // restores system_settings.ini from backup automatically.
+    assert(svc.uninstallSysmodule(err));
+    assert(!fs::exists(sd / "atmosphere/hosts/sysmmc.txt"));
+    assert(readText(sd / "atmosphere/hosts/default.txt") == userDefaultHosts);
+    assert(readText(sd / "atmosphere/config/system_settings.ini") == ultraIni);
+    assert(!fs::exists(sd / "atmosphere/config/system_settings.ini.bak"));
+
+    fs::remove_all(tmp, ec);
+}
+
 void testSleepDownloadsSystemSettings() {
     // Missing or no-[bgtc] INI uses factory defaults -> enabled.
     assert(systemSettingsHasHalfAwakeEnabled(""));
@@ -466,7 +595,74 @@ int main() {
     testHostsMergeAndRemove();
     testSelectNativePackages();
     testInstallLifecycleAndHandoff();
+    testSysmmcHostsDefaultInheritanceAndBackupRestore();
     testSleepDownloadsSystemSettings();
+    // System RAM safety guard tests:
+    {
+        // Unknown memory (PC/restricted) allows install.
+        const auto unknown = evaluateNativeSystemRam(false, 0, false);
+        assert(!unknown.checked && unknown.sufficient);
+        // 7 MiB free while stopped -> blocked!
+        const auto low = evaluateNativeSystemRam(true, 7ULL * 1024ULL * 1024ULL, false);
+        assert(low.checked && !low.sufficient);
+        // 12.8 MiB free while stopped -> still blocked (< 22 MiB)!
+        const auto mid = evaluateNativeSystemRam(true, 13421772ULL, false);
+        assert(mid.checked && !mid.sufficient);
+        // 22 MiB free while stopped -> allowed!
+        const auto exact = evaluateNativeSystemRam(true, kNativeSysmoduleMinFreeRamBytes, false);
+        assert(exact.checked && exact.sufficient);
+        // 5 MiB free while ALREADY running -> allowed (update/reinstall uses 0 extra RAM)!
+        const auto running = evaluateNativeSystemRam(true, 5ULL * 1024ULL * 1024ULL, true);
+        assert(running.checked && running.sufficient);
+    }
+    // Exosphere enable_mem_mode=1 helper + backup/restore tests:
+    {
+        const std::string origExo =
+            "# comment\n"
+            "[exosphere]\n"
+            "blank_prodinfo_sysmmc=1\n"
+            "blank_prodinfo_emummc=1\n"
+            "enable_mem_mode=0\n";
+        assert(!exosphereHasMemModeEnabled(origExo));
+        const std::string patched = setExosphereMemModeEnabled(origExo);
+        assert(exosphereHasMemModeEnabled(patched));
+        assert(patched.find("blank_prodinfo_sysmmc=1\n") != std::string::npos);
+        assert(patched.find("blank_prodinfo_emummc=1\n") != std::string::npos);
+        assert(patched.find("enable_mem_mode=1\n") != std::string::npos);
+        assert(setExosphereMemModeEnabled(patched) == patched);
+
+        const fs::path tmp =
+            fs::temp_directory_path() / "pipensx_test_native_exosphere";
+        std::error_code ec;
+        fs::remove_all(tmp, ec);
+        writeText(tmp / "exosphere.ini", origExo);
+
+        NativeInstallService svc(tmp.string(), (tmp / "romfs").string());
+        assert(!svc.inspectInstallStatus().exosphereMemModeEnabled);
+        assert(!svc.inspectInstallStatus().exosphereBackupPresent);
+
+        bool needsReboot = false;
+        std::string err;
+        assert(svc.enableExosphereMemMode(needsReboot, err));
+        assert(needsReboot);
+        assert(svc.inspectInstallStatus().exosphereMemModeEnabled);
+        assert(svc.inspectInstallStatus().exosphereBackupPresent);
+        assert(svc.inspectInstallStatus().hasAnyConfigBackup());
+        assert(readText(tmp / "exosphere.ini.bak") == origExo);
+
+        // Idempotent second call.
+        assert(svc.enableExosphereMemMode(needsReboot, err));
+        assert(!needsReboot);
+
+        // Unified backup restore restores exosphere.ini verbatim and cleans .bak.
+        assert(svc.restoreConfigBackups(needsReboot, err));
+        assert(needsReboot);
+        assert(readText(tmp / "exosphere.ini") == origExo);
+        assert(!fs::exists(tmp / "exosphere.ini.bak"));
+        assert(!svc.inspectInstallStatus().exosphereBackupPresent);
+
+        fs::remove_all(tmp, ec);
+    }
     testUltraNxHandoff();
     testLiveStatusProgressAndPinnedTasks();
     std::cout << "test_native_install: OK\n";

@@ -246,6 +246,28 @@ bool directoryHasIpsFiles(const std::string& dirPath) {
     return found;
 }
 
+bool ipsDirectoryNeedsUpdate(const std::string& srcDir,
+                             const std::string& dstDir) {
+    DIR* dir = opendir(srcDir.c_str());
+    if (!dir)
+        return false;
+    bool needsUpdate = false;
+    while (dirent* ent = readdir(dir)) {
+        const std::string name = ent->d_name;
+        if (name == "." || name == "..")
+            continue;
+        if (name.size() <= 4 ||
+            lowerAscii(name.substr(name.size() - 4)) != ".ips")
+            continue;
+        if (!filesHaveSameContent(srcDir + "/" + name, dstDir + "/" + name)) {
+            needsUpdate = true;
+            break;
+        }
+    }
+    closedir(dir);
+    return needsUpdate;
+}
+
 bool copyIpsDirectory(const std::string& srcDir, const std::string& dstDir,
                       bool& anyChanged, std::string& error) {
     DIR* dir = opendir(srcDir.c_str());
@@ -635,17 +657,178 @@ std::string enableHalfAwakeInSystemSettings(const std::string& iniContent) {
     return out.str();
 }
 
+bool systemSettingsHasDnsMitmEnabled(const std::string& iniContent) {
+    bool inAtmosphere = false;
+    std::istringstream in(iniContent);
+    std::string line;
+    while (std::getline(in, line)) {
+        const std::string trimmed = trimAscii(line);
+        if (trimmed.empty() || trimmed[0] == ';' || trimmed[0] == '#')
+            continue;
+        if (trimmed.front() == '[' && trimmed.back() == ']') {
+            const std::string sec =
+                lowerAscii(trimAscii(trimmed.substr(1, trimmed.size() - 2)));
+            inAtmosphere = (sec == "atmosphere");
+            continue;
+        }
+        if (!inAtmosphere)
+            continue;
+        const size_t eq = trimmed.find('=');
+        if (eq == std::string::npos)
+            continue;
+        const std::string key = lowerAscii(trimAscii(trimmed.substr(0, eq)));
+        if (key != "enable_dns_mitm")
+            continue;
+        uint32_t parsed = 1;
+        if (parseIniU32Value(trimmed.substr(eq + 1), parsed) && parsed == 0)
+            return false;
+    }
+    return true;
+}
+
+std::string prepareNativeSystemSettings(const std::string& iniContent) {
+    const bool halfAwakeOk = systemSettingsHasHalfAwakeEnabled(iniContent);
+    const bool dnsMitmOk = systemSettingsHasDnsMitmEnabled(iniContent);
+    if (halfAwakeOk && dnsMitmOk)
+        return iniContent;
+
+    std::string result =
+        halfAwakeOk ? iniContent : enableHalfAwakeInSystemSettings(iniContent);
+    if (dnsMitmOk)
+        return result;
+
+    // Flip explicit [atmosphere] enable_dns_mitm=u8!0x0 -> u8!0x1 while leaving
+    // every other section and key untouched.
+    std::istringstream in(result);
+    std::ostringstream out;
+    std::string line;
+    bool inAtmosphere = false;
+    while (std::getline(in, line)) {
+        if (!line.empty() && line.back() == '\r')
+            line.pop_back();
+        const std::string trimmed = trimAscii(line);
+        if (!trimmed.empty() && trimmed.front() == '[' && trimmed.back() == ']') {
+            const std::string sec =
+                lowerAscii(trimAscii(trimmed.substr(1, trimmed.size() - 2)));
+            inAtmosphere = (sec == "atmosphere");
+            out << line << "\n";
+            continue;
+        }
+        if (inAtmosphere && !trimmed.empty() && trimmed[0] != ';' &&
+            trimmed[0] != '#') {
+            const size_t eq = trimmed.find('=');
+            if (eq != std::string::npos &&
+                lowerAscii(trimAscii(trimmed.substr(0, eq))) ==
+                    "enable_dns_mitm") {
+                out << "enable_dns_mitm=u8!0x1\n";
+                continue;
+            }
+        }
+        out << line << "\n";
+    }
+    return out.str();
+}
+
+bool exosphereHasMemModeEnabled(const std::string& iniContent) {
+    bool inExosphere = false;
+    std::istringstream in(iniContent);
+    std::string line;
+    while (std::getline(in, line)) {
+        const std::string trimmed = trimAscii(line);
+        if (trimmed.empty() || trimmed[0] == ';' || trimmed[0] == '#')
+            continue;
+        if (trimmed.front() == '[' && trimmed.back() == ']') {
+            const std::string sec =
+                lowerAscii(trimAscii(trimmed.substr(1, trimmed.size() - 2)));
+            inExosphere = (sec == "exosphere");
+            continue;
+        }
+        if (!inExosphere)
+            continue;
+        const size_t eq = trimmed.find('=');
+        if (eq == std::string::npos)
+            continue;
+        if (lowerAscii(trimAscii(trimmed.substr(0, eq))) != "enable_mem_mode")
+            continue;
+        uint32_t parsed = 0;
+        if (parseIniU32Value(trimmed.substr(eq + 1), parsed))
+            return parsed != 0;
+    }
+    return false;
+}
+
+std::string setExosphereMemModeEnabled(const std::string& iniContent) {
+    if (exosphereHasMemModeEnabled(iniContent))
+        return iniContent;
+
+    std::istringstream in(iniContent);
+    std::ostringstream out;
+    std::string line;
+    bool foundSection = false;
+    bool inExosphere = false;
+    bool wroteKey = false;
+
+    while (std::getline(in, line)) {
+        if (!line.empty() && line.back() == '\r')
+            line.pop_back();
+        const std::string trimmed = trimAscii(line);
+        if (!trimmed.empty() && trimmed.front() == '[' && trimmed.back() == ']') {
+            if (inExosphere && !wroteKey) {
+                out << "enable_mem_mode=1\n";
+                wroteKey = true;
+            }
+            const std::string sec =
+                lowerAscii(trimAscii(trimmed.substr(1, trimmed.size() - 2)));
+            inExosphere = (sec == "exosphere");
+            if (inExosphere)
+                foundSection = true;
+            out << line << "\n";
+            continue;
+        }
+        if (inExosphere && !trimmed.empty() && trimmed[0] != ';' &&
+            trimmed[0] != '#') {
+            const size_t eq = trimmed.find('=');
+            if (eq != std::string::npos &&
+                lowerAscii(trimAscii(trimmed.substr(0, eq))) ==
+                    "enable_mem_mode") {
+                if (!wroteKey) {
+                    out << "enable_mem_mode=1\n";
+                    wroteKey = true;
+                }
+                continue;
+            }
+        }
+        out << line << "\n";
+    }
+    if (inExosphere && !wroteKey) {
+        out << "enable_mem_mode=1\n";
+        wroteKey = true;
+    } else if (!foundSection) {
+        const std::string cur = out.str();
+        if (!trimAscii(cur).empty()) {
+            if (cur.back() != '\n')
+                out << "\n";
+            out << "\n";
+        }
+        out << "[exosphere]\n";
+        out << "enable_mem_mode=1\n";
+    }
+    return out.str();
+}
+
 std::string removeManagedHostsBlock(const std::string& existingContent) {
     std::istringstream in(existingContent);
     std::ostringstream out;
     std::string line;
     bool skipping = false;
+    bool removedAny = false;
     while (std::getline(in, line)) {
         if (!line.empty() && line.back() == '\r')
             line.pop_back();
         const std::string trimmed = trimAscii(line);
         if (trimmed == kNativeHostsMarkerStart) {
             skipping = true;
+            removedAny = true;
             continue;
         }
         if (trimmed == kNativeHostsMarkerEnd) {
@@ -656,6 +839,13 @@ std::string removeManagedHostsBlock(const std::string& existingContent) {
             out << line << "\n";
     }
     std::string result = out.str();
+    if (removedAny) {
+        size_t lead = 0;
+        while (lead < result.size() && result[lead] == '\n')
+            ++lead;
+        if (lead > 0)
+            result.erase(0, lead);
+    }
     while (result.size() >= 2 && result[result.size() - 1] == '\n' &&
            result[result.size() - 2] == '\n') {
         result.pop_back();
@@ -672,13 +862,11 @@ std::string mergeManagedHostsBlock(const std::string& existingContent,
     if (stripped == existingContent && hostsContentHasNimRedirect(stripped))
         return existingContent;
 
+    // Place our managed 127.0.0.1 nim block BEFORE existing user rules because
+    // Atmosphère dns_mitm uses first-match-wins: if a user has a catch-all
+    // `0.0.0.0 *nintendo*` rule below, our nim hosts still route to 127.0.0.1
+    // while every other Nintendo domain stays blocked by their rule.
     std::ostringstream out;
-    if (!trimAscii(stripped).empty()) {
-        out << stripped;
-        if (stripped.back() != '\n')
-            out << "\n";
-        out << "\n";
-    }
     out << kNativeHostsMarkerStart << "\n";
     std::istringstream blockIn(managedBlockContent);
     std::string line;
@@ -688,6 +876,11 @@ std::string mergeManagedHostsBlock(const std::string& existingContent,
         out << line << "\n";
     }
     out << kNativeHostsMarkerEnd << "\n";
+    if (!trimAscii(stripped).empty()) {
+        out << "\n" << stripped;
+        if (stripped.back() != '\n')
+            out << "\n";
+    }
     return out.str();
 }
 
@@ -907,11 +1100,13 @@ bool parseNativePinnedTasksJson(const std::string& json,
 NativeInstallService::NativeInstallService(std::string sdRoot,
                                            std::string romfsRoot,
                                            NativeHttpTransport httpTransport,
-                                           TsTransport torrserverTransport)
+                                           TsTransport torrserverTransport,
+                                           SwitchMmcTarget mmcTarget)
     : sdRoot_(std::move(sdRoot)),
       romfsRoot_(std::move(romfsRoot)),
       http_(httpTransport ? std::move(httpTransport) : defaultCurlTransport),
-      tsTransport_(std::move(torrserverTransport)) {}
+      tsTransport_(std::move(torrserverTransport)),
+      mmcTarget_(mmcTarget) {}
 
 std::string NativeInstallService::sdPath(const std::string& rel) const {
     if (sdRoot_.empty())
@@ -927,6 +1122,108 @@ std::string NativeInstallService::romfsPath(const std::string& rel) const {
     if (romfsRoot_.back() == '/' || (!rel.empty() && rel.front() == '/'))
         return romfsRoot_ + rel;
     return romfsRoot_ + "/" + rel;
+}
+
+bool NativeInstallService::isSysmmcActive() const {
+    if (mmcTarget_ == SwitchMmcTarget::SysMmc)
+        return true;
+    if (mmcTarget_ == SwitchMmcTarget::EmuMmc)
+        return false;
+#ifdef __SWITCH__
+    if (R_SUCCEEDED(splInitialize())) {
+        u64 emummcType = 0;
+        // Exosphere custom SplConfigItem 65007 (ExosphereEmummcType):
+        // 0 = sysMMC, >0 = emuMMC.
+        const Result rc =
+            splGetConfig(static_cast<SplConfigItem>(65007), &emummcType);
+        splExit();
+        if (R_SUCCEEDED(rc))
+            return emummcType == 0;
+    }
+#endif
+    return false;
+}
+
+std::string NativeInstallService::activeHostsRelPath() const {
+    return isSysmmcActive() ? "atmosphere/hosts/sysmmc.txt"
+                            : "atmosphere/hosts/emummc.txt";
+}
+
+std::string NativeInstallService::findSystemSettingsBackupPath() const {
+    const std::string primary = sdPath("atmosphere/config/system_settings.ini.bak");
+    if (fileExists(primary))
+        return primary;
+    return {};
+}
+
+std::string NativeInstallService::findExosphereBackupPath() const {
+    const std::string primary = sdPath("exosphere.ini.bak");
+    if (fileExists(primary))
+        return primary;
+    return {};
+}
+
+bool NativeInstallService::syncHostsFile(bool& changed,
+                                         std::string& error) const {
+    changed = false;
+    const std::string hostsTplSrc = romfsPath("native-install/hosts-emummc.txt");
+    std::string hostsTpl;
+    if (!readFileAll(hostsTplSrc, hostsTpl))
+        return true;
+
+    const std::string hostsDst = sdPath(activeHostsRelPath());
+    std::string existingHosts;
+    const bool targetExists = readFileAll(hostsDst, existingHosts);
+    if (!targetExists) {
+        // Atmosphère dns_mitm stops reading default.txt as soon as emummc.txt
+        // (or sysmmc.txt) exists. Inherit default.txt so we never silently
+        // disable a user's existing Nintendo DNS blocks.
+        std::string defaultHosts;
+        if (readFileAll(sdPath("atmosphere/hosts/default.txt"), defaultHosts) &&
+            !trimAscii(defaultHosts).empty()) {
+            existingHosts = std::move(defaultHosts);
+        }
+    }
+
+    const std::string mergedHosts =
+        mergeManagedHostsBlock(existingHosts, hostsTpl);
+    if (!targetExists || mergedHosts != existingHosts) {
+        if (!writeFileAtomic(hostsDst, mergedHosts.data(), mergedHosts.size(),
+                             error))
+            return false;
+        changed = true;
+    }
+    return true;
+}
+
+bool NativeInstallService::syncSystemSettingsFile(bool& changed,
+                                                  std::string& error) const {
+    changed = false;
+    const std::string iniPath = sdPath("atmosphere/config/system_settings.ini");
+    std::string existing;
+    readFileAll(iniPath, existing);
+    const std::string updated = prepareNativeSystemSettings(existing);
+    if (updated == existing)
+        return true;
+
+    if (!existing.empty()) {
+        const std::string bakPath = iniPath + ".bak";
+        if (!fileExists(bakPath)) {
+            std::string bakErr;
+            if (!writeFileAtomic(bakPath, existing.data(), existing.size(),
+                                 bakErr)) {
+                error = bakErr.empty()
+                            ? "Unable to save backup of system_settings.ini."
+                            : bakErr;
+                return false;
+            }
+        }
+    }
+    if (!writeFileAtomic(iniPath, updated.data(), updated.size(), error))
+        return false;
+    changed = true;
+    log_msg("[native_install] prepared system_settings.ini ([bgtc] + dns_mitm, backup preserved)\n");
+    return true;
 }
 
 bool NativeInstallService::commitSd() const {
@@ -952,8 +1249,13 @@ NativeSysmoduleInstallStatus NativeInstallService::inspectInstallStatus() const 
     const std::string bootFlag =
         sdPath(std::string("atmosphere/contents/") + kNativeSysmoduleTitleId +
                "/flags/boot2.flag");
-    const std::string hostsEmummc = sdPath("atmosphere/hosts/emummc.txt");
+    st.activeMmcIsSysmmc = isSysmmcActive();
+    const std::string hostsActive = sdPath(activeHostsRelPath());
     const std::string hostsDefault = sdPath("atmosphere/hosts/default.txt");
+    const std::string caSrc =
+        romfsPath("native-install/patches/disable_ca_verification");
+    const std::string pkiSrc =
+        romfsPath("native-install/patches/ignore_blank_client_pki");
     const std::string caDir =
         sdPath("atmosphere/exefs_patches/disable_ca_verification");
     const std::string pkiDir =
@@ -963,16 +1265,20 @@ NativeSysmoduleInstallStatus NativeInstallService::inspectInstallStatus() const 
     st.bundledAvailable = fileExists(bundledExefs);
     st.exefsInstalled = fileExists(installedExefs);
     if (st.bundledAvailable && st.exefsInstalled) {
-        st.updateAvailable = !filesHaveSameContent(bundledExefs, installedExefs);
+        st.updateAvailable =
+            !filesHaveSameContent(bundledExefs, installedExefs) ||
+            ipsDirectoryNeedsUpdate(caSrc, caDir) ||
+            ipsDirectoryNeedsUpdate(pkiSrc, pkiDir);
     }
     st.bootFlagEnabled = fileExists(bootFlag);
 
+    // Match Atmosphère dns_mitm lookup order: active MMC file takes priority;
+    // default.txt is only read when the MMC-specific file does not exist.
     std::string hostsText;
-    if ((readFileAll(hostsEmummc, hostsText) &&
-         hostsContentHasNimRedirect(hostsText)) ||
-        (readFileAll(hostsDefault, hostsText) &&
-         hostsContentHasNimRedirect(hostsText))) {
-        st.hostsConfigured = true;
+    if (readFileAll(hostsActive, hostsText)) {
+        st.hostsConfigured = hostsContentHasNimRedirect(hostsText);
+    } else if (readFileAll(hostsDefault, hostsText)) {
+        st.hostsConfigured = hostsContentHasNimRedirect(hostsText);
     }
 
     st.sslPatchesInstalled =
@@ -983,9 +1289,18 @@ NativeSysmoduleInstallStatus NativeInstallService::inspectInstallStatus() const 
                     sysSettingsText)) {
         st.sleepDownloadsEnabled =
             systemSettingsHasHalfAwakeEnabled(sysSettingsText);
+        st.dnsMitmEnabled = systemSettingsHasDnsMitmEnabled(sysSettingsText);
     } else {
         st.sleepDownloadsEnabled = true;
+        st.dnsMitmEnabled = true;
     }
+    st.systemSettingsBackupPresent = !findSystemSettingsBackupPath().empty();
+
+    std::string exoText;
+    if (readFileAll(sdPath("exosphere.ini"), exoText)) {
+        st.exosphereMemModeEnabled = exosphereHasMemModeEnabled(exoText);
+    }
+    st.exosphereBackupPresent = !findExosphereBackupPath().empty();
 
     std::string cfgText;
     if (readFileAll(cfgPath, cfgText)) {
@@ -1031,23 +1346,13 @@ bool NativeInstallService::installSysmodule(const std::string& torrserverUrl,
             return false;
     }
 
-    // Merge Atmosphère dns_mitm hosts block into emummc.txt without clobbering
-    // user entries.
-    const std::string hostsTplSrc = romfsPath("native-install/hosts-emummc.txt");
-    const std::string hostsDst = sdPath("atmosphere/hosts/emummc.txt");
-    std::string hostsTpl;
-    if (readFileAll(hostsTplSrc, hostsTpl)) {
-        std::string existingHosts;
-        readFileAll(hostsDst, existingHosts);
-        const std::string mergedHosts =
-            mergeManagedHostsBlock(existingHosts, hostsTpl);
-        if (mergedHosts != existingHosts) {
-            if (!writeFileAtomic(hostsDst, mergedHosts.data(),
-                                 mergedHosts.size(), error))
-                return false;
-            needsReboot = true;
-        }
-    }
+    // Merge Atmosphère dns_mitm hosts block into the active MMC hosts file
+    // (emummc.txt or sysmmc.txt), preserving existing entries & default.txt.
+    bool hostsChanged = false;
+    if (!syncHostsFile(hostsChanged, error))
+        return false;
+    if (hostsChanged)
+        needsReboot = true;
 
     // Install SSL patches required for local HTTPS mirror + blank PRODINFO.
     bool patchesChanged = false;
@@ -1062,6 +1367,14 @@ bool NativeInstallService::installSysmodule(const std::string& torrserverUrl,
             patchesChanged, error))
         return false;
     if (patchesChanged)
+        needsReboot = true;
+
+    // Automatically ensure [bgtc] half-awake and enable_dns_mitm in
+    // system_settings.ini (saving a one-time .bak backup; telemetry untouched).
+    bool sysSettingsChanged = false;
+    if (!syncSystemSettingsFile(sysSettingsChanged, error))
+        return false;
+    if (sysSettingsChanged)
         needsReboot = true;
 
     // Sync TorrServer URL & proven loopback profile into torrserver-sys.cfg.
@@ -1088,8 +1401,9 @@ bool NativeInstallService::installSysmodule(const std::string& torrserverUrl,
         reloadSysmodule(live, reloadErr);
     }
 
-    log_msg("[native_install] installed sysmodule (needsReboot=%d url=%s)\n",
-            needsReboot ? 1 : 0, torrserverUrl.c_str());
+    log_msg("[native_install] installed sysmodule (needsReboot=%d mmc=%s url=%s)\n",
+            needsReboot ? 1 : 0, isSysmmcActive() ? "sysmmc" : "emummc",
+            torrserverUrl.c_str());
     return true;
 }
 
@@ -1105,19 +1419,40 @@ bool NativeInstallService::uninstallSysmodule(std::string& error) const {
 
     unlink(sdPath("switch/torrserver-cache/tasks.txt").c_str());
 
-    // Remove only our managed block from atmosphere/hosts/emummc.txt.
-    const std::string hostsDst = sdPath("atmosphere/hosts/emummc.txt");
-    std::string existingHosts;
-    if (readFileAll(hostsDst, existingHosts)) {
+    // Remove only our managed block from emummc.txt and sysmmc.txt. If removing
+    // it leaves the file empty or identical to default.txt (seeded during
+    // install), remove the MMC-specific file so Atmosphère reads default.txt.
+    std::string defaultHosts;
+    const bool hasDefault =
+        readFileAll(sdPath("atmosphere/hosts/default.txt"), defaultHosts);
+    const char* const hostFiles[] = {
+        "atmosphere/hosts/emummc.txt",
+        "atmosphere/hosts/sysmmc.txt",
+    };
+    for (const char* rel : hostFiles) {
+        const std::string hostsDst = sdPath(rel);
+        std::string existingHosts;
+        if (!readFileAll(hostsDst, existingHosts))
+            continue;
         const std::string cleaned = removeManagedHostsBlock(existingHosts);
-        if (cleaned != existingHosts) {
-            if (trimAscii(cleaned).empty()) {
-                unlink(hostsDst.c_str());
-            } else if (!writeFileAtomic(hostsDst, cleaned.data(),
-                                        cleaned.size(), error)) {
-                return false;
-            }
+        if (cleaned == existingHosts)
+            continue;
+        if (trimAscii(cleaned).empty() ||
+            (hasDefault && trimAscii(cleaned) == trimAscii(defaultHosts))) {
+            unlink(hostsDst.c_str());
+        } else if (!writeFileAtomic(hostsDst, cleaned.data(), cleaned.size(),
+                                    error)) {
+            return false;
         }
+    }
+
+    // Restore original system_settings.ini and exosphere.ini from our backups
+    // if either was saved.
+    if (!findSystemSettingsBackupPath().empty() ||
+        !findExosphereBackupPath().empty()) {
+        bool ignoredReboot = false;
+        if (!restoreConfigBackups(ignoredReboot, error))
+            return false;
     }
 
     commitSd();
@@ -1144,14 +1479,69 @@ bool NativeInstallService::syncConfig(const std::string& torrserverUrl,
     return true;
 }
 
+bool NativeInstallService::ensureAtmosphereConfigs(bool& needsReboot,
+                                                   std::string& error) const {
+    needsReboot = false;
+    error.clear();
+    bool hostsChanged = false;
+    if (!syncHostsFile(hostsChanged, error))
+        return false;
+    bool sysChanged = false;
+    if (!syncSystemSettingsFile(sysChanged, error))
+        return false;
+    if (hostsChanged || sysChanged) {
+        commitSd();
+        needsReboot = true;
+    }
+    return true;
+}
+
 bool NativeInstallService::enableSleepDownloads(bool& needsReboot,
                                                 std::string& error) const {
     needsReboot = false;
     error.clear();
+    bool changed = false;
+    if (!syncSystemSettingsFile(changed, error))
+        return false;
+    if (changed) {
+        commitSd();
+        needsReboot = true;
+    }
+    return true;
+}
+
+bool NativeInstallService::restoreSystemSettingsBackup(
+    bool& needsReboot,
+    std::string& error) const {
+    needsReboot = false;
+    error.clear();
+    const std::string bakPath = findSystemSettingsBackupPath();
+    if (bakPath.empty())
+        return true;
+    std::string backupContent;
+    if (!readFileAll(bakPath, backupContent)) {
+        error = "Unable to read backup file: " + bakPath;
+        return false;
+    }
     const std::string iniPath = sdPath("atmosphere/config/system_settings.ini");
+    if (!writeFileAtomic(iniPath, backupContent.data(), backupContent.size(),
+                         error))
+        return false;
+    unlink(bakPath.c_str());
+    commitSd();
+    needsReboot = true;
+    log_msg("[native_install] restored system_settings.ini from backup\n");
+    return true;
+}
+
+bool NativeInstallService::enableExosphereMemMode(bool& needsReboot,
+                                                  std::string& error) const {
+    needsReboot = false;
+    error.clear();
+    const std::string iniPath = sdPath("exosphere.ini");
     std::string existing;
     readFileAll(iniPath, existing);
-    const std::string updated = enableHalfAwakeInSystemSettings(existing);
+    const std::string updated = setExosphereMemModeEnabled(existing);
     if (updated == existing)
         return true;
 
@@ -1159,14 +1549,55 @@ bool NativeInstallService::enableSleepDownloads(bool& needsReboot,
         const std::string bakPath = iniPath + ".bak";
         if (!fileExists(bakPath)) {
             std::string bakErr;
-            writeFileAtomic(bakPath, existing.data(), existing.size(), bakErr);
+            if (!writeFileAtomic(bakPath, existing.data(), existing.size(),
+                                 bakErr)) {
+                error = bakErr.empty()
+                            ? "Unable to save backup of exosphere.ini."
+                            : bakErr;
+                return false;
+            }
         }
     }
     if (!writeFileAtomic(iniPath, updated.data(), updated.size(), error))
         return false;
     commitSd();
     needsReboot = true;
-    log_msg("[native_install] restored [bgtc] half-awake settings in system_settings.ini\n");
+    log_msg("[native_install] enabled enable_mem_mode=1 in exosphere.ini (backup preserved)\n");
+    return true;
+}
+
+bool NativeInstallService::restoreConfigBackups(bool& needsReboot,
+                                                std::string& error) const {
+    needsReboot = false;
+    error.clear();
+    bool anyRestored = false;
+
+    if (!findSystemSettingsBackupPath().empty()) {
+        bool sysReboot = false;
+        if (!restoreSystemSettingsBackup(sysReboot, error))
+            return false;
+        if (sysReboot)
+            anyRestored = true;
+    }
+
+    const std::string exoBak = findExosphereBackupPath();
+    if (!exoBak.empty()) {
+        std::string backupContent;
+        if (!readFileAll(exoBak, backupContent)) {
+            error = "Unable to read backup file: " + exoBak;
+            return false;
+        }
+        const std::string exoPath = sdPath("exosphere.ini");
+        if (!writeFileAtomic(exoPath, backupContent.data(),
+                             backupContent.size(), error))
+            return false;
+        unlink(exoBak.c_str());
+        commitSd();
+        anyRestored = true;
+        log_msg("[native_install] restored exosphere.ini from backup\n");
+    }
+
+    needsReboot = anyRestored;
     return true;
 }
 

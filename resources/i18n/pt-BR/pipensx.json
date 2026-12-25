@@ -1685,7 +1685,18 @@
     "chooser_footer_hint": "A  Escolher    ·    B  Cancelar",
     "wizard_cell": "Assistente de instalação na HOME",
     "wizard_detail": "Abrir ›",
-    "need_compatible_source": "Entre no notUltraNX ou informe um TorrServer abaixo para usar downloads em segundo plano na HOME."
+    "need_compatible_source": "Entre no notUltraNX ou informe um TorrServer abaixo para usar downloads em segundo plano na HOME.",
+    "restore_backup_cell": "Restaurar backup do Atmosphère",
+    "restore_backup_detail": "Reverter alterações do Atmosphère",
+    "restore_backup_confirm_body": "Restaurar os arquivos originais do Atmosphère a partir dos backups do pipensx (system_settings.ini.bak / exosphere.ini.bak)?\n\nReinicie o Switch depois.",
+    "restore_backup_done_body": "Configurações originais do Atmosphère restauradas.\n\nReinicie o Switch para aplicar.",
+    "restore_backup_failed": "Não foi possível restaurar o backup de system_settings.ini.",
+    "configs_auto_updated_body": "As regras de hosts e system_settings.ini do Atmosphère foram atualizados automaticamente para instalações em segundo plano (backup salvo em system_settings.ini.bak; telemetria mantida bloqueada).\n\nReinicie o Switch para aplicar.",
+    "ram_blocked_body": "System RAM livre insuficiente para iniciar com segurança o sysmodule de instalação em segundo plano.\n\nLivre: {}  ·  Mínimo necessário: {}\n\nA instalação foi bloqueada para evitar tela preta ao reiniciar. Desative sysmodules sem uso (como SysDVR, MissionControl ou emuiibo) na aba Sysmods, reinicie o Switch e tente novamente.",
+    "ram_blocked_mem_mode_body": "System RAM livre insuficiente para iniciar o sysmodule de instalação em segundo plano.\n\nLivre: {}  ·  Mínimo necessário: {}\n\nDesative sysmodules sem uso (SysDVR, MissionControl, emuiibo) na aba Sysmods, ou ative enable_mem_mode=1 em exosphere.ini (+33 MiB na System RAM; backup em exosphere.ini.bak).\n\nDesvantagens do enable_mem_mode=1:\n• Retira ~33 MiB do pool de Applets (Álbum, navegador, eShop)\n• Só funciona em forks do Atmosphère (UltraNX / OC); o oficial ignora\n• Atualizações do HOS dependem do pacote modificado",
+    "btn_enable_mem_mode": "Ativar enable_mem_mode=1",
+    "mem_mode_enabled_restart_body": "enable_mem_mode=1 salvo em exosphere.ini (backup em exosphere.ini.bak; blank_prodinfo mantido).\n\nReinicie o Switch e tente instalar o sysmodule novamente.",
+    "mem_mode_enable_failed": "Não foi possível atualizar exosphere.ini."
   },
   "sysmods": {
     "title": "Sysmods",

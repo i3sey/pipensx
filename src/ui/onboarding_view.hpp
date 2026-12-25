@@ -2558,6 +2558,37 @@ private:
         auto alive = alive_;
         brls::async([this, alive, tsUrl] {
             NativeInstallService svc;
+            NativeSysmoduleLiveStatus preLive{};
+            std::string preErr;
+            const bool alreadyRunning =
+                svc.probeLiveStatus(preLive, preErr) && preLive.reachable;
+            const SystemMemorySnapshot mem = queryHorizonSystemMemory();
+            const NativeRamCheckResult ram = evaluateNativeSystemRam(
+                mem.available && mem.system.valid, mem.system.freeBytes,
+                alreadyRunning);
+            if (!ram.sufficient) {
+                NativeSysmoduleInstallStatus st = svc.inspectInstallStatus();
+                brls::sync([this, alive, ram, st = std::move(st)]() mutable {
+                    if (!*alive)
+                        return;
+                    nativeBusy_ = false;
+                    nativeStatus_ = std::move(st);
+                    nativeStatusLoaded_ = true;
+                    nativeState_.systemRamChecked = true;
+                    nativeState_.freeSystemRamBytes = ram.freeBytes;
+                    if (page_ == kPageNativeSysmodule)
+                        showPage(kPageNativeSysmodule, 0, /*animate=*/false);
+                    showNativeRamBlockedDialog(
+                        formatBytes(ram.freeBytes),
+                        formatBytes(ram.requiredBytes),
+                        nativeStatus_.exosphereMemModeEnabled,
+                        [this, alive] {
+                            if (*alive)
+                                runEnableExosphereMemMode();
+                        });
+                });
+                return;
+            }
             bool needsReboot = false;
             std::string err;
             const bool ok = svc.installSysmodule(tsUrl, needsReboot, err);
@@ -2585,6 +2616,44 @@ private:
                 }
                 if (page_ == kPageNativeSysmodule)
                     showPage(kPageNativeSysmodule, 0, /*animate=*/false);
+            });
+        });
+    }
+
+    void runEnableExosphereMemMode() {
+        if (nativeBusy_)
+            return;
+        nativeBusy_ = true;
+        showPage(kPageNativeSysmodule, 0, /*animate=*/false);
+        auto alive = alive_;
+        brls::async([this, alive] {
+            NativeInstallService svc;
+            bool needsReboot = false;
+            std::string err;
+            const bool ok = svc.enableExosphereMemMode(needsReboot, err);
+            NativeSysmoduleInstallStatus st = svc.inspectInstallStatus();
+            brls::sync([this, alive, ok, needsReboot, err = std::move(err),
+                        st = std::move(st)]() mutable {
+                if (!*alive)
+                    return;
+                nativeBusy_ = false;
+                nativeStatus_ = std::move(st);
+                nativeStatusLoaded_ = true;
+                if (ok && needsReboot)
+                    nativeState_.rebootRequired = true;
+                if (page_ == kPageNativeSysmodule)
+                    showPage(kPageNativeSysmodule, 0, /*animate=*/false);
+                if (ok) {
+                    auto* info = new brls::Dialog(tr(
+                        "pipensx/native_install/mem_mode_enabled_restart_body"));
+                    info->addButton(tr("pipensx/common/ok"), [] {});
+                    info->open();
+                } else {
+                    brls::Application::notify(
+                        err.empty()
+                            ? tr("pipensx/native_install/mem_mode_enable_failed")
+                            : err);
+                }
             });
         });
     }
@@ -2727,7 +2796,8 @@ private:
             actions->addView(nextBtn);
             defaultFocus_ = nextBtn;
 
-            if (!nativeStatus_.sleepDownloadsEnabled) {
+            if (!nativeStatus_.sleepDownloadsEnabled ||
+                !nativeStatus_.dnsMitmEnabled) {
                 auto* sleepBtn = new onboarding_detail::OnboardingPillButton(
                     tr("pipensx/onboarding/nw_btn_enable_sleep"),
                     /*primary=*/false,

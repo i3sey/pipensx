@@ -15,10 +15,43 @@
 namespace pipensx {
 
 inline constexpr const char* kNativeSysmoduleTitleId = "4200000000004155";
+inline constexpr uint64_t kNativeSysmoduleMinFreeRamBytes =
+    22ULL * 1024ULL * 1024ULL;
 inline constexpr const char* kNativeHostsMarkerStart =
     "# >>> pipensx-native-install >>>";
 inline constexpr const char* kNativeHostsMarkerEnd =
     "# <<< pipensx-native-install <<<";
+
+struct NativeRamCheckResult {
+    bool checked = false;
+    bool sufficient = true;
+    uint64_t freeBytes = 0;
+    uint64_t requiredBytes = kNativeSysmoduleMinFreeRamBytes;
+};
+
+// Evaluate whether the Switch System RAM pool has enough headroom to boot
+// pipensx-native-sysmodule without causing a boot2 OOM black screen.
+// When the sysmodule is already running in memory, its ~21 MiB footprint is
+// already counted in usedBytes, so updates/reinstalls need no additional RAM.
+inline NativeRamCheckResult evaluateNativeSystemRam(bool memValid,
+                                                    uint64_t freeBytes,
+                                                    bool alreadyRunning) {
+    NativeRamCheckResult res;
+    res.checked = memValid;
+    res.freeBytes = freeBytes;
+    if (!memValid || alreadyRunning) {
+        res.sufficient = true;
+        return res;
+    }
+    res.sufficient = (freeBytes >= res.requiredBytes);
+    return res;
+}
+
+enum class SwitchMmcTarget {
+    Auto,
+    EmuMmc,
+    SysMmc,
+};
 
 struct NativeSysmoduleInstallStatus {
     bool bundledAvailable = false;
@@ -28,11 +61,20 @@ struct NativeSysmoduleInstallStatus {
     bool hostsConfigured = false;
     bool sslPatchesInstalled = false;
     bool sleepDownloadsEnabled = true;
+    bool dnsMitmEnabled = true;
+    bool systemSettingsBackupPresent = false;
+    bool exosphereMemModeEnabled = false;
+    bool exosphereBackupPresent = false;
+    bool activeMmcIsSysmmc = false;
     std::string configUrl;
+
+    bool hasAnyConfigBackup() const {
+        return systemSettingsBackupPresent || exosphereBackupPresent;
+    }
 
     bool fullyInstalled() const {
         return exefsInstalled && bootFlagEnabled && hostsConfigured &&
-               sslPatchesInstalled;
+               sslPatchesInstalled && dnsMitmEnabled;
     }
 };
 
@@ -153,6 +195,17 @@ bool hostsContentHasNimRedirect(const std::string& content);
 bool systemSettingsHasHalfAwakeEnabled(const std::string& iniContent);
 std::string enableHalfAwakeInSystemSettings(const std::string& iniContent);
 
+// Inspect and selectively ensure [atmosphere] enable_dns_mitm is not disabled
+// (0) and [bgtc] half-awake is enabled in system_settings.ini without touching
+// anti-telemetry sections. Returns iniContent unchanged when already compatible.
+bool systemSettingsHasDnsMitmEnabled(const std::string& iniContent);
+std::string prepareNativeSystemSettings(const std::string& iniContent);
+
+// Inspect and selectively enable [exosphere] enable_mem_mode=1 in exosphere.ini
+// without touching blank_prodinfo_* or any other keys.
+bool exosphereHasMemModeEnabled(const std::string& iniContent);
+std::string setExosphereMemModeEnabled(const std::string& iniContent);
+
 // Select Base (...000) and/or Patch (...800) packages from a TorrServer file
 // list for `baseTitleId`. DLC and unrelated titles are excluded.
 std::vector<NativeInstallTaskSpec> selectNativePackages(
@@ -177,7 +230,8 @@ public:
         std::string sdRoot = "sdmc:",
         std::string romfsRoot = "romfs:",
         NativeHttpTransport httpTransport = {},
-        TsTransport torrserverTransport = {});
+        TsTransport torrserverTransport = {},
+        SwitchMmcTarget mmcTarget = SwitchMmcTarget::Auto);
 
     NativeSysmoduleInstallStatus inspectInstallStatus() const;
 
@@ -192,9 +246,27 @@ public:
     bool syncConfig(const std::string& torrserverUrl,
                     std::string& error) const;
 
-    // Restore factory [bgtc] half-awake keys in atmosphere/config/system_settings.ini
-    // (leaving all anti-telemetry sections untouched). Saves a one-time .bak.
+    // Ensure active-MMC hosts block and compatible system_settings.ini
+    // ([bgtc] half-awake + enable_dns_mitm != 0, leaving anti-telemetry blocks
+    // untouched), saving a one-time backup before editing system_settings.ini.
+    bool ensureAtmosphereConfigs(bool& needsReboot, std::string& error) const;
+
+    // Restore factory [bgtc] half-awake keys (and enable_dns_mitm if disabled)
+    // in atmosphere/config/system_settings.ini, leaving anti-telemetry sections
+    // untouched. Saves a one-time backup before modifying the file.
     bool enableSleepDownloads(bool& needsReboot, std::string& error) const;
+
+    // Restore atmosphere/config/system_settings.ini from the pipensx backup
+    // created before modifying it.
+    bool restoreSystemSettingsBackup(bool& needsReboot,
+                                     std::string& error) const;
+
+    // Opt-in: set enable_mem_mode=1 in sdmc:/exosphere.ini (saving a one-time
+    // exosphere.ini.bak backup and leaving blank_prodinfo_* untouched).
+    bool enableExosphereMemMode(bool& needsReboot, std::string& error) const;
+
+    // Restore both system_settings.ini.bak and exosphere.ini.bak if present.
+    bool restoreConfigBackups(bool& needsReboot, std::string& error) const;
 
     bool probeLiveStatus(NativeSysmoduleLiveStatus& out,
                          std::string& error) const;
@@ -245,6 +317,12 @@ public:
 private:
     std::string sdPath(const std::string& rel) const;
     std::string romfsPath(const std::string& rel) const;
+    bool isSysmmcActive() const;
+    std::string activeHostsRelPath() const;
+    std::string findSystemSettingsBackupPath() const;
+    std::string findExosphereBackupPath() const;
+    bool syncHostsFile(bool& changed, std::string& error) const;
+    bool syncSystemSettingsFile(bool& changed, std::string& error) const;
     bool upsertTasksFile(const std::vector<NativeInstallTaskSpec>& tasks,
                          bool clearFamily,
                          std::string& error) const;
@@ -256,6 +334,7 @@ private:
     std::string romfsRoot_;
     NativeHttpTransport http_;
     TsTransport tsTransport_;
+    SwitchMmcTarget mmcTarget_ = SwitchMmcTarget::Auto;
 };
 
 } // namespace pipensx

@@ -788,9 +788,63 @@ private:
         });
     }
 
+    void enableExosphereMemModeAsync() {
+        if (busy_)
+            return;
+        busy_ = true;
+        progressLabel_->setText(tr("pipensx/native_install/working"));
+        progressLabel_->setVisibility(brls::Visibility::VISIBLE);
+        refreshControls();
+        auto job = job_;
+        brls::async([this, job] {
+            NativeInstallService svc;
+            bool needsReboot = false;
+            std::string err;
+            const bool ok = svc.enableExosphereMemMode(needsReboot, err);
+            brls::sync([this, job, ok, err = std::move(err)]() mutable {
+                if (!job->alive.load())
+                    return;
+                busy_ = false;
+                progressLabel_->setVisibility(brls::Visibility::GONE);
+                if (ok) {
+                    auto* info = new brls::Dialog(tr(
+                        "pipensx/native_install/mem_mode_enabled_restart_body"));
+                    info->addButton(tr("pipensx/common/ok"), [] {});
+                    info->open();
+                } else {
+                    brls::Application::notify(
+                        err.empty()
+                            ? tr("pipensx/native_install/mem_mode_enable_failed")
+                            : err);
+                }
+                reloadSingle();
+            });
+        });
+    }
+
     void onInstallClicked() {
         if (busy_)
             return;
+        if (info_.bundledNative) {
+            const SystemMemorySnapshot mem = manager_->queryMemory();
+            const NativeRamCheckResult ram = evaluateNativeSystemRam(
+                mem.available && mem.system.valid, mem.system.freeBytes,
+                info_.running);
+            if (!ram.sufficient) {
+                memory_ = mem;
+                refreshControls();
+                auto job = job_;
+                showNativeRamBlockedDialog(
+                    formatRamShort(ram.freeBytes),
+                    formatRamShort(ram.requiredBytes),
+                    info_.nativeInstall.exosphereMemModeEnabled,
+                    [this, job] {
+                        if (job->alive.load())
+                            enableExosphereMemModeAsync();
+                    });
+                return;
+            }
+        }
         auto* dlg = new brls::Dialog(tr("pipensx/sysmods/confirm_install",
                                         info_.name,
                                         info_.catalogVersion.empty()
@@ -827,6 +881,41 @@ private:
         auto mgr = manager_;
 
         brls::async([this, job, mgr, tid, tsUrl, isNative] {
+            if (isNative) {
+                NativeInstallService svc;
+                NativeSysmoduleLiveStatus preLive{};
+                std::string preErr;
+                const bool alreadyRunning =
+                    svc.probeLiveStatus(preLive, preErr) && preLive.reachable;
+                const SystemMemorySnapshot preMem = mgr->queryMemory();
+                const NativeRamCheckResult ram = evaluateNativeSystemRam(
+                    preMem.available && preMem.system.valid,
+                    preMem.system.freeBytes, alreadyRunning);
+                if (!ram.sufficient) {
+                    const NativeSysmoduleInstallStatus st =
+                        svc.inspectInstallStatus();
+                    brls::sync([this, job, preMem, ram, st] {
+                        if (!job->alive.load())
+                            return;
+                        busy_ = false;
+                        memory_ = preMem;
+                        info_.nativeInstall = st;
+                        progressLabel_->setVisibility(brls::Visibility::GONE);
+                        refreshControls();
+                        if (brls::View* fb = firstVisibleControl())
+                            brls::Application::giveFocus(fb);
+                        showNativeRamBlockedDialog(
+                            formatRamShort(ram.freeBytes),
+                            formatRamShort(ram.requiredBytes),
+                            st.exosphereMemModeEnabled,
+                            [this, job] {
+                                if (job->alive.load())
+                                    enableExosphereMemModeAsync();
+                            });
+                    });
+                    return;
+                }
+            }
             SysmoduleInstallResult res = mgr->installFromCatalog(
                 tid, tsUrl, job->cancelled,
                 [job](uint64_t rec, uint64_t tot, const std::string& st) {
@@ -930,6 +1019,26 @@ private:
         if (busy_)
             return;
         const bool next = !info_.bootEnabled;
+        if (next && info_.bundledNative) {
+            const SystemMemorySnapshot mem = manager_->queryMemory();
+            const NativeRamCheckResult ram = evaluateNativeSystemRam(
+                mem.available && mem.system.valid, mem.system.freeBytes,
+                info_.running);
+            if (!ram.sufficient) {
+                memory_ = mem;
+                refreshControls();
+                auto job = job_;
+                showNativeRamBlockedDialog(
+                    formatRamShort(ram.freeBytes),
+                    formatRamShort(ram.requiredBytes),
+                    info_.nativeInstall.exosphereMemModeEnabled,
+                    [this, job] {
+                        if (job->alive.load())
+                            enableExosphereMemModeAsync();
+                    });
+                return;
+            }
+        }
         std::string err;
         if (!manager_->setBootEnabled(info_.titleId, next, err)) {
             brls::Application::notify(err.empty() ? tr("pipensx/common/error") : err);
@@ -954,8 +1063,39 @@ private:
             brls::Application::notify(err.empty() ? tr("pipensx/common/error") : err);
             return;
         }
-        if (vals.nativeBackgroundInstall && vals.torrserverUrl.empty())
-            brls::Application::notify(tr("pipensx/native_install/need_torrserver_url"));
+        const bool hasUltraNx =
+            vals.ultraNxEnabled &&
+            (!vals.ultraNxAccessToken.empty() ||
+             (!vals.ultraNxUsername.empty() && !vals.ultraNxPassword.empty()));
+        if (vals.nativeBackgroundInstall && vals.torrserverUrl.empty() && !hasUltraNx)
+            brls::Application::notify(tr("pipensx/native_install/need_compatible_source"));
+        if (vals.nativeBackgroundInstall && info_.installed) {
+            auto job = job_;
+            brls::async([this, job] {
+                NativeInstallService svc;
+                const auto before = svc.inspectInstallStatus();
+                if (before.hostsConfigured && before.sleepDownloadsEnabled &&
+                    before.dnsMitmEnabled)
+                    return;
+                bool needsReboot = false;
+                std::string cfgErr;
+                const bool ok = svc.ensureAtmosphereConfigs(needsReboot, cfgErr);
+                brls::sync([this, job, ok, needsReboot,
+                            cfgErr = std::move(cfgErr)] {
+                    if (!job->alive.load())
+                        return;
+                    if (ok && needsReboot) {
+                        auto* info = new brls::Dialog(tr(
+                            "pipensx/native_install/configs_auto_updated_body"));
+                        info->addButton(tr("pipensx/common/ok"), [] {});
+                        info->open();
+                    } else if (!ok && !cfgErr.empty()) {
+                        brls::Application::notify(cfgErr);
+                    }
+                    reloadSingle();
+                });
+            });
+        }
         refreshControls();
     }
 

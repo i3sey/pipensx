@@ -1685,7 +1685,18 @@
     "chooser_footer_hint": "A  Choose    ·    B  Cancel",
     "wizard_cell": "Background install setup wizard",
     "wizard_detail": "Open ›",
-    "need_compatible_source": "Sign in to notUltraNX or enter a TorrServer address below to use HOME background installs."
+    "need_compatible_source": "Sign in to notUltraNX or enter a TorrServer address below to use HOME background installs.",
+    "restore_backup_cell": "Restore Atmosphère config backup",
+    "restore_backup_detail": "Revert Atmosphère config changes",
+    "restore_backup_confirm_body": "Restore original Atmosphère config file(s) from pipensx backups (system_settings.ini.bak / exosphere.ini.bak)?\n\nRestart your Switch afterwards to apply.",
+    "restore_backup_done_body": "Original Atmosphère config file(s) restored from backup.\n\nRestart your Switch to apply.",
+    "restore_backup_failed": "Unable to restore system_settings.ini backup.",
+    "configs_auto_updated_body": "Atmosphère hosts and system_settings.ini were updated automatically for background installs (backup saved to system_settings.ini.bak; telemetry blocks were kept untouched).\n\nRestart your Switch to apply.",
+    "ram_blocked_body": "Not enough free System RAM to safely start the background install sysmodule.\n\nFree: {}  ·  Minimum required: {}\n\nInstallation was blocked to prevent a black screen on reboot. Disable unused sysmodules (such as SysDVR, MissionControl, or emuiibo) in the Sysmods tab, restart your Switch, and try again.",
+    "ram_blocked_mem_mode_body": "Not enough free System RAM to safely start the background install sysmodule.\n\nFree: {}  ·  Minimum required: {}\n\nYou can either disable unused sysmodules (SysDVR, MissionControl, emuiibo) in the Sysmods tab, or enable enable_mem_mode=1 in exosphere.ini (+33 MiB to System RAM; backup saved to exosphere.ini.bak).\n\nDownsides of enable_mem_mode=1:\n• Takes ~33 MiB from the Applet pool (Album/browser/eShop applet get less RAM)\n• Only works on custom Atmosphère forks (UltraNX / OC builds); stock Atmosphère ignores it\n• Updates require matching patched kernel/exosphere from your pack",
+    "btn_enable_mem_mode": "Enable enable_mem_mode=1",
+    "mem_mode_enabled_restart_body": "Saved enable_mem_mode=1 in exosphere.ini (backup saved to exosphere.ini.bak; blank_prodinfo was kept untouched).\n\nRestart your Switch and try installing the sysmodule again — if your Atmosphère supports enable_mem_mode, free System RAM will increase by ~33 MiB.",
+    "mem_mode_enable_failed": "Unable to update exosphere.ini."
   },
   "sysmods": {
     "title": "Sysmods",

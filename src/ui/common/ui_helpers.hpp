@@ -741,4 +741,25 @@ inline void openPortNoticeDialog(std::function<void()> onDetails = nullptr) {
     }
     dialog->open();
 }
+
+inline void showNativeRamBlockedDialog(
+    const std::string& freeText,
+    const std::string& requiredText,
+    bool memModeAlreadyEnabled,
+    std::function<void()> onEnableMemMode = nullptr) {
+    if (!memModeAlreadyEnabled && onEnableMemMode) {
+        auto* dlg = new brls::Dialog(tr(
+            "pipensx/native_install/ram_blocked_mem_mode_body",
+            freeText, requiredText));
+        dlg->addButton(tr("pipensx/common/cancel"), [] {});
+        dlg->addButton(tr("pipensx/native_install/btn_enable_mem_mode"),
+                       [cb = std::move(onEnableMemMode)] { cb(); });
+        dlg->open();
+        return;
+    }
+    auto* dlg = new brls::Dialog(tr(
+        "pipensx/native_install/ram_blocked_body", freeText, requiredText));
+    dlg->addButton(tr("pipensx/common/ok"), [] {});
+    dlg->open();
+}
 }  // namespace pipensx::ui

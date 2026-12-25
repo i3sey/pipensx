@@ -1685,7 +1685,18 @@
     "chooser_footer_hint": "A  Выбрать    ·    B  Отмена",
     "wizard_cell": "Мастер фоновой установки",
     "wizard_detail": "Открыть ›",
-    "need_compatible_source": "Чтобы работала фоновая установка на HOME, войдите в notUltraNX или укажите адрес TorrServer ниже."
+    "need_compatible_source": "Чтобы работала фоновая установка на HOME, войдите в notUltraNX или укажите адрес TorrServer ниже.",
+    "restore_backup_cell": "Восстановить бэкап конфигов Atmosphère",
+    "restore_backup_detail": "Вернуть исходный конфиг Atmosphère",
+    "restore_backup_confirm_body": "Восстановить исходные конфиги Atmosphère из бэкапов pipensx (system_settings.ini.bak / exosphere.ini.bak)?\n\nПосле этого перезагрузите Switch.",
+    "restore_backup_done_body": "Исходные конфиги Atmosphère восстановлены из бэкапа.\n\nПерезагрузите Switch для применения.",
+    "restore_backup_failed": "Не удалось восстановить бэкап system_settings.ini.",
+    "configs_auto_updated_body": "Правила hosts и system_settings.ini автоматически обновлены для фоновой установки (резервная копия сохранена в system_settings.ini.bak; блокировка телеметрии не тронута).\n\nПерезагрузите Switch для применения.",
+    "ram_blocked_body": "Недостаточно свободной System RAM для безопасного запуска сис-модуля фоновой установки.\n\nСвободно: {}  ·  Нужно минимум: {}\n\nУстановка заблокирована, чтобы консоль не ушла в чёрный экран при перезагрузке. Отключите лишние сис-модули (например, SysDVR, MissionControl, emuiibo) во вкладке «Сис-модули», перезагрузите Switch и повторите попытку.",
+    "ram_blocked_mem_mode_body": "Недостаточно свободной System RAM для запуска сис-модуля фоновой установки.\n\nСвободно: {}  ·  Нужно минимум: {}\n\nОтключите лишние сис-модули (SysDVR, MissionControl, emuiibo) во вкладке «Сис-модули» или включите enable_mem_mode=1 в exosphere.ini (+33 МБ к System RAM; копия сохранится в exosphere.ini.bak).\n\nМинусы enable_mem_mode=1:\n• Забирает ~33 МБ у апплетов (Альбом, браузер, eShop-апплет)\n• Работает только на патченой Atmosphère (UltraNX / OC-сборки); стоковая его игнорирует\n• При обновлении HOS нужно ждать обновление вашей сборки",
+    "btn_enable_mem_mode": "Включить enable_mem_mode=1",
+    "mem_mode_enabled_restart_body": "Параметр enable_mem_mode=1 записан в exosphere.ini (бэкап сохранён в exosphere.ini.bak; blank_prodinfo не тронут).\n\nПерезагрузите Switch и повторите установку сис-модуля — если ваша Atmosphère поддерживает enable_mem_mode, свободной System RAM станет на ~33 МБ больше.",
+    "mem_mode_enable_failed": "Не удалось обновить exosphere.ini."
   },
   "sysmods": {
     "title": "Сис-модули",

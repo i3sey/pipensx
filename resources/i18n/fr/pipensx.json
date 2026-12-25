@@ -1685,7 +1685,18 @@
     "chooser_footer_hint": "A  Choisir    ·    B  Annuler",
     "wizard_cell": "Assistant d'installation en arrière-plan",
     "wizard_detail": "Ouvrir ›",
-    "need_compatible_source": "Connectez-vous à notUltraNX ou indiquez un TorrServer ci-dessous pour utiliser l'installation sur HOME."
+    "need_compatible_source": "Connectez-vous à notUltraNX ou indiquez un TorrServer ci-dessous pour utiliser l'installation sur HOME.",
+    "restore_backup_cell": "Restaurer la sauvegarde Atmosphère",
+    "restore_backup_detail": "Annuler les modifications d'Atmosphère",
+    "restore_backup_confirm_body": "Restaurer les fichiers Atmosphère d'origine depuis les sauvegardes pipensx (system_settings.ini.bak / exosphere.ini.bak) ?\n\nRedémarrez ensuite la Switch.",
+    "restore_backup_done_body": "Les fichiers de configuration Atmosphère d'origine ont été restaurés.\n\nRedémarrez la Switch pour appliquer.",
+    "restore_backup_failed": "Impossible de restaurer la sauvegarde de system_settings.ini.",
+    "configs_auto_updated_body": "Les règles hosts et system_settings.ini d'Atmosphère ont été mis à jour automatiquement pour les installations en arrière-plan (sauvegarde dans system_settings.ini.bak ; la télémétrie reste bloquée).\n\nRedémarrez la Switch pour appliquer.",
+    "ram_blocked_body": "Mémoire System RAM libre insuffisante pour démarrer sans risque le sysmodule d'installation en arrière-plan.\n\nLibre : {}  ·  Minimum requis : {}\n\nL'installation a été bloquée pour éviter un écran noir au redémarrage. Désactivez les sysmodules inutilisés (comme SysDVR, MissionControl ou emuiibo) dans l'onglet Sysmods, redémarrez la Switch et réessayez.",
+    "ram_blocked_mem_mode_body": "System RAM libre insuffisante pour lancer le sysmodule d'installation en arrière-plan.\n\nLibre : {}  ·  Minimum requis : {}\n\nDésactivez les sysmodules inutilisés (SysDVR, MissionControl, emuiibo) dans Sysmods, ou activez enable_mem_mode=1 dans exosphere.ini (+33 Mio en System RAM ; sauvegarde exosphere.ini.bak).\n\nInconvénients de enable_mem_mode=1 :\n• Retire ~33 Mio au pool Applet (Album, navigateur, eShop)\n• Ne fonctionne que sur des forks Atmosphère (UltraNX / OC) ; la version officielle l'ignore\n• Dépend de votre pack lors des mises à jour HOS",
+    "btn_enable_mem_mode": "Activer enable_mem_mode=1",
+    "mem_mode_enabled_restart_body": "enable_mem_mode=1 enregistré dans exosphere.ini (sauvegarde exosphere.ini.bak ; blank_prodinfo inchangé).\n\nRedémarrez la Switch puis réessayez d'installer le sysmodule.",
+    "mem_mode_enable_failed": "Impossible de mettre à jour exosphere.ini."
   },
   "sysmods": {
     "title": "Sysmods",

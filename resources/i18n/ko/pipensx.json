@@ -1685,7 +1685,18 @@
     "chooser_footer_hint": "A  선택    ·    B  취소",
     "wizard_cell": "백그라운드 설치 설정 마법사",
     "wizard_detail": "열기 ›",
-    "need_compatible_source": "HOME 백그라운드 설치를 쓰려면 아래에서 notUltraNX 로그인 또는 TorrServer 주소를 설정하세요."
+    "need_compatible_source": "HOME 백그라운드 설치를 쓰려면 아래에서 notUltraNX 로그인 또는 TorrServer 주소를 설정하세요.",
+    "restore_backup_cell": "Atmosphère 설정 백업 복원",
+    "restore_backup_detail": "Atmosphère 설정 변경 되돌리기",
+    "restore_backup_confirm_body": "pipensx 백업(system_settings.ini.bak / exosphere.ini.bak)에서 원래 Atmosphère 설정을 복원할까요?\n\n복원 후 Switch를 재시작하세요.",
+    "restore_backup_done_body": "원래 Atmosphère 설정을 복원했습니다.\n\n적용하려면 Switch를 재시작하세요.",
+    "restore_backup_failed": "system_settings.ini 백업을 복원할 수 없습니다.",
+    "configs_auto_updated_body": "백그라운드 설치를 위해 Atmosphère hosts 및 system_settings.ini가 자동 업데이트되었습니다 (백업: system_settings.ini.bak, 텔레메트리 차단은 유지됨).\n\n적용하려면 Switch를 재시작하세요.",
+    "ram_blocked_body": "백그라운드 설치 시스모듈을 안전하게 실행할 System RAM이 부족합니다.\n\n여유: {}  ·  최소 필요: {}\n\n재부팅 시 검은 화면을 방지하기 위해 설치가 차단되었습니다. 시스모듈 탭에서 사용하지 않는 모듈(SysDVR, MissionControl, emuiibo 등)을 끄고 Switch를 재시작한 뒤 다시 시도하세요.",
+    "ram_blocked_mem_mode_body": "백그라운드 설치 시스모듈을 실행할 System RAM이 부족합니다.\n\n여유: {}  ·  최소 필요: {}\n\n시스모듈 탭에서 불필요한 모듈(SysDVR, MissionControl, emuiibo 등)을 끄거나, exosphere.ini에서 enable_mem_mode=1을 켤 수 있습니다 (System RAM +33 MiB, 백업: exosphere.ini.bak).\n\nenable_mem_mode=1 단점:\n• Applet 풀에서 약 33 MiB를 가져옵니다 (앨범/브라우저/eShop 메모리 감소)\n• UltraNX / OC 등 패치된 Atmosphère에서만 동작하며 순정 Atmosphère는 무시합니다\n• HOS 업데이트 시 해당 팩 업데이트를 기다려야 합니다",
+    "btn_enable_mem_mode": "enable_mem_mode=1 켜기",
+    "mem_mode_enabled_restart_body": "exosphere.ini에 enable_mem_mode=1을 저장했습니다 (백업: exosphere.ini.bak, blank_prodinfo 유지).\n\nSwitch를 재시작한 뒤 시스모듈 설치를 다시 시도하세요.",
+    "mem_mode_enable_failed": "exosphere.ini를 업데이트할 수 없습니다."
   },
   "sysmods": {
     "title": "시스모듈",

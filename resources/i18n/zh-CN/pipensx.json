@@ -1685,7 +1685,18 @@
     "chooser_footer_hint": "A  选择    ·    B  取消",
     "wizard_cell": "后台安装配置向导",
     "wizard_detail": "打开 ›",
-    "need_compatible_source": "要使用 HOME 后台安装，请在下方登录 notUltraNX 或填写 TorrServer 地址。"
+    "need_compatible_source": "要使用 HOME 后台安装，请在下方登录 notUltraNX 或填写 TorrServer 地址。",
+    "restore_backup_cell": "恢复 Atmosphère 配置备份",
+    "restore_backup_detail": "还原 Atmosphère 配置修改",
+    "restore_backup_confirm_body": "要从 pipensx 备份（system_settings.ini.bak / exosphere.ini.bak）恢复原始 Atmosphère 配置文件吗？\n\n恢复后请重启 Switch。",
+    "restore_backup_done_body": "已从备份恢复原始 Atmosphère 配置文件。\n\n请重启 Switch 以生效。",
+    "restore_backup_failed": "无法恢复 system_settings.ini 备份。",
+    "configs_auto_updated_body": "已自动为后台安装更新 Atmosphère hosts 与 system_settings.ini（备份保存在 system_settings.ini.bak，遥测拦截保持不变）。\n\n请重启 Switch 以生效。",
+    "ram_blocked_body": "可用 System RAM 不足，无法安全启动后台安装系统模块。\n\n可用：{}  ·  最低需要：{}\n\n为防止重启黑屏，已阻止安装。请在“系统模块”标签页关闭不需要的模块（如 SysDVR、MissionControl、emuiibo），重启 Switch 后再试。",
+    "ram_blocked_mem_mode_body": "可用 System RAM 不足，无法安全启动后台安装系统模块。\n\n可用：{}  ·  最低需要：{}\n\n你可以在“系统模块”中关闭不需要的模块（如 SysDVR、MissionControl、emuiibo），或在 exosphere.ini 中开启 enable_mem_mode=1（增加约 33 MiB System RAM，原文件备份为 exosphere.ini.bak）。\n\n开启 enable_mem_mode=1 的缺点：\n• 会从 Applet 内存池占用约 33 MiB（相册/浏览器/eShop 可用内存减少）\n• 仅在 UltraNX / OC 等魔改 Atmosphère 中生效，官方原版会忽略该项\n• 升级系统固件时需等待整合包适配",
+    "btn_enable_mem_mode": "开启 enable_mem_mode=1",
+    "mem_mode_enabled_restart_body": "已将 enable_mem_mode=1 写入 exosphere.ini（备份位于 exosphere.ini.bak，blank_prodinfo 保持不变）。\n\n请重启 Switch 后再次尝试安装系统模块。",
+    "mem_mode_enable_failed": "无法更新 exosphere.ini。"
   },
   "sysmods": {
     "title": "系统模块",

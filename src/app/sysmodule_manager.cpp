@@ -517,7 +517,7 @@ const std::vector<SysmoduleCatalogEntry>& builtinSysmoduleCatalog() {
             {},
             PIPENSX_VERSION,
             "",
-            19ULL * kMiB,
+            21ULL * kMiB,
             true,
             true,
             false,
