@@ -2291,6 +2291,9 @@ install::PackageCallbacks makeCallbacks(RunContext& ctx,
                 p.currentPackage = displayName;
                 p.installedBytes = backend->installedBytes();
                 p.installTotalBytes = backend->expectedBytes();
+                p.observedRequiredSystemVersion =
+                    backend->observedRequiredSystemVersion();
+                p.observedKeyGeneration = backend->observedKeyGeneration();
                 if (!ctx.recoveryBytePoint && p.installedBytes > 0)
                     noteFileRecovery(ctx, false, p.installedBytes,
                                      p.installTotalBytes);
@@ -2299,11 +2302,41 @@ install::PackageCallbacks makeCallbacks(RunContext& ctx,
             }
         } else {
             ctx.error = backend->error();
+            if (backend->observedRequiredSystemVersion() ||
+                backend->observedKeyGeneration()) {
+                DebridProgress p;
+                p.status = DownloadStatus::Installing;
+                p.totalBytes = ctx.totalBytes;
+                p.completedBytes = ctx.completedSoFar +
+                                   ctx.packageDownloadedBytes.load();
+                p.packagesInstalled = ctx.packagesInstalled;
+                p.currentPackage = displayName;
+                p.observedRequiredSystemVersion =
+                    backend->observedRequiredSystemVersion();
+                p.observedKeyGeneration = backend->observedKeyGeneration();
+                ctx.emit(p);
+            }
         }
         return ok;
     };
-    callbacks.endFile = [backend, &ctx] {
+    callbacks.endFile = [backend, &ctx, displayName] {
         bool ok = backend->endFile();
+        if (backend->observedRequiredSystemVersion() ||
+            backend->observedKeyGeneration()) {
+            DebridProgress p;
+            p.status = DownloadStatus::Installing;
+            p.totalBytes = ctx.totalBytes;
+            p.completedBytes = ctx.completedSoFar +
+                               ctx.packageDownloadedBytes.load();
+            p.packagesInstalled = ctx.packagesInstalled;
+            p.currentPackage = displayName;
+            p.installedBytes = backend->installedBytes();
+            p.installTotalBytes = backend->expectedBytes();
+            p.observedRequiredSystemVersion =
+                backend->observedRequiredSystemVersion();
+            p.observedKeyGeneration = backend->observedKeyGeneration();
+            ctx.emit(p);
+        }
         if (!ok)
             ctx.error = backend->error();
         return ok;
@@ -2325,6 +2358,10 @@ Step attemptStreamInstall(
             ctx.spec.ncaVerifyMode != install::NcaVerifyMode::Off) {
             ctx.backend->setNcaVerification(ctx.spec.ncaVerifyMode,
                                             ctx.spec.ncaVerifyWarnCallback);
+        }
+        if (ctx.backend) {
+            ctx.backend->setHosCompatibilityCheck(
+                ctx.spec.hosCompatWarnCallback);
         }
     }
     install::InstallBackend* backend = ctx.backend.get();

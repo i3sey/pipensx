@@ -135,13 +135,15 @@ public:
     }
 
     void setResult(const GameUpdateResult* result, bool ignored,
-                   PrimaryAction onPrimaryAction) {
+                   PrimaryAction onPrimaryAction,
+                   std::string foundDisplayVersion = {}) {
         onPrimaryAction_ = std::move(onPrimaryAction);
         ignored_ = ignored;
         const GameUpdateState state =
             result ? result->state : GameUpdateState::NotChecked;
         currentState_ = state;
         currentFoundVersion_ = result ? result->foundVersion : std::string();
+        currentFoundDisplayVersion_ = std::move(foundDisplayVersion);
         updateSubtitle();
         const bool available =
             !storedTitle_.isArchived && !ignored &&
@@ -205,15 +207,21 @@ private:
         if (!publisher_.empty())
             subtitle = publisher_ + " · ";
         const std::string installedVersion =
-            formatInstalledVersionLabel(version_, displayVersion_);
+            !displayVersion_.empty()
+                ? displayVersion_
+                : formatInstalledVersionLabel(version_, displayVersion_);
         if (storedTitle_.isArchived) {
             subtitle += tr("pipensx/installed/archived_chip");
         } else if (!installedVersion.empty()) {
             subtitle += installedVersion;
+            const std::string nextVer =
+                !currentFoundDisplayVersion_.empty()
+                    ? currentFoundDisplayVersion_
+                    : formatTitleVersion(currentFoundVersion_);
             if (!ignored_ &&
                 currentState_ == GameUpdateState::UpdateAvailable &&
-                !formatTitleVersion(currentFoundVersion_).empty())
-                subtitle += " → " + formatTitleVersion(currentFoundVersion_);
+                !nextVer.empty())
+                subtitle += " → " + nextVer;
         }
         subtitle_->setText(subtitle);
     }
@@ -233,6 +241,7 @@ private:
     std::string version_;
     std::string displayVersion_;
     std::string currentFoundVersion_;
+    std::string currentFoundDisplayVersion_;
     GameUpdateState currentState_ = GameUpdateState::NotChecked;
     bool ignored_ = false;
     PrimaryAction onPrimaryAction_;
@@ -241,8 +250,9 @@ private:
 
 class InstalledDataSource : public brls::RecyclerDataSource {
 public:
-    explicit InstalledDataSource(GameMetadataService* metadata)
-        : metadata_(metadata) {}
+    explicit InstalledDataSource(GameMetadataService* metadata,
+                                 CatalogService* catalog = nullptr)
+        : metadata_(metadata), catalog_(catalog) {}
 
     void setTitles(std::vector<InstalledTitle> titles) {
         updates_.clear();
@@ -346,10 +356,36 @@ public:
             if (it != results_->end())
                 result = &it->second;
         }
+        std::string foundDisplayVer;
+        if (result && result->state == GameUpdateState::UpdateAvailable &&
+            catalog_ && !result->foundVersion.empty()) {
+            if (const CatalogEntry* ce = findCatalogUpdateVersion(
+                    catalog_->entries(), title.titleId, result->foundVersion)) {
+                const std::string v = cleanCatalogDisplayVersion(ce->version);
+                if (!v.empty())
+                    foundDisplayVer = v;
+            }
+        }
         cell->setResult(result,
                         updateService_ && updateService_->isIgnored(title.titleId),
-                        onPrimaryAction_);
+                        onPrimaryAction_, std::move(foundDisplayVer));
         return cell;
+    }
+
+    static std::string cleanCatalogDisplayVersion(const std::string& raw) {
+        std::string s = raw;
+        while (!s.empty() && std::isspace(static_cast<unsigned char>(s.front())))
+            s.erase(s.begin());
+        while (!s.empty() && std::isspace(static_cast<unsigned char>(s.back())))
+            s.pop_back();
+        if (s.empty() || catalogLower(s) == "unknown")
+            return {};
+        if (!s.empty() && (s.front() == 'v' || s.front() == 'V') &&
+            s.size() > 1 && std::isdigit(static_cast<unsigned char>(s[1])))
+            s.erase(s.begin());
+        if (s.find('.') == std::string::npos || s.size() > 24)
+            return {};
+        return s;
     }
 
 private:
@@ -374,6 +410,7 @@ private:
     }
 
     GameMetadataService* metadata_;
+    CatalogService* catalog_ = nullptr;
     GameUpdateService* updateService_ = nullptr;
     std::vector<InstalledTitle> updates_;
     std::vector<InstalledTitle> rest_;
@@ -468,7 +505,7 @@ public:
         recycler_->estimatedRowHeight = 92;
         recycler_->registerCell("Installed", [] { return new InstalledCell(); });
         recycler_->registerCell("Skeleton", [] { return new SkeletonListRowCell(); });
-        dataSource_ = new InstalledDataSource(metadata);
+        dataSource_ = new InstalledDataSource(metadata, catalog);
         recycler_->setDataSource(dataSource_);
         recyclerHost_ = recyclerHost(recycler_);
         recyclerHost_->setShrink(1);
@@ -956,18 +993,45 @@ private:
         ctx.ultraNxAuthenticated = unxAuthed;
 
         const InstallSourcePlan plan = planInstallSources(ctx);
+        auto promptSignIn = [this, alive = alive_] {
+            auto* dlg = new brls::Dialog(tr("pipensx/ultranx/sign_in_prompt_body"));
+            dlg->addButton(tr("pipensx/common/cancel"), [] {});
+            dlg->addButton(tr("pipensx/ultranx/sign_in_button"), [this, alive] {
+                if (!alive->load() || !settings_)
+                    return;
+                brls::Application::pushActivity(new UltraNxAccountActivity(
+                    settings_, manager_, ultraNxIndex_,
+                    [this, alive] {
+                        if (alive->load())
+                            reload();
+                    },
+                    /*closeOnSignIn=*/true));
+            });
+            dlg->open();
+        };
         if (plan.options.empty()) {
-            if (plan.needsUltraNxSignIn) {
-                brls::Application::notify(
-                    tr("pipensx/ultranx/sign_in_required"));
-            } else if (plan.needsTorrServerUrl) {
-                auto* dlg = new brls::Dialog(
-                    tr("pipensx/eshop/torrserver_missing_body"));
-                dlg->addButton(tr("pipensx/common/ok"), [] {});
-                dlg->open();
-            } else {
-                brls::Application::notify(
-                    tr("pipensx/installed/update_no_bundle"));
+            switch (plan.emptyReason()) {
+                case InstallSourceEmptyReason::NeedsUltraNxSignIn:
+                    promptSignIn();
+                    break;
+                case InstallSourceEmptyReason::NeedsTorrServerUrl: {
+                    auto* dlg = new brls::Dialog(
+                        tr("pipensx/eshop/torrserver_missing_body"));
+                    dlg->addButton(tr("pipensx/common/ok"), [] {});
+                    dlg->open();
+                    break;
+                }
+                case InstallSourceEmptyReason::NoEshopSource: {
+                    auto* dlg = new brls::Dialog(
+                        tr("pipensx/eshop/no_source_body"));
+                    dlg->addButton(tr("pipensx/common/ok"), [] {});
+                    dlg->open();
+                    break;
+                }
+                case InstallSourceEmptyReason::None:
+                    brls::Application::notify(
+                        tr("pipensx/installed/update_no_bundle"));
+                    break;
             }
             return;
         }
@@ -1017,28 +1081,60 @@ private:
         };
 
         if (plan.options.size() == 1) {
-            runAction(plan.options.front().action);
+            const auto& single = plan.options.front();
+            if (single.requiresSignIn) {
+                promptSignIn();
+                return;
+            }
+            runAction(single.action);
             return;
         }
 
-        const bool showDeliveryMode = !ctx.eshopMode && plan.hasEshopOption();
-        std::vector<std::string> choices;
-        choices.reserve(plan.options.size());
-        for (const auto& opt : plan.options) {
-            choices.push_back(
-                formatInstallSourceOptionLabel(opt, showDeliveryMode));
+        std::string chooserSub;
+        std::string catalogDispVer;
+        if (catalogBundle)
+            catalogDispVer = InstalledDataSource::cleanCatalogDisplayVersion(
+                catalogBundle->version);
+        if (installed_) {
+            for (const InstalledTitle& candidate : installed_->titles()) {
+                if (candidate.titleId == titleId) {
+                    chooserSub = candidate.name;
+                    const std::string curVer =
+                        !candidate.displayVersion.empty()
+                            ? candidate.displayVersion
+                            : formatInstalledVersionLabel(
+                                  candidate.version, candidate.displayVersion);
+                    const std::string nextVer =
+                        !catalogDispVer.empty()
+                            ? catalogDispVer
+                            : formatTitleVersion(foundVersion);
+                    if (!curVer.empty() && !nextVer.empty())
+                        chooserSub += "  ·  " + curVer + " → " + nextVer;
+                    break;
+                }
+            }
+        }
+        if (unxGame && unxGame->updateSize > 0) {
+            if (!chooserSub.empty())
+                chooserSub += "  ·  ";
+            chooserSub += formatBytes(unxGame->updateSize);
         }
 
-        auto options = plan.options;
-        auto* dropdown = new brls::Dropdown(
-            tr("pipensx/ultranx/update_source_title"), choices, [](int) {}, 0,
+        const bool showDeliveryMode = !ctx.eshopMode && plan.hasEshopOption();
+        showInstallSourceChooser(
+            tr("pipensx/ultranx/update_source_title"),
+            chooserSub,
+            plan,
+            showDeliveryMode,
             [runAction = std::move(runAction),
-             options = std::move(options)](int idx) {
-                if (idx < 0 || static_cast<size_t>(idx) >= options.size())
+             promptSignIn = std::move(promptSignIn)](
+                const InstallSourceOption& chosen) {
+                if (chosen.requiresSignIn) {
+                    promptSignIn();
                     return;
-                runAction(options[static_cast<size_t>(idx)].action);
+                }
+                runAction(chosen.action);
             });
-        brls::Application::pushActivity(new brls::Activity(dropdown));
     }
 
     void enqueueUltraNxUpdateForTitle(const std::string& titleId,
@@ -1269,6 +1365,14 @@ private:
             return;
         std::vector<UpdateQueueTarget> targets;
         size_t missing = 0;
+        size_t queuedUltraNx = 0;
+        const AppSettingsData vals =
+            settings_ ? settings_->get() : AppSettingsData{};
+        const bool unxAuthed =
+            vals.ultraNxEnabled &&
+            (!vals.ultraNxAccessToken.empty() ||
+             (!vals.ultraNxUsername.empty() && !vals.ultraNxPassword.empty()));
+
         for (const InstalledTitle& title : dataSource_->updateTitles()) {
             if (updates_->isIgnored(title.titleId))
                 continue;
@@ -1278,6 +1382,65 @@ private:
                 foundVersion = it->second.foundVersion;
             const CatalogEntry* entry =
                 catalogEntryForTitle(title.titleId, foundVersion);
+            std::optional<UltraNxGameFiles> unx;
+            bool unxEligible = false;
+            if (vals.ultraNxEnabled && ultraNxIndex_) {
+                unx = ultraNxIndex_->find(title.titleId);
+                unxEligible = unx.has_value() && unx->hasUpdate &&
+                              !unx->updateVersionDecimal().empty();
+            }
+
+            InstallSourceContext ctx;
+            ctx.settings = vals;
+            ctx.eshopMode = false;
+            // Bulk update runs in-app so all updates queue sequentially.
+            ctx.forcePicker = true;
+            ctx.hasTitleId = !title.titleId.empty();
+            ctx.isAutorun = false;
+            ctx.hasCatalogTorrent = entry != nullptr;
+            ctx.ultraNxAvailableForTitle = unxEligible;
+            ctx.ultraNxAuthenticated = unxAuthed;
+
+            const InstallSourcePlan plan = planInstallSources(ctx);
+            if (plan.options.empty()) {
+                ++missing;
+                continue;
+            }
+            const int pickIdx = plan.defaultOptionIndex();
+            const InstallSourceOption& chosen =
+                plan.options[static_cast<size_t>(pickIdx)];
+            if (chosen.requiresSignIn) {
+                ++missing;
+                continue;
+            }
+            if (chosen.action == InstallSourceAction::InAppUltraNx && unx) {
+                const std::vector<DebridFile> files =
+                    buildUltraNxFiles(*unx, title.name);
+                std::vector<uint8_t> actions(
+                    files.size(), static_cast<uint8_t>(FileAction::Skip));
+                bool foundPatch = false;
+                for (size_t i = 0; i < files.size(); ++i) {
+                    if (files[i].id == "update") {
+                        actions[i] =
+                            static_cast<uint8_t>(FileAction::Install);
+                        foundPatch = true;
+                        break;
+                    }
+                }
+                std::string unxErr;
+                if (foundPatch &&
+                    enqueueUltraNxDownload(manager_, title.titleId,
+                                           title.name, *unx, actions,
+                                           TransferMode::StreamInstall,
+                                           unxErr)) {
+                    ++queuedUltraNx;
+                    continue;
+                }
+                if (!entry || vals.catalogUltraNxOnly) {
+                    ++missing;
+                    continue;
+                }
+            }
             if (!entry) {
                 ++missing;
                 continue;
@@ -1294,6 +1457,15 @@ private:
                 target.oneTap.installedDlcIds = installed_->dlcTitleIds();
             targets.push_back(std::move(target));
         }
+        if (queuedUltraNx > 0 && targets.empty()) {
+            brls::Application::notify(
+                tr("pipensx/updates/update_all_started", queuedUltraNx));
+            if (missing > 0)
+                brls::Application::notify(
+                    tr("pipensx/installed/update_no_bundle"));
+            reload();
+            return;
+        }
         if (targets.empty()) {
             brls::Application::notify(tr(missing > 0
                                              ? "pipensx/installed/update_no_bundle"
@@ -1305,9 +1477,10 @@ private:
                 tr("pipensx/installed/update_no_bundle"));
         updateAllInFlight_ = true;
         brls::Application::notify(
-            tr("pipensx/updates/update_all_started", targets.size()));
+            tr("pipensx/updates/update_all_started",
+               targets.size() + queuedUltraNx));
         status_->setText(tr("pipensx/updates/update_all_started",
-                            targets.size()));
+                            targets.size() + queuedUltraNx));
 
         const bool debrid = settings_ && debridModeActive(settings_);
         DebridProviderKind providerKind = DebridProviderKind::TorBox;
@@ -1473,7 +1646,7 @@ private:
             label->setText(text);
             box->addView(label);
         };
-        addLine(tr("pipensx/installed/uninstall_confirm", title.name), true);
+        addLine(tr("pipensx/installed/uninstall_port_confirm", title.name), true);
         if (!plan.switchFiles.empty())
             addLine(tr("pipensx/installed/uninstall_port_files",
                        plan.switchFiles.size(),

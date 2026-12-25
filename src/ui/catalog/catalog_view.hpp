@@ -398,7 +398,7 @@ public:
                        [this](brls::View*) {
             pickRandomEntry();
             return true;
-        });
+        }, /*hidden=*/true);
         if (favorites_) {
             registerAction(tr("pipensx/catalog/action_favorite"),
                            brls::BUTTON_RT, [this](brls::View*) {
@@ -921,6 +921,29 @@ private:
                     tr("pipensx/catalog/empty_ports_body"),
                     tr("pipensx/catalog/empty_ports_action"),
                     [this] { openGames_(); });
+            } else if (isCatalogTlsCertificateError(lastCatalogError_) ||
+                       pipensx::querySwitchClockSnapshot()
+                           .networkClockDesynced) {
+                const SwitchClockSnapshot snap =
+                    pipensx::querySwitchClockSnapshot();
+                const std::string summary =
+                    pipensx::formatClockDiagnosticSummary(snap);
+                std::string body = tr("pipensx/catalog/tls_cert_hint");
+                if (!summary.empty()) {
+                    body += "\n\n";
+                    body += summary;
+                }
+                auto alive = alive_;
+                ensureEmptyState()->setContent(
+                    tr("pipensx/catalog/empty_title"),
+                    body,
+                    tr("pipensx/network/sync_clock_ntp"),
+                    [this, alive] {
+                        showSslClockFixDialog(lastCatalogError_, [this, alive] {
+                            if (alive->load())
+                                refreshCatalog();
+                        });
+                    });
             } else {
                 ensureEmptyState()->setContent(
                     tr("pipensx/catalog/empty_title"),
@@ -1881,15 +1904,20 @@ private:
         auto alive = alive_;
         UserCollectionsService* cols = userCollections_;
         AppSettings* settings = settings_;
-        const std::string proxy = settings->get().proxyUrl;
-        brls::async([this, alive, cols, settings, proxy] {
+        const AppSettingsData snap = settings->get();
+        const std::string proxy = snap.proxyUrl;
+        const bool preferRu = shouldPreferRuCollectionsMirror(
+            snap, brls::Application::getLocale());
+        brls::async([this, alive, cols, settings, proxy, preferRu] {
+            cols->setPreferRuMirror(preferRu);
             std::string err;
             const bool ok = cols->refreshCommunityIndex(proxy, err);
-            brls::sync([this, alive, settings, ok] {
+            const bool usedFallback = cols->lastRefreshUsedFallback();
+            brls::sync([this, alive, settings, ok, usedFallback] {
                 if (!alive->load())
                     return;
                 collectionsRefreshInFlight_ = false;
-                if (ok && settings) {
+                if (ok && !usedFallback && settings) {
                     AppSettingsData values = settings->get();
                     values.lastCollectionsRefreshWallSec =
                         static_cast<uint64_t>(time(nullptr));
@@ -2088,9 +2116,14 @@ private:
                 setRefreshInFlight(false);
                 if (wasCancelled)
                     return;
-                if (fetchCatalog && !catalogOk) {
-                    diagnostic_error("catalog", "refresh", "error=%s",
-                                     catalogError.c_str());
+                if (fetchCatalog) {
+                    if (catalogOk) {
+                        lastCatalogError_.clear();
+                    } else {
+                        lastCatalogError_ = catalogError;
+                        diagnostic_error("catalog", "refresh", "error=%s",
+                                         catalogError.c_str());
+                    }
                 }
                 if (fetchMetadata && !metadataOk) {
                     diagnostic_error("metadata", "refresh", "error=%s",
@@ -2103,18 +2136,32 @@ private:
                     updatePlayerChipVisibility();
                 if (catalogOk || metadataOk)
                     rebuildEntries(true);
-                else
+                else {
                     updateFreshnessLabel();
+                    if (fetchCatalog && catalog_->entries().empty())
+                        rebuildEntries(false);
+                }
                 observedSettingsGeneration_ =
                     settings_ ? settings_->generation() : 0;
                 if (fetchCatalog && catalogOk)
                     updateFreshnessLabel();
                 if (metadataOk && onSourcesRefreshed_)
                     onSourcesRefreshed_();
-                if (notify)
+                if (fetchCatalog && !catalogOk &&
+                    (isCatalogTlsCertificateError(catalogError) ||
+                     pipensx::querySwitchClockSnapshot()
+                         .networkClockDesynced)) {
+                    if (notify || catalog_->entries().empty()) {
+                        showSslClockFixDialog(catalogError, [this, alive] {
+                            if (alive->load())
+                                refreshCatalog();
+                        });
+                    }
+                } else if (notify) {
                     notifyRefreshResult(fetchCatalog, fetchMetadata, catalogOk,
                                         metadataOk, catalogError,
                                         metadataError);
+                }
             });
         });
     }
@@ -2273,6 +2320,7 @@ private:
     GenreSheetDataSource* genreDataSource_ = nullptr;
     std::vector<std::string> genreSheetGenres_;
     EmptyStateView* emptyState_ = nullptr;
+    std::string lastCatalogError_;
     std::shared_ptr<std::atomic<bool>> alive_;
     // Non-null only while this view owns the global refresh lease. The token
     // outlives the view in the worker capture and gates fetch, parse and adopt.

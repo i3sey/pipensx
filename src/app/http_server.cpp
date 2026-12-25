@@ -673,7 +673,7 @@ void HttpServer::loopMain() {
             pfds.push_back({c->fd, ev, 0});
         }
 
-        const int pollTimeoutMs = hasDeferred ? 20 : 250;
+        const int pollTimeoutMs = hasDeferred ? 20 : 50;
         int r = poll(pfds.data(), (nfds_t)pfds.size(), pollTimeoutMs);
         drainCompletedAsync();
         uint64_t now = nowMs();

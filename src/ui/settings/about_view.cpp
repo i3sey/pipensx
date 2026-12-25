@@ -69,7 +69,8 @@ brls::Box* makeQrCard(const std::string& title, const std::string& handle,
 
 } // namespace
 
-AboutView::AboutView() : brls::Box(brls::Axis::COLUMN) {
+AboutView::AboutView(std::function<void()> onShowWhatsNew)
+    : brls::Box(brls::Axis::COLUMN) {
     auto* content = new brls::Box(brls::Axis::COLUMN);
     content->setPadding(24, 34, 24, 34);
 
@@ -112,6 +113,21 @@ AboutView::AboutView() : brls::Box(brls::Axis::COLUMN) {
     description->setMarginBottom(12);
     addLabel(summary, tr("pipensx/about/scan_hint"),
              theme::kFontCaption, theme::textSecondary());
+    const bool hasAction = static_cast<bool>(onShowWhatsNew);
+    if (onShowWhatsNew) {
+        auto* btnRow = new brls::Box(brls::Axis::ROW);
+        btnRow->setMarginTop(14);
+        auto* whatsNewBtn = new theme::Button();
+        whatsNewBtn->setStyle(&brls::BUTTONSTYLE_PRIMARY);
+        whatsNewBtn->setText(tr("pipensx/onboarding/about_button"));
+        whatsNewBtn->registerClickAction(
+            [cb = std::move(onShowWhatsNew)](brls::View*) {
+                cb();
+                return true;
+            });
+        btnRow->addView(whatsNewBtn);
+        summary->addView(btnRow);
+    }
     hero->addView(summary);
     content->addView(hero);
 
@@ -151,7 +167,9 @@ AboutView::AboutView() : brls::Box(brls::Axis::COLUMN) {
     // Nothing inside can take focus. NATURAL mode returns the content box
     // anyway, giveFocus ignores it, and the previous tab's highlight stays.
     // CENTERED returns this frame; its own highlight is already hidden.
-    scroll->setScrollingBehavior(brls::ScrollingBehavior::CENTERED);
+    scroll->setScrollingBehavior(hasAction
+                                     ? brls::ScrollingBehavior::NATURAL
+                                     : brls::ScrollingBehavior::CENTERED);
     scroll->setContentView(content);
     addView(scroll);
 }

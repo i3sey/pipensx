@@ -1262,10 +1262,10 @@ static void test_utp_mse_fallback_and_choke_release(void) {
     t.utp = NULL;
     torrent_tick(&t);
     assert(t.peers[0] == NULL && t.num_peers == 0);
-    assert(t.qsize == 1);
-    assert(t.queue[t.qhead].ip == addr.sin_addr.s_addr);
-    assert(t.queue[t.qhead].port == addr.sin_port);
-    assert(t.queue[t.qhead].no_mse == 1 && t.queue[t.qhead].use_utp == 1);
+    assert(t.utp_qsize == 1);
+    assert(t.utp_queue[t.utp_qhead].ip == addr.sin_addr.s_addr);
+    assert(t.utp_queue[t.utp_qhead].port == addr.sin_port);
+    assert(t.utp_queue[t.utp_qhead].no_mse == 1 && t.utp_queue[t.utp_qhead].use_utp == 1);
     assert(!blocklist_blocked(&t, addr.sin_addr.s_addr, addr.sin_port, now_ms()));
 
     /* 2. μTP non-FAST peer sending MSG_CHOKE must release queued requests immediately. */
@@ -1588,7 +1588,135 @@ static void test_prefer_mse_option(void) {
     assert(ctx.use_mse == 1);
 }
 
+/* BUG-110: uTP retries must never starve fresh TCP peers when MAX_UTP_PEERS
+   is reached, blind holepunch must not spray when preferred==NULL, and a sole
+   choking seeder must not be evicted/blocklisted while free peer slots exist. */
+static void test_bug110_queues_holepunch_choke_and_utp_recovery(void) {
+    /* 1. Separate TCP and uTP queues: saturate MAX_UTP_PEERS and fill utp_queue,
+          then verify try_connect still pops and dials TCP entries. */
+    {
+        torrent_t t = {0};
+        piece_mgr_t pm = {0};
+        uint8_t avail = 0, have = 0;
+        pm.num_pieces = 1; pm.available_bf = &avail; pm.have_bf = &have;
+        t.pm = &pm;
+        t.mi.num_pieces = 1; t.mi.piece_length = 16384; t.mi.total_length = 16384;
+        t.utp = (utp_context*)(uintptr_t)1;
+        peer_ctx_t ctx; fill_ctx(&t, &ctx);
+        for (int i = 0; i < MAX_UTP_PEERS; ++i) {
+            struct sockaddr_in a = {0};
+            a.sin_family = AF_INET;
+            a.sin_addr.s_addr = htonl(0x08080100u + (uint32_t)i);
+            a.sin_port = htons(6881);
+            t.peers[i] = peer_create_utp(NULL, a, &ctx);
+            assert(t.peers[i]);
+            t.peers[i]->state = PS_CONNECTING;
+            t.num_peers++;
+        }
+        assert(count_utp_peers(&t) == MAX_UTP_PEERS);
+        for (int i = 0; i < 16; ++i)
+            assert(queue_insert(&t, htonl(0x08080200u + (uint32_t)i), htons(6881), 1, 0, 1));
+        assert(t.utp_qsize == 16 && t.qsize == 0);
+        /* With no TCP entries and uTP slots full, try_connect returns 0 cleanly. */
+        assert(try_connect(&t) == 0);
+        assert(t.utp_qsize == 16);
+        /* Adding a TCP peer MUST be consumed immediately despite 16 uTP retries. */
+        assert(queue_push(&t, htonl(0x08080808u), htons(6881)));
+        assert(t.qsize == 1);
+        assert(try_connect(&t) == 1);
+        assert(t.qsize == 0);
+        assert(t.utp_qsize == 16);
+        for (int i = 0; i < MAX_ACTIVE_PEERS; ++i)
+            if (t.peers[i]) peer_destroy(t.peers[i]);
+    }
+
+    /* 2. Blind holepunch forbidden when preferred == NULL (no PEX route). */
+    {
+        torrent_t t = {0};
+        int fds[2];
+        assert(socketpair(AF_UNIX, SOCK_STREAM, 0, fds) == 0);
+        peer_t active = {0};
+        active.fd = fds[0];
+        active.state = PS_ACTIVE;
+        active.holepunch_enabled = 1;
+        active.peer_ext_holepunch = 7;
+        active.addr.sin_addr.s_addr = htonl(0x01010101u);
+        active.addr.sin_port = htons(6881);
+        t.utp = (utp_context*)(uintptr_t)1;
+        t.peers[0] = &active;
+        t.num_peers = 1;
+        request_holepunch(&t, htonl(0x09090909u), htons(6881), now_ms());
+        uint8_t buf[32];
+        assert(recv(fds[1], buf, sizeof(buf), MSG_DONTWAIT) == -1);
+        assert(!holepunch_pending(&t, htonl(0x09090909u), htons(6881), now_ms()));
+        close(fds[0]); close(fds[1]);
+    }
+
+    /* 3. Single choking seeder is NOT evicted or blocklisted when free slots exist. */
+    {
+        torrent_t t = {0};
+        piece_mgr_t pm = {0};
+        uint8_t avail = 0, have = 0;
+        pm.num_pieces = 1; pm.available_bf = &avail; pm.have_bf = &have;
+        t.pm = &pm;
+        t.listen_fd = INVALID_SOCK;
+        t.utp_fd = INVALID_SOCK;
+        t.mi.num_pieces = 1; t.mi.piece_length = 16384; t.mi.total_length = 16384;
+        t.last_tracker_ms = now_ms();
+        t.speed_time_ms = now_ms();
+        t.last_connect_ms = now_ms();
+        peer_ctx_t ctx; fill_ctx(&t, &ctx);
+        struct sockaddr_in a = {0};
+        a.sin_family = AF_INET;
+        a.sin_addr.s_addr = htonl(0x08080404u);
+        a.sin_port = htons(6881);
+        peer_t *seeder = peer_create_utp(NULL, a, &ctx);
+        assert(seeder);
+        seeder->state = PS_ACTIVE;
+        seeder->am_choked = 1;
+        seeder->connect_time_ms = now_ms() - 120000ULL;
+        seeder->choked_since_ms = now_ms() - 120000ULL;
+        seeder->last_recv_ms = now_ms();
+        seeder->downloaded = 1024 * 1024;
+        t.peers[0] = seeder;
+        t.num_peers = 1;
+        assert(queue_push(&t, htonl(0x09090909u), htons(6881)));
+        torrent_tick(&t);
+        assert(t.peers[0] == seeder && t.num_peers == 1);
+        assert(!blocklist_blocked(&t, a.sin_addr.s_addr, a.sin_port, now_ms()));
+        peer_destroy(seeder);
+    }
+
+    /* 4. utp_cb_sendto flags utp_fd_dead on EBADF/EPIPE rather than silently ignoring. */
+    {
+        torrent_t t = {0};
+        utp_context *ctx = utp_init(2);
+        assert(ctx);
+        utp_context_set_userdata(ctx, &t);
+        int tmpfd = socket(AF_INET, SOCK_DGRAM, 0);
+        assert(tmpfd >= 0);
+        close(tmpfd); /* closed fd forces EBADF */
+        t.utp_fd = tmpfd;
+        t.utp_fd_dead = 0;
+        struct sockaddr_in dst = {0};
+        dst.sin_family = AF_INET;
+        dst.sin_addr.s_addr = htonl(0x7F000001u);
+        dst.sin_port = htons(9);
+        uint8_t payload[4] = {1, 2, 3, 4};
+        utp_callback_arguments a = {0};
+        a.context = ctx;
+        a.buf = payload;
+        a.len = sizeof(payload);
+        a.address = (const struct sockaddr*)&dst;
+        a.address_len = sizeof(dst);
+        utp_cb_sendto(&a);
+        assert(t.utp_fd_dead == 1);
+        utp_destroy(ctx);
+    }
+}
+
 int main(void) {
+    test_bug110_queues_holepunch_choke_and_utp_recovery();
     test_prefer_mse_option();
     test_pex_routes_holepunch_to_source();
     test_utp_bind_failure_preserves_transport();

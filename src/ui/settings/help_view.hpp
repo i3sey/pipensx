@@ -62,12 +62,12 @@ public:
         auto* content = new brls::Box(brls::Axis::COLUMN);
         content->setPadding(24, 34, 24, 34);
         const char* rows[][2] = {
-            {"pipensx/help/home_title", "pipensx/help/home_body"},
-            {"pipensx/help/tabs_title", "pipensx/help/tabs_body"},
+            {"pipensx/help/sources_title", "pipensx/help/sources_body"},
+            {"pipensx/help/native_title", "pipensx/help/native_body"},
+            {"pipensx/help/updates_title", "pipensx/help/updates_body"},
             {"pipensx/help/grid_title", "pipensx/help/grid_body"},
-            {"pipensx/help/search_title", "pipensx/help/search_body"},
             {"pipensx/help/web_title", "pipensx/help/web_body"},
-            {"pipensx/help/exit_title", "pipensx/help/exit_body"},
+            {"pipensx/help/controls_title", "pipensx/help/controls_body"},
         };
         for (size_t i = 0; i < 6; i += 2) {
             auto* cardRow = new brls::Box(brls::Axis::ROW);

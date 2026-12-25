@@ -5,6 +5,7 @@
 #include "curl_https.hpp"
 #include "magnet_resolver.hpp"
 #include "snapshot_zstd.hpp"
+#include "switch_clock_sync.hpp"
 
 extern "C" {
 #include "../core/sha1.h"
@@ -311,6 +312,8 @@ bool httpGetWithEtag(const std::string& url, std::string& body, std::string& err
     curlApplyTrustedSsl(curl);
     curlPinHttpsOnly(curl);
     curl_easy_setopt(curl, CURLOPT_HTTP_VERSION, CURL_HTTP_VERSION_1_1);
+    char curlErrBuf[CURL_ERROR_SIZE] {};
+    curl_easy_setopt(curl, CURLOPT_ERRORBUFFER, curlErrBuf);
     if (progress)
         progress(-1.0f);
     CURLcode result = curl_easy_perform(curl);
@@ -333,9 +336,20 @@ bool httpGetWithEtag(const std::string& url, std::string& body, std::string& err
         buffer.overflow) {
         if (buffer.overflow)
             error = "Catalog download exceeded the size limit.";
-        else if (result != CURLE_OK)
+        else if (result != CURLE_OK) {
             error = formatCatalogCurlError(static_cast<int>(result));
-        else
+            if (result == CURLE_PEER_FAILED_VERIFICATION ||
+                result == CURLE_SSL_CACERT ||
+                isCatalogTlsCertificateError(error)) {
+                const SwitchClockSnapshot snap = logSwitchTlsFailureDiagnostics(
+                    url, static_cast<int>(result),
+                    curlErrBuf[0] ? std::string(curlErrBuf)
+                                  : std::string(curl_easy_strerror(result)));
+                if (snap.networkClockDesynced) {
+                    error += " [" + formatClockDiagnosticSummary(snap) + "]";
+                }
+            }
+        } else
             error = "Catalog server returned HTTP " + std::to_string(status) +
                     ".";
         return false;
@@ -808,8 +822,9 @@ std::string formatCatalogCurlError(int curlCode) {
     std::string message = std::string("Catalog network error: ") +
                           curl_easy_strerror(code);
     if (code == CURLE_PEER_FAILED_VERIFICATION || code == CURLE_SSL_CACERT) {
-        message += ". Check Switch date and time "
-                   "(System Settings -> System -> Date and Time / NTP sync).";
+        message += ". Sync NetworkSystemClock via NTP (built-in NTP sync or "
+                   "QuickNTP/DBI; manual System Settings -> System -> Date and Time "
+                   "does not update NetworkSystemClock).";
     }
     return message;
 }

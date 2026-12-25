@@ -14,11 +14,13 @@
 #include "app/download_list_refresh.hpp"
 #include "app/download_manager.hpp"
 #include "app/game_metadata_service.hpp"
+#include "app/native_install_service.hpp"
 #include "app/storage_manager.hpp"
 #include "app/switch_deploy.hpp"
 #include "ui/common/message_cells.hpp"
 #include "ui/common/ui_helpers.hpp"
 #include "ui/debrid_ui.hpp"
+#include "ui/downloads/native_downloads_view.hpp"
 #include "ui/i18n.hpp"
 #include "ui/pending_debrid_view.hpp"
 #include "ui/theme.hpp"
@@ -27,6 +29,28 @@
 #include "ui/downloads/file_picker.hpp"
 
 namespace pipensx::ui {
+
+class NativeDownloadsActivity : public brls::Activity {
+public:
+    NativeDownloadsActivity(AppSettings* settings,
+                            CatalogService* catalog,
+                            GameMetadataService* metadata)
+        : settings_(settings), catalog_(catalog), metadata_(metadata) {}
+
+    brls::View* createContentView() override {
+        auto* view = new NativeDownloadsView(settings_, catalog_, metadata_);
+        auto* frame = new brls::AppletFrame(view);
+        frame->setHeaderVisibility(brls::Visibility::VISIBLE);
+        frame->setFooterVisibility(brls::Visibility::VISIBLE);
+        frame->setTitle(tr("pipensx/eshop/downloads_title"));
+        return frame;
+    }
+
+private:
+    AppSettings* settings_ = nullptr;
+    CatalogService* catalog_ = nullptr;
+    GameMetadataService* metadata_ = nullptr;
+};
 
 class MainView;
 
@@ -148,6 +172,56 @@ public:
         summary_->setTextColor(theme::textSecondary());
         addView(summary_);
 
+        nativeBanner_ = new brls::Box(brls::Axis::ROW);
+        nativeBanner_->setFocusable(true);
+        nativeBanner_->setAlignItems(brls::AlignItems::CENTER);
+        nativeBanner_->setMargins(0, 32, 10, 32);
+        nativeBanner_->setPadding(12, 18, 12, 18);
+        nativeBanner_->setCornerRadius(theme::kRadiusSmall);
+        nativeBanner_->setHighlightCornerRadius(theme::kRadiusSmall);
+        nativeBanner_->setBackgroundColor(theme::panel());
+        nativeBanner_->setBorderColor(nvgTransRGBA(theme::success(), 130));
+        nativeBanner_->setBorderThickness(1.5f);
+        nativeBanner_->setVisibility(brls::Visibility::GONE);
+        {
+            auto* textCol = new brls::Box(brls::Axis::COLUMN);
+            textCol->setFocusable(false);
+            textCol->setGrow(1.0f);
+            textCol->setShrink(1.0f);
+            textCol->setMinWidth(0.0f);
+
+            auto* bannerTitle = new brls::Label();
+            bannerTitle->setText(tr("pipensx/downloads/native_banner_title"));
+            bannerTitle->setFontSize(theme::kFontSmall);
+            bannerTitle->setTextColor(theme::success());
+            bannerTitle->setSingleLine(true);
+            textCol->addView(bannerTitle);
+
+            nativeBannerDetail_ = new brls::Label();
+            nativeBannerDetail_->setFontSize(theme::kFontCaption);
+            nativeBannerDetail_->setTextColor(theme::textSecondary());
+            nativeBannerDetail_->setSingleLine(true);
+            nativeBannerDetail_->setMarginTop(3);
+            textCol->addView(nativeBannerDetail_);
+            nativeBanner_->addView(textCol);
+
+            auto* openChip = new brls::Label();
+            openChip->setText(tr("pipensx/downloads/native_banner_action"));
+            openChip->setFontSize(theme::kFontCaption);
+            openChip->setTextColor(theme::accent());
+            openChip->setMarginLeft(14);
+            openChip->setShrink(0.0f);
+            nativeBanner_->addView(openChip);
+        }
+        nativeBanner_->registerClickAction([this](brls::View*) {
+            brls::Application::pushActivity(
+                new NativeDownloadsActivity(settings_, catalog_, metadata_));
+            return true;
+        });
+        nativeBanner_->addGestureRecognizer(
+            new brls::TapGestureRecognizer(nativeBanner_));
+        addView(nativeBanner_);
+
         recycler_ = new SmoothRecyclerFrame();
         recycler_->setGrow(1);
         recycler_->setPadding(6, 32, 6, 32);
@@ -176,11 +250,15 @@ public:
                 timer_.setPeriod(750);
             }
         });
+        nativeTimer_.setCallback([this] { probeNativeBannerAsync(); });
     }
 
     brls::View* getDefaultFocus() override {
         if (recycler_ && !tasks_.empty())
             return recycler_->getDefaultFocus();
+        if (nativeBanner_ &&
+            nativeBanner_->getVisibility() == brls::Visibility::VISIBLE)
+            return nativeBanner_;
         return addButton_;
     }
 
@@ -189,16 +267,20 @@ public:
         updateCloudCacheButton();
         updateScreenButton();
         startRefreshing();
+        probeNativeBannerAsync();
+        nativeTimer_.start(4000);
     }
 
     void willDisappear(bool resetState) override {
         timer_.stop();
+        nativeTimer_.stop();
         brls::Box::willDisappear(resetState);
     }
 
     ~MainView() override {
         alive_->store(false);
         timer_.stop();
+        nativeTimer_.stop();
     }
 
     void openDetails(const std::string& taskId) {
@@ -910,6 +992,68 @@ private:
         logRefresh(true, true);
     }
 
+    void probeNativeBannerAsync() {
+        if (!nativeBanner_ || nativeProbeInFlight_ || isEshopAppletMode())
+            return;
+        if (!settings_ || !settings_->get().nativeBackgroundInstall) {
+            if (nativeBanner_->getVisibility() != brls::Visibility::GONE) {
+                if (brls::Application::getCurrentFocus() == nativeBanner_ &&
+                    addButton_)
+                    brls::Application::giveFocus(addButton_);
+                nativeBanner_->setVisibility(brls::Visibility::GONE);
+            }
+            return;
+        }
+        nativeProbeInFlight_ = true;
+        auto alive = alive_;
+        brls::async([this, alive] {
+            NativeInstallService svc;
+            NativeSysmoduleLiveStatus live{};
+            std::string err;
+            const bool ok = svc.probeLiveStatus(live, err) && live.reachable;
+            brls::sync([this, alive, ok, live = std::move(live)]() {
+                if (!alive->load())
+                    return;
+                nativeProbeInFlight_ = false;
+                const size_t total = live.pinnedTasks;
+                const bool streaming = live.activeStreams > 0;
+                const bool hasAny = ok && (streaming || total > 0);
+                if (!hasAny) {
+                    if (nativeBanner_->getVisibility() != brls::Visibility::GONE) {
+                        if (brls::Application::getCurrentFocus() == nativeBanner_ &&
+                            addButton_)
+                            brls::Application::giveFocus(addButton_);
+                        nativeBanner_->setVisibility(brls::Visibility::GONE);
+                    }
+                    return;
+                }
+                std::string detail;
+                if (streaming) {
+                    const uint64_t done = live.activeBytes;
+                    const uint64_t tot = live.activeTotal;
+                    if (tot > 0) {
+                        const int pct = static_cast<int>(
+                            std::min<uint64_t>(100, (done * 100) / tot));
+                        detail = tr("pipensx/downloads/native_banner_streaming",
+                                    pct, formatSpeed(live.activeSpeedBps));
+                    } else {
+                        detail = tr("pipensx/eshop/downloads_streaming");
+                    }
+                    if (total > 1) {
+                        detail += "  ·  " +
+                                  tr("pipensx/downloads/native_banner_queued",
+                                     total);
+                    }
+                } else {
+                    detail = tr("pipensx/downloads/native_banner_queued", total);
+                }
+                if (nativeBannerDetail_)
+                    nativeBannerDetail_->setText(detail);
+                nativeBanner_->setVisibility(brls::Visibility::VISIBLE);
+            });
+        });
+    }
+
     DownloadManager* manager_;
     GameMetadataService* metadata_;
     AppSettings* settings_;
@@ -917,6 +1061,10 @@ private:
     CatalogService* catalog_;
     EmptyStateView* emptyState_ = nullptr;
     brls::Label* summary_ = nullptr;
+    brls::Box* nativeBanner_ = nullptr;
+    brls::Label* nativeBannerDetail_ = nullptr;
+    brls::RepeatingTimer nativeTimer_;
+    bool nativeProbeInFlight_ = false;
     brls::RecyclerFrame* recycler_ = nullptr;
     brls::Box* recyclerHost_ = nullptr;
     DownloadDataSource* dataSource_;

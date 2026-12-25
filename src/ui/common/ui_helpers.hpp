@@ -18,7 +18,9 @@ extern "C" {
 }
 #include "app/app_settings.hpp"
 #include "app/catalog_service.hpp"
+#include "app/catalog_urls.hpp"
 #include "app/download_manager.hpp"
+#include "app/switch_clock_sync.hpp"
 #include "app/task_actions.hpp"
 #include "app/game_metadata_service.hpp"
 #include "app/installed_title_service.hpp"
@@ -62,6 +64,81 @@ inline std::string storageMeterHeader(
 }
 
 inline std::atomic<uint32_t> gCatalogTempSerial{0};
+inline std::atomic<bool> gUiShuttingDown{false};
+
+// BUG-104: Mirror preference for community collections follows the active
+// RU/Global catalog source/locale so RU users hit jsDelivr -> GitLab first.
+inline bool shouldPreferRuCollectionsMirror(const AppSettingsData& vals,
+                                            const std::string& appLocale) {
+    if (vals.catalogSourceUrl == kCatalogGitLabBaseUrl ||
+        vals.catalogSourceUrl == kCatalogGitVerseBaseUrl)
+        return true;
+    const std::string eff = effectiveCatalogSourceUrl(
+        vals.catalogSourceUrl, vals.language, appLocale);
+    return eff.find("RU_catalog.json") != std::string::npos ||
+           eff.rfind(kCatalogGitLabBaseUrl, 0) == 0 ||
+           eff.rfind(kCatalogGitVerseBaseUrl, 0) == 0;
+}
+
+// BUG-112 (#143): Actionable SSL / NetworkSystemClock diagnostic dialog with
+// an async one-button NTP sync action that updates TimeType_NetworkSystemClock
+// without ever disabling TLS certificate verification.
+inline void showSslClockFixDialog(const std::string& /*errorDetail*/,
+                                  std::function<void()> onRetry = {}) {
+    const SwitchClockSnapshot snap = pipensx::querySwitchClockSnapshot();
+    const std::string summary = pipensx::formatClockDiagnosticSummary(snap);
+    std::string body = tr("pipensx/catalog/tls_cert_hint");
+    if (!summary.empty()) {
+        body += "\n\n";
+        body += summary;
+    }
+
+    auto* box = new brls::Box(brls::Axis::COLUMN);
+    box->setMaxWidth(640);
+    box->setAlignSelf(brls::AlignSelf::CENTER);
+    box->setPadding(
+        brls::Application::getStyle()["brls/dialog/paddingTopBottom"],
+        brls::Application::getStyle()["brls/dialog/paddingLeftRight"],
+        brls::Application::getStyle()["brls/dialog/paddingTopBottom"],
+        brls::Application::getStyle()["brls/dialog/paddingLeftRight"]);
+    auto* label = new brls::Label();
+    label->setFontSize(theme::kFontSmall);
+    label->setHorizontalAlign(brls::HorizontalAlign::CENTER);
+    label->setSingleLine(false);
+    label->setText(body);
+    box->addView(label);
+
+    auto* dlg = new brls::Dialog(box);
+    dlg->addButton(tr("pipensx/common/close"), [] {});
+    dlg->addButton(tr("pipensx/network/sync_clock_ntp"),
+                   [onRetry = std::move(onRetry)]() mutable {
+                       brls::Application::notify(
+                           tr("pipensx/network/syncing_clock"));
+                       brls::async([onRetry = std::move(onRetry)]() mutable {
+                           const NtpSyncResult res =
+                               pipensx::syncSwitchNetworkClockNtp();
+                           brls::sync([res, onRetry = std::move(onRetry)] {
+                               if (gUiShuttingDown.load(
+                                       std::memory_order_relaxed))
+                                   return;
+                               if (res.ok) {
+                                   brls::Application::notify(
+                                       tr("pipensx/network/sync_clock_ok",
+                                          res.formattedUtc, res.server));
+                                   if (onRetry)
+                                       onRetry();
+                               } else {
+                                   brls::Application::notify(
+                                       tr("pipensx/network/sync_clock_failed",
+                                          res.error.empty()
+                                              ? tr("pipensx/common/unknown")
+                                              : res.error));
+                               }
+                           });
+                       });
+                   });
+    dlg->open();
+}
 inline constexpr const char* TelemetryFlagPath =
     "sdmc:/switch/pipensx/throughput_telemetry.enabled";
 inline constexpr const char* SettingsPath =

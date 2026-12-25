@@ -81,6 +81,14 @@ NcaVerifyFailure verifyEncryptedNcaHeader(
     const std::string& ncaName,
     const uint8_t* overrideModulus = nullptr);
 
+// Extracts NCA keyGeneration = max(decrypted[0x206], decrypted[0x220]) from
+// an encrypted 0x400-byte NCA header prefix using headerKey. Returns true when
+// the decrypted header has a valid NCA magic ("NCA3"/"NCA2"/"NCA0").
+bool extractNcaKeyGeneration(
+    const uint8_t encryptedHeader[kNcaHeaderVerifyBytes],
+    const NcaHeaderKey& headerKey,
+    uint8_t& outKeyGeneration);
+
 const char* ncaVerifyModeName(NcaVerifyMode mode);
 
 } // namespace pipensx::install

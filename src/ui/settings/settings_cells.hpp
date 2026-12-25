@@ -41,6 +41,8 @@ inline brls::DetailCell* actionCell(const std::string& title,
                                     std::function<void()> callback) {
     auto* cell = new brls::DetailCell();
     cell->setText(title);
+    if (cell->title)
+        cell->title->setMarginRight(16);
     cell->setDetailText(detail);
     cell->registerClickAction([callback = std::move(callback)](brls::View*) {
         callback();

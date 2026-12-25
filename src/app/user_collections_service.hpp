@@ -44,6 +44,25 @@ struct CommunityCollection {
     int64_t updatedAt = 0;
 };
 
+enum class CommunityRefreshSource : uint8_t {
+    None = 0,
+    PrimaryCdn,
+    Mirror,
+    LiveWorker,
+    CacheOnly,
+};
+
+inline const char* communityRefreshSourceName(CommunityRefreshSource source) {
+    switch (source) {
+        case CommunityRefreshSource::None: return "none";
+        case CommunityRefreshSource::PrimaryCdn: return "primary_cdn";
+        case CommunityRefreshSource::Mirror: return "mirror";
+        case CommunityRefreshSource::LiveWorker: return "live_worker";
+        case CommunityRefreshSource::CacheOnly: return "cache_only";
+    }
+    return "none";
+}
+
 // Manages local user collections (<rootPath>/user_collections.json), portable
 // JSON import/export (<rootPath>/collections/<id>.json), cached community
 // index (<rootPath>/catalog/collections/community_index.json), and signed
@@ -74,6 +93,7 @@ public:
 
     struct HttpResult {
         long status = 0;
+        int curlCode = 0;
         std::string body;
         std::string etag;
         std::string error;
@@ -84,13 +104,25 @@ public:
     explicit UserCollectionsService(std::string rootPath,
                                     IdentityService* identity = nullptr);
 
-    // Override endpoints (used by unit tests).
+    // Override endpoints (used by unit tests). Clears default CDN list so
+    // legacy 2-endpoint tests exercise apiBaseUrl -> mirrorUrl directly;
+    // call setCdnIndexUrls() to test CDN-first order.
     void setEndpoints(std::string apiBaseUrl, std::string mirrorUrl);
+    // Override CDN-first index URLs (jsDelivr, raw GitHub, etc.).
+    void setCdnIndexUrls(std::vector<std::string> urls);
+    // When true (e.g. RU catalog mirror selected), prefer GitLab mirror ahead
+    // of raw.githubusercontent.com after jsDelivr.
+    void setPreferRuMirror(bool preferRu);
+    // Ordered read URLs that refreshCommunityIndex() will try.
+    std::vector<std::string> communityIndexUrls() const;
     // Override outbound HTTP transport (used by unit tests).
     void setHttpTransport(HttpTransport transport);
 
     std::string apiBaseUrl() const;
     std::string mirrorUrl() const;
+    CommunityRefreshSource lastRefreshSource() const;
+    bool lastRefreshUsedFallback() const;
+    std::string lastRefreshError() const;
     const std::string& path() const { return path_; }
     const std::string& communityCachePath() const { return communityCachePath_; }
     const std::string& collectionsDir() const { return collectionsDir_; }
@@ -283,7 +315,9 @@ private:
 
     mutable std::mutex mutex_;
     std::string apiBaseUrl_;
+    std::vector<std::string> cdnUrls_;
     std::string mirrorUrl_;
+    bool preferRuMirror_ = false;
     HttpTransport httpTransport_;
 
     std::vector<UserCollection> localCollections_;
@@ -293,6 +327,9 @@ private:
     std::vector<CommunityCollection> communityCollections_;
     int64_t communityGeneratedAt_ = 0;
     std::string communityEtag_;
+    std::string communityEtagUrl_;
+    CommunityRefreshSource lastRefreshSource_ = CommunityRefreshSource::None;
+    std::string lastRefreshError_;
     uint64_t generation_ = 0;
 };
 

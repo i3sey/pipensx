@@ -1,4 +1,5 @@
 #include "content_meta.hpp"
+#include "hos_compat.hpp"
 #include "install_backend.hpp"
 
 #ifndef __SWITCH__
@@ -183,9 +184,29 @@ public:
         }
     }
 
+    void setHosCompatibilityCheck(
+        HosCompatWarnCallback onWarn,
+        unsigned hosMajor = 0, unsigned hosMinor = 0, unsigned hosMicro = 0) override {
+        hosWarnCallback_ = std::move(onWarn);
+        hosOverrideMajor_ = hosMajor;
+        hosOverrideMinor_ = hosMinor;
+        hosOverrideMicro_ = hosMicro;
+    }
+
+    uint32_t observedRequiredSystemVersion() const override {
+        return observedRequiredSystemVersion_;
+    }
+
+    uint8_t observedKeyGeneration() const override {
+        return observedKeyGeneration_;
+    }
+
     bool beginPackage(const std::string& taskId,
                       const std::string& packageName) override {
         rollbackPackage();
+        error_.clear();
+        observedRequiredSystemVersion_ = 0;
+        observedKeyGeneration_ = 0;
         packageName_ = packageName;
         packageApplicationId_ = titleIdInName(packageName);
         directory_ = root_ + "/install-sim/" + taskId + "-" +
@@ -242,8 +263,7 @@ public:
             error_ = "Unable to write PC installation file.";
             return false;
         }
-        if (currentIsNca_ && verifyMode_ != NcaVerifyMode::Off &&
-            !verifyOverrideApproved_ && !headerChecked_ &&
+        if (currentIsNca_ && !headerChecked_ &&
             writtenFile_ == headerBufFilled_ &&
             headerBufFilled_ < kNcaHeaderVerifyBytes) {
             const size_t take = std::min(size,
@@ -252,7 +272,11 @@ public:
             headerBufFilled_ += take;
             if (headerBufFilled_ == kNcaHeaderVerifyBytes) {
                 headerChecked_ = true;
-                if (!verifyBufferedNcaHeader())
+                if (!checkBufferedNcaKeyGeneration())
+                    return false;
+                if (verifyMode_ != NcaVerifyMode::Off &&
+                    !verifyOverrideApproved_ &&
+                    !verifyBufferedNcaHeader())
                     return false;
             }
         }
@@ -546,6 +570,41 @@ private:
         return true;
     }
 
+    bool checkBufferedNcaKeyGeneration() {
+        if (benchmarkMode_)
+            return true;
+        if (!headerKeyLoaded_ && !headerKeyOverrideSet_) {
+            std::string keyErr;
+            headerKeyLoaded_ = true;
+            loadDefaultHeaderKey(headerKey_, keyErr);
+        }
+        if (!headerKey_.valid)
+            return true;
+        uint8_t kg = 0;
+        if (!extractNcaKeyGeneration(headerBuf_.data(), headerKey_, kg))
+            return true;
+        if (kg > observedKeyGeneration_)
+            observedKeyGeneration_ = kg;
+        if (hosOverrideMajor_ == 0)
+            return true;
+        const uint8_t maxKg =
+            maxNcaKeyGenForHos(hosOverrideMajor_, hosOverrideMinor_, hosOverrideMicro_);
+        if (kg > 1 && kg < 64 && kg > maxKg) {
+            const uint32_t minHos = minHosVersionForNcaKeyGen(kg);
+            if (minHos > observedRequiredSystemVersion_)
+                observedRequiredSystemVersion_ = minHos;
+            const std::string reqText = formatHosSystemVersion(minHos);
+            const std::string curText =
+                formatHosVersionTriple(hosOverrideMajor_, hosOverrideMinor_, hosOverrideMicro_);
+            error_ = "Requires Horizon OS " +
+                     (reqText.empty() ? std::string("newer") : reqText) +
+                     " or newer (console is " + curText +
+                     ", key generation " + std::to_string(kg) + ").";
+            return false;
+        }
+        return true;
+    }
+
     bool verifyBufferedNcaHeader() {
         if (!headerKeyLoaded_ && !headerKeyOverrideSet_) {
             std::string keyErr;
@@ -605,6 +664,12 @@ private:
     std::array<uint8_t, 256> rsaModulusOverride_ {};
     bool rsaModulusOverrideSet_ = false;
     bool verifyOverrideApproved_ = false;
+    HosCompatWarnCallback hosWarnCallback_;
+    unsigned hosOverrideMajor_ = 0;
+    unsigned hosOverrideMinor_ = 0;
+    unsigned hosOverrideMicro_ = 0;
+    uint32_t observedRequiredSystemVersion_ = 0;
+    uint8_t observedKeyGeneration_ = 0;
     std::array<uint8_t, kNcaHeaderVerifyBytes> headerBuf_ {};
     size_t headerBufFilled_ = 0;
     bool headerChecked_ = false;

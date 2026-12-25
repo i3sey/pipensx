@@ -138,6 +138,7 @@ void testMissingFileUsesSafeDefaults() {
     assert(values.alldebridApiKey.empty());
     assert(values.debridProvider == DebridProviderKind::TorBox);
     assert(!values.firstRunCompleted);
+    assert(values.onboardingVersionSeen == 0);
     // Fresh install gets a random companion PIN so mutations are never open.
     assert(values.webServerPin.size() == 6);
     assert(pipensx::isValidWebPin(values.webServerPin));
@@ -181,6 +182,7 @@ void testUpdatePersistsEveryPublicSetting() {
         "https://cdn.example.com/repo/switch_games.json";
     changed.debridProvider = DebridProviderKind::TorrServer;
     changed.firstRunCompleted = true;
+    changed.onboardingVersionSeen = 2;
     assert(settings.update(changed, error));
 
     AppSettings restored(SettingsPath, LegacyPath);

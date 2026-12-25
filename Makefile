@@ -36,11 +36,14 @@ switch:
 	CMAKE_BIN="$(CMAKE_BIN)" \
 	PIPENSX_METADATA_INDEX="$(PIPENSX_METADATA_INDEX)" \
 	PIPENSX_BUNDLE_CATALOG="$(PIPENSX_BUNDLE_CATALOG)" \
+	PIPENSX_ENABLE_TEST_API="$(PIPENSX_ENABLE_TEST_API)" \
 	$(MAKE) -f Makefile.switch
 
 switch-docker:
 	docker run --rm --pull=never --user "$$(id -u):$$(id -g)" \
-		-e DEVKITPRO=/opt/devkitpro -v "$(CURDIR):$(CURDIR)" -w "$(CURDIR)" \
+		-e DEVKITPRO=/opt/devkitpro \
+		-e PIPENSX_ENABLE_TEST_API="$(PIPENSX_ENABLE_TEST_API)" \
+		-v "$(CURDIR):$(CURDIR)" -w "$(CURDIR)" \
 		$(DOCKER_SWITCH_IMAGE) make switch
 
 compdb:

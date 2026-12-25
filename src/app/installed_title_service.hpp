@@ -1,5 +1,7 @@
 #pragma once
 
+#include <atomic>
+#include <condition_variable>
 #include <cstdint>
 #include <cstdio>
 #include <mutex>
@@ -39,6 +41,12 @@ public:
     explicit InstalledTitleService(std::string rootPath);
 
     bool refresh(std::string& error);
+    // Signals any in-flight or waiting refresh() calls to abort promptly during
+    // app shutdown (BUG-108). Safe to call from any thread.
+    void requestCancel();
+    bool isCancelRequested() const {
+        return cancelRequested_.load(std::memory_order_acquire);
+    }
     bool uninstall(const std::string& titleId, std::string& error);
     bool uninstall(const std::string& titleId, std::string& error,
                    std::string& refreshError);
@@ -101,6 +109,13 @@ private:
     std::string rootPath_;
     std::string iconRoot_;
     std::mutex refreshMutex_;
+    std::mutex refreshStateMutex_;
+    std::condition_variable refreshCv_;
+    bool refreshInFlight_ = false;
+    uint64_t refreshSeq_ = 0;
+    bool lastRefreshOk_ = false;
+    std::string lastRefreshError_;
+    std::atomic<bool> cancelRequested_{false};
     mutable std::mutex mutex_;
     std::vector<InstalledTitle> titles_;
     std::unordered_set<std::string> titleIds_;

@@ -352,6 +352,53 @@ void testBackendModes() {
         bool already = false;
         assert(resumed->commitPackage(already));
     }
+
+    // 9. BUG-096: extractNcaKeyGeneration + early HOS hard-block on NCA keygen
+    //    even when NcaVerifyMode::Off, preserving observedKeyGeneration and
+    //    observedRequiredSystemVersion across rollbackPackage().
+    {
+        std::array<uint8_t, kNcaHeaderVerifyBytes> plain {};
+        plain[0x200] = 'N'; plain[0x201] = 'C'; plain[0x202] = 'A'; plain[0x203] = '3';
+        plain[0x206] = 0x02;
+        plain[0x220] = 0x15; // master_key_14 -> HOS 21.0.0
+        std::array<uint8_t, kNcaHeaderVerifyBytes> enc {};
+        assert(encryptNcaHeaderPrefix(plain.data(), key.bytes, enc.data()));
+
+        uint8_t extractedKg = 0;
+        assert(extractNcaKeyGeneration(enc.data(), key, extractedKg));
+        assert(extractedKg == 0x15);
+
+        std::vector<uint8_t> nca21(enc.begin(), enc.end());
+        nca21.resize(0x800, 0x11);
+        const std::string nca21Name =
+            sha256Prefix16Hex(nca21.data(), nca21.size()) + ".nca";
+
+        // Console HOS 20.0.0 (max keygen 0x14) -> MUST hard-block keygen 0x15 even with Off!
+        auto backend = createInstallBackend(root);
+        backend->setNcaVerification(NcaVerifyMode::Off, {}, &key, nullptr);
+        backend->setHosCompatibilityCheck({}, 20, 0, 0);
+        assert(backend->beginPackage("t11", "Hos21Game.nsp"));
+        assert(backend->beginFile(nca21Name, nca21.size()));
+        assert(!backend->writeFile(nca21.data(), nca21.size()));
+        assert(backend->error().find("21.0.0") != std::string::npos);
+        assert(backend->observedKeyGeneration() == 0x15);
+        assert(backend->observedRequiredSystemVersion() == ((21u << 26)));
+        backend->rollbackPackage();
+        // Observed HOS values must survive rollbackPackage() for UI failure hints.
+        assert(backend->observedKeyGeneration() == 0x15);
+        assert(backend->observedRequiredSystemVersion() == ((21u << 26)));
+
+        // Console HOS 21.0.0 (max keygen 0x15) -> MUST allow keygen 0x15!
+        auto backend21 = createInstallBackend(root);
+        backend21->setNcaVerification(NcaVerifyMode::Off, {}, &key, nullptr);
+        backend21->setHosCompatibilityCheck({}, 21, 0, 0);
+        assert(backend21->beginPackage("t12", "Hos21Game.nsp"));
+        assert(backend21->beginFile(nca21Name, nca21.size()));
+        assert(backend21->writeFile(nca21.data(), nca21.size()));
+        assert(backend21->endFile());
+        bool already = false;
+        assert(backend21->commitPackage(already));
+    }
 }
 
 } // namespace

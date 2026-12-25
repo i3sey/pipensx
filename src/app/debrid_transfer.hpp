@@ -35,6 +35,8 @@ struct DebridProgress {
     bool recoveryBytePoint = false;
     uint64_t recoveryUnitBytes = 0;
     uint64_t recoveryUnitTotal = 0;
+    uint32_t observedRequiredSystemVersion = 0;
+    uint8_t observedKeyGeneration = 0;
 };
 
 struct DebridTaskSpec {
@@ -49,6 +51,7 @@ struct DebridTaskSpec {
     install::InstallStorageTarget installTarget;
     install::NcaVerifyMode ncaVerifyMode = install::NcaVerifyMode::Off;
     install::NcaVerifyWarnCallback ncaVerifyWarnCallback;
+    install::HosCompatWarnCallback hosCompatWarnCallback;
     TransferMode mode;
     std::vector<uint8_t> fileSelection;
     std::vector<std::pair<std::string, uint64_t>> selectionPaths;

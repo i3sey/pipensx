@@ -167,6 +167,36 @@ class CollectionsMirrorTests(unittest.TestCase):
                 self.assertTrue(changed)
                 upload.assert_called_once_with(path)
 
+    def test_output_writes_validated_index_to_file_and_dir_without_uploading(self):
+        upstream = json.dumps({
+            "schema_version": 1,
+            "generated_at": 1766000300,
+            "collections": [SAMPLE_COLLECTION],
+        }).encode()
+        with tempfile.TemporaryDirectory() as directory:
+            out_file = Path(directory) / "nested" / "index.json"
+            with patch.object(mirror, "download", return_value=upstream), \
+                 patch.object(mirror, "upload") as upload:
+                mirror.main(["--output", str(out_file)])
+                upload.assert_not_called()
+            self.assertTrue(out_file.is_file())
+            loaded = json.loads(out_file.read_text(encoding="utf-8"))
+            self.assertEqual(loaded["schema_version"], 1)
+            self.assertEqual(len(loaded["collections"]), 1)
+            self.assertEqual(loaded["collections"][0]["id"], SAMPLE_COLLECTION["id"])
+
+            out_dir = Path(directory) / "dir_out"
+            with patch.object(mirror, "download", return_value=upstream), \
+                 patch.object(mirror, "upload") as upload:
+                mirror.main(["--output", str(out_dir)])
+                upload.assert_not_called()
+            dir_file = out_dir / "index.json"
+            self.assertTrue(dir_file.is_file())
+            self.assertEqual(
+                dir_file.read_bytes(),
+                out_file.read_bytes(),
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

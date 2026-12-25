@@ -428,6 +428,27 @@ NcaVerifyFailure verifyEncryptedNcaHeader(
     return result;
 }
 
+bool extractNcaKeyGeneration(
+    const uint8_t encryptedHeader[kNcaHeaderVerifyBytes],
+    const NcaHeaderKey& headerKey,
+    uint8_t& outKeyGeneration) {
+    outKeyGeneration = 0;
+    if (!encryptedHeader || !headerKey.valid)
+        return false;
+    uint8_t decrypted[kNcaHeaderVerifyBytes] {};
+    if (!decryptNcaHeaderPrefix(encryptedHeader, headerKey.bytes, decrypted))
+        return false;
+    if (!isValidNcaMagic(decrypted + kHeaderBodyOffset))
+        return false;
+    const uint8_t kgOld = decrypted[0x206];
+    const uint8_t kgNew = decrypted[0x220];
+    const uint8_t kg = kgNew > kgOld ? kgNew : kgOld;
+    if (kg == 0xFF)
+        return false;
+    outKeyGeneration = kg;
+    return true;
+}
+
 const char* ncaVerifyModeName(NcaVerifyMode mode) {
     switch (mode) {
         case NcaVerifyMode::Off: return "off";

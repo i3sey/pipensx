@@ -4,8 +4,9 @@
 #include <stdint.h>
 #include <stddef.h>
 
-#define MAX_PIPELINE   256     /* one 4 MiB piece in flight per peer */
-#define MAX_PEERS     96
+#define MAX_PIPELINE     256     /* one 4 MiB piece in flight per peer */
+#define MAX_UPLOAD_QUEUE 256     /* incoming peer block requests without choking bursts */
+#define MAX_PEERS        96
 /* Disconnect after this many unsolicited / wrong-length PIECE frames. */
 #define MAX_UNSOLICITED_PIECES 8
 /* Remember recently expired/cancelled requests so their late PIECE frames
@@ -98,7 +99,7 @@ typedef struct peer {
     uint32_t sbuf_len;
     int      sbuf_corked;
     uint32_t upload_start, upload_end;
-    block_req_t uploads[64];
+    block_req_t uploads[MAX_UPLOAD_QUEUE];
     uint32_t upload_count;
     uint32_t missing_uploads;
     uint64_t uploaded;
@@ -137,6 +138,7 @@ typedef struct peer {
     int      supports_ext;    /* peer set extension bit */
 
     uint64_t connect_time_ms;
+    uint64_t choked_since_ms;
     uint64_t last_recv_ms;
     uint64_t last_send_ms;
     uint64_t last_piece_ms;
@@ -190,7 +192,8 @@ typedef struct {
     const uint8_t *peer_id;
     uint32_t       num_pieces;
     uint32_t       bf_bytes;   /* (num_pieces+7)/8 */
-    const uint8_t *our_bf;    /* our have-bitfield */
+    const uint8_t *our_bf;    /* our currently readable (available) bitfield */
+    const uint8_t *have_bf;   /* verified pieces (incl. evicted seed_cache pieces) */
     uint16_t       listen_port;
     int            use_mse;   /* attempt MSE/PE on outgoing connections */
     uint32_t       piece_length;

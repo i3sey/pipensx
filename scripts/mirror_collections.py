@@ -139,10 +139,18 @@ def prepare(output, source_url=DEFAULT_SOURCE_URL):
     parsed = validate_index(raw)
     canonical = (json.dumps(parsed, ensure_ascii=False, sort_keys=True, separators=(",", ":")) + "\n").encode("utf-8")
     digest = hashlib.sha256(canonical).hexdigest()
-    path = output / FILENAME
-    path.write_bytes(canonical)
+    output = Path(output)
+    if output.suffix.lower() == ".json":
+        output.parent.mkdir(parents=True, exist_ok=True)
+        path = output
+    else:
+        output.mkdir(parents=True, exist_ok=True)
+        path = output / FILENAME
+    tmp_path = path.with_name(path.name + ".tmp")
+    tmp_path.write_bytes(canonical)
+    os.replace(tmp_path, path)
     print(
-        f"{FILENAME}: {len(parsed['collections'])} collections, {len(canonical)} bytes, sha256={digest}",
+        f"{path.name}: {len(parsed['collections'])} collections, {len(canonical)} bytes, sha256={digest}",
         flush=True,
     )
     return parsed, path
@@ -197,17 +205,20 @@ def publish(path, parsed, force=False):
     return True
 
 
-def main():
+def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--source", default=DEFAULT_SOURCE_URL, help="Worker index.json URL")
-    parser.add_argument("--output", type=Path, help="Optional directory to write validated index.json")
+    parser.add_argument(
+        "--output",
+        type=Path,
+        help="Optional file path (*.json) or directory to write validated index.json locally",
+    )
     parser.add_argument("--publish", action="store_true", help="Upload to GitLab Generic Package Registry")
     parser.add_argument("--force", action="store_true", help="Upload even if collections match existing mirror")
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
 
     with tempfile.TemporaryDirectory(prefix="collections-mirror-") as temporary:
         output = args.output or Path(temporary)
-        output.mkdir(parents=True, exist_ok=True)
         parsed, path = prepare(output, source_url=args.source)
         if args.publish:
             publish(path, parsed, force=args.force)

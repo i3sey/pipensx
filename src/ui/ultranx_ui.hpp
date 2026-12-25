@@ -463,11 +463,13 @@ class UltraNxAccountActivity : public brls::Activity {
 public:
     UltraNxAccountActivity(AppSettings* settings, DownloadManager* manager,
                            UltraNxIndexService* index,
-                           std::function<void()> onChanged)
+                           std::function<void()> onChanged,
+                           bool closeOnSignIn = false)
         : settings_(settings),
           manager_(manager),
           index_(index),
           onChanged_(std::move(onChanged)),
+          closeOnSignIn_(closeOnSignIn),
           alive_(std::make_shared<std::atomic<bool>>(true)) {
         if (settings_) {
             const AppSettingsData v = settings_->get();
@@ -530,6 +532,12 @@ public:
                 [this, alive = alive_](std::string text) {
                     brls::sync([this, alive, text = std::move(text)]() mutable {
                         if (!alive->load()) return;
+                        while (!text.empty() &&
+                               std::isspace(static_cast<unsigned char>(text.front())))
+                            text.erase(text.begin());
+                        while (!text.empty() &&
+                               std::isspace(static_cast<unsigned char>(text.back())))
+                            text.pop_back();
                         username_ = std::move(text);
                         refreshCells();
                     });
@@ -675,6 +683,11 @@ private:
         }
         const bool signedIn =
             settings_ && !settings_->get().ultraNxAccessToken.empty();
+        if (signInBtn_) {
+            signInBtn_->setText(
+                tr(signedIn ? "pipensx/ultranx/resign_in_button"
+                            : "pipensx/ultranx/sign_in_button"));
+        }
         if (signOutBtn_) {
             if (!signedIn && brls::Application::getCurrentFocus() == signOutBtn_ &&
                 signInBtn_) {
@@ -697,6 +710,12 @@ private:
     void signIn() {
         if (busy_)
             return;
+        while (!username_.empty() &&
+               std::isspace(static_cast<unsigned char>(username_.front())))
+            username_.erase(username_.begin());
+        while (!username_.empty() &&
+               std::isspace(static_cast<unsigned char>(username_.back())))
+            username_.pop_back();
         if (username_.empty() || password_.empty()) {
             setStatus(tr("pipensx/ultranx/credentials_required"),
                       theme::accent());
@@ -740,14 +759,14 @@ private:
                 if (manager_) {
                     manager_->setUltraNxCredentials(user, pass, token);
                 }
-                setStatus(tr("pipensx/ultranx/signed_in_as", user),
-                          theme::success());
-                refreshCells();
+                auto onChanged = onChanged_;
+                const bool shouldClose = closeOnSignIn_;
                 if (index_) {
+                    // Decouple from `this->alive_` so popping this activity
+                    // after sign-in never drops the background index refresh.
                     refreshUltraNxIndexAsync(
-                        settings_, index_, alive,
-                        [onChanged = onChanged_](bool idxOk,
-                                                 const std::string& idxErr) {
+                        settings_, index_, {},
+                        [onChanged](bool idxOk, const std::string& idxErr) {
                             if (idxOk) {
                                 brls::Application::notify(
                                     tr("pipensx/ultranx/index_updated"));
@@ -758,8 +777,22 @@ private:
                                 onChanged();
                         });
                 }
-                if (onChanged_)
-                    onChanged_();
+                if (shouldClose) {
+                    brls::Application::notify(
+                        tr("pipensx/ultranx/signed_in_as", user));
+                    brls::Application::popActivity(
+                        brls::TransitionAnimation::FADE,
+                        [onChanged = std::move(onChanged)] {
+                            if (onChanged)
+                                onChanged();
+                        });
+                    return;
+                }
+                setStatus(tr("pipensx/ultranx/signed_in_as", user),
+                          theme::success());
+                refreshCells();
+                if (onChanged)
+                    onChanged();
             });
         });
     }
@@ -794,6 +827,7 @@ private:
     DownloadManager* manager_ = nullptr;
     UltraNxIndexService* index_ = nullptr;
     std::function<void()> onChanged_;
+    bool closeOnSignIn_ = false;
     std::shared_ptr<std::atomic<bool>> alive_;
     std::string username_;
     std::string password_;

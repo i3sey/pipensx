@@ -17,6 +17,7 @@
 #include "app/nro_relocation.h"
 #include "app/stream_ram_budget.hpp"
 #include "app/storage_manager.hpp"
+#include "app/switch_clock_sync.hpp"
 #include "app/switch_deploy.hpp"
 #include "app/task_files.hpp"
 #include "install/system_cleanup.hpp"
@@ -71,6 +72,7 @@ extern "C" {
 #include "ui/common/ui_helpers.hpp"
 #include "ui/common/web_qr.hpp"
 #include "ui/first_run_view.hpp"
+#include "ui/onboarding_view.hpp"
 #include "ui/home/home_view.hpp"
 #include "ui/i18n.hpp"
 #include "ui/main_frame.hpp"
@@ -118,7 +120,27 @@ using namespace pipensx::ui;
 namespace {
 
 constexpr auto kCompanionSettingsTimeout = std::chrono::seconds(5);
-std::atomic<bool> gUiShuttingDown{false};
+
+std::string shortenDialogFilename(const std::string& raw,
+                                  std::size_t maxCodePoints = 48) {
+    const std::size_t sep = raw.find_last_of("/\\");
+    const std::string base =
+        (sep == std::string::npos || sep + 1 >= raw.size())
+            ? raw
+            : raw.substr(sep + 1);
+    std::vector<std::size_t> offsets;
+    for (std::size_t i = 0; i < base.size(); ++i) {
+        if ((static_cast<unsigned char>(base[i]) & 0xC0) != 0x80)
+            offsets.push_back(i);
+    }
+    if (offsets.size() <= maxCodePoints || maxCodePoints < 10)
+        return base;
+    const std::size_t headChars = (maxCodePoints - 3) / 2;
+    const std::size_t tailChars = maxCodePoints - 3 - headChars;
+    const std::size_t headBytes = offsets[headChars];
+    const std::size_t tailBytes = offsets[offsets.size() - tailChars];
+    return base.substr(0, headBytes) + "..." + base.substr(tailBytes);
+}
 
 bool runOnUiThread(const std::function<void()>& fn) {
     return pipensx::dispatchUiCall(
@@ -376,8 +398,45 @@ public:
                         [manager, catalog, metadata, installed] {
             return new HelpView(manager, catalog, metadata, installed);
         });
-        tabs->addNavTab(tr("pipensx/nav/about"), NavIconType::About, [] {
-            return new AboutView();
+        tabs->addNavTab(tr("pipensx/nav/about"), NavIconType::About,
+                        [settings, manager, ultraNxIndex, tabs] {
+            return new AboutView([settings, manager, ultraNxIndex, tabs] {
+                pipensx::ui::OnboardingCallbacks cbs;
+                cbs.onOpenNativeInstall = [tabs] {
+                    if (tabs)
+                        tabs->selectTabByName("sysmodules", true);
+                };
+                cbs.onSourceConfigured =
+                    [settings, manager, ultraNxIndex, tabs](
+                        pipensx::DebridProviderKind provider, bool torrenting,
+                        bool /*betaOptIn*/) {
+                        const auto vals = settings->get();
+                        if (tabs) {
+                            const bool show =
+                                !isEshopAppletMode() && !vals.catalogUltraNxOnly;
+                            tabs->setNavTabVisible(NavIconType::Ports, show);
+                            tabs->setNavTabVisible(NavIconType::Retro, show);
+                        }
+                        const bool needUltraNxLogin =
+                            vals.ultraNxEnabled &&
+                            vals.ultraNxAccessToken.empty();
+                        const bool needDebridLink =
+                            !torrenting &&
+                            provider != pipensx::DebridProviderKind::UltraNx;
+                        if (needUltraNxLogin) {
+                            brls::Application::pushActivity(
+                                new pipensx::ui::UltraNxAccountActivity(
+                                    settings, manager, ultraNxIndex, {},
+                                    /*closeOnSignIn=*/true));
+                        }
+                        if (needDebridLink)
+                            pipensx::ui::DebridLinkView::push(
+                                settings, manager, provider);
+                    };
+                pipensx::ui::pushOnboarding(
+                    settings, manager, ultraNxIndex,
+                    pipensx::ui::OnboardingMode::WhatsNew, std::move(cbs));
+            });
         });
         const bool eshopMode = isEshopAppletMode();
         const bool showPortsAndRetro =
@@ -485,6 +544,8 @@ public:
     // game-update results both go stale the moment the title version changes,
     ~MainActivity() override {
         alive_->store(false);
+        if (installed_)
+            installed_->requestCancel();
         if (installedRefreshThread_.joinable())
             installedRefreshThread_.join();
     }
@@ -495,7 +556,8 @@ public:
     // is what drops an installed update from the Updates list and the
     // sidebar badge without the user touching anything.
     void refreshInstalledAndRecheck() {
-        if (!gameUpdates_ || !installed_ || !settings_ ||
+        if (gUiShuttingDown.load(std::memory_order_relaxed) ||
+            !gameUpdates_ || !installed_ || !settings_ ||
             installedRefreshInFlight_)
             return;
         if (installedRefreshThread_.joinable())
@@ -841,6 +903,7 @@ int main(int argc, char** argv) {
     startupStage("entered main");
 
     openBorealisLog();
+    pipensx::logSwitchClockDiagnostics("startup");
 
     std::set_terminate([] {
         switch_crashlog_stage("uncaught C++ exception");
@@ -1017,6 +1080,9 @@ int main(int argc, char** argv) {
         IdentityService identityService("sdmc:/switch/pipensx");
         UserCollectionsService userCollectionsService(
             "sdmc:/switch/pipensx", &identityService);
+        userCollectionsService.setPreferRuMirror(
+            shouldPreferRuCollectionsMirror(
+                settings.get(), brls::Application::getLocale()));
 
         // The installed-title scan does one full control-data IPC read (NACP +
         // up to 128 KB icon) per installed title — on a full console this was
@@ -1026,6 +1092,9 @@ int main(int argc, char** argv) {
         // UI come up immediately; the list fills in when the scan lands.
         startupStage("InstalledTitleService refresh (async)");
         InstalledTitleService installed("sdmc:/switch/pipensx");
+        brls::Application::getExitEvent()->subscribe([&installed] {
+            installed.requestCancel();
+        });
         std::atomic<bool> installedScanDone{false};
         ThreadJoiner installedScanner{std::thread([&installed,
                                                    &installedScanDone] {
@@ -1082,12 +1151,14 @@ int main(int argc, char** argv) {
                     return false;
                 ncaVerifyGate->answered = false;
                 ncaVerifyGate->allow = false;
-                const std::string pkg = failure.packageName.empty()
-                                            ? tr("pipensx/common/unknown")
-                                            : failure.packageName;
-                const std::string nca = failure.ncaName.empty()
-                                            ? tr("pipensx/common/unknown")
-                                            : failure.ncaName;
+                const std::string pkg =
+                    failure.packageName.empty()
+                        ? tr("pipensx/common/unknown")
+                        : shortenDialogFilename(failure.packageName, 48);
+                const std::string nca =
+                    failure.ncaName.empty()
+                        ? tr("pipensx/common/unknown")
+                        : shortenDialogFilename(failure.ncaName, 48);
                 const std::string reason =
                     failure.kind == pipensx::install::NcaVerifyFailureKind::ContentHashMismatch
                         ? tr("pipensx/install/nca_warn_reason_hash")
@@ -1102,7 +1173,22 @@ int main(int argc, char** argv) {
                         ncaVerifyGate->cv.notify_all();
                         return;
                     }
-                    auto* dialog = new brls::Dialog(body);
+                    auto* box = new brls::Box(brls::Axis::COLUMN);
+                    box->setMaxWidth(640);
+                    box->setAlignSelf(brls::AlignSelf::CENTER);
+                    box->setPadding(
+                        brls::Application::getStyle()["brls/dialog/paddingTopBottom"],
+                        brls::Application::getStyle()["brls/dialog/paddingLeftRight"],
+                        brls::Application::getStyle()["brls/dialog/paddingTopBottom"],
+                        brls::Application::getStyle()["brls/dialog/paddingLeftRight"]);
+                    auto* label = new brls::Label();
+                    label->setFontSize(
+                        brls::Application::getStyle()["brls/dialog/fontSize"]);
+                    label->setHorizontalAlign(brls::HorizontalAlign::CENTER);
+                    label->setSingleLine(false);
+                    label->setText(body);
+                    box->addView(label);
+                    auto* dialog = new brls::Dialog(box);
                     dialog->setCancelable(false);
                     dialog->addButton(
                         tr("pipensx/install/nca_warn_cancel"),
@@ -1126,6 +1212,76 @@ int main(int argc, char** argv) {
                     return ncaVerifyGate->answered || ncaVerifyGate->shuttingDown;
                 });
                 return !ncaVerifyGate->shuttingDown && ncaVerifyGate->allow;
+            });
+        auto hosCompatGate = std::make_shared<NcaVerifyPromptGate>();
+        manager.setHosCompatWarnCallback(
+            [hosCompatGate](const pipensx::install::HosCompatCheckInfo& info) -> bool {
+                std::unique_lock<std::mutex> lock(hosCompatGate->mutex);
+                if (hosCompatGate->shuttingDown || gUiShuttingDown.load())
+                    return false;
+                hosCompatGate->answered = false;
+                hosCompatGate->allow = false;
+                const std::string pkg =
+                    info.packageName.empty()
+                        ? tr("pipensx/common/unknown")
+                        : shortenDialogFilename(info.packageName, 48);
+                const std::string reqHos =
+                    info.requiredHosText.empty()
+                        ? tr("pipensx/common/unknown")
+                        : info.requiredHosText;
+                const std::string curHos =
+                    info.consoleHosText.empty()
+                        ? tr("pipensx/common/unknown")
+                        : info.consoleHosText;
+                const std::string body = tr(
+                    "pipensx/hos/warn_in_app_pkg_body", pkg, reqHos, curHos);
+                brls::sync([hosCompatGate, body] {
+                    if (gUiShuttingDown.load()) {
+                        std::lock_guard<std::mutex> l(hosCompatGate->mutex);
+                        hosCompatGate->answered = true;
+                        hosCompatGate->allow = false;
+                        hosCompatGate->cv.notify_all();
+                        return;
+                    }
+                    auto* box = new brls::Box(brls::Axis::COLUMN);
+                    box->setMaxWidth(640);
+                    box->setAlignSelf(brls::AlignSelf::CENTER);
+                    box->setPadding(
+                        brls::Application::getStyle()["brls/dialog/paddingTopBottom"],
+                        brls::Application::getStyle()["brls/dialog/paddingLeftRight"],
+                        brls::Application::getStyle()["brls/dialog/paddingTopBottom"],
+                        brls::Application::getStyle()["brls/dialog/paddingLeftRight"]);
+                    auto* label = new brls::Label();
+                    label->setFontSize(
+                        brls::Application::getStyle()["brls/dialog/fontSize"]);
+                    label->setHorizontalAlign(brls::HorizontalAlign::CENTER);
+                    label->setSingleLine(false);
+                    label->setText(body);
+                    box->addView(label);
+                    auto* dialog = new brls::Dialog(box);
+                    dialog->setCancelable(false);
+                    dialog->addButton(
+                        tr("pipensx/common/cancel"),
+                        [hosCompatGate] {
+                            std::lock_guard<std::mutex> l(hosCompatGate->mutex);
+                            hosCompatGate->answered = true;
+                            hosCompatGate->allow = false;
+                            hosCompatGate->cv.notify_all();
+                        });
+                    dialog->addButton(
+                        tr("pipensx/hos/continue_anyway"),
+                        [hosCompatGate] {
+                            std::lock_guard<std::mutex> l(hosCompatGate->mutex);
+                            hosCompatGate->answered = true;
+                            hosCompatGate->allow = true;
+                            hosCompatGate->cv.notify_all();
+                        });
+                    dialog->open();
+                });
+                hosCompatGate->cv.wait(lock, [&] {
+                    return hosCompatGate->answered || hosCompatGate->shuttingDown;
+                });
+                return !hosCompatGate->shuttingDown && hosCompatGate->allow;
             });
         manager.setMaxActiveDownloads(settings.get().maxActiveDownloads);
         manager.setTorboxApiKey(settings.get().torboxApiKey);
@@ -1803,6 +1959,117 @@ int main(int argc, char** argv) {
 
         startupStage("push MainActivity");
         brls::Application::pushActivity(activity);
+        auto makeOnboardingCallbacks = [&settings, &manager, &ultraNxIndex,
+                                        &activity](bool chainDisclaimer) {
+            pipensx::ui::OnboardingCallbacks cbs;
+            cbs.onDismiss = [&settings, chainDisclaimer] {
+                if (chainDisclaimer)
+                    pipensx::ui::showCatalogDisclaimer(&settings, [] {});
+            };
+            cbs.onOpenNativeInstall = [&activity, &settings, chainDisclaimer] {
+                auto openSysmods = [&activity] {
+                    if (activity && activity->mainFrame())
+                        activity->mainFrame()->selectTabByName("sysmodules",
+                                                               true);
+                };
+                if (chainDisclaimer &&
+                    !settings.get().catalogDisclaimerAcknowledged) {
+                    pipensx::ui::showCatalogDisclaimer(&settings, openSysmods);
+                } else {
+                    openSysmods();
+                }
+            };
+            cbs.onSourceConfigured =
+                [&settings, &manager, &ultraNxIndex, &activity,
+                 chainDisclaimer](pipensx::DebridProviderKind provider,
+                                  bool torrenting, bool betaOptIn) {
+                    auto postSource = [&settings, &manager, &ultraNxIndex,
+                                       &activity, chainDisclaimer, provider,
+                                       torrenting, betaOptIn] {
+                        const auto vals = settings.get();
+                        if (activity && activity->mainFrame()) {
+                            const bool show =
+                                !isEshopAppletMode() &&
+                                !vals.catalogUltraNxOnly;
+                            activity->mainFrame()->setNavTabVisible(
+                                pipensx::ui::NavIconType::Ports, show);
+                            activity->mainFrame()->setNavTabVisible(
+                                pipensx::ui::NavIconType::Retro, show);
+                        }
+                        const bool needUltraNxLogin =
+                            vals.ultraNxEnabled &&
+                            vals.ultraNxAccessToken.empty();
+                        const bool needDebridLink =
+                            !torrenting &&
+                            provider != pipensx::DebridProviderKind::UltraNx;
+                        const bool offerNativeWizard =
+                            pipensx::shouldOfferPostSourceNativeWizard(
+                                chainDisclaimer, betaOptIn,
+                                vals.nativeBackgroundInstall,
+                                vals.ultraNxEnabled, torrenting, provider);
+                        auto promptNativeWizard =
+                            [&settings, &manager, &ultraNxIndex, &activity] {
+                                if (settings.get().nativeBackgroundInstall)
+                                    return;
+                                auto* dlg = new brls::Dialog(tr(
+                                    "pipensx/onboarding/post_source_native_prompt"));
+                                dlg->addButton(tr("pipensx/common/later"),
+                                               [] {});
+                                dlg->addButton(
+                                    tr("pipensx/onboarding/post_source_native_confirm"),
+                                    [&settings, &manager, &ultraNxIndex,
+                                     &activity] {
+                                        pipensx::ui::OnboardingCallbacks ncbs;
+                                        ncbs.onOpenNativeInstall = [&activity] {
+                                            if (activity &&
+                                                activity->mainFrame())
+                                                activity->mainFrame()
+                                                    ->selectTabByName(
+                                                        "sysmodules", true);
+                                        };
+                                        pipensx::ui::pushOnboarding(
+                                            &settings, &manager, &ultraNxIndex,
+                                            pipensx::ui::OnboardingMode::
+                                                NativeWizardOnly,
+                                            std::move(ncbs));
+                                    });
+                                dlg->open();
+                            };
+                        if (needUltraNxLogin) {
+                            auto offered = std::make_shared<bool>(false);
+                            brls::Application::pushActivity(
+                                new pipensx::ui::UltraNxAccountActivity(
+                                    &settings, &manager, &ultraNxIndex,
+                                    [&settings, offerNativeWizard,
+                                     promptNativeWizard, offered] {
+                                        if (!offerNativeWizard || *offered)
+                                            return;
+                                        if (!settings.get()
+                                                 .ultraNxAccessToken.empty()) {
+                                            *offered = true;
+                                            promptNativeWizard();
+                                        }
+                                    },
+                                    /*closeOnSignIn=*/true));
+                        }
+                        if (needDebridLink)
+                            pipensx::ui::DebridLinkView::push(
+                                &settings, &manager, provider);
+                        if (offerNativeWizard && !needUltraNxLogin &&
+                            !needDebridLink) {
+                            promptNativeWizard();
+                        }
+                    };
+                    if (chainDisclaimer) {
+                        pipensx::ui::showCatalogDisclaimer(&settings,
+                                                           postSource);
+                    } else {
+                        postSource();
+                    }
+                };
+            return cbs;
+        };
+
 #ifdef PIPENSX_ENABLE_TEST_API
         webServer.setTestUiHandlers(
             [&activity, &uiAlive](std::string& json, std::string& error) {
@@ -1861,6 +2128,55 @@ int main(int argc, char** argv) {
                 if (!ok)
                     error = innerErr;
                 return ok;
+            },
+            [&activity, &uiAlive, &settings, &manager, &ultraNxIndex,
+             makeOnboardingCallbacks](const std::string& mode, int slide,
+                                      bool popModals, bool resetFlag,
+                                      std::string& error) {
+                if (!uiAlive.load() || gUiShuttingDown.load()) {
+                    error = "UI shutting down";
+                    return false;
+                }
+                bool ok = false;
+                std::string innerErr;
+                if (!runOnUiThread([&] {
+                        if (!activity || !activity->mainFrame()) {
+                            innerErr = "main frame unavailable";
+                            return;
+                        }
+                        if (popModals) {
+                            while (brls::Application::getActivitiesStack().size() > 1)
+                                brls::Application::popActivity(
+                                    brls::TransitionAnimation::NONE);
+                        }
+                        if (resetFlag) {
+                            pipensx::AppSettingsData vals = settings.get();
+                            vals.onboardingVersionSeen = 0;
+                            std::string saveErr;
+                            settings.update(vals, saveErr);
+                        }
+                        pipensx::ui::OnboardingMode obMode =
+                            pipensx::ui::OnboardingMode::WhatsNew;
+                        if (mode == "first_run")
+                            obMode = pipensx::ui::OnboardingMode::FirstRun;
+                        else if (mode == "source_wizard")
+                            obMode =
+                                pipensx::ui::OnboardingMode::SourceWizardOnly;
+                        else if (mode == "native_wizard")
+                            obMode =
+                                pipensx::ui::OnboardingMode::NativeWizardOnly;
+                        pipensx::ui::pushOnboarding(
+                            &settings, &manager, &ultraNxIndex, obMode,
+                            makeOnboardingCallbacks(/*chainDisclaimer=*/false),
+                            slide);
+                        ok = true;
+                    })) {
+                    error = "UI onboarding trigger timed out";
+                    return false;
+                }
+                if (!ok)
+                    error = innerErr;
+                return ok;
             });
 #endif
         if (updatePendingFinish) {
@@ -1894,39 +2210,25 @@ int main(int argc, char** argv) {
             dialog->addButton(tr("pipensx/common/later"), [] {});
             dialog->open();
         }
-        // First-run: the method choice gates the app, so it comes first on a
-        // fresh install — nothing (not even the catalog disclaimer) is shown
-        // before it, and B is locked on it until a method is picked. Once the
-        // choice is saved, the disclaimer follows (non-cancelable: it guards
-        // the provider link step), then — for the server modes — the link
-        // screen.
+        // pipensx 2.0 onboarding + interactive source wizard:
+        // - Fresh installs see the 2.0 intro followed directly by the guided
+        //   source wizard (then catalog disclaimer and login/link views).
+        // - Existing installs upgrading to 2.0 see the 4-slide 2.0 intro once
+        //   (with CTAs to enter the app, open native background install setup,
+        //   or reconfigure their download source).
         if (!settings.get().firstRunCompleted) {
-            startupStage("first-run method choice");
-            pipensx::ui::showFirstRunChoice(
-                &settings, &manager,
-                [&settings, &manager, &ultraNxIndex](
-                    pipensx::DebridProviderKind provider, bool torrenting) {
-                    pipensx::ui::showCatalogDisclaimer(
-                        &settings, [&settings, &manager, &ultraNxIndex,
-                                    provider, torrenting] {
-                            const auto vals = settings.get();
-                            const bool needUltraNxLogin =
-                                vals.ultraNxEnabled &&
-                                vals.ultraNxAccessToken.empty();
-                            const bool needDebridLink =
-                                !torrenting &&
-                                provider != pipensx::DebridProviderKind::UltraNx;
-                            if (needUltraNxLogin) {
-                                brls::Application::pushActivity(
-                                    new pipensx::ui::UltraNxAccountActivity(
-                                        &settings, &manager, &ultraNxIndex,
-                                        {}));
-                            }
-                            if (needDebridLink)
-                                pipensx::ui::DebridLinkView::push(
-                                    &settings, &manager, provider);
-                        });
-                });
+            startupStage("onboarding 2.0 + first-run wizard");
+            pipensx::ui::pushOnboarding(
+                &settings, &manager, &ultraNxIndex,
+                pipensx::ui::OnboardingMode::FirstRun,
+                makeOnboardingCallbacks(/*chainDisclaimer=*/true));
+        } else if (settings.get().onboardingVersionSeen <
+                   pipensx::ui::kCurrentOnboardingVersion) {
+            startupStage("onboarding 2.0 whats-new");
+            pipensx::ui::pushOnboarding(
+                &settings, &manager, &ultraNxIndex,
+                pipensx::ui::OnboardingMode::WhatsNew,
+                makeOnboardingCallbacks(/*chainDisclaimer=*/true));
         } else {
             startupStage("catalog disclaimer");
             pipensx::ui::showCatalogDisclaimer(&settings, [] {});
@@ -1997,6 +2299,8 @@ int main(int argc, char** argv) {
         // block below.
         std::atomic<uint64_t> uiHeartbeat{now_ms()};
         std::atomic<bool> watchdogStop{false};
+        std::mutex watchdogMutex;
+        std::condition_variable watchdogCv;
         // ANR context (F2): the main loop republishes these lock-free every
         // 250 ms from state it already computes. The watchdog must not call
         // manager/deploy getters here — they take the same mutexes a stuck
@@ -2012,7 +2316,12 @@ int main(int argc, char** argv) {
             uint64_t stallSinceMs = 0;
             uint64_t lastAnrLogMs = 0;
             while (!watchdogStop.load(std::memory_order_relaxed)) {
-                std::this_thread::sleep_for(std::chrono::seconds(1));
+                {
+                    std::unique_lock<std::mutex> lock(watchdogMutex);
+                    watchdogCv.wait_for(lock, std::chrono::seconds(1), [&] {
+                        return watchdogStop.load(std::memory_order_relaxed);
+                    });
+                }
                 if (watchdogStop.load(std::memory_order_relaxed))
                     break;
                 const uint64_t heartbeat =
@@ -2723,13 +3032,19 @@ int main(int argc, char** argv) {
         webServer.setTestUiHandlers({}, {});
 #endif
         ncaVerifyGate->cancelAll();
+        hosCompatGate->cancelAll();
+        installed.requestCancel();
         pendingArchiveRefreshWorker.join();
         archiveRestoreWorkersJoiner.joinAll();
         if (initialDataLoader.thread.joinable())
             initialDataLoader.thread.join();
         // Stop the watchdog first: nothing below pumps the heartbeat, and a
         // late stall log mid-teardown would only confuse a crash triage.
-        watchdogStop.store(true, std::memory_order_relaxed);
+        {
+            std::lock_guard<std::mutex> lock(watchdogMutex);
+            watchdogStop.store(true, std::memory_order_relaxed);
+        }
+        watchdogCv.notify_all();
         if (watchdogThread.joinable())
             watchdogThread.join();
         // Visible again before teardown: quitting from behind a switched-off

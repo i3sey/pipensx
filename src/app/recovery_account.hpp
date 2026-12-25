@@ -173,7 +173,7 @@ inline RecoveryNotice recoveryNotice(const RecoveryAccount& account,
         return RecoveryNotice::PieceResume;
     if (!quiet && account.byteExact)
         return RecoveryNotice::ByteResume;
-    if (account.verifyingSaved)
+    if (!quiet && account.verifyingSaved)
         return RecoveryNotice::Verifying;
     return RecoveryNotice::None;
 }

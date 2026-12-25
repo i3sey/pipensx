@@ -699,9 +699,13 @@ UserCollectionsService::HttpResult defaultCurlTransport(
     if (headerList)
         curl_easy_setopt(curl, CURLOPT_HTTPHEADER, headerList);
 
+    char errBuf[CURL_ERROR_SIZE] {};
+    curl_easy_setopt(curl, CURLOPT_ERRORBUFFER, errBuf);
+
     const CURLcode rc = curl_easy_perform(curl);
+    result.curlCode = static_cast<int>(rc);
     if (rc != CURLE_OK) {
-        result.error = curl_easy_strerror(rc);
+        result.error = errBuf[0] ? std::string(errBuf) : std::string(curl_easy_strerror(rc));
     } else {
         curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &result.status);
     }
@@ -723,13 +727,74 @@ UserCollectionsService::UserCollectionsService(std::string rootPath,
       collectionsDir_(rootPath_ + "/collections"),
       identity_(identity),
       apiBaseUrl_(trimTrailingSlash(kCommunityCollectionsBaseUrl)),
+      cdnUrls_({kCommunityCollectionsJsDelivrUrl,
+                kCommunityCollectionsRawGitHubUrl}),
       mirrorUrl_(kCommunityCollectionsMirrorUrl) {}
 
 void UserCollectionsService::setEndpoints(std::string apiBaseUrl,
                                           std::string mirrorUrl) {
     std::lock_guard<std::mutex> lock(mutex_);
     apiBaseUrl_ = trimTrailingSlash(std::move(apiBaseUrl));
+    cdnUrls_.clear();
     mirrorUrl_ = std::move(mirrorUrl);
+}
+
+void UserCollectionsService::setCdnIndexUrls(std::vector<std::string> urls) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    cdnUrls_ = std::move(urls);
+}
+
+void UserCollectionsService::setPreferRuMirror(bool preferRu) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    preferRuMirror_ = preferRu;
+}
+
+std::vector<std::string> UserCollectionsService::communityIndexUrls() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    std::vector<std::string> urls;
+    auto pushUnique = [&](const std::string& url) {
+        if (!url.empty() &&
+            std::find(urls.begin(), urls.end(), url) == urls.end()) {
+            urls.push_back(url);
+        }
+    };
+    if (!cdnUrls_.empty()) {
+        if (preferRuMirror_ && !mirrorUrl_.empty()) {
+            // RU ISPs reach jsDelivr and GitLab reliably; raw.githubusercontent.com
+            // and workers.dev are tried afterwards.
+            pushUnique(cdnUrls_.front());
+            pushUnique(mirrorUrl_);
+            for (size_t i = 1; i < cdnUrls_.size(); ++i)
+                pushUnique(cdnUrls_[i]);
+        } else {
+            for (const std::string& u : cdnUrls_)
+                pushUnique(u);
+            pushUnique(mirrorUrl_);
+        }
+        if (!apiBaseUrl_.empty())
+            pushUnique(apiBaseUrl_ + "/v1/index.json");
+    } else {
+        if (!apiBaseUrl_.empty())
+            pushUnique(apiBaseUrl_ + "/v1/index.json");
+        pushUnique(mirrorUrl_);
+    }
+    return urls;
+}
+
+CommunityRefreshSource UserCollectionsService::lastRefreshSource() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return lastRefreshSource_;
+}
+
+bool UserCollectionsService::lastRefreshUsedFallback() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return lastRefreshSource_ == CommunityRefreshSource::Mirror ||
+           lastRefreshSource_ == CommunityRefreshSource::CacheOnly;
+}
+
+std::string UserCollectionsService::lastRefreshError() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return lastRefreshError_;
 }
 
 void UserCollectionsService::setHttpTransport(HttpTransport transport) {
@@ -1759,48 +1824,118 @@ bool UserCollectionsService::refreshCommunityIndex(const std::string& proxyUrl,
                                                    ProgressCallback progress) {
     outError.clear();
     if (progress) progress(-1.0f);
-    std::string baseUrl;
-    std::string mirror;
+
+    struct Candidate {
+        std::string url;
+        CommunityRefreshSource source;
+        bool authoritative = false;
+    };
+    std::vector<Candidate> candidates;
     std::string etag;
+    std::string etagUrl;
     {
         std::lock_guard<std::mutex> lock(mutex_);
-        baseUrl = apiBaseUrl_;
-        mirror = mirrorUrl_;
         etag = communityEtag_;
+        etagUrl = communityEtagUrl_;
+
+        auto pushUnique = [&](const std::string& url,
+                              CommunityRefreshSource src,
+                              bool authoritative) {
+            if (url.empty())
+                return;
+            for (const auto& c : candidates) {
+                if (c.url == url)
+                    return;
+            }
+            candidates.push_back({url, src, authoritative});
+        };
+
+        if (!cdnUrls_.empty()) {
+            if (preferRuMirror_ && !mirrorUrl_.empty()) {
+                pushUnique(cdnUrls_.front(), CommunityRefreshSource::PrimaryCdn, false);
+                pushUnique(mirrorUrl_, CommunityRefreshSource::Mirror, false);
+                for (size_t i = 1; i < cdnUrls_.size(); ++i)
+                    pushUnique(cdnUrls_[i], CommunityRefreshSource::PrimaryCdn, false);
+            } else {
+                for (const std::string& u : cdnUrls_)
+                    pushUnique(u, CommunityRefreshSource::PrimaryCdn, false);
+                pushUnique(mirrorUrl_, CommunityRefreshSource::Mirror, false);
+            }
+            if (!apiBaseUrl_.empty())
+                pushUnique(apiBaseUrl_ + "/v1/index.json",
+                           CommunityRefreshSource::LiveWorker, true);
+        } else {
+            if (!apiBaseUrl_.empty())
+                pushUnique(apiBaseUrl_ + "/v1/index.json",
+                           CommunityRefreshSource::LiveWorker, true);
+            pushUnique(mirrorUrl_, CommunityRefreshSource::Mirror, false);
+        }
     }
 
-    auto tryFetch = [&](const std::string& url, bool isPrimary,
-                        std::string& errOut, bool& notModified) -> bool {
-        notModified = false;
+    enum class FetchOutcome {
+        Updated,
+        NotModified,
+        OlderThanCache,
+        Failed,
+    };
+
+    auto tryFetch = [&](const Candidate& cand, bool allowEtag,
+                        std::string& errOut) -> FetchOutcome {
         HttpRequest req;
         req.method = "GET";
-        req.url = url;
+        req.url = cand.url;
         req.proxyUrl = proxyUrl;
         req.onProgress = progress;
-        if (isPrimary && !etag.empty())
+        if (allowEtag && !etag.empty())
             req.headers.push_back("If-None-Match: " + etag);
 
         const HttpResult res = performHttp(req);
         if (!res.error.empty()) {
             errOut = res.error;
-            return false;
+            log_msg("[collections] GET %s failed curl=%d http=%ld error=%s\n",
+                    urlHostForDisplay(cand.url).c_str(), res.curlCode,
+                    res.status, res.error.c_str());
+            return FetchOutcome::Failed;
         }
-        if (isPrimary && res.status == 304) {
-            notModified = true;
-            return true;
+        if (allowEtag && res.status == 304) {
+            log_msg("[collections] GET %s HTTP 304 Not Modified (source=%s)\n",
+                    urlHostForDisplay(cand.url).c_str(),
+                    communityRefreshSourceName(cand.source));
+            return FetchOutcome::NotModified;
         }
         if (res.status < 200 || res.status >= 300) {
             errOut = extractErrorMessage(res.body, res.status);
-            return false;
+            log_msg("[collections] GET %s failed curl=%d http=%ld error=%s\n",
+                    urlHostForDisplay(cand.url).c_str(), res.curlCode,
+                    res.status, errOut.c_str());
+            return FetchOutcome::Failed;
         }
         std::vector<CommunityCollection> parsed;
         int64_t generatedAt = 0;
-        if (!parseCommunityIndexJson(res.body, parsed, generatedAt, errOut))
-            return false;
+        if (!parseCommunityIndexJson(res.body, parsed, generatedAt, errOut)) {
+            log_msg("[collections] GET %s invalid payload: %s\n",
+                    urlHostForDisplay(cand.url).c_str(), errOut.c_str());
+            return FetchOutcome::Failed;
+        }
 
         std::lock_guard<std::mutex> lock(mutex_);
+        // Never overwrite a newer local cache with an older CDN/mirror snapshot
+        // (BUG-104). Allow continuing to later candidates (e.g. LiveWorker) to
+        // look for a fresher snapshot while keeping local cache intact.
+        if (!communityCollections_.empty() &&
+            communityGeneratedAt_ > 0 &&
+            generatedAt < communityGeneratedAt_) {
+            log_msg("[collections] ignoring older snapshot from %s "
+                    "(source=%s generated_at=%lld < cached=%lld)\n",
+                    urlHostForDisplay(cand.url).c_str(),
+                    communityRefreshSourceName(cand.source),
+                    static_cast<long long>(generatedAt),
+                    static_cast<long long>(communityGeneratedAt_));
+            return FetchOutcome::OlderThanCache;
+        }
+
         // Guard against stale mirror snapshots regressing locally-liked counts to 0
-        // (BUG-087 #8), while reconciling stale local likes when primary confirms 0.
+        // (BUG-087 #8), while reconciling stale local likes when authoritative Worker confirms 0.
         bool likesReconciled = false;
         bool adjustedFromMirror = false;
         std::unordered_map<std::string, int64_t> prevLikes;
@@ -1811,15 +1946,13 @@ bool UserCollectionsService::refreshCommunityIndex(const std::string& proxyUrl,
             if (!likedSet_.count(col.id))
                 continue;
             if (col.likes == 0) {
-                if (!isPrimary) {
+                if (!cand.authoritative) {
                     const auto prevIt = prevLikes.find(col.id);
                     col.likes = (prevIt != prevLikes.end() && prevIt->second > 0)
                                     ? prevIt->second
                                     : 1;
                     adjustedFromMirror = true;
                 } else if (generatedAt > communityGeneratedAt_) {
-                    // Authoritative primary snapshot is newer and reports 0 likes
-                    // (e.g. collection deleted/recreated); drop stale local like.
                     likedSet_.erase(col.id);
                     likedIds_.erase(
                         std::remove(likedIds_.begin(), likedIds_.end(), col.id),
@@ -1837,30 +1970,75 @@ bool UserCollectionsService::refreshCommunityIndex(const std::string& proxyUrl,
         std::string saveErr;
         const std::string cachePayload =
             adjustedFromMirror ? serializeCommunityIndex(parsed, generatedAt) : res.body;
-        // Only persist Worker ETag when fetched from primary; never clobber it with mirror ETag.
-        const std::string etagToPersist = isPrimary ? res.etag : std::string();
+        const std::string etagToPersist =
+            (cand.source == CommunityRefreshSource::PrimaryCdn ||
+             cand.source == CommunityRefreshSource::LiveWorker)
+                ? res.etag
+                : std::string();
         saveCommunityCacheLocked(cachePayload, etagToPersist, saveErr);
+        const size_t count = parsed.size();
         communityCollections_ = std::move(parsed);
         communityGeneratedAt_ = generatedAt;
-        if (isPrimary && !res.etag.empty())
-            communityEtag_ = res.etag;
+        if (!etagToPersist.empty()) {
+            communityEtag_ = etagToPersist;
+            communityEtagUrl_ = cand.url;
+        }
+        lastRefreshSource_ = cand.source;
+        lastRefreshError_.clear();
         ++generation_;
-        return true;
+        log_msg("[collections] refreshed %zu collections from %s (source=%s generated_at=%lld)\n",
+                count, urlHostForDisplay(cand.url).c_str(),
+                communityRefreshSourceName(cand.source),
+                static_cast<long long>(generatedAt));
+        return FetchOutcome::Updated;
     };
 
-    std::string primaryErr;
-    bool notModified = false;
-    if (!baseUrl.empty() && tryFetch(baseUrl + "/v1/index.json", true, primaryErr, notModified))
-        return true;
+    std::string combinedErr;
+    bool sawOlderSnapshot = false;
+    for (size_t i = 0; i < candidates.size(); ++i) {
+        const Candidate& cand = candidates[i];
+        const bool allowEtag =
+            (!etagUrl.empty() && etagUrl == cand.url) ||
+            (etagUrl.empty() && i == 0);
+        std::string stepErr;
+        const FetchOutcome outcome = tryFetch(cand, allowEtag, stepErr);
+        if (outcome == FetchOutcome::Updated)
+            return true;
+        if (outcome == FetchOutcome::NotModified) {
+            std::lock_guard<std::mutex> lock(mutex_);
+            lastRefreshSource_ = cand.source;
+            lastRefreshError_.clear();
+            return true;
+        }
+        if (outcome == FetchOutcome::OlderThanCache) {
+            sawOlderSnapshot = true;
+            continue;
+        }
+        if (!stepErr.empty()) {
+            if (!combinedErr.empty())
+                combinedErr += "; ";
+            combinedErr += urlHostForDisplay(cand.url) + ": " + stepErr;
+        }
+    }
 
-    std::string mirrorErr;
-    if (!mirror.empty() && tryFetch(mirror, false, mirrorErr, notModified))
+    if (sawOlderSnapshot) {
+        std::lock_guard<std::mutex> lock(mutex_);
+        lastRefreshSource_ = CommunityRefreshSource::CacheOnly;
+        lastRefreshError_.clear();
+        log_msg("[collections] kept newer local cache (generated_at=%lld)\n",
+                static_cast<long long>(communityGeneratedAt_));
         return true;
+    }
 
-    if (!primaryErr.empty() && !mirrorErr.empty())
-        outError = "Primary failed (" + primaryErr + "); mirror failed (" + mirrorErr + ").";
-    else
-        outError = !primaryErr.empty() ? primaryErr : mirrorErr;
+    outError = combinedErr.empty()
+                   ? "No community collection endpoints configured."
+                   : combinedErr;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        lastRefreshSource_ = CommunityRefreshSource::None;
+        lastRefreshError_ = outError;
+    }
+    log_msg("[collections] all community endpoints failed: %s\n", outError.c_str());
     return false;
 }
 
@@ -1916,8 +2094,15 @@ UserCollectionsService::HttpResult UserCollectionsService::performSignedRequest(
 
         res = performHttp(req);
         if (!res.error.empty()) {
+            log_msg("[collections] %s %s failed curl=%d http=%ld error=%s\n",
+                    method.c_str(), apiPath.c_str(), res.curlCode,
+                    res.status, res.error.c_str());
             outError = res.error;
             return res;
+        }
+        if (res.status < 200 || res.status >= 300) {
+            log_msg("[collections] %s %s http=%ld\n",
+                    method.c_str(), apiPath.c_str(), res.status);
         }
 
         int64_t serverTime = 0;
@@ -2210,14 +2395,30 @@ void UserCollectionsService::upsertCommunityInMemoryLocked(
     else
         communityCollections_.push_back(col);
     sortCommunityCollections(communityCollections_);
+    const int64_t stamp = std::max<int64_t>(
+        col.updatedAt, static_cast<int64_t>(std::time(nullptr)));
+    if (stamp > communityGeneratedAt_)
+        communityGeneratedAt_ = stamp;
+    std::string cacheErr;
+    saveCommunityCacheLocked(
+        serializeCommunityIndex(communityCollections_, communityGeneratedAt_),
+        "", cacheErr);
 }
 
 void UserCollectionsService::removeCommunityInMemoryLocked(
     const std::string& id) {
     auto it = std::find_if(communityCollections_.begin(), communityCollections_.end(),
                            [&](const CommunityCollection& c) { return c.id == id; });
-    if (it != communityCollections_.end())
+    if (it != communityCollections_.end()) {
         communityCollections_.erase(it);
+        const int64_t now = static_cast<int64_t>(std::time(nullptr));
+        if (now > communityGeneratedAt_)
+            communityGeneratedAt_ = now;
+        std::string cacheErr;
+        saveCommunityCacheLocked(
+            serializeCommunityIndex(communityCollections_, communityGeneratedAt_),
+            "", cacheErr);
+    }
 }
 
 } // namespace pipensx

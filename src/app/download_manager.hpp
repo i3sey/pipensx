@@ -197,6 +197,11 @@ struct DownloadTask {
     bool recoveryBytePoint = false;
     uint64_t recoveryUnitBytes = 0;
     uint64_t recoveryUnitTotal = 0;
+    // Real CNMT required_system_version and max NCA keyGeneration observed
+    // during in-app installation (BUG-096; transient, preserved on failure so
+    // failure hints report real firmware requirements).
+    uint32_t observedRequiredSystemVersion = 0;
+    uint8_t observedKeyGeneration = 0;
 };
 
 // (done, total) download-progress byte pair. Falls back to the raw engine
@@ -281,6 +286,13 @@ inline RecoveryAccount recoveryAccountOf(const DownloadTask& task) {
                        !task.resumeBitfield.empty();
     in.bytePoint = task.recoveryBytePoint;
     RecoveryAccount account = accountRecovery(in);
+    // Live tasks only report verifyingSaved while actually Checking/Verifying
+    // saved pieces (BUG-105: prevents active Downloading tasks from showing
+    // "Verifying saved data").
+    if (task.status != DownloadStatus::Checking &&
+        task.status != DownloadStatus::Verifying) {
+        account.verifyingSaved = false;
+    }
     // Finished tasks retain their saved-byte counters, but have no recovery
     // work pending. Do not turn the final result into a new hash scan.
     if (task.status == DownloadStatus::Completed ||
@@ -579,6 +591,16 @@ public:
         return ncaVerifyWarnCallback_;
     }
 
+    void setHosCompatWarnCallback(install::HosCompatWarnCallback callback) {
+        std::lock_guard<std::mutex> lock(verifyCallbackMutex_);
+        hosCompatWarnCallback_ = std::move(callback);
+    }
+
+    install::HosCompatWarnCallback hosCompatWarnCallback() const {
+        std::lock_guard<std::mutex> lock(verifyCallbackMutex_);
+        return hosCompatWarnCallback_;
+    }
+
     bool hasActiveTransfer() const;
     std::vector<DownloadPowerTask> powerSnapshot() const;
     // Cheap status probe for consumers that need to shed optional memory
@@ -815,6 +837,7 @@ private:
         install::NcaVerifyMode::Warn};
     mutable std::mutex verifyCallbackMutex_;
     install::NcaVerifyWarnCallback ncaVerifyWarnCallback_;
+    install::HosCompatWarnCallback hosCompatWarnCallback_;
     bool workerStarted_ = false;
 
     // One writer owns queue.bencode. Producers only advance the requested

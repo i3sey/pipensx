@@ -22,6 +22,7 @@ public:
     ~HomebrewView() override;
     void willAppear(bool resetState) override;
     void willDisappear(bool resetState) override;
+    brls::View* getDefaultFocus() override;
 
 private:
     void update(bool refresh);
@@ -29,7 +30,6 @@ private:
     void flushPendingReload();
     void search();
     void open(const HomebrewPackage& package);
-    void pickRandomPackage();
     std::shared_ptr<HomebrewCatalog> service_;
     AppSettings* settings_;
     GameMetadataService* metadata_;
@@ -41,10 +41,10 @@ private:
     std::string loadError_;
     brls::RepeatingTimer pendingTimer_;
     bool installedOnly_ = false;
+    bool filterInstalled_ = false;
     std::function<void()> onOpenSelfUpdate_;
     brls::Label* status_;
-    theme::Button *search_ = nullptr, *reset_ = nullptr, *random_ = nullptr;
-    std::optional<size_t> lastRandomIndex_;
+    theme::Button *search_ = nullptr, *reset_ = nullptr, *installedBtn_ = nullptr;
     SmoothRecyclerFrame* recycler_;
     HomebrewDataSource* data_;
 };

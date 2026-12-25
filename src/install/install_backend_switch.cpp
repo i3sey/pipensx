@@ -1,5 +1,6 @@
 #include "install/content_meta.hpp"
 #include "install/content_registration.hpp"
+#include "install/hos_compat.hpp"
 #include "install/ticket_rights.hpp"
 #include "install_backend.hpp"
 
@@ -502,10 +503,29 @@ public:
         }
     }
 
+    void setHosCompatibilityCheck(
+        HosCompatWarnCallback onWarn,
+        unsigned hosMajor = 0, unsigned hosMinor = 0, unsigned hosMicro = 0) override {
+        hosWarnCallback_ = std::move(onWarn);
+        hosOverrideMajor_ = hosMajor;
+        hosOverrideMinor_ = hosMinor;
+        hosOverrideMicro_ = hosMicro;
+    }
+
+    uint32_t observedRequiredSystemVersion() const override {
+        return observedRequiredSystemVersion_;
+    }
+
+    uint8_t observedKeyGeneration() const override {
+        return observedKeyGeneration_;
+    }
+
     bool beginPackage(const std::string& taskId,
                       const std::string& packageName) override {
         rollbackPackage();
         error_.clear();
+        observedRequiredSystemVersion_ = 0;
+        observedKeyGeneration_ = 0;
         taskId_ = taskId;
         packageStartedMs_ = now_ms();
         Result rc = ncmOpenContentStorage(&storage_, storageId_);
@@ -694,8 +714,7 @@ public:
             error_ = "NCA data exceeds declared size.";
             return false;
         }
-        if (verifyMode_ != NcaVerifyMode::Off && !verifyOverrideApproved_ &&
-            !headerChecked_ && current_->written == headerBufFilled_ &&
+        if (!headerChecked_ && current_->written == headerBufFilled_ &&
             headerBufFilled_ < kNcaHeaderVerifyBytes) {
             const size_t take = std::min(size,
                                          kNcaHeaderVerifyBytes - headerBufFilled_);
@@ -703,7 +722,11 @@ public:
             headerBufFilled_ += take;
             if (headerBufFilled_ == kNcaHeaderVerifyBytes) {
                 headerChecked_ = true;
-                if (!verifyBufferedNcaHeader())
+                if (!checkBufferedNcaKeyGeneration())
+                    return false;
+                if (verifyMode_ != NcaVerifyMode::Off &&
+                    !verifyOverrideApproved_ &&
+                    !verifyBufferedNcaHeader())
                     return false;
             }
         }
@@ -801,8 +824,10 @@ public:
                 current_->name.c_str(),
                 static_cast<unsigned long long>(current_->written));
         emitFileTelemetry(now_ms(), true, true);
-        if (current_->meta && !benchmarkMode_)
-            prepareEarlyMeta(*current_);
+        if (current_->meta && !benchmarkMode_) {
+            if (!prepareEarlyMeta(*current_))
+                return false;
+        }
         current_ = nullptr;
         currentName_.clear();
         return true;
@@ -898,6 +923,10 @@ public:
             if (!readPackagedMeta(metaNcaPath, meta, error_))
                 return false;
         }
+        if (meta.requiredSystemVersion > observedRequiredSystemVersion_)
+            observedRequiredSystemVersion_ = meta.requiredSystemVersion;
+        if (!checkCnmtHosCompatibility(meta.requiredSystemVersion))
+            return false;
         log_msg("[install] CNMT parsed title=%016llx version=%u contents=%u rsv=0x%08x (%u.%u.%u)%s\n",
                 static_cast<unsigned long long>(meta.header.id),
                 meta.header.version, meta.header.content_count,
@@ -1773,9 +1802,9 @@ private:
     // instead of being streamed through zstd/AES/SHA/ncm and dropped at
     // commit. Best effort: any failure here is retried authoritatively at
     // commitPackage, which then fails with a proper error.
-    void prepareEarlyMeta(Content& metaContent) {
+    bool prepareEarlyMeta(Content& metaContent) {
         if (earlyMetaValid_)
-            return;
+            return true;
         char path[FS_MAX_PATH];
         Result rc = resolveCnmtNcaPath(&storage_, metaContent, path);
         if (R_FAILED(rc)) {
@@ -1783,7 +1812,7 @@ private:
                     "id=%s\n",
                     rc, metaContent.existing ? 1 : 0,
                     hexBytes(metaContent.id.c, sizeof(metaContent.id.c)).c_str());
-            return;
+            return true;
         }
         log_msg("[install] early CNMT path existing=%d id=%s prefix='%.32s'\n",
                 metaContent.existing ? 1 : 0,
@@ -1794,12 +1823,16 @@ private:
         if (!readPackagedMeta(path, meta, parseError)) {
             log_msg("[install] early CNMT parse failed: %s\n",
                     parseError.c_str());
-            return;
+            return true;
         }
+        if (meta.requiredSystemVersion > observedRequiredSystemVersion_)
+            observedRequiredSystemVersion_ = meta.requiredSystemVersion;
         earlyMeta_ = std::move(meta);
         earlyMetaValid_ = true;
-        log_msg("[install] CNMT parsed early: contents=%zu deltas=%zu\n",
-                earlyMeta_.contents.size(), earlyMeta_.deltaIds.size());
+        log_msg("[install] CNMT parsed early: contents=%zu deltas=%zu rsv=0x%08x\n",
+                earlyMeta_.contents.size(), earlyMeta_.deltaIds.size(),
+                earlyMeta_.requiredSystemVersion);
+        return checkCnmtHosCompatibility(earlyMeta_.requiredSystemVersion);
     }
 
     void resetFileTelemetry(uint64_t now) {
@@ -2107,8 +2140,104 @@ private:
         ncmDiagnosticSent_ = false;
         verifyOverrideApproved_ = false;
         missingKeyLogged_ = false;
+        hosWarnApproved_ = false;
         headerBufFilled_ = 0;
         headerChecked_ = false;
+    }
+
+    void resolveConsoleHos(unsigned& major, unsigned& minor,
+                           unsigned& micro) const {
+        if (hosOverrideMajor_ > 0) {
+            major = hosOverrideMajor_;
+            minor = hosOverrideMinor_;
+            micro = hosOverrideMicro_;
+            return;
+        }
+        const u32 ver = hosversionGet();
+        major = HOSVER_MAJOR(ver);
+        minor = HOSVER_MINOR(ver);
+        micro = HOSVER_MICRO(ver);
+    }
+
+    void ensureHeaderKeyLoaded() {
+        if (headerKeyLoaded_ || headerKeyOverrideSet_)
+            return;
+        std::string keyErr;
+        headerKeyLoaded_ = true;
+        if (loadDefaultHeaderKey(headerKey_, keyErr)) {
+            log_msg("[install] loaded NCA header_key from %s\n",
+                    headerKey_.sourcePath.c_str());
+        } else {
+            log_msg("[install] NCA header_key not loaded: %s\n",
+                    keyErr.c_str());
+        }
+    }
+
+    bool checkBufferedNcaKeyGeneration() {
+        if (benchmarkMode_)
+            return true;
+        ensureHeaderKeyLoaded();
+        if (!headerKey_.valid)
+            return true;
+        uint8_t kg = 0;
+        if (!extractNcaKeyGeneration(headerBuf_.data(), headerKey_, kg))
+            return true;
+        if (kg > observedKeyGeneration_)
+            observedKeyGeneration_ = kg;
+        unsigned major = 0, minor = 0, micro = 0;
+        resolveConsoleHos(major, minor, micro);
+        if (major == 0)
+            return true;
+        const uint8_t maxKg = maxNcaKeyGenForHos(major, minor, micro);
+        if (kg > 1 && kg < 64 && kg > maxKg) {
+            const uint32_t minHos = minHosVersionForNcaKeyGen(kg);
+            if (minHos > observedRequiredSystemVersion_)
+                observedRequiredSystemVersion_ = minHos;
+            const std::string reqText = formatHosSystemVersion(minHos);
+            const std::string curText = formatHosVersionTriple(major, minor, micro);
+            error_ = "Requires Horizon OS " +
+                     (reqText.empty() ? std::string("newer") : reqText) +
+                     " or newer (console is " + curText +
+                     ", key generation " + std::to_string(kg) + ").";
+            log_msg("[install] HOS hard-block pkg='%s' nca='%s' keygen=%u max=%u req=%s console=%s\n",
+                    packageName_.c_str(),
+                    current_ ? current_->name.c_str() : currentName_.c_str(),
+                    static_cast<unsigned>(kg), static_cast<unsigned>(maxKg),
+                    reqText.c_str(), curText.c_str());
+            return false;
+        }
+        return true;
+    }
+
+    bool checkCnmtHosCompatibility(uint32_t requiredSystemVersion) {
+        if (benchmarkMode_ || requiredSystemVersion == 0 || hosWarnApproved_)
+            return true;
+        unsigned major = 0, minor = 0, micro = 0;
+        resolveConsoleHos(major, minor, micro);
+        if (!hosRequiresNewerFirmware(requiredSystemVersion, major, minor, micro))
+            return true;
+        const std::string reqText = formatHosSystemVersion(requiredSystemVersion);
+        const std::string curText = formatHosVersionTriple(major, minor, micro);
+        log_msg("[install] CNMT required_system_version=%s > console=%s for '%s'\n",
+                reqText.c_str(), curText.c_str(), packageName_.c_str());
+        if (!hosWarnCallback_)
+            return true;
+        HosCompatCheckInfo info;
+        info.packageName = packageName_;
+        info.ncaName = current_ ? current_->name : currentName_;
+        info.requiredSystemVersion = requiredSystemVersion;
+        info.keyGeneration = observedKeyGeneration_;
+        info.requiredHosText = reqText;
+        info.consoleHosText = curText;
+        if (hosWarnCallback_(info)) {
+            hosWarnApproved_ = true;
+            log_msg("[install] user approved HOS version warning for '%s'\n",
+                    packageName_.c_str());
+            return true;
+        }
+        error_ = "Requires Horizon OS " + reqText + " or newer (console is " +
+                 curText + ").";
+        return false;
     }
 
     bool handleVerificationFailure(const NcaVerifyFailure& failure) {
@@ -2135,17 +2264,7 @@ private:
     }
 
     bool verifyBufferedNcaHeader() {
-        if (!headerKeyLoaded_ && !headerKeyOverrideSet_) {
-            std::string keyErr;
-            headerKeyLoaded_ = true;
-            if (loadDefaultHeaderKey(headerKey_, keyErr)) {
-                log_msg("[install] loaded NCA header_key from %s\n",
-                        headerKey_.sourcePath.c_str());
-            } else {
-                log_msg("[install] NCA header_key not loaded: %s\n",
-                        keyErr.c_str());
-            }
-        }
+        ensureHeaderKeyLoaded();
         if (!headerKey_.valid) {
             if (verifyMode_ == NcaVerifyMode::Block) {
                 NcaVerifyFailure failure;
@@ -2239,6 +2358,13 @@ private:
     bool rsaModulusOverrideSet_ = false;
     bool verifyOverrideApproved_ = false;
     bool missingKeyLogged_ = false;
+    HosCompatWarnCallback hosWarnCallback_;
+    unsigned hosOverrideMajor_ = 0;
+    unsigned hosOverrideMinor_ = 0;
+    unsigned hosOverrideMicro_ = 0;
+    bool hosWarnApproved_ = false;
+    uint32_t observedRequiredSystemVersion_ = 0;
+    uint8_t observedKeyGeneration_ = 0;
     std::array<uint8_t, kNcaHeaderVerifyBytes> headerBuf_ {};
     size_t headerBufFilled_ = 0;
     bool headerChecked_ = false;

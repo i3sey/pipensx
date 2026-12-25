@@ -115,8 +115,13 @@ public:
     using TestUiNavigateHandler =
         std::function<bool(const std::string& tab, bool focusContent,
                            bool popModals, std::string& error)>;
+    using TestUiOnboardingHandler =
+        std::function<bool(const std::string& mode, int slide,
+                           bool popModals, bool resetFlag,
+                           std::string& error)>;
     void setTestUiHandlers(TestUiStateHandler stateHandler,
-                           TestUiNavigateHandler navigateHandler);
+                           TestUiNavigateHandler navigateHandler,
+                           TestUiOnboardingHandler onboardingHandler = {});
 #endif
 
     // UI-thread callers (startup + after every CatalogService::adopt()):
@@ -177,6 +182,7 @@ private:
     HttpResponse handleTestInjectTask(const HttpRequest& req);
     HttpResponse handleTestFaultInject(const HttpRequest& req);
     HttpResponse handleTestUiNavigate(const HttpRequest& req);
+    HttpResponse handleTestUiOnboarding(const HttpRequest& req);
 #endif
     std::string buildStateJson();
     void onTick();
@@ -208,6 +214,7 @@ private:
 #ifdef PIPENSX_ENABLE_TEST_API
     TestUiStateHandler testUiStateHandler_;
     TestUiNavigateHandler testUiNavigateHandler_;
+    TestUiOnboardingHandler testUiOnboardingHandler_;
 #endif
     IdentityService* identity_ = nullptr;
     UserCollectionsService* collections_ = nullptr;

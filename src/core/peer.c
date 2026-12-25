@@ -218,6 +218,7 @@ static peer_t *peer_alloc(struct sockaddr_in addr, const peer_ctx_t *ctx) {
     p->bf_bytes = ctx->bf_bytes;
     p->bitfield = (uint8_t*)calloc(1, ctx->bf_bytes);
     p->connect_time_ms = now_ms();
+    p->choked_since_ms = p->connect_time_ms;
     p->last_recv_ms    = p->connect_time_ms;
     p->last_send_ms    = p->connect_time_ms;
     p->mse_enabled     = ctx->use_mse;
@@ -791,11 +792,29 @@ static int process_message(peer_t *p, const peer_ctx_t *ctx,
         } else {
             ++p->upload_requests;
             if (!ctx->our_bf || !bf_has(ctx->our_bf, index)) {
-                if (++p->missing_uploads > 16 || !reject_upload(p, index, offset, length))
+                /* In StreamInstall, pieces verified earlier may be evicted from
+                   the finite seed_cache ring after HAVE was advertised. Reject
+                   cleanly without counting strikes or disconnecting the peer. */
+                int evicted_from_cache = ctx->have_bf && bf_has(ctx->have_bf, index);
+                if (evicted_from_cache) {
+                    if (p->supports_fast) {
+                        if (!reject_upload(p, index, offset, length)) return -1;
+                    } else {
+                        ++p->upload_rejected;
+                    }
+                } else if (++p->missing_uploads > 16 ||
+                           !reject_upload(p, index, offset, length)) {
                     return -1;
-            } else if (p->upload_count == 64) {
-                if (!peer_set_choked(p, 1)) return -1;
-                if (p->supports_fast && !reject_upload(p, index, offset, length)) return -1;
+                }
+            } else if (p->upload_count >= MAX_UPLOAD_QUEUE) {
+                /* Do not auto-choke on pipelined bursts (qBittorrent/libtorrent
+                   routinely pipeline 250+ blocks); reject excess cleanly while
+                   continuing to serve the queued requests. */
+                if (p->supports_fast) {
+                    if (!reject_upload(p, index, offset, length)) return -1;
+                } else {
+                    ++p->upload_rejected;
+                }
             } else {
                 p->missing_uploads = 0;
                 p->uploads[p->upload_count++] = (block_req_t){
@@ -814,12 +833,15 @@ static int process_message(peer_t *p, const peer_ctx_t *ctx,
                 p->pipeline[i].requested_ms = 0;
         break;
     case MSG_CHOKE:
+        if (!p->am_choked)
+            p->choked_since_ms = now_ms();
         p->am_choked = 1;
         break;
     case MSG_UNCHOKE:
         if (p->am_choked)
             log_msg("[peer] unchoked\n");
         p->am_choked = 0;
+        p->choked_since_ms = 0;
         if (!ctx->upload_only && !p->upload_only) {
             if (p->transport == TRANSPORT_TCP && !p->rx_buf_enlarged) {
                 net_set_tcp_receive_buffer(p->fd);

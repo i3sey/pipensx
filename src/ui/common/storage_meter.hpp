@@ -113,6 +113,15 @@ public:
         applyVisibility();
     }
 
+    // SD capacity scan in progress.
+    void setLoading() {
+        bar_->setData(0, 0, 0, false);
+        installDot_->setInsufficient(false);
+        refreshHeader();
+        setLabelTextIfChanged(value_, "");
+        setLabelTextIfChanged(caption_, tr("pipensx/settings/checking"));
+    }
+
     // SD capacity unknown / query failed.
     void setUnavailable() {
         bar_->setData(0, 0, 0, false);

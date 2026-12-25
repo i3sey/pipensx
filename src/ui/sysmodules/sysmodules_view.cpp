@@ -633,16 +633,16 @@ private:
                 nativeDetailRow_->setText(tr("pipensx/native_install/status_not_installed"));
                 nativeDetailRow_->setTextColor(theme::textSecondary());
             } else if (info_.nativeLive.reachable) {
-                nativeDetailRow_->setText(tr(
-                    "pipensx/native_install/status_running",
-                    info_.nativeLive.version.empty() ? std::string("OK") : info_.nativeLive.version,
-                    info_.nativeLive.torrserverOk
-                        ? (info_.nativeLive.torrserverVersion.empty()
-                               ? std::string("TorrServer OK")
-                               : info_.nativeLive.torrserverVersion)
-                        : tr("pipensx/native_install/torrserver_offline")));
-                nativeDetailRow_->setTextColor(
-                    info_.nativeLive.torrserverOk ? theme::success() : theme::warning());
+                const bool hasTs = info_.nativeLive.torrserverOk;
+                if (info_.updateAvailable) {
+                    nativeDetailRow_->setText(tr("pipensx/sysmods/native_status_update"));
+                    nativeDetailRow_->setTextColor(theme::warning());
+                } else {
+                    nativeDetailRow_->setText(tr(
+                        hasTs ? "pipensx/sysmods/native_status_ready_both"
+                              : "pipensx/sysmods/native_status_ready_unx"));
+                    nativeDetailRow_->setTextColor(theme::success());
+                }
             } else if (info_.running) {
                 nativeDetailRow_->setText(tr("pipensx/sysmods/native_running_no_http"));
                 nativeDetailRow_->setTextColor(theme::warning());
@@ -1200,14 +1200,14 @@ public:
         sub->setTextColor(theme::textSecondary());
         sub->setSingleLine(true);
         if (info.bundledNative && info.installed && info.nativeLive.reachable) {
-            sub->setText(tr(
-                "pipensx/native_install/status_running",
-                info.nativeLive.version.empty() ? std::string("OK") : info.nativeLive.version,
-                info.nativeLive.torrserverOk
-                    ? (info.nativeLive.torrserverVersion.empty()
-                           ? std::string("TorrServer OK")
-                           : info.nativeLive.torrserverVersion)
-                    : tr("pipensx/native_install/torrserver_offline")));
+            if (info.updateAvailable) {
+                sub->setText(tr("pipensx/sysmods/native_status_update"));
+            } else {
+                sub->setText(tr(
+                    info.nativeLive.torrserverOk
+                        ? "pipensx/sysmods/native_status_ready_both"
+                        : "pipensx/sysmods/native_status_ready_unx"));
+            }
         } else {
             sub->setText(info.localizedDescription(activeUiLang()));
         }

@@ -80,11 +80,18 @@ inline constexpr char kCatalogMirrorManifestUrl[] =
     "https://gitlab.com/api/v4/projects/88330126/packages/generic/langegen/"
     "latest/manifest.json";
 
-// Community user collections (FEAT-004). See docs/USER_COLLECTIONS_API.md.
+// Community user collections (FEAT-004, BUG-104). See docs/USER_COLLECTIONS_API.md.
+// Reads are CDN-first (jsDelivr -> raw GitHub -> GitLab -> Worker fallback)
+// so 50k+ users do not hammer workers.dev or fail on RU ISPs; writes
+// (POST/PUT/DELETE/like) always go directly to the signed Worker API.
 inline constexpr char kCommunityCollectionsBaseUrl[] =
     "https://pipensx-collections.i3sey.workers.dev";
 inline constexpr char kCommunityCollectionsIndexUrl[] =
     "https://pipensx-collections.i3sey.workers.dev/v1/index.json";
+inline constexpr char kCommunityCollectionsJsDelivrUrl[] =
+    "https://cdn.jsdelivr.net/gh/i3sey/pipensx@collections-mirror/index.json";
+inline constexpr char kCommunityCollectionsRawGitHubUrl[] =
+    "https://raw.githubusercontent.com/i3sey/pipensx/collections-mirror/index.json";
 inline constexpr char kCommunityCollectionsMirrorUrl[] =
     "https://gitlab.com/api/v4/projects/88330126/packages/generic/"
     "community-collections/latest/index.json";

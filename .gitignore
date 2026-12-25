@@ -57,4 +57,5 @@ bug-reports
 .DS_Store
 resources/.DS_Store
 *token*.json
+.wrangler/
 

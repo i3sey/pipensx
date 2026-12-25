@@ -717,19 +717,30 @@ private:
             return;
         setNetworkBusy(true, tr("pipensx/collections/refreshing"));
         const std::string proxy = currentProxyUrl();
+        const bool preferRu =
+            settings_ ? shouldPreferRuCollectionsMirror(
+                            settings_->get(), brls::Application::getLocale())
+                      : false;
         auto alive = alive_;
         UserCollectionsService* cols = collections_;
-        brls::async([this, alive, cols, proxy] {
+        brls::async([this, alive, cols, proxy, preferRu] {
+            cols->setPreferRuMirror(preferRu);
             std::string err;
             const bool ok = cols->refreshCommunityIndex(proxy, err);
-            brls::sync([this, alive, ok, err] {
+            const bool usedFallback = cols->lastRefreshUsedFallback();
+            brls::sync([this, alive, ok, usedFallback, err] {
                 if (!alive->load())
                     return;
-                setNetworkBusy(false, ok
-                    ? tr("pipensx/collections/refreshed_ok")
-                    : formatCollectionError(err));
+                setNetworkBusy(
+                    false,
+                    ok ? tr(usedFallback
+                                ? "pipensx/collections/mirror_fallback_hint"
+                                : "pipensx/collections/refreshed_ok")
+                       : formatCollectionError(err));
                 brls::Application::notify(
-                    ok ? tr("pipensx/collections/refreshed_ok")
+                    ok ? tr(usedFallback
+                                ? "pipensx/collections/refreshed_mirror"
+                                : "pipensx/collections/refreshed_ok")
                        : tr("pipensx/collections/action_failed",
                             formatCollectionError(err)));
                 rebuildList();
@@ -955,10 +966,10 @@ private:
                 if (!alive->load())
                     return;
                 setNetworkBusy(false, ok
-                    ? tr("pipensx/collections/published_ok")
+                    ? tr("pipensx/collections/published_sync_note")
                     : formatCollectionError(err));
                 brls::Application::notify(
-                    ok ? tr("pipensx/collections/published_ok")
+                    ok ? tr("pipensx/collections/published_sync_note")
                        : tr("pipensx/collections/action_failed",
                             formatCollectionError(err)));
                 rebuildList();

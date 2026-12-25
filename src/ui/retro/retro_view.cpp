@@ -59,17 +59,20 @@ public:
             card.entryIndex = static_cast<int>(i);
             card.title = release.title;
             std::string sub;
-            if (!release.year.empty() && catalogFoldForSearch(release.year) != "unknown") {
+            if (!release.size.empty())
+                sub = release.size;
+            else if (!release.year.empty() && catalogFoldForSearch(release.year) != "unknown") {
                 const std::string yr = extractRetroYear(release.year);
                 sub = yr.empty() ? release.year : yr;
             }
-            if (!release.size.empty())
-                sub += (sub.empty() ? "" : " · ") + release.size;
             card.sub = std::move(sub);
             if (snapshot) {
                 const auto peers = snapshot->stats.find(release.topicId);
-                if (peers != snapshot->stats.end())
-                    card.peers = std::to_string(peers->second.seeds) + " ↑";
+                if (peers != snapshot->stats.end()) {
+                    card.peers = "↑ " + std::to_string(peers->second.seeds);
+                    card.peerCount = static_cast<int>(peers->second.seeds);
+                    card.hasPeerCount = true;
+                }
             }
             card.iconUrl = release.coverUrl;
             card.iconPreserveAspect = false;
@@ -207,18 +210,18 @@ RetroView::RetroView(std::string appRoot, std::string sdRoot, AppSettings* setti
     recyclerHost_ = recyclerHost(recycler_);
     addView(recyclerHost_);
 
-    registerAction(tr("pipensx/common/search"), brls::BUTTON_X, [this](brls::View*) {
-        search();
-        return true;
-    }, /*hidden=*/true);
-    registerAction(tr("pipensx/retro/select_console"), brls::BUTTON_Y, [this](brls::View*) {
+    registerAction(tr("pipensx/retro/select_console"), brls::BUTTON_X, [this](brls::View*) {
         pickConsole();
+        return true;
+    });
+    registerAction(tr("pipensx/common/search"), brls::BUTTON_Y, [this](brls::View*) {
+        search();
         return true;
     });
     registerAction(tr("pipensx/catalog/random_action"), brls::BUTTON_RSB, [this](brls::View*) {
         pickRandomRelease();
         return true;
-    });
+    }, /*hidden=*/true);
     pendingTimer_.setCallback([this] { flushPendingReload(); });
 }
 

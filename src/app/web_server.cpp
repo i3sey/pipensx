@@ -1305,6 +1305,8 @@ HttpResponse WebServer::routeApi(const HttpRequest& req) {
             return handleTestInjectTask(req);
         if (parts.size() == 3 && parts[1] == "ui" && parts[2] == "navigate")
             return handleTestUiNavigate(req);
+        if (parts.size() == 3 && parts[1] == "ui" && parts[2] == "onboarding")
+            return handleTestUiOnboarding(req);
     }
 #endif
     return jsonError(404, "not found");
@@ -2611,10 +2613,12 @@ HttpResponse WebServer::handleTestInjectTask(const HttpRequest& req) {
 }
 
 void WebServer::setTestUiHandlers(TestUiStateHandler stateHandler,
-                                  TestUiNavigateHandler navigateHandler) {
+                                  TestUiNavigateHandler navigateHandler,
+                                  TestUiOnboardingHandler onboardingHandler) {
     std::lock_guard<std::mutex> lock(configMutex_);
     testUiStateHandler_ = std::move(stateHandler);
     testUiNavigateHandler_ = std::move(navigateHandler);
+    testUiOnboardingHandler_ = std::move(onboardingHandler);
 }
 
 HttpResponse WebServer::handleTestFaultInject(const HttpRequest& req) {
@@ -2677,6 +2681,63 @@ HttpResponse WebServer::handleTestUiNavigate(const HttpRequest& req) {
         return jsonError(error.find("timed out") != std::string::npos ? 503 : 400,
                          error.empty() ? "navigation failed" : error);
     return HttpResponse::text(200, dumpJson({{"ok", true}, {"tab", tab}}));
+}
+
+HttpResponse WebServer::handleTestUiOnboarding(const HttpRequest& req) {
+    TestUiOnboardingHandler handler;
+    {
+        std::lock_guard<std::mutex> lock(configMutex_);
+        handler = testUiOnboardingHandler_;
+    }
+    if (!handler)
+        return jsonError(501, "UI onboarding trigger unavailable");
+
+    const Json body =
+        Json::parse(req.body.empty() ? "{}" : req.body, nullptr, false);
+    if (body.is_discarded() || !body.is_object())
+        return jsonError(400, "invalid JSON body");
+
+    std::string mode = "whats_new";
+    if (body.contains("mode")) {
+        if (!body["mode"].is_string())
+            return jsonError(400, "mode must be a string");
+        mode = lowerAscii(body["mode"].get<std::string>());
+    }
+    if (mode != "whats_new" && mode != "first_run" &&
+        mode != "source_wizard" && mode != "native_wizard")
+        return jsonError(
+            400, "mode must be whats_new, first_run, source_wizard, or native_wizard");
+
+    int slide = 0;
+    if (body.contains("slide")) {
+        if (!body["slide"].is_number_integer())
+            return jsonError(400, "slide must be an integer");
+        slide = body["slide"].get<int>();
+        if (slide < 0 || slide > 16)
+            return jsonError(400, "slide out of range");
+    }
+    bool popModals = true;
+    if (body.contains("popModals")) {
+        if (!body["popModals"].is_boolean())
+            return jsonError(400, "popModals must be a boolean");
+        popModals = body["popModals"].get<bool>();
+    }
+    bool resetFlag = false;
+    if (body.contains("resetFlag")) {
+        if (!body["resetFlag"].is_boolean())
+            return jsonError(400, "resetFlag must be a boolean");
+        resetFlag = body["resetFlag"].get<bool>();
+    }
+
+    std::string error;
+    if (!handler(mode, slide, popModals, resetFlag, error))
+        return jsonError(error.find("timed out") != std::string::npos ? 503 : 400,
+                         error.empty() ? "onboarding trigger failed" : error);
+    return HttpResponse::text(
+        200, dumpJson({{"ok", true},
+                       {"mode", mode},
+                       {"slide", slide},
+                       {"resetFlag", resetFlag}}));
 }
 #endif
 

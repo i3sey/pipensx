@@ -763,6 +763,136 @@ void testRemoteWorkerFlows(const std::string& dir) {
     assert(!reloaded.isLiked(publishedId));
 }
 
+void testCdnFirstAndStaleCacheGuard(const std::string& dir) {
+    using pipensx::CommunityRefreshSource;
+    IdentityService identity(dir);
+    std::string err;
+    UserCollectionsService svc(dir, &identity);
+
+    // 1. Verify default CDN-first read order: jsDelivr -> raw GitHub -> GitLab -> Worker.
+    {
+        const auto urls = svc.communityIndexUrls();
+        assert(urls.size() == 4);
+        assert(urls[0].find("cdn.jsdelivr.net") != std::string::npos);
+        assert(urls[1].find("raw.githubusercontent.com") != std::string::npos);
+        assert(urls[2].find("gitlab.com") != std::string::npos);
+        assert(urls[3].find("workers.dev/v1/index.json") != std::string::npos);
+
+        svc.setPreferRuMirror(true);
+        const auto ruUrls = svc.communityIndexUrls();
+        assert(ruUrls.size() == 4);
+        assert(ruUrls[0].find("cdn.jsdelivr.net") != std::string::npos);
+        assert(ruUrls[1].find("gitlab.com") != std::string::npos);
+        assert(ruUrls[2].find("raw.githubusercontent.com") != std::string::npos);
+        assert(ruUrls[3].find("workers.dev/v1/index.json") != std::string::npos);
+        svc.setPreferRuMirror(false);
+    }
+
+    auto makeIndexJson = [](int64_t generatedAt, const std::string& colId,
+                            const std::string& title) {
+        return Json{
+            {"schema_version", 1},
+            {"generated_at", generatedAt},
+            {"collections", Json::array({Json{
+                {"id", colId},
+                {"title", title},
+                {"description", "Desc"},
+                {"author", "Tester"},
+                {"pubkey", std::string(64, 'a')},
+                {"title_ids", Json::array({"0100000000010000"})},
+                {"likes", 2},
+                {"created_at", generatedAt - 10},
+                {"updated_at", generatedAt}
+            }})}
+        }.dump();
+    };
+
+    std::vector<std::string> requestedUrls;
+    bool failJsDelivr = false;
+    bool failRawGh = false;
+    bool failGitLab = false;
+    bool failWorker = false;
+    int64_t jsDelivrGenAt = 2000;
+    int64_t gitlabGenAt = 1500;
+    int64_t workerGenAt = 2500;
+
+    svc.setHttpTransport([&](const UserCollectionsService::HttpRequest& req) {
+        requestedUrls.push_back(req.url);
+        UserCollectionsService::HttpResult res;
+        if (req.url.find("cdn.jsdelivr.net") != std::string::npos) {
+            if (failJsDelivr) { res.error = "timeout"; res.curlCode = 28; return res; }
+            res.status = 200;
+            res.etag = "\"cdn-v1\"";
+            res.body = makeIndexJson(jsDelivrGenAt, "cdn-col-11111111", "CDN Pick");
+            return res;
+        }
+        if (req.url.find("raw.githubusercontent.com") != std::string::npos) {
+            if (failRawGh) { res.error = "reset"; res.curlCode = 56; return res; }
+            res.status = 200;
+            res.body = makeIndexJson(jsDelivrGenAt, "raw-col-22222222", "Raw Pick");
+            return res;
+        }
+        if (req.url.find("gitlab.com") != std::string::npos) {
+            if (failGitLab) { res.status = 502; return res; }
+            res.status = 200;
+            res.body = makeIndexJson(gitlabGenAt, "gl-col-33333333", "GitLab Pick");
+            return res;
+        }
+        if (req.url.find("workers.dev") != std::string::npos) {
+            if (failWorker) { res.error = "blocked"; res.curlCode = 7; return res; }
+            res.status = 200;
+            res.body = makeIndexJson(workerGenAt, "wrk-col-44444444", "Worker Pick");
+            return res;
+        }
+        res.status = 404;
+        return res;
+    });
+
+    // 2. Primary CDN succeeds on first try without touching Worker.
+    requestedUrls.clear();
+    assert(svc.refreshCommunityIndex("", err));
+    assert(requestedUrls.size() == 1);
+    assert(requestedUrls[0].find("cdn.jsdelivr.net") != std::string::npos);
+    assert(svc.lastRefreshSource() == CommunityRefreshSource::PrimaryCdn);
+    assert(!svc.lastRefreshUsedFallback());
+    assert(svc.lastRefreshError().empty());
+    assert(svc.communityGeneratedAt() == 2000);
+    assert(svc.listCommunity()[0].id == "cdn-col-11111111");
+
+    // 3. Stale-cache guard: if CDN fails and GitLab returns older snapshot (1500 < 2000),
+    //    do NOT overwrite cache; if Worker is also unreachable, keep cache & report CacheOnly.
+    failJsDelivr = true;
+    failRawGh = true;
+    failWorker = true;
+    requestedUrls.clear();
+    assert(svc.refreshCommunityIndex("", err));
+    assert(svc.lastRefreshSource() == CommunityRefreshSource::CacheOnly);
+    assert(svc.lastRefreshUsedFallback());
+    assert(svc.communityGeneratedAt() == 2000);
+    assert(svc.listCommunity()[0].id == "cdn-col-11111111");
+
+    // 4. When Worker IS reachable and newer (2500 > 2000), fallback recovers fresh snapshot.
+    failWorker = false;
+    assert(svc.refreshCommunityIndex("", err));
+    assert(svc.lastRefreshSource() == CommunityRefreshSource::LiveWorker);
+    assert(svc.communityGeneratedAt() == 2500);
+    assert(svc.listCommunity()[0].id == "wrk-col-44444444");
+
+    // 5. GitLab Mirror succeeds on fresh snapshot when both CDNs fail.
+    gitlabGenAt = 3000;
+    assert(svc.refreshCommunityIndex("", err));
+    assert(svc.lastRefreshSource() == CommunityRefreshSource::Mirror);
+    assert(svc.lastRefreshUsedFallback());
+    assert(svc.listCommunity()[0].id == "gl-col-33333333");
+
+    // 6. Total failure reports false, source == None, and non-empty lastRefreshError().
+    failGitLab = true;
+    failWorker = true;
+    assert(!svc.refreshCommunityIndex("", err));
+    assert(svc.lastRefreshSource() == CommunityRefreshSource::None);
+    assert(!svc.lastRefreshError().empty());
+}
+
 } // namespace
 
 int main() {
@@ -772,12 +902,14 @@ int main() {
     fs::create_directories(root + "/notes");
     fs::create_directories(root + "/favs");
     fs::create_directories(root + "/remote");
+    fs::create_directories(root + "/cdn");
     testIdentityService(root + "/id");
     testValidationHelpers();
     testLocalCrudAndExportImport(root + "/crud");
     testNotesLifecycleAndImportExport(root + "/notes");
     testExportFavoritesAndCatalogFilter(root + "/favs");
     testRemoteWorkerFlows(root + "/remote");
+    testCdnFirstAndStaleCacheGuard(root + "/cdn");
     fs::remove_all(root);
     std::cout << "test_user_collections: all tests passed\n";
     return 0;

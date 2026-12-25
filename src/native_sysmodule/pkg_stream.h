@@ -37,6 +37,9 @@ typedef struct {
     char tik_rights_id[33];
     uint8_t *cert_buf;
     size_t cert_size;
+
+    uint32_t required_system_version;
+    uint8_t key_generation;
 } PkgSession;
 
 typedef struct {

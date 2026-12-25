@@ -1268,7 +1268,67 @@ static void test_recv_drain_cap_and_fifo_pipeline(void) {
     close(fds[1]);
 }
 
+/* BUG-110 Q13=A: upload request queue holds 256 requests without auto-choking
+   on burst, and requests for evicted seed_cache pieces (present in have_bf,
+   absent from our_bf) reject cleanly without disconnecting the peer. */
+static void test_upload_queue_256_and_evicted_seed_cache(void) {
+    int fds[2];
+    assert(socketpair(AF_UNIX, SOCK_STREAM, 0, fds) == 0);
+    assert(net_set_nonblock(fds[0]) && net_set_nonblock(fds[1]));
+
+    uint8_t avail_bf = 0x80; /* piece 0 readable */
+    uint8_t have_bf = 0xC0;  /* piece 0 & piece 1 verified (piece 1 evicted from seed_cache) */
+    peer_ctx_t ctx = {0};
+    ctx.num_pieces = 2;
+    ctx.bf_bytes = 1;
+    ctx.our_bf = &avail_bf;
+    ctx.have_bf = &have_bf;
+    ctx.piece_length = 4 * 1024 * 1024;
+    ctx.total_length = 8 * 1024 * 1024;
+
+    peer_t peer = {0};
+    peer.fd = fds[0];
+    peer.state = PS_ACTIVE;
+    peer.supports_fast = 1;
+    peer.peer_choked = 0;
+
+    /* 1. Burst 260 requests for piece 0: 256 queued, 4 rejected, peer stays UNCHOKED. */
+    for (uint32_t i = 0; i < 260; ++i) {
+        uint32_t off = (i % 256) * 16384;
+        assert(inject_request(&peer, &ctx, MSG_REQUEST, 0, off, 16384) == 0);
+    }
+    assert(peer.peer_choked == 0);
+    assert(peer.upload_count == MAX_UPLOAD_QUEUE);
+    assert(peer.upload_rejected == 4);
+
+    /* Drain any REJECT frames from the socketpair so buffer stays open. */
+    uint8_t drain[1024];
+    while (recv(fds[1], drain, sizeof(drain), 0) > 0) {}
+
+    /* 2. 30 requests for evicted piece 1 (in have_bf, not in our_bf):
+          must NOT increment missing_uploads or disconnect! */
+    for (uint32_t i = 0; i < 30; ++i) {
+        assert(inject_request(&peer, &ctx, MSG_REQUEST, 1, i * 16384, 16384) == 0);
+    }
+    assert(peer.missing_uploads == 0);
+    assert(peer.upload_rejected == 34);
+
+    /* 3. Requests for piece 2 (never had: not in our_bf, not in have_bf) still
+          disconnect after >16 strikes (with num_pieces=3). */
+    ctx.num_pieces = 3;
+    ctx.total_length = 12 * 1024 * 1024;
+    for (uint32_t i = 0; i < 16; ++i) {
+        assert(inject_request(&peer, &ctx, MSG_REQUEST, 2, i * 16384, 16384) == 0);
+    }
+    assert(inject_request(&peer, &ctx, MSG_REQUEST, 2, 16 * 16384, 16384) == -1);
+
+    peer_fini(&peer);
+    close(fds[0]);
+    close(fds[1]);
+}
+
 int main(void) {
+    test_upload_queue_256_and_evicted_seed_cache();
     test_holepunch_extension_wire();
     test_peer_exchange_uses_receiver_extension_id();
     test_peer_send_pex_bounds();

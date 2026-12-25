@@ -518,12 +518,19 @@ HomebrewView::HomebrewView(std::string appRoot, std::string sdRoot, AppSettings*
     }
     status_->setTextColor(theme::textSecondary());
     status_->setMarginBottom(0);
-    reset_ = catalogChip(tr("pipensx/catalog/filter_reset"), [this] { query_.clear(); rebuild(); });
+    reset_ = catalogChip(tr("pipensx/catalog/filter_reset"), [this] {
+        query_.clear();
+        filterInstalled_ = false;
+        rebuild();
+    });
     header->addView(reset_);
     reset_->setVisibility(brls::Visibility::GONE);
     if (!installedOnly_) {
-        random_ = catalogChip(tr("pipensx/catalog/random_action"), [this] { pickRandomPackage(); });
-        header->addView(random_);
+        installedBtn_ = catalogChip(tr("pipensx/sysmods/filter_installed"), [this] {
+            filterInstalled_ = !filterInstalled_;
+            rebuild();
+        });
+        header->addView(installedBtn_);
     }
     search_ = new SearchIconButton();
     search_->setStyle(&brls::BUTTONSTYLE_DEFAULT);
@@ -552,13 +559,25 @@ HomebrewView::HomebrewView(std::string appRoot, std::string sdRoot, AppSettings*
     data_->select = [this](const HomebrewPackage& package) { open(package); };
     recycler_->setDataSource(data_);
     addView(recyclerHost(recycler_));
-    registerAction(tr(installedOnly_ ? "pipensx/common/search" : "pipensx/catalog/search_placeholder"),
-                   brls::BUTTON_X, [this](brls::View*) { search(); return true; });
+    registerAction(tr("pipensx/common/search"),
+                   brls::BUTTON_Y, [this](brls::View*) { search(); return true; });
     if (!installedOnly_) {
-        registerAction(tr("pipensx/catalog/random_action"),
-                       brls::BUTTON_RSB, [this](brls::View*) { pickRandomPackage(); return true; });
+        registerAction(tr("pipensx/sysmods/filter_installed"),
+                       brls::BUTTON_X, [this](brls::View*) {
+                           filterInstalled_ = !filterInstalled_;
+                           rebuild();
+                           return true;
+                       });
     }
     pendingTimer_.setCallback([this] { flushPendingReload(); });
+}
+
+brls::View* HomebrewView::getDefaultFocus() {
+    if (recycler_ && data_ && !data_->packages.empty())
+        return recycler_->getDefaultFocus();
+    if (installedBtn_)
+        return installedBtn_;
+    return search_ ? static_cast<brls::View*>(search_) : brls::Box::getDefaultFocus();
 }
 
 HomebrewView::~HomebrewView() {
@@ -673,19 +692,27 @@ void HomebrewView::rebuild() {
     }
     pendingReload_ = false;
     pendingTimer_.stop();
-    if (query_.empty() && reset_ && viewContains(reset_, focused))
-        brls::Application::giveFocus(search_);
+    const bool hasActiveFilter = !query_.empty() || filterInstalled_;
+    if (!hasActiveFilter && reset_ && viewContains(reset_, focused))
+        brls::Application::giveFocus(installedBtn_ ? installedBtn_ : search_);
     if (reset_)
-        reset_->setVisibility(query_.empty() ? brls::Visibility::GONE : brls::Visibility::VISIBLE);
+        reset_->setVisibility(hasActiveFilter ? brls::Visibility::VISIBLE
+                                              : brls::Visibility::GONE);
+    if (installedBtn_)
+        installedBtn_->setStyle(filterInstalled_ ? &brls::BUTTONSTYLE_PRIMARY
+                                                 : &brls::BUTTONSTYLE_DEFAULT);
     if (viewContains(recycler_, focused))
-        brls::Application::giveFocus(search_);
+        brls::Application::giveFocus(installedBtn_ ? installedBtn_ : search_);
     data_->packages.clear();
     data_->loading = busy_ && packages_.empty();
     const std::string query = catalogFoldForSearch(query_);
-    for (const auto& package : packages_)
+    for (const auto& package : packages_) {
+        if (filterInstalled_ && package.installedPath.empty())
+            continue;
         if (query.empty() || catalogFoldForSearch(package.title + " " + package.name + " " + package.author + " " +
                                    package.description).find(query) != std::string::npos)
             data_->packages.push_back(package);
+    }
     data_->message = tr((installedOnly_ && query_.empty()) ? "pipensx/installed/homebrew_empty" : "pipensx/homebrew/no_results");
     recycler_->reloadData();
     if (!busy_) {
@@ -708,47 +735,6 @@ void HomebrewView::search() {
         rebuild();
     }, tr(installedOnly_ ? "pipensx/common/search" : "pipensx/catalog/search_placeholder"),
        "", 128, query_, brls::KEYBOARD_DISABLE_NONE);
-}
-
-void HomebrewView::pickRandomPackage() {
-    if (!data_ || data_->packages.empty()) {
-        brls::Application::notify(tr("pipensx/catalog/random_empty"));
-        return;
-    }
-    const size_t count = data_->packages.size();
-    const auto pickedOpt = pickRandomCatalogIndex(count, lastRandomIndex_);
-    if (!pickedOpt)
-        return;
-    const size_t idx = *pickedOpt;
-    lastRandomIndex_ = idx;
-    const HomebrewPackage pkg = data_->packages[idx];
-    std::string details;
-    if (!pkg.author.empty())
-        details = pkg.author;
-    if (!pkg.version.empty()) {
-        if (!details.empty())
-            details += " · ";
-        details += "v" + pkg.version;
-    }
-    if (!pkg.description.empty()) {
-        if (!details.empty())
-            details += "\n";
-        details += pkg.description;
-    }
-    auto alive = alive_;
-    showRandomPickDialog(
-        pkg.title.empty() ? pkg.name : pkg.title, details,
-        [this, alive, pkg] {
-            if (!alive->load())
-                return;
-            open(pkg);
-        },
-        [this, alive] {
-            if (!alive->load())
-                return;
-            pickRandomPackage();
-        },
-        count > 1);
 }
 
 void HomebrewView::open(const HomebrewPackage& package) {

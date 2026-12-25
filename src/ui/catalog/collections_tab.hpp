@@ -1603,10 +1603,10 @@ private:
             brls::sync([this, alive, ok, err] {
                 if (!alive->load())
                     return;
-                setBusy(false, ok ? tr("pipensx/collections/published_ok")
+                setBusy(false, ok ? tr("pipensx/collections/published_sync_note")
                                   : formatCollectionError(err));
                 brls::Application::notify(
-                    ok ? tr("pipensx/collections/published_ok")
+                    ok ? tr("pipensx/collections/published_sync_note")
                        : tr("pipensx/collections/action_failed",
                             formatCollectionError(err)));
                 refreshView();
@@ -1964,6 +1964,12 @@ private:
         if (!searchQuery_.empty()) {
             statusLabel_->setText(tr("pipensx/common/search") + ": «" + searchQuery_ + "»");
             statusLabel_->setTextColor(theme::accent());
+            return;
+        }
+        if (!showLocal_ && ctx_.userCollections &&
+            ctx_.userCollections->lastRefreshUsedFallback()) {
+            statusLabel_->setText(tr("pipensx/collections/mirror_fallback_hint"));
+            statusLabel_->setTextColor(theme::warning());
             return;
         }
         if (ctx_.identity && ctx_.identity->hasIdentity()) {
@@ -2660,8 +2666,13 @@ private:
         const std::string proxy = currentProxyUrl();
         UserCollectionsService* cols = ctx_.userCollections;
         AppSettings* settings = ctx_.settings;
+        const bool preferRu =
+            settings ? shouldPreferRuCollectionsMirror(
+                           settings->get(), brls::Application::getLocale())
+                     : false;
         auto alive = alive_;
-        brls::async([this, alive, cols, settings, proxy, silent] {
+        brls::async([this, alive, cols, settings, proxy, preferRu, silent] {
+            cols->setPreferRuMirror(preferRu);
             std::string err;
             auto onProgress = [this, alive](float p) {
                 brls::sync([this, alive, p] {
@@ -2678,10 +2689,11 @@ private:
                 });
             };
             const bool ok = cols->refreshCommunityIndex(proxy, err, onProgress);
-            brls::sync([this, alive, settings, ok, err, silent] {
+            const bool usedFallback = cols->lastRefreshUsedFallback();
+            brls::sync([this, alive, settings, ok, usedFallback, err, silent] {
                 if (!alive->load())
                     return;
-                if (ok && settings) {
+                if (ok && !usedFallback && settings) {
                     AppSettingsData values = settings->get();
                     values.lastCollectionsRefreshWallSec =
                         static_cast<uint64_t>(time(nullptr));
@@ -2691,7 +2703,9 @@ private:
                 setNetworkBusy(false, ok || silent ? std::string() : formatCollectionError(err));
                 if (!silent) {
                     brls::Application::notify(
-                        ok ? tr("pipensx/collections/refreshed_ok")
+                        ok ? tr(usedFallback
+                                    ? "pipensx/collections/refreshed_mirror"
+                                    : "pipensx/collections/refreshed_ok")
                            : tr("pipensx/collections/action_failed",
                                 formatCollectionError(err)));
                 }

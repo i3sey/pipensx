@@ -581,6 +581,8 @@ static void handle_pipensx_task(mbedtls_ssl_context *ssl, const TsConfig *cfg,
     bool prepared = false;
     size_t cnmt_sz = 0;
     bool has_tik = false;
+    uint32_t req_sys_ver = 0;
+    uint8_t key_gen = 0;
     if (prepare) {
         SessionSlot *slot = acquire_session(cfg, entry->title_id);
         if (slot) {
@@ -596,6 +598,8 @@ static void handle_pipensx_task(mbedtls_ssl_context *ssl, const TsConfig *cfg,
             prepared = true;
             cnmt_sz = slot->sess.cnmt_size;
             has_tik = (slot->sess.tik_buf != NULL && slot->sess.tik_size > 0);
+            req_sys_ver = slot->sess.required_system_version;
+            key_gen = slot->sess.key_generation;
             release_session(slot);
         } else {
             const char *err_json = is_direct_url
@@ -608,10 +612,12 @@ static void handle_pipensx_task(mbedtls_ssl_context *ssl, const TsConfig *cfg,
     }
     free(entry);
 
-    char out[256];
+    char out[320];
     snprintf(out, sizeof(out),
-             "{\"ok\":true,\"prepared\":%s,\"cnmt_size\":%zu,\"has_tik\":%s}",
-             prepared ? "true" : "false", cnmt_sz, has_tik ? "true" : "false");
+             "{\"ok\":true,\"prepared\":%s,\"cnmt_size\":%zu,\"has_tik\":%s,"
+             "\"required_system_version\":%u,\"key_generation\":%u}",
+             prepared ? "true" : "false", cnmt_sz, has_tik ? "true" : "false",
+             req_sys_ver, (unsigned)key_gen);
     send_json(ssl, 200, out, is_head);
 }
 

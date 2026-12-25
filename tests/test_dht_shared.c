@@ -202,10 +202,54 @@ static void test_explicit_engine_shutdown(void) {
     dht_engine_set_idle_grace_ms(0);
 }
 
+/* BUG-110: filter invalid/non-unicast IPv4 destinations, clamp AF_INET tolen
+   to sizeof(struct sockaddr_in), and flag socket recovery on fatal errno. */
+static void test_dht_sendto_validation_and_reopen_flag(void) {
+    struct sockaddr_in sin;
+    memset(&sin, 0, sizeof(sin));
+    sin.sin_family = AF_INET;
+    sin.sin_port = htons(6881);
+
+    /* 0.0.0.0, 127.0.0.1, 169.254.1.1, 224.0.0.1, 255.255.255.255 rejected. */
+    const uint32_t bad_ips[] = {
+        0x00000000u, 0x00010203u, 0x7F000001u, 0xA9FE0101u,
+        0xE0000001u, 0xFFFFFFFFu
+    };
+    for (size_t i = 0; i < sizeof(bad_ips) / sizeof(bad_ips[0]); ++i) {
+        sin.sin_addr.s_addr = htonl(bad_ips[i]);
+        assert(dht_blacklisted((const struct sockaddr *)&sin, sizeof(sin)) == 1);
+        assert(dht_sendto(-1, "hi", 2, 0, (const struct sockaddr *)&sin, sizeof(sin)) == -1);
+    }
+
+    /* Port 0 and port 1 rejected even for valid public IP. */
+    sin.sin_addr.s_addr = htonl(0x08080808u);
+    sin.sin_port = htons(0);
+    assert(dht_blacklisted((const struct sockaddr *)&sin, sizeof(sin)) == 1);
+    sin.sin_port = htons(1);
+    assert(dht_blacklisted((const struct sockaddr *)&sin, sizeof(sin)) == 1);
+
+    /* Valid public IP + port accepted even when passed sockaddr_storage size. */
+    struct sockaddr_storage ss;
+    memset(&ss, 0, sizeof(ss));
+    sin.sin_port = htons(6881);
+    memcpy(&ss, &sin, sizeof(sin));
+    assert(dht_blacklisted((const struct sockaddr *)&ss, (int)sizeof(ss)) == 0);
+
+    /* Fatal errno (EBADF on closed fd) triggers need_reopen flag. */
+    atomic_store(&g_dht.need_reopen, 0);
+    int fd = socket(AF_INET, SOCK_DGRAM, 0);
+    assert(fd >= 0);
+    close(fd);
+    assert(dht_sendto(fd, "hi", 2, 0, (const struct sockaddr *)&ss, (int)sizeof(ss)) == -1);
+    assert(atomic_load(&g_dht.need_reopen) == 1);
+    atomic_store(&g_dht.need_reopen, 0);
+}
+
 int main(void) {
     /* Production default is 90s; tests that assert a free port after the
        last detach need the engine to stop immediately. */
     dht_engine_set_idle_grace_ms(0);
+    test_dht_sendto_validation_and_reopen_flag();
     test_callback_routing();
     test_mailbox_drop_newest_and_wrap();
     test_lifecycle();

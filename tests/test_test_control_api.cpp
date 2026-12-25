@@ -140,6 +140,8 @@ int main() {
     assert(statusCode(request(port, "POST", "/api/test/reset", "{}", pinHeader)) == 404);
     assert(statusCode(request(port, "POST", "/api/test/tasks/inject",
                               "{\"id\":\"t1\"}", pinHeader)) == 404);
+    assert(statusCode(request(port, "POST", "/api/test/ui/onboarding",
+                              "{\"mode\":\"whats_new\"}", pinHeader)) == 404);
     printf("test_test_control_api (disabled): all ok\n");
 #else
     // Empty PIN must fail closed on all /api/test/* endpoints.
@@ -365,9 +367,11 @@ int main() {
     assert(after["ui"].is_null());
     assert(fileExists(unrelatedFile));
 
-    // UI navigate returns 501 when no UI handler is registered (headless PC).
+    // UI navigate/onboarding return 501 when no UI handler is registered.
     assert(statusCode(request(port, "POST", "/api/test/ui/navigate",
                               "{\"tab\":\"downloads\"}", pinHeader)) == 501);
+    assert(statusCode(request(port, "POST", "/api/test/ui/onboarding",
+                              "{\"mode\":\"whats_new\"}", pinHeader)) == 501);
 
     // Fault injection validation + state reflection + disk_full hook.
     assert(statusCode(request(port, "POST", "/api/test/fault-inject",
@@ -399,8 +403,11 @@ int main() {
     assert(!testFaultDiskFull());
     assert(!testFaultDebridRateLimit());
 
-    // UI introspection + navigation callbacks.
+    // UI introspection + navigation + onboarding callbacks.
     std::string activeTab = "games";
+    std::string lastOnboardingMode;
+    int lastOnboardingSlide = -1;
+    bool lastOnboardingReset = false;
     server.setTestUiHandlers(
         [&activeTab](std::string& json, std::string&) {
             json = Json{{"activeTab", activeTab},
@@ -418,11 +425,32 @@ int main() {
             }
             activeTab = tab;
             return true;
+        },
+        [&lastOnboardingMode, &lastOnboardingSlide, &lastOnboardingReset](
+            const std::string& mode, int slide, bool, bool resetFlag,
+            std::string&) {
+            lastOnboardingMode = mode;
+            lastOnboardingSlide = slide;
+            lastOnboardingReset = resetFlag;
+            return true;
         });
     assert(statusCode(request(port, "POST", "/api/test/ui/navigate",
                               "{\"tab\":\"bogus\"}", pinHeader)) == 400);
     assert(statusCode(request(port, "POST", "/api/test/ui/navigate",
                               "{\"tab\":\"downloads\"}", pinHeader)) == 200);
+    assert(statusCode(request(port, "POST", "/api/test/ui/onboarding",
+                              "{\"mode\":\"bogus\"}", pinHeader)) == 400);
+    assert(statusCode(request(port, "POST", "/api/test/ui/onboarding",
+                              "{\"mode\":\"source_wizard\",\"slide\":2,\"resetFlag\":true}",
+                              pinHeader)) == 200);
+    assert(lastOnboardingMode == "source_wizard");
+    assert(lastOnboardingSlide == 2);
+    assert(lastOnboardingReset == true);
+    assert(statusCode(request(port, "POST", "/api/test/ui/onboarding",
+                              "{\"mode\":\"native_wizard\",\"slide\":8}",
+                              pinHeader)) == 200);
+    assert(lastOnboardingMode == "native_wizard");
+    assert(lastOnboardingSlide == 8);
     const Json withUi = Json::parse(responseBody(
         request(port, "GET", "/api/test/state", "", pinHeader)));
     assert(withUi["ui"]["activeTab"] == "downloads");

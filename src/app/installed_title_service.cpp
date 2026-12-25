@@ -314,14 +314,68 @@ void InstalledTitleService::injectDlcTitleIds(
     ++generation_;
 }
 
+void InstalledTitleService::requestCancel() {
+    cancelRequested_.store(true, std::memory_order_release);
+    std::lock_guard<std::mutex> lock(refreshStateMutex_);
+    refreshCv_.notify_all();
+}
+
 bool InstalledTitleService::refresh(std::string& error) {
-    std::lock_guard<std::mutex> refreshLock(refreshMutex_);
-    const uint64_t startedMs = now_ms();
     error.clear();
+    if (cancelRequested_.load(std::memory_order_acquire)) {
+        error = "Cancelled.";
+        return false;
+    }
+
+    // Coalesce concurrent refresh() callers (BUG-108): only one thread runs the
+    // ns/ncm/SD scan while followers wait on refreshCv_ (and wake immediately
+    // on requestCancel()).
+    {
+        std::unique_lock<std::mutex> stateLock(refreshStateMutex_);
+        if (refreshInFlight_) {
+            const uint64_t waitSeq = refreshSeq_;
+            refreshCv_.wait(stateLock, [&] {
+                return !refreshInFlight_ || refreshSeq_ != waitSeq ||
+                       cancelRequested_.load(std::memory_order_acquire);
+            });
+            if (cancelRequested_.load(std::memory_order_acquire)) {
+                error = "Cancelled.";
+                return false;
+            }
+            error = lastRefreshError_;
+            return lastRefreshOk_;
+        }
+        refreshInFlight_ = true;
+    }
+
+    std::lock_guard<std::mutex> refreshLock(refreshMutex_);
+    auto finishLeader = [&](bool ok) {
+        std::lock_guard<std::mutex> stateLock(refreshStateMutex_);
+        lastRefreshOk_ = ok;
+        lastRefreshError_ = error;
+        refreshInFlight_ = false;
+        ++refreshSeq_;
+        refreshCv_.notify_all();
+        return ok;
+    };
+    auto checkCancelled = [&]() -> bool {
+        if (!cancelRequested_.load(std::memory_order_acquire))
+            return false;
+        error = "Cancelled.";
+        log_msg("[installed] refresh cancelled\n");
+        return true;
+    };
+
+    const uint64_t startedMs = now_ms();
+    if (checkCancelled())
+        return finishLeader(false);
+
     std::vector<NsApplicationRecord> records;
     constexpr s32 PageSize = 64;
     s32 offset = 0;
     while (records.size() < 4096) {
+        if (checkCancelled())
+            return finishLeader(false);
         std::array<NsApplicationRecord, PageSize> page {};
         s32 returned = 0;
         Result rc = nsListApplicationRecord(page.data(), PageSize, offset,
@@ -329,7 +383,7 @@ bool InstalledTitleService::refresh(std::string& error) {
         if (R_FAILED(rc)) {
             error = resultText("Unable to list installed applications", rc);
             diagnostic_error("installed", "list", "result=0x%08x", rc);
-            return false;
+            return finishLeader(false);
         }
         if (returned <= 0)
             break;
@@ -355,6 +409,8 @@ bool InstalledTitleService::refresh(std::string& error) {
         const NcmStorageId storages[] = {NcmStorageId_BuiltInUser,
                                          NcmStorageId_SdCard};
         for (NcmStorageId storage : storages) {
+            if (checkCancelled())
+                return finishLeader(false);
             NcmContentMetaDatabase database;
             const Result openRc = ncmOpenContentMetaDatabase(&database,
                                                              storage);
@@ -403,6 +459,11 @@ bool InstalledTitleService::refresh(std::string& error) {
                 }
             }
 
+            if (checkCancelled()) {
+                ncmContentMetaDatabaseClose(&database);
+                return finishLeader(false);
+            }
+
             total = 0;
             written = 0;
             rc = ncmContentMetaDatabaseList(
@@ -440,6 +501,9 @@ bool InstalledTitleService::refresh(std::string& error) {
         }
     }
 
+    if (checkCancelled())
+        return finishLeader(false);
+
     std::vector<InstalledTitle> next;
     next.reserve(records.size());
     auto control = std::make_unique<NsApplicationControlData>();
@@ -462,6 +526,8 @@ bool InstalledTitleService::refresh(std::string& error) {
             kNacpLanguageTable[static_cast<u32>(language)]);
 #endif
     for (const NsApplicationRecord& record : records) {
+        if (checkCancelled())
+            return finishLeader(false);
         InstalledTitle title;
         title.applicationId = record.application_id;
         title.titleId = formatTitleId(record.application_id);
@@ -476,6 +542,8 @@ bool InstalledTitleService::refresh(std::string& error) {
         Result rc = nsGetApplicationControlData(
             NsApplicationControlSource_Storage, record.application_id,
             control.get(), sizeof(*control), &actualSize);
+        if (checkCancelled())
+            return finishLeader(false);
         if (R_SUCCEEDED(rc)) {
 #ifdef __SWITCH__
             title.isArchived = std::memcmp(
@@ -519,6 +587,9 @@ bool InstalledTitleService::refresh(std::string& error) {
         next.push_back(std::move(title));
     }
 
+    if (checkCancelled())
+        return finishLeader(false);
+
     std::stable_sort(next.begin(), next.end(),
                      [](const InstalledTitle& left,
                         const InstalledTitle& right) {
@@ -546,7 +617,7 @@ bool InstalledTitleService::refresh(std::string& error) {
     telemetry_log("installed", "system",
                   "event=refresh count=%zu duration_ms=%llu", count,
                   static_cast<unsigned long long>(now_ms() - startedMs));
-    return true;
+    return finishLeader(true);
 }
 
 } // namespace pipensx

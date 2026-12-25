@@ -1,4 +1,5 @@
 #include "game_update_install.hpp"
+#include "../install/hos_compat.hpp"
 #include "installed_title_service.hpp"
 
 #include <algorithm>
@@ -773,53 +774,12 @@ std::string formatHosTriple(unsigned major, unsigned minor, unsigned micro) {
 }
 
 uint32_t minHosVersionForKeyGeneration(uint8_t keyGeneration) {
-    // Horizon OS NCA keyGeneration -> minimum HOS version table.
-    // keyGeneration 0 and 1 both correspond to MasterKey 00 (HOS 1.0.0).
-    switch (keyGeneration) {
-        case 0:
-        case 1:  return 0;
-        case 2:  return makeRequiredSystemVersion(2, 0, 0);
-        case 3:  return makeRequiredSystemVersion(3, 0, 0);
-        case 4:  return makeRequiredSystemVersion(3, 0, 1);
-        case 5:  return makeRequiredSystemVersion(4, 0, 0);
-        case 6:  return makeRequiredSystemVersion(5, 0, 0);
-        case 7:  return makeRequiredSystemVersion(6, 0, 0);
-        case 8:  return makeRequiredSystemVersion(6, 2, 0);
-        case 9:  return makeRequiredSystemVersion(7, 0, 0);
-        case 10: return makeRequiredSystemVersion(8, 1, 0);
-        case 11: return makeRequiredSystemVersion(9, 0, 0);
-        case 12: return makeRequiredSystemVersion(9, 1, 0);
-        case 13: return makeRequiredSystemVersion(12, 1, 0);
-        case 14: return makeRequiredSystemVersion(13, 0, 0);
-        case 15: return makeRequiredSystemVersion(14, 0, 0);
-        case 16: return makeRequiredSystemVersion(15, 0, 0);
-        case 17: return makeRequiredSystemVersion(16, 0, 0);
-        case 18: return makeRequiredSystemVersion(17, 0, 0);
-        case 19: return makeRequiredSystemVersion(18, 0, 0);
-        case 20: return makeRequiredSystemVersion(19, 0, 0);
-        case 21: return makeRequiredSystemVersion(20, 0, 0);
-        case 22: return makeRequiredSystemVersion(21, 0, 0);
-        default:
-            // Forward-compatible mapping for future major HOS releases.
-            return makeRequiredSystemVersion(
-                static_cast<unsigned>(keyGeneration - 1), 0, 0);
-    }
+    return install::minHosVersionForNcaKeyGen(keyGeneration);
 }
 
 uint8_t maxKeyGenerationForHos(unsigned hosMajor, unsigned hosMinor,
                                unsigned hosMicro) {
-    if (hosMajor == 0)
-        return 0;
-    const uint32_t current =
-        makeRequiredSystemVersion(hosMajor, hosMinor, hosMicro);
-    uint8_t best = 1;
-    // Check known generations 2..32 and pick the highest whose min HOS <= current.
-    for (uint8_t kg = 2; kg <= 32; ++kg) {
-        const uint32_t minHos = minHosVersionForKeyGeneration(kg);
-        if (minHos != 0 && minHos <= current)
-            best = kg;
-    }
-    return best;
+    return install::maxNcaKeyGenForHos(hosMajor, hosMinor, hosMicro);
 }
 
 uint32_t parseRequiredHosFromNote(const std::string& note) {
@@ -916,7 +876,8 @@ HosCompatibilityResult evaluateHosCompatibility(
     // 1. NCA keyGeneration exceeding console max MasterKey is a hard block:
     // the console cannot decrypt the NCA at all.
     const uint8_t maxKg = maxKeyGenerationForHos(hosMajor, hosMinor, hosMicro);
-    if (ncaKeyGeneration > 1 && ncaKeyGeneration > maxKg) {
+    if (ncaKeyGeneration > 1 && ncaKeyGeneration < 64 &&
+        ncaKeyGeneration > maxKg) {
         out.verdict = HosCompatVerdict::BlockKeyGeneration;
         out.requiredKeyGeneration = ncaKeyGeneration;
         out.requiredSystemVersion =

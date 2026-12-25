@@ -3385,6 +3385,7 @@ void DownloadManager::runDebridTask(const ClaimedTask& claim) {
     spec.installTarget = installTarget_.load(std::memory_order_relaxed);
     spec.ncaVerifyMode = ncaVerifyMode_.load(std::memory_order_relaxed);
     spec.ncaVerifyWarnCallback = ncaVerifyWarnCallback();
+    spec.hosCompatWarnCallback = hosCompatWarnCallback();
     spec.installBatchBytes = installBatchBytes_.load();
     spec.mode = claim.mode;
     spec.fileSelection = claim.fileSelection;
@@ -3482,6 +3483,10 @@ void DownloadManager::runDebridTask(const ClaimedTask& claim) {
         const bool packageCommitted = p.packagesInstalled > task->packagesInstalled;
         task->packagesInstalled = std::max(task->packagesInstalled, p.packagesInstalled);
         task->currentPackage = p.currentPackage;
+        if (p.observedRequiredSystemVersion > task->observedRequiredSystemVersion)
+            task->observedRequiredSystemVersion = p.observedRequiredSystemVersion;
+        if (p.observedKeyGeneration > task->observedKeyGeneration)
+            task->observedKeyGeneration = p.observedKeyGeneration;
         if (p.hasRecovery) {
             task->recoveryBytePoint = p.recoveryBytePoint;
             task->recoveryUnitBytes = p.recoveryUnitBytes;
@@ -3715,12 +3720,23 @@ void DownloadManager::runTask(RunnerSlot* slot, ClaimedTask claim) {
                 }
             },
             ncaVerifyMode_.load(std::memory_order_relaxed),
-            ncaVerifyWarnCallback());
+            ncaVerifyWarnCallback(),
+            hosCompatWarnCallback());
         if (!coordinator->error().empty()) {
             std::unique_lock<std::mutex> lock(mutex_);
             if (DownloadTask* task = findLocked(activeId)) {
                 task->status = DownloadStatus::Error;
                 task->error = coordinator->error();
+                if (coordinator->observedRequiredSystemVersion() >
+                    task->observedRequiredSystemVersion) {
+                    task->observedRequiredSystemVersion =
+                        coordinator->observedRequiredSystemVersion();
+                }
+                if (coordinator->observedKeyGeneration() >
+                    task->observedKeyGeneration) {
+                    task->observedKeyGeneration =
+                        coordinator->observedKeyGeneration();
+                }
                 persistState(lock);
             }
             coordinator.reset();
@@ -4019,6 +4035,18 @@ void DownloadManager::runTask(RunnerSlot* slot, ClaimedTask claim) {
                 }
             }
             if (running < 0) {
+                if (coordinator) {
+                    if (coordinator->observedRequiredSystemVersion() >
+                        task->observedRequiredSystemVersion) {
+                        task->observedRequiredSystemVersion =
+                            coordinator->observedRequiredSystemVersion();
+                    }
+                    if (coordinator->observedKeyGeneration() >
+                        task->observedKeyGeneration) {
+                        task->observedKeyGeneration =
+                            coordinator->observedKeyGeneration();
+                    }
+                }
                 if (mode == TransferMode::StreamInstall &&
                     task->packageCount > 0 &&
                     task->packagesInstalled == task->packageCount) {
@@ -4114,6 +4142,18 @@ void DownloadManager::runTask(RunnerSlot* slot, ClaimedTask claim) {
             DownloadTask* task = findLocked(activeId);
             if (!stopping_ && task && task->status != DownloadStatus::Removing &&
                 task->status != DownloadStatus::Paused) {
+                if (coordinator) {
+                    if (coordinator->observedRequiredSystemVersion() >
+                        task->observedRequiredSystemVersion) {
+                        task->observedRequiredSystemVersion =
+                            coordinator->observedRequiredSystemVersion();
+                    }
+                    if (coordinator->observedKeyGeneration() >
+                        task->observedKeyGeneration) {
+                        task->observedKeyGeneration =
+                            coordinator->observedKeyGeneration();
+                    }
+                }
                 if (!installOk) {
                     task->status = DownloadStatus::Error;
                     task->error = coordinator->error();

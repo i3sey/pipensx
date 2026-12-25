@@ -1,0 +1,83 @@
+name: Mirror Community Collections
+
+on:
+  schedule:
+    - cron: "0 */6 * * *"
+  workflow_dispatch:
+    inputs:
+      force:
+        description: "Commit even if collections array is unchanged"
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: write
+
+concurrency:
+  group: mirror-collections
+  cancel-in-progress: false
+
+jobs:
+  mirror:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Run collections mirror tests
+        run: python3 -m unittest tests/test_collections_mirror.py
+
+      - name: Fetch and validate community collections index
+        run: python3 scripts/mirror_collections.py --output /tmp/collections-mirror/index.json
+
+      - name: Publish to orphan branch collections-mirror
+        env:
+          FORCE_PUBLISH: ${{ inputs.force || false }}
+        run: |
+          set -euo pipefail
+          BRANCH="collections-mirror"
+          NEW_FILE="/tmp/collections-mirror/index.json"
+
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          if git ls-remote --exit-code --heads origin "${BRANCH}" >/dev/null 2>&1; then
+            git fetch --depth=1 origin "${BRANCH}:${BRANCH}"
+            git checkout "${BRANCH}"
+            if [ "${FORCE_PUBLISH}" != "true" ] && [ -f index.json ]; then
+              if python3 -c '
+          import json, sys
+          cur = json.load(open("index.json", encoding="utf-8"))
+          nxt = json.load(open(sys.argv[1], encoding="utf-8"))
+          sys.exit(0 if cur.get("collections") == nxt.get("collections") else 1)
+          ' "${NEW_FILE}"; then
+                echo "collections-mirror already matches upstream collections; skipping commit."
+                exit 0
+              fi
+            fi
+          else
+            git checkout --orphan "${BRANCH}"
+            git rm -rf --ignore-unmatch .
+          fi
+
+          cp "${NEW_FILE}" index.json
+          git add index.json
+          if git diff --cached --quiet; then
+            echo "No file changes to commit."
+            exit 0
+          fi
+
+          COUNT="$(python3 -c 'import json; print(len(json.load(open("index.json", encoding="utf-8"))["collections"]))')"
+          git commit -m "Mirror community collections (${COUNT} collections)"
+          git push origin "${BRANCH}"
+
+          # Best-effort jsDelivr edge cache purge so clients see updates immediately.
+          curl -fsS --max-time 15 "https://purge.jsdelivr.net/gh/${GITHUB_REPOSITORY}@${BRANCH}/index.json" || true

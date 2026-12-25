@@ -26,6 +26,7 @@
 #include "ui/debrid_ui.hpp"
 #include "ui/first_run_view.hpp"
 #include "ui/i18n.hpp"
+#include "ui/onboarding_view.hpp"
 #include "ui/settings/settings_panels.hpp"
 #include "ui/theme.hpp"
 
@@ -117,7 +118,7 @@ private:
             case SettingsSection::Source:
                 created = source_ = new SourcePanel(
                     settings_, manager_, [this] { openDownloadSource(); },
-                    ultraNxIndex_);
+                    ultraNxIndex_, [this] { openNativeWizard(); });
                 break;
             case SettingsSection::Network:
                 created = new NetworkPanel(settings_, manager_, webServer_,
@@ -198,8 +199,14 @@ private:
             return;
         }
         auto alive = alive_;
-        FirstRunView::push(settings_, manager_,
-            [this, alive](DebridProviderKind provider, bool torrenting) {
+        OnboardingCallbacks cbs;
+        cbs.onDismiss = [this, alive] {
+            if (alive->load())
+                applyValues();
+        };
+        cbs.onSourceConfigured =
+            [this, alive](DebridProviderKind provider, bool torrenting,
+                          bool /*betaOptIn*/) {
                 if (!alive->load())
                     return;
                 applyValues();
@@ -228,12 +235,32 @@ private:
                             [this, alive] {
                                 if (alive->load())
                                     applyValues();
-                            }));
+                            },
+                            /*closeOnSignIn=*/true));
                 }
                 if (needDebridLink)
                     DebridLinkView::push(settings_, manager_, provider);
-            },
-            /*lockBack=*/false);
+            };
+        pushOnboarding(settings_, manager_, ultraNxIndex_,
+                       OnboardingMode::SourceWizardOnly, std::move(cbs));
+    }
+
+    void openNativeWizard() {
+        if (isEshopAppletMode()) {
+            showFullAppOnlyDialog();
+            return;
+        }
+        auto alive = alive_;
+        OnboardingCallbacks cbs;
+        cbs.onDismiss = [this, alive] {
+            if (alive->load()) {
+                applyValues();
+                if (source_)
+                    source_->onShown();
+            }
+        };
+        pushOnboarding(settings_, manager_, ultraNxIndex_,
+                       OnboardingMode::NativeWizardOnly, std::move(cbs));
     }
 
     AppSettings* settings_;

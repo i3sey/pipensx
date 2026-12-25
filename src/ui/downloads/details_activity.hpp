@@ -261,7 +261,7 @@ public:
     }
 
 private:
-    static constexpr float kSidebarWidth = 260.0f;
+    static constexpr float kSidebarWidth = 280.0f;
 
     static brls::Label* addLine(brls::Box* box, float size) {
         auto* label = new brls::Label();
@@ -320,9 +320,10 @@ private:
         auto* button = new brls::Button();
         button->setStyle(style);
         button->setFontSize(theme::kFontSmall);
-        button->setHeight(48);
+        button->setMinHeight(48);
+        button->setHeight(brls::View::AUTO);
         button->setShrink(0);
-        button->setPadding(0, 12, 0, 12);
+        button->setPadding(10, 12, 10, 12);
         button->setMarginBottom(10);
         button->setText(text);
         column->addView(button);

@@ -21,6 +21,21 @@ enum class InstallStorageTarget {
 // Horizon OS panics or NCM allocation failures when partition space is low.
 inline constexpr uint64_t kNandSafetyMarginBytes = 512 * 1024 * 1024; // 512 MB
 
+// Information surfaced when an in-app package reports a CNMT
+// required_system_version exceeding the running console HOS (BUG-096).
+struct HosCompatCheckInfo {
+    std::string packageName;
+    std::string ncaName;
+    uint32_t requiredSystemVersion = 0;
+    uint8_t keyGeneration = 0;
+    std::string requiredHosText;
+    std::string consoleHosText;
+};
+
+// Return true to proceed ("Install anyway"), false to abort cleanly before
+// downloading multi-GB content NCAs.
+using HosCompatWarnCallback = std::function<bool(const HosCompatCheckInfo&)>;
+
 class InstallBackend {
 public:
     // Diagnostic passes write fresh owned placeholders but never register
@@ -117,6 +132,27 @@ public:
         (void)headerKeyOverride;
         (void)rsaModulusOverride;
     }
+
+    // Early HOS compatibility check (BUG-096):
+    // - Hard-blocks immediately if any NCA header keyGeneration exceeds console
+    //   max MasterKey (even when verifyMode == Off).
+    // - Invokes `onWarn` when CNMT required_system_version exceeds console HOS
+    //   (while keyGeneration IS supported); returning false aborts before
+    //   streaming large content NCAs.
+    // Pass hosMajor=0 to query hosversionGet() automatically on Switch.
+    virtual void setHosCompatibilityCheck(
+        HosCompatWarnCallback onWarn,
+        unsigned hosMajor = 0, unsigned hosMinor = 0, unsigned hosMicro = 0) {
+        (void)onWarn;
+        (void)hosMajor;
+        (void)hosMinor;
+        (void)hosMicro;
+    }
+
+    // Real CNMT required_system_version and max NCA keyGeneration observed
+    // while streaming the current/last package (0 if unavailable).
+    virtual uint32_t observedRequiredSystemVersion() const { return 0; }
+    virtual uint8_t observedKeyGeneration() const { return 0; }
 };
 
 struct TitleStorageFootprint {

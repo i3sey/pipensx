@@ -328,5 +328,48 @@ int main() {
             assert(recoveryNotice(account, false) == pipensx::RecoveryNotice::None);
         }
     }
+
+    // BUG-105: an actively Downloading direct torrent with trusted pieces must
+    // NOT report verifyingSaved or emit RecoveryNotice::Verifying.
+    {
+        DownloadTask task;
+        task.source = TaskSource::Torrent;
+        task.mode = TransferMode::StreamInstall;
+        task.status = DownloadStatus::Downloading;
+        task.wantedCompletedBytes = 60;
+        task.wantedTotalBytes = 100;
+        task.completedBytes = 60;
+        task.totalBytes = 100;
+        task.recoveryTrusted = true;
+        const RecoveryAccount account = recoveryAccountOf(task);
+        assert(!account.verifyingSaved);
+        assert(pipensx::recoveryTransferQuiet(task.status));
+        assert(pipensx::recoveryNotice(account, pipensx::recoveryTransferQuiet(task.status)) ==
+               pipensx::RecoveryNotice::None);
+    }
+    // Even if RecoveryAccount::verifyingSaved is true (pure accountRecovery on
+    // Resume), quiet transfers suppress RecoveryNotice::Verifying.
+    {
+        RecoveryAccount synthetic;
+        synthetic.work = RecoveryWork::None;
+        synthetic.verifyingSaved = true;
+        assert(pipensx::recoveryNotice(synthetic, true) ==
+               pipensx::RecoveryNotice::None);
+        assert(pipensx::recoveryNotice(synthetic, false) ==
+               pipensx::RecoveryNotice::Verifying);
+    }
+    // Checking / Verifying tasks still report verifyingSaved == true.
+    for (auto status : {DownloadStatus::Checking, DownloadStatus::Verifying}) {
+        DownloadTask task;
+        task.source = TaskSource::Torrent;
+        task.mode = TransferMode::DownloadOnly;
+        task.status = status;
+        task.completedBytes = 50;
+        task.totalBytes = 100;
+        task.recoveryTrusted = true;
+        const RecoveryAccount account = recoveryAccountOf(task);
+        assert(account.verifyingSaved);
+        assert(!pipensx::recoveryTransferQuiet(task.status));
+    }
     return 0;
 }

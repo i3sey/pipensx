@@ -180,6 +180,7 @@ set(APP_SERVICE_SOURCES
     src/app/catalog_batch_installer.cpp
     src/app/catalog_refresh.cpp
     src/app/catalog_service.cpp
+    src/app/switch_clock_sync.cpp
     src/app/retro_catalog.cpp
     src/app/retro_emulator.cpp
     src/app/retro_forwarder.cpp
@@ -695,6 +696,12 @@ add_custom_target(sync_web ALL
         "${CMAKE_CURRENT_SOURCE_DIR}/resources/web" "${ROMFS_DIR}/web"
     VERBATIM
 )
+# Onboarding 2.0 showcase screenshots, loaded from romfs:/onboarding/.
+add_custom_target(sync_onboarding ALL
+    COMMAND ${CMAKE_COMMAND} -E copy_directory_if_different
+        "${CMAKE_CURRENT_SOURCE_DIR}/resources/onboarding" "${ROMFS_DIR}/onboarding"
+    VERBATIM
+)
 file(COPY
     ${CMAKE_CURRENT_SOURCE_DIR}/resources/icon.png
     DESTINATION ${ROMFS_DIR}
@@ -717,6 +724,7 @@ list(APPEND PIPENSX_NRO_DEPENDS sync_eshop_loader)
 list(APPEND PIPENSX_NRO_DEPENDS sync_native_sysmodule)
 list(APPEND PIPENSX_NRO_DEPENDS sync_i18n)
 list(APPEND PIPENSX_NRO_DEPENDS sync_web)
+list(APPEND PIPENSX_NRO_DEPENDS sync_onboarding)
 
 if (PIPENSX_BUNDLE_CATALOG)
     get_filename_component(PIPENSX_CATALOG_SNAPSHOT_ABS

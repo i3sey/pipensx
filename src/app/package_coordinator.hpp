@@ -46,7 +46,8 @@ public:
                        Progress progress,
                        install::NcaVerifyMode ncaVerifyMode =
                            install::NcaVerifyMode::Off,
-                       install::NcaVerifyWarnCallback ncaVerifyWarnCallback = {})
+                       install::NcaVerifyWarnCallback ncaVerifyWarnCallback = {},
+                       install::HosCompatWarnCallback hosCompatWarnCallback = {})
         : metainfo_(metainfo), taskId_(std::move(taskId)),
           backend_(streamInstall
                        ? install::createInstallBackend(workingRoot, installTarget)
@@ -62,6 +63,9 @@ public:
         if (backend_ && ncaVerifyMode != install::NcaVerifyMode::Off) {
             backend_->setNcaVerification(ncaVerifyMode,
                                          std::move(ncaVerifyWarnCallback));
+        }
+        if (backend_) {
+            backend_->setHosCompatibilityCheck(std::move(hosCompatWarnCallback));
         }
         arbiter_ = &arbiter;
         bool useSelection = !fileSelection.empty();
@@ -302,6 +306,12 @@ public:
     uint32_t maxInflightPieces() const {
         std::lock_guard<std::mutex> lock(queueMutex_);
         return maxInflightPieces_;
+    }
+    uint32_t observedRequiredSystemVersion() const {
+        return observedRequiredSystemVersion_.load(std::memory_order_acquire);
+    }
+    uint8_t observedKeyGeneration() const {
+        return observedKeyGeneration_.load(std::memory_order_acquire);
     }
     static int requestAllowedThunk(void* user, uint32_t piece) {
         return static_cast<PackageCoordinator*>(user)->canRequestPiece(piece)
@@ -714,12 +724,14 @@ private:
                     }
                 }
             } else {
+                captureBackendHosInfo();
                 setError(backend_->error());
             }
             return ok;
         };
         callbacks.endFile = [this] {
             bool ok = backend_->endFile();
+            captureBackendHosInfo();
             if (!ok)
                 setError(backend_->error());
             return ok;
@@ -981,6 +993,7 @@ private:
             }
             bool alreadyInstalled = false;
             if (!backend_->commitPackage(alreadyInstalled)) {
+                captureBackendHosInfo();
                 setError(backend_->error());
                 log_msg("[install] commit error package='%s': %s\n",
                         currentPackage_.c_str(), error().c_str());
@@ -988,6 +1001,7 @@ private:
                 clearJournal();
                 return false;
             }
+            captureBackendHosInfo();
             ++completedPackages_;
             completedPackagesPublished_.store(completedPackages_,
                                               std::memory_order_release);
@@ -1375,6 +1389,29 @@ private:
     uint32_t telemetryPauseCount_ = 0;
     uint32_t telemetryThrottleCount_ = 0;
     uint64_t lastWriteProgressMs_ = 0;
+    void captureBackendHosInfo() {
+        if (!backend_)
+            return;
+        const uint32_t rsv = backend_->observedRequiredSystemVersion();
+        const uint8_t kg = backend_->observedKeyGeneration();
+        uint32_t prevRsv =
+            observedRequiredSystemVersion_.load(std::memory_order_relaxed);
+        while (rsv > prevRsv &&
+               !observedRequiredSystemVersion_.compare_exchange_weak(
+                   prevRsv, rsv, std::memory_order_release,
+                   std::memory_order_relaxed)) {
+        }
+        uint8_t prevKg =
+            observedKeyGeneration_.load(std::memory_order_relaxed);
+        while (kg > prevKg &&
+               !observedKeyGeneration_.compare_exchange_weak(
+                   prevKg, kg, std::memory_order_release,
+                   std::memory_order_relaxed)) {
+        }
+    }
+
+    std::atomic<uint32_t> observedRequiredSystemVersion_{0};
+    std::atomic<uint8_t> observedKeyGeneration_{0};
     std::atomic<bool> cancelRequested_ {false};
     std::string error_;
     Progress progress_;

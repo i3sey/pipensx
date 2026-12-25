@@ -192,6 +192,10 @@ struct AppSettingsData {
     std::string ultraNxPassword;
     std::string ultraNxAccessToken;
     bool firstRunCompleted = false;
+    // Onboarding/What's New version last dismissed by the user. 0 = never seen.
+    // Bumped to 2 for the pipensx 2.0 guided intro screen so every user sees
+    // it once after upgrading.
+    uint32_t onboardingVersionSeen = 0;
     // Outbound proxy for HTTPS calls the app makes (catalog, artwork,
     // updates, hosted debrid). Empty = direct. Peer traffic does NOT go
     // through it: the torrent engine speaks raw TCP/uTP, not curl. Applied

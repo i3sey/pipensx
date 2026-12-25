@@ -162,7 +162,7 @@ public:
         // F3: eShop-style two-column page. Left column is fixed (cover +
         // install button + size/status); the right column scrolls on its own.
         auto* content = new brls::Box(brls::Axis::ROW);
-        content->setPadding(20, 40, 20, 40);
+        content->setPadding(16, 40, 16, 40);
         buildLeftColumn(content);
         buildRightColumn(content);
         scheduleSizeMeterRefresh();
@@ -177,13 +177,15 @@ public:
         timer_.stop();
         stopBusyPulse(primary_);
         stopBusyPulse(statusLabel_);
-        if (onChange_)
-            onChange_();  // refresh the row badge on the way back
-        // O12: deferred a frame — the activity is mid-teardown here and
-        // popActivity() has already unwound the focus stack, so the catalog
-        // can safely take the focus back now.
-        if (onClose_)
-            brls::sync([onClose = std::move(onClose_)] { onClose(); });
+        if (!gUiShuttingDown.load(std::memory_order_relaxed)) {
+            if (onChange_)
+                onChange_();  // refresh the row badge on the way back
+            // O12: deferred a frame — the activity is mid-teardown here and
+            // popActivity() has already unwound the focus stack, so the catalog
+            // can safely take the focus back now.
+            if (onClose_)
+                brls::sync([onClose = std::move(onClose_)] { onClose(); });
+        }
     }
 
     brls::View* createContentView() override { return frame_; }
@@ -340,9 +342,9 @@ private:
         primary_ = new InstallButton();
         primary_->setStyle(&brls::BUTTONSTYLE_PRIMARY);
         primary_->setFontSize(theme::kFontBody);
-        primary_->setHeight(56);
+        primary_->setHeight(50);
         primary_->setShrink(0);
-        primary_->setMarginTop(12);
+        primary_->setMarginTop(8);
         primary_->setText(tr("pipensx/common/install"));
         primary_->registerClickAction([this](brls::View*) {
             onPrimary();
@@ -354,15 +356,15 @@ private:
         // button does not fit the column budget, and a square star needs no
         // translation (Russian "В избранном" would not fit it anyway).
         auto* actions = new brls::Box(brls::Axis::ROW);
-        actions->setMarginTop(8);
-        actions->setHeight(48);
+        actions->setMarginTop(6);
+        actions->setHeight(42);
         actions->setShrink(0);
 
         secondary_ = new brls::Button();
         secondary_->setStyle(&brls::BUTTONSTYLE_DEFAULT);
         secondary_->setFontSize(theme::kFontSmall);
         secondary_->setGrow(1);
-        secondary_->setHeight(48);
+        secondary_->setHeight(42);
         secondary_->setPadding(0, 8, 0, 8);
         secondary_->setText(tr("pipensx/torrent/frame_title"));
         secondary_->registerClickAction([this](brls::View*) {
@@ -374,7 +376,7 @@ private:
         uninstallBtn_ = new brls::Button();
         uninstallBtn_->setStyle(&brls::BUTTONSTYLE_DEFAULT);
         uninstallBtn_->setFontSize(theme::kFontSmall);
-        uninstallBtn_->setHeight(48);
+        uninstallBtn_->setHeight(42);
         uninstallBtn_->setPadding(0, 10, 0, 10);
         uninstallBtn_->setMarginLeft(6);
         uninstallBtn_->setShrink(0);
@@ -393,7 +395,7 @@ private:
             favorite_->setStyle(&brls::BUTTONSTYLE_DEFAULT);
             favorite_->setFontSize(theme::kFontHeading);
             favorite_->setWidth(52);
-            favorite_->setHeight(48);
+            favorite_->setHeight(42);
             favorite_->setPadding(0, 0, 0, 0);
             favorite_->setMarginLeft(6);
             favorite_->setText("★");
@@ -412,8 +414,8 @@ private:
             collectionBtn_ = new brls::Button();
             collectionBtn_->setStyle(&brls::BUTTONSTYLE_DEFAULT);
             collectionBtn_->setFontSize(theme::kFontSmall);
-            collectionBtn_->setHeight(42);
-            collectionBtn_->setMarginTop(8);
+            collectionBtn_->setHeight(38);
+            collectionBtn_->setMarginTop(6);
             collectionBtn_->setPadding(0, 12, 0, 12);
             collectionBtn_->setShrink(0.0f);
             collectionBtn_->setText(tr("pipensx/collections/add_to_title"));
@@ -429,7 +431,7 @@ private:
         sizeMeter_->setHeader(storageMeterHeader(
             settings_ ? installTargetFor(settings_->get().installLocation)
                       : manager_->installTarget()));
-        sizeMeter_->setMarginTop(12);
+        sizeMeter_->setMarginTop(8);
         sizeMeter_->setShrink(0);
         left->addView(sizeMeter_);
 
@@ -444,8 +446,8 @@ private:
         auto* statusScroll = new brls::ScrollingFrame();
         statusScroll->setScrollingBehavior(brls::ScrollingBehavior::NATURAL);
         statusScroll->setGrow(1);
-        statusScroll->setMinHeight(48);
-        statusScroll->setMarginTop(8);
+        statusScroll->setMinHeight(36);
+        statusScroll->setMarginTop(4);
         statusScroll->setContentView(statusLabel_);
         left->addView(statusScroll);
 
@@ -599,6 +601,43 @@ private:
     void buildFactsTable(brls::Box* right) {
         right->addView(new ReleaseChips(entry_, entry_.size,
                                        presentation_.imageFormat));
+        // BUG-111: Place both the notUltraNX status pill and the active source
+        // summary chip ("Methods: N" / "Method: ...") in the right column so
+        // the fixed left column preserves its full 236px cover and keeps
+        // statusScroll free for transient errors/update hints.
+        sourceBadgesRow_ = new brls::Box(brls::Axis::ROW);
+        sourceBadgesRow_->setFocusable(false);
+        sourceBadgesRow_->setAlignItems(brls::AlignItems::CENTER);
+        sourceBadgesRow_->setMarginTop(8);
+
+        ultraNxPill_ = new brls::Box(brls::Axis::ROW);
+        ultraNxPill_->setFocusable(false);
+        ultraNxPill_->setPadding(4, 10, 4, 10);
+        ultraNxPill_->setCornerRadius(theme::kRadiusSmall);
+        ultraNxPill_->setBorderThickness(1.0f);
+        ultraNxPill_->setMarginRight(8);
+        ultraNxPillLabel_ = new brls::Label();
+        ultraNxPillLabel_->setFontSize(theme::kFontCaption);
+        ultraNxPillLabel_->setSingleLine(true);
+        ultraNxPill_->addView(ultraNxPillLabel_);
+        sourceBadgesRow_->addView(ultraNxPill_);
+
+        sourceChip_ = new brls::Box(brls::Axis::ROW);
+        sourceChip_->setFocusable(false);
+        sourceChip_->setPadding(4, 10, 4, 10);
+        sourceChip_->setCornerRadius(theme::kRadiusSmall);
+        sourceChip_->setBackgroundColor(theme::surface());
+        sourceChip_->setBorderColor(theme::track());
+        sourceChip_->setBorderThickness(1.0f);
+        sourceChipLabel_ = new brls::Label();
+        sourceChipLabel_->setFontSize(theme::kFontCaption);
+        sourceChipLabel_->setTextColor(theme::textSecondary());
+        sourceChipLabel_->setSingleLine(true);
+        sourceChip_->addView(sourceChipLabel_);
+        sourceBadgesRow_->addView(sourceChip_);
+
+        right->addView(sourceBadgesRow_);
+        refreshSourceBadges();
         if (installed_ && installed_->contains(titleId_) &&
             hasModsForTitle() && !titleId_.empty()) {
             auto* modsBanner = new brls::Box(brls::Axis::ROW);
@@ -1069,6 +1108,7 @@ private:
     // inline progress text isn't clobbered.
     void refreshButtons() {
         refreshFavoriteButton();
+        refreshSourceBadges();
         if (busy_)
             return;
         const DownloadTask* task = currentTask();
@@ -1114,8 +1154,11 @@ private:
             // backend line; append the actionable hint (mods / firmware /
             // sigpatches) so a post-update "won't boot" names the fix.
             if (task->status == DownloadStatus::Error && !task->error.empty())
-                setTextIfChanged(statusLabel_,
-                                 withUpdateFailureHint(task->error));
+                setTextIfChanged(
+                    statusLabel_,
+                    withUpdateFailureHint(task->error,
+                                          task->observedRequiredSystemVersion,
+                                          task->observedKeyGeneration));
             else if (task->status == DownloadStatus::Completed &&
                      (task->mode == TransferMode::DownloadOnly ||
                       task->mode == TransferMode::PortInstall))
@@ -1209,9 +1252,80 @@ private:
                 else
                     setTextIfChanged(statusLabel_,
                                      tr("pipensx/detail/installed_hint"));
-            } else
+            } else {
                 setTextIfChanged(statusLabel_, "");
+            }
         }
+    }
+
+    void refreshSourceBadges() {
+        if (!sourceBadgesRow_)
+            return;
+        const bool showUnx = ultraNxAvailable();
+        if (ultraNxPill_ && ultraNxPillLabel_) {
+            setVisibilityIfChanged(ultraNxPill_,
+                                   showUnx ? brls::Visibility::VISIBLE
+                                           : brls::Visibility::GONE);
+            if (showUnx) {
+                const bool authed = ultraNxAuthenticated();
+                const NVGcolor col = authed ? theme::success() : theme::warning();
+                ultraNxPill_->setBackgroundColor(
+                    nvgRGBAf(col.r, col.g, col.b, 0.16f));
+                ultraNxPill_->setBorderColor(
+                    nvgRGBAf(col.r, col.g, col.b, 0.50f));
+                ultraNxPillLabel_->setTextColor(col);
+                const bool bgHome = authed && settings_ &&
+                                    settings_->get().nativeBackgroundInstall &&
+                                    !entry_.isAutorun();
+                setTextIfChanged(
+                    ultraNxPillLabel_,
+                    tr(authed
+                           ? (bgHome
+                                  ? "pipensx/detail/ultranx_pill_home"
+                                  : "pipensx/detail/ultranx_pill_ready")
+                           : "pipensx/detail/ultranx_pill_signin"));
+            }
+        }
+        const std::string hint = activeSourceSummaryHint();
+        const bool showChip = !hint.empty();
+        if (sourceChip_ && sourceChipLabel_) {
+            setVisibilityIfChanged(sourceChip_,
+                                   showChip ? brls::Visibility::VISIBLE
+                                            : brls::Visibility::GONE);
+            if (showChip)
+                setTextIfChanged(sourceChipLabel_, hint);
+        }
+        setVisibilityIfChanged(sourceBadgesRow_,
+                               (showUnx || showChip)
+                                   ? brls::Visibility::VISIBLE
+                                   : brls::Visibility::GONE);
+    }
+
+    std::string activeSourceSummaryHint() const {
+        if (!settings_)
+            return {};
+        InstallSourceContext ctx;
+        ctx.settings = settings_->get();
+        ctx.eshopMode = isEshopAppletMode();
+        ctx.forcePicker = false;
+        ctx.hasTitleId = !titleId_.empty();
+        ctx.isAutorun = entry_.isAutorun();
+        ctx.hasCatalogTorrent = !entry_.infoHash.empty();
+        ctx.ultraNxAvailableForTitle = ultraNxAvailable();
+        ctx.ultraNxAuthenticated = ultraNxAuthenticated();
+        const InstallSourcePlan plan = planInstallSources(ctx);
+        if (plan.options.empty()) {
+            if (plan.needsUltraNxSignIn)
+                return tr("pipensx/detail/source_hint_ultranx_signin");
+            return {};
+        }
+        const bool showMode = !ctx.eshopMode && plan.hasEshopOption();
+        if (plan.options.size() == 1) {
+            return tr("pipensx/detail/source_hint_single",
+                      formatInstallSourceOptionLabel(plan.options.front(),
+                                                     showMode));
+        }
+        return tr("pipensx/detail/source_hint_multi", plan.options.size());
     }
 
     void onPrimary() {
@@ -1636,6 +1750,27 @@ private:
             });
     }
 
+    void promptUltraNxSignIn() {
+        auto alive = alive_;
+        auto* dlg = new brls::Dialog(tr("pipensx/ultranx/sign_in_prompt_body"));
+        dlg->addButton(tr("pipensx/common/cancel"), [] {});
+        dlg->addButton(tr("pipensx/ultranx/sign_in_button"), [this, alive] {
+            if (!alive->load() || !settings_)
+                return;
+            brls::Application::pushActivity(new UltraNxAccountActivity(
+                settings_, manager_, ultraNxIndex_,
+                [this, alive] {
+                    if (!alive->load())
+                        return;
+                    refreshButtons();
+                    if (onChange_)
+                        onChange_();
+                },
+                /*closeOnSignIn=*/true));
+        });
+        dlg->open();
+    }
+
     void chooseSourceAndStart(bool forcePicker) {
         InstallSourceContext ctx;
         if (settings_)
@@ -1650,42 +1785,55 @@ private:
 
         const InstallSourcePlan plan = planInstallSources(ctx);
         if (plan.options.empty()) {
-            if (plan.needsUltraNxSignIn) {
-                brls::Application::notify(
-                    tr("pipensx/ultranx/sign_in_required"));
-            } else if (plan.needsTorrServerUrl || plan.noEshopSource) {
-                auto* dlg = new brls::Dialog(
-                    tr("pipensx/eshop/torrserver_missing_body"));
-                dlg->addButton(tr("pipensx/common/ok"), [] {});
-                dlg->open();
+            switch (plan.emptyReason()) {
+                case InstallSourceEmptyReason::NeedsUltraNxSignIn:
+                    promptUltraNxSignIn();
+                    break;
+                case InstallSourceEmptyReason::NeedsTorrServerUrl: {
+                    auto* dlg = new brls::Dialog(
+                        tr("pipensx/eshop/torrserver_missing_body"));
+                    dlg->addButton(tr("pipensx/common/ok"), [] {});
+                    dlg->open();
+                    break;
+                }
+                case InstallSourceEmptyReason::NoEshopSource: {
+                    auto* dlg = new brls::Dialog(
+                        tr("pipensx/eshop/no_source_body"));
+                    dlg->addButton(tr("pipensx/common/ok"), [] {});
+                    dlg->open();
+                    break;
+                }
+                case InstallSourceEmptyReason::None:
+                    break;
             }
             return;
         }
         if (plan.options.size() == 1) {
-            executeInstallSourceAction(plan.options.front().action, forcePicker);
+            const auto& single = plan.options.front();
+            if (single.requiresSignIn) {
+                promptUltraNxSignIn();
+                return;
+            }
+            executeInstallSourceAction(single.action, forcePicker);
             return;
         }
 
         const bool showDeliveryMode = !ctx.eshopMode && plan.hasEshopOption();
-        std::vector<std::string> choices;
-        choices.reserve(plan.options.size());
-        for (const auto& opt : plan.options) {
-            choices.push_back(
-                formatInstallSourceOptionLabel(opt, showDeliveryMode));
-        }
-
         auto alive = alive_;
-        auto options = plan.options;
-        auto* dropdown = new brls::Dropdown(
-            tr("pipensx/ultranx/choose_source_question"), choices, [](int) {}, 0,
-            [this, alive, options = std::move(options), forcePicker](int idx) {
-                if (!alive->load() || idx < 0 ||
-                    static_cast<size_t>(idx) >= options.size())
+        showInstallSourceChooser(
+            tr("pipensx/ultranx/choose_source_question"),
+            detailPageTitle(presentation_.title),
+            plan,
+            showDeliveryMode,
+            [this, alive, forcePicker](const InstallSourceOption& chosen) {
+                if (!alive->load())
                     return;
-                executeInstallSourceAction(
-                    options[static_cast<size_t>(idx)].action, forcePicker);
+                if (chosen.requiresSignIn) {
+                    promptUltraNxSignIn();
+                    return;
+                }
+                executeInstallSourceAction(chosen.action, forcePicker);
             });
-        brls::Application::pushActivity(new brls::Activity(dropdown));
     }
 
     // One-tap: resolve the magnet inline, then import immediately (no second
@@ -2581,21 +2729,38 @@ private:
     }
 
     // B6 / BUG-096: append the actionable hint to a raw backend error using
-    // classifyUpdateFailure (sigpatches -> HOS version -> installed mods).
-    std::string withUpdateFailureHint(const std::string& error) const {
+    // classifyUpdateFailure (sigpatches -> HOS version -> installed mods),
+    // incorporating package-observed CNMT required_system_version and NCA
+    // keyGeneration when available on the failed task.
+    std::string withUpdateFailureHint(const std::string& error,
+                                      uint32_t observedRequiredHos = 0,
+                                      uint8_t observedKeyGen = 0) const {
         if (error.empty() || titleId_.empty())
             return error;
         unsigned hosMaj = 0, hosMin = 0, hosMic = 0;
         queryConsoleHosVersion(hosMaj, hosMin, hosMic);
         const uint32_t notedHos = parseRequiredHosFromNote(entry_.performance);
+        const uint32_t keyGenHos =
+            observedKeyGen ? minHosVersionForKeyGeneration(observedKeyGen) : 0;
+        const uint32_t effectiveReqHos =
+            std::max(std::max(notedHos, observedRequiredHos), keyGenHos);
+        const HosCompatibilityResult hosEval = evaluateHosCompatibility(
+            effectiveReqHos, observedKeyGen, hosMaj, hosMin, hosMic);
+        if (hosEval.verdict == HosCompatVerdict::BlockKeyGeneration &&
+            !hosEval.requiredHosText.empty() &&
+            !hosEval.consoleHosText.empty()) {
+            return error + "\n" +
+                   tr("pipensx/hos/block_keygen_body",
+                      hosEval.requiredHosText, hosEval.consoleHosText);
+        }
         const UpdateFailureHint hint = classifyUpdateFailure(
-            error, hasModsForTitle(), notedHos, hosMaj, hosMin, hosMic);
+            error, hasModsForTitle(), effectiveReqHos, hosMaj, hosMin, hosMic);
         switch (hint) {
             case UpdateFailureHint::SigPatches:
                 return error + "\n" +
                        tr("pipensx/detail/update_failure_sigpatch_hint");
             case UpdateFailureHint::NeedsNewHos: {
-                const std::string req = formatRequiredHosVersion(notedHos);
+                const std::string req = formatRequiredHosVersion(effectiveReqHos);
                 const std::string cur = formatHosTriple(hosMaj, hosMin, hosMic);
                 if (!req.empty() && !cur.empty()) {
                     return error + "\n" +
@@ -2771,7 +2936,7 @@ private:
             lbl->setText(text);
             box->addView(lbl);
         };
-        addLine(tr("pipensx/installed/uninstall_confirm", displayTitle), true);
+        addLine(tr("pipensx/installed/uninstall_port_confirm", displayTitle), true);
         if (!portPlan.switchFiles.empty())
             addLine(tr("pipensx/installed/uninstall_port_files",
                        portPlan.switchFiles.size(), formatBytes(portPlan.switchBytes)), false);
@@ -2782,7 +2947,6 @@ private:
             addLine(tr("pipensx/installed/uninstall_port_folder", folder), false);
         if (portPlan.hasTask)
             addLine(tr("pipensx/installed/uninstall_port_task"), false);
-        addLine(tr("pipensx/installed/uninstall_saves_preserved"), false);
         auto* dialog = new brls::Dialog(box);
         auto alive = alive_;
         dialog->addButton(tr("pipensx/installed/uninstall_action"),
@@ -2915,6 +3079,11 @@ private:
     brls::Button* collectionBtn_ = nullptr;
     StorageMeter* sizeMeter_ = nullptr;
     brls::Label* statusLabel_ = nullptr;
+    brls::Box* sourceBadgesRow_ = nullptr;
+    brls::Box* ultraNxPill_ = nullptr;
+    brls::Label* ultraNxPillLabel_ = nullptr;
+    brls::Box* sourceChip_ = nullptr;
+    brls::Label* sourceChipLabel_ = nullptr;
     int storageTick_ = 0;
     bool storageQueryInFlight_ = false;
     bool storageRefreshPending_ = false;

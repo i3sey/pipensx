@@ -199,6 +199,14 @@ bool parseSettings(const std::string& text, AppSettingsData& values,
                     error)) {
         return false;
     }
+    while (!values.ultraNxUsername.empty() &&
+           std::isspace(static_cast<unsigned char>(
+               values.ultraNxUsername.front())))
+        values.ultraNxUsername.erase(values.ultraNxUsername.begin());
+    while (!values.ultraNxUsername.empty() &&
+           std::isspace(static_cast<unsigned char>(
+               values.ultraNxUsername.back())))
+        values.ultraNxUsername.pop_back();
     std::string ultraNxPref;
     if (!readString(root, "ultranx_preference", ultraNxPref, error))
         return false;
@@ -291,6 +299,14 @@ bool parseSettings(const std::string& text, AppSettingsData& values,
         if (!readBool(root, "first_run_completed",
                       values.firstRunCompleted, error))
             return false;
+    }
+    if (root.contains("onboarding_version_seen")) {
+        uint64_t onboardingVer = 0;
+        if (!readUnsigned(root, "onboarding_version_seen", onboardingVer,
+                          error))
+            return false;
+        values.onboardingVersionSeen = static_cast<uint32_t>(
+            onboardingVer > 1000000ULL ? 1000000ULL : onboardingVer);
     }
     if (!readString(root, "proxy_url", values.proxyUrl, error))
         return false;
@@ -424,6 +440,7 @@ std::string serializeSettings(const AppSettingsData& values) {
             ? "ultranx"
             : "torbox";
     root["first_run_completed"] = values.firstRunCompleted;
+    root["onboarding_version_seen"] = values.onboardingVersionSeen;
     root["proxy_url"] = values.proxyUrl;
     root["catalog_source_url"] = values.catalogSourceUrl;
     return root.dump(2) + "\n";
@@ -587,6 +604,7 @@ bool AppSettingsData::operator==(const AppSettingsData& other) const {
            ultraNxPassword == other.ultraNxPassword &&
            ultraNxAccessToken == other.ultraNxAccessToken &&
            firstRunCompleted == other.firstRunCompleted &&
+           onboardingVersionSeen == other.onboardingVersionSeen &&
            proxyUrl == other.proxyUrl;
 }
 

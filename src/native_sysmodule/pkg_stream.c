@@ -16,7 +16,7 @@
 
 #define CACHE_DIR "sdmc:/switch/torrserver-cache"
 #define ZSTD_WIN_TEMP_PATH "/switch/torrserver-cache/zstd_win.tmp"
-#define PFS_CACHE_MAGIC 0x50465344U // "PFSD"
+#define PFS_CACHE_MAGIC 0x50465345U // "PFSE" (v2: includes required_system_version & key_generation)
 
 // Static SPSC pipeline buffers (net -64 KiB BSS after shrinking MAX_WORKERS 6->4
 // and stack 0x18000->0xC000 in nim_server.c).
@@ -52,6 +52,10 @@ void pkg_stream_cleanup_temp(void) {
     paged_zstd_cleanup_temp(ZSTD_WIN_TEMP_PATH);
 }
 
+static uint16_t rd_u16(const uint8_t *p) {
+    return (uint16_t)p[0] | ((uint16_t)p[1] << 8);
+}
+
 static uint32_t rd_u32(const uint8_t *p) {
     return (uint32_t)p[0] | ((uint32_t)p[1] << 8) |
            ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
@@ -85,7 +89,291 @@ typedef struct {
     char cnmt_cid[33];
     char cnmt_sha256[65];
     char tik_rights_id[33];
+    uint32_t required_system_version;
+    uint8_t key_generation;
+    uint8_t _hos_pad[3];
 } PfsCacheHeader;
+
+static int hex_nibble(char c) {
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+    return -1;
+}
+
+static bool parse_hex_bytes(const char *hex, uint8_t *out, size_t nbytes) {
+    for (size_t i = 0; i < nbytes; i++) {
+        int hi = hex_nibble(hex[i * 2]);
+        int lo = hex_nibble(hex[i * 2 + 1]);
+        if (hi < 0 || lo < 0) return false;
+        out[i] = (uint8_t)((hi << 4) | lo);
+    }
+    return true;
+}
+
+static bool load_prod_key(const char *wanted_name, uint8_t *out, size_t out_len) {
+    static const char *const kPaths[] = {
+        "sdmc:/switch/prod.keys",
+        "sdmc:/prod.keys",
+        "sdmc:/switch/pipensx/prod.keys",
+    };
+    size_t want_len = strlen(wanted_name);
+    for (size_t p = 0; p < sizeof(kPaths) / sizeof(kPaths[0]); p++) {
+        FILE *f = fopen(kPaths[p], "rb");
+        if (!f) continue;
+        char line[256];
+        bool found = false;
+        while (fgets(line, sizeof(line), f)) {
+            char *hash = strchr(line, '#');
+            if (hash) *hash = '\0';
+            char *eq = strchr(line, '=');
+            if (!eq) continue;
+            *eq = '\0';
+            char *k = line;
+            while (*k && isspace((unsigned char)*k)) k++;
+            char *ke = eq;
+            while (ke > k && isspace((unsigned char)ke[-1])) *--ke = '\0';
+            if ((size_t)(ke - k) != want_len || strcasecmp(k, wanted_name) != 0)
+                continue;
+            char *v = eq + 1;
+            while (*v && isspace((unsigned char)*v)) v++;
+            char *ve = v + strlen(v);
+            while (ve > v && isspace((unsigned char)ve[-1])) *--ve = '\0';
+            if ((size_t)(ve - v) == out_len * 2 && parse_hex_bytes(v, out, out_len)) {
+                found = true;
+                break;
+            }
+        }
+        fclose(f);
+        if (found) return true;
+    }
+    return false;
+}
+
+static bool is_valid_nca_magic(const uint8_t *m) {
+    return m[0] == 'N' && m[1] == 'C' && m[2] == 'A' &&
+           (m[3] == '3' || m[3] == '2' || m[3] == '0');
+}
+
+static uint32_t parse_cnmt_required_sys_ver(const uint8_t *cnmt, size_t len) {
+    if (!cnmt || len < 0x20 + 12) return 0;
+    uint8_t meta_type = cnmt[0x0C];
+    uint16_t ext_hdr_sz = rd_u16(cnmt + 0x0E);
+    if ((meta_type == 0x80 || meta_type == 0x81) && ext_hdr_sz >= 12)
+        return rd_u32(cnmt + 0x20 + 8);
+    return 0;
+}
+
+static bool decrypt_nca_sectors(const uint8_t *enc, uint8_t *dec,
+                                const uint8_t header_key[32],
+                                uint64_t sector_count) {
+    Aes128XtsContext xts;
+    aes128XtsContextCreate(&xts, header_key, header_key + 16, false);
+    for (uint64_t sec = 0; sec < sector_count; sec++) {
+        aes128XtsContextResetSector(&xts, sec, true);
+        aes128XtsDecrypt(&xts, dec + sec * 0x200, enc + sec * 0x200, 0x200);
+    }
+    return true;
+}
+
+static uint32_t probe_cnmt_via_hos_fs(const PkgSession *s) {
+    if (!s->cnmt_buf || s->cnmt_size < 0x400) return 0;
+    mkdir(CACHE_DIR, 0777);
+    char sd_path[160];
+    snprintf(sd_path, sizeof(sd_path), "%s/cnmt_probe_%s.nca",
+             CACHE_DIR, s->title.title_id);
+    FILE *f = fopen(sd_path, "wb");
+    if (!f) return 0;
+    bool wrote = fwrite(s->cnmt_buf, 1, s->cnmt_size, f) == s->cnmt_size;
+    fclose(f);
+    if (!wrote) {
+        unlink(sd_path);
+        return 0;
+    }
+
+    char fsp_path[FS_MAX_PATH];
+    memset(fsp_path, 0, sizeof(fsp_path));
+    snprintf(fsp_path, sizeof(fsp_path) - 1,
+             "@Sdcard://switch/torrserver-cache/cnmt_probe_%s.nca",
+             s->title.title_id);
+
+    uint32_t rsv = 0;
+    FsFileSystem fs;
+    Result rc = fsOpenFileSystemWithId(&fs, 0, FsFileSystemType_ContentMeta,
+                                       fsp_path, FsContentAttributes_All);
+    if (R_SUCCEEDED(rc)) {
+        FsDir dir;
+        if (R_SUCCEEDED(fsFsOpenDirectory(&fs, "/", FsDirOpenMode_ReadFiles, &dir))) {
+            FsDirectoryEntry ent;
+            s64 count = 0;
+            char cnmt_rel[FS_MAX_PATH] = {0};
+            while (R_SUCCEEDED(fsDirRead(&dir, &count, 1, &ent)) && count == 1) {
+                if (ends_with_ci(ent.name, ".cnmt")) {
+                    snprintf(cnmt_rel, sizeof(cnmt_rel), "/%s", ent.name);
+                    break;
+                }
+            }
+            fsDirClose(&dir);
+            if (cnmt_rel[0]) {
+                FsFile cf;
+                if (R_SUCCEEDED(fsFsOpenFile(&fs, cnmt_rel, FsOpenMode_Read, &cf))) {
+                    uint8_t buf[0x40];
+                    u64 got = 0;
+                    if (R_SUCCEEDED(fsFileRead(&cf, 0, buf, sizeof(buf),
+                                               FsReadOption_None, &got))) {
+                        rsv = parse_cnmt_required_sys_ver(buf, (size_t)got);
+                    }
+                    fsFileClose(&cf);
+                }
+            }
+        }
+        fsFsClose(&fs);
+    } else {
+        sys_log("[pkg] fsOpenFileSystemWithId probe failed tid=%s rc=0x%08x\n",
+                s->title.title_id, rc);
+    }
+    unlink(sd_path);
+    return rsv;
+}
+
+static void pkg_extract_hos_meta(PkgSession *s, const TsConfig *cfg) {
+    s->required_system_version = 0;
+    s->key_generation = 0;
+    if (!s->cnmt_buf || s->cnmt_size < 0x600) return;
+
+    uint8_t header_key[32];
+    if (load_prod_key("header_key", header_key, sizeof(header_key))) {
+        uint8_t dec[0x600];
+        decrypt_nca_sectors(s->cnmt_buf, dec, header_key, 3);
+        if (is_valid_nca_magic(dec + 0x200)) {
+            uint8_t kg_old = dec[0x206];
+            uint8_t kg_new = dec[0x220];
+            uint8_t kg = kg_new > kg_old ? kg_new : kg_old;
+            if (kg != 0xFF) s->key_generation = kg;
+
+            // Also inspect the largest non-meta NCA/NCZ header (1 KiB Range) in
+            // case content NCAs require a higher MasterKey than the CNMT NCA.
+            const PkgPfsEntry *largest_nca = NULL;
+            for (uint32_t i = 0; i < s->entry_count; i++) {
+                const PkgPfsEntry *e = &s->entries[i];
+                if (e->is_cnmt || !e->cid[0] || e->size < 0x400) continue;
+                if (!largest_nca || e->size > largest_nca->size)
+                    largest_nca = e;
+            }
+            if (largest_nca) {
+                uint8_t enc_hdr[0x400];
+                size_t rd = 0;
+                if (ts_http_range_fetch(cfg, s->play_path, largest_nca->abs_offset,
+                                        sizeof(enc_hdr), enc_hdr, &rd) &&
+                    rd == sizeof(enc_hdr)) {
+                    uint8_t dec_hdr[0x400];
+                    decrypt_nca_sectors(enc_hdr, dec_hdr, header_key, 2);
+                    if (is_valid_nca_magic(dec_hdr + 0x200)) {
+                        uint8_t c_old = dec_hdr[0x206];
+                        uint8_t c_new = dec_hdr[0x220];
+                        uint8_t c_kg = c_new > c_old ? c_new : c_old;
+                        if (c_kg != 0xFF && c_kg > s->key_generation)
+                            s->key_generation = c_kg;
+                    }
+                }
+            }
+
+            // Decrypt CNMT Section 0 (PFS0) in RAM if KAEK is available in prod.keys.
+            uint64_t sec_start = (uint64_t)rd_u32(dec + 0x240) * 0x200ULL;
+            uint64_t sec_end = (uint64_t)rd_u32(dec + 0x244) * 0x200ULL;
+            const uint8_t *fsh = dec + 0x400;
+            uint8_t fs_type = fsh[0x03];
+            uint8_t crypt_type = fsh[0x04];
+            if (sec_end > sec_start && sec_end <= s->cnmt_size &&
+                fs_type == 1 && (crypt_type == 1 || crypt_type == 3)) {
+                uint64_t pfs_rel = rd_u64(fsh + 0x40);
+                uint64_t pfs_sz = rd_u64(fsh + 0x48);
+                uint64_t pfs_abs = sec_start + pfs_rel;
+                if (pfs_sz >= 0x30 && pfs_sz <= 128 * 1024 &&
+                    pfs_abs >= sec_start && pfs_abs + pfs_sz <= s->cnmt_size) {
+                    uint8_t *pfs = (uint8_t *)malloc((size_t)pfs_sz);
+                    bool pfs_ok = false;
+                    if (pfs) {
+                        if (crypt_type == 1) {
+                            memcpy(pfs, s->cnmt_buf + pfs_abs, (size_t)pfs_sz);
+                            pfs_ok = true;
+                        } else {
+                            static const char *const kKaekKinds[3] = {
+                                "application", "ocean", "system"
+                            };
+                            uint8_t kaek_idx = dec[0x207] < 3 ? dec[0x207] : 0;
+                            uint8_t mk = (kg > 0 && kg != 0xFF) ? (uint8_t)(kg - 1) : 0;
+                            char key_name[48];
+                            snprintf(key_name, sizeof(key_name),
+                                     "key_area_key_%s_%02x",
+                                     kKaekKinds[kaek_idx], (unsigned)mk);
+                            uint8_t kaek[16];
+                            if (load_prod_key(key_name, kaek, sizeof(kaek))) {
+                                uint8_t sec_key[16];
+                                Aes128Context ecb;
+                                aes128ContextCreate(&ecb, kaek, false);
+                                aes128DecryptBlock(&ecb, sec_key, dec + 0x320);
+
+                                uint8_t iv[16];
+                                for (int j = 0; j < 8; j++)
+                                    iv[j] = fsh[0x140 + (7 - j)];
+                                uint64_t blk = pfs_abs >> 4;
+                                for (int j = 0; j < 8; j++)
+                                    iv[8 + j] = (uint8_t)(blk >> ((7 - j) * 8));
+
+                                Aes128CtrContext ctr;
+                                aes128CtrContextCreate(&ctr, sec_key, iv);
+                                size_t lead = (size_t)(pfs_abs & 0xFu);
+                                if (lead) {
+                                    uint8_t dummy[16] = {0};
+                                    aes128CtrCrypt(&ctr, dummy, dummy, lead);
+                                }
+                                aes128CtrCrypt(&ctr, pfs, s->cnmt_buf + pfs_abs,
+                                               (size_t)pfs_sz);
+                                pfs_ok = true;
+                            }
+                        }
+                    }
+                    if (pfs_ok && memcmp(pfs, "PFS0", 4) == 0) {
+                        uint32_t fcnt = rd_u32(pfs + 4);
+                        uint32_t stsz = rd_u32(pfs + 8);
+                        uint64_t st_off = 0x10 + (uint64_t)fcnt * 0x18;
+                        uint64_t d_off = st_off + stsz;
+                        if (fcnt > 0 && fcnt <= 16 && d_off < pfs_sz) {
+                            for (uint32_t i = 0; i < fcnt; i++) {
+                                const uint8_t *fe = pfs + 0x10 + i * 0x18;
+                                uint64_t foff = rd_u64(fe);
+                                uint64_t fsz = rd_u64(fe + 8);
+                                uint32_t noff = rd_u32(fe + 16);
+                                if (st_off + noff < d_off &&
+                                    d_off + foff + fsz <= pfs_sz &&
+                                    ends_with_ci((const char *)(pfs + st_off + noff), ".cnmt")) {
+                                    s->required_system_version =
+                                        parse_cnmt_required_sys_ver(
+                                            pfs + d_off + foff, (size_t)fsz);
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    free(pfs);
+                }
+            }
+        }
+    }
+
+    // Fallback when prod.keys is absent or lacks KAEK: let Horizon OS decrypt
+    // the cached .cnmt.nca via fsOpenFileSystemWithId.
+    if (s->required_system_version == 0)
+        s->required_system_version = probe_cnmt_via_hos_fs(s);
+
+    sys_log("[pkg] HOS meta tid=%s rsv=0x%08x (%u.%u.%u) keygen=%u\n",
+            s->title.title_id, s->required_system_version,
+            (unsigned)((s->required_system_version >> 26) & 0x3Fu),
+            (unsigned)((s->required_system_version >> 20) & 0x3Fu),
+            (unsigned)((s->required_system_version >> 16) & 0x0Fu),
+            (unsigned)s->key_generation);
+}
 
 static void pfs_cache_path(const TsTitleEntry *entry, char *out, size_t out_sz) {
     if (entry->direct_url[0]) {
@@ -129,6 +417,8 @@ static bool pfs_cache_load(PkgSession *s, const TsTitleEntry *entry) {
     snprintf(s->cnmt_cid, sizeof(s->cnmt_cid), "%s", hdr.cnmt_cid);
     snprintf(s->cnmt_sha256, sizeof(s->cnmt_sha256), "%s", hdr.cnmt_sha256);
     snprintf(s->tik_rights_id, sizeof(s->tik_rights_id), "%s", hdr.tik_rights_id);
+    s->required_system_version = hdr.required_system_version;
+    s->key_generation = hdr.key_generation;
 
     if (hdr.tik_size > 0) {
         s->tik_buf = (uint8_t *)malloc(hdr.tik_size);
@@ -167,6 +457,8 @@ static void pfs_cache_save(const PkgSession *s) {
     snprintf(hdr.cnmt_cid, sizeof(hdr.cnmt_cid), "%s", s->cnmt_cid);
     snprintf(hdr.cnmt_sha256, sizeof(hdr.cnmt_sha256), "%s", s->cnmt_sha256);
     snprintf(hdr.tik_rights_id, sizeof(hdr.tik_rights_id), "%s", s->tik_rights_id);
+    hdr.required_system_version = s->required_system_version;
+    hdr.key_generation = s->key_generation;
 
     bool ok = (fwrite(&hdr, sizeof(hdr), 1, f) == 1) &&
               (fwrite(s->entries, sizeof(PkgPfsEntry), s->entry_count, f) == s->entry_count) &&
@@ -315,6 +607,7 @@ bool pkg_session_open(PkgSession *s, const TsConfig *cfg, const TsTitleEntry *en
         return false;
     }
 
+    pkg_extract_hos_meta(s, cfg);
     pfs_cache_save(s);
     sys_log("[pkg] opened %s %s v%u: entries=%u cnmt=%s sha=%.16s.. (%zu B) tik=%zu(%s) cert=%zu\n",
             s->title.is_patch ? "Patch" : "App",

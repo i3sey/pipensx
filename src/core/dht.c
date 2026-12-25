@@ -39,27 +39,64 @@ int dht_random_bytes(void *buf, size_t size) {
     return 0;
 }
 
-int dht_blacklisted(const struct sockaddr *sa, int salen) {
-    (void)sa; (void)salen;
-    return 0; /* no blacklist */
+static int dht_is_fatal_sock_errno(int err) {
+    return err == EPIPE || err == ENETDOWN || err == ENETRESET ||
+           err == EBADF || err == ENOTCONN;
 }
+
+static int dht_valid_ipv4_dest(const struct sockaddr *sa, int salen) {
+    if (!sa || sa->sa_family != AF_INET ||
+        salen < (int)sizeof(struct sockaddr_in))
+        return 0;
+    const struct sockaddr_in *sin = (const struct sockaddr_in *)sa;
+    uint16_t port = ntohs(sin->sin_port);
+    if (port < 2)
+        return 0;
+    uint32_t ip = ntohl(sin->sin_addr.s_addr);
+    if (ip == 0 || ip == 0xFFFFFFFFu)
+        return 0;
+    uint8_t first = (uint8_t)(ip >> 24);
+    uint8_t second = (uint8_t)((ip >> 16) & 0xFFu);
+    if (first == 0 || first == 127 || first >= 224 ||
+        (first == 169 && second == 254))
+        return 0;
+    return 1;
+}
+
+int dht_blacklisted(const struct sockaddr *sa, int salen) {
+    if (!sa || sa->sa_family != AF_INET)
+        return 1;
+    return !dht_valid_ipv4_dest(sa, salen);
+}
+
+static void dht_mark_socket_dead(void);
 
 /* sendto wrapper — called by dht.c to send packets */
 int dht_sendto(int s, const void *buf, int len, int flags,
                const struct sockaddr *to, int tolen) {
-    ssize_t r = sendto(s, buf, len, flags, to, (socklen_t)tolen);
+    if (!dht_valid_ipv4_dest(to, tolen)) {
+        errno = EINVAL;
+        return -1;
+    }
+    /* Horizon OS bsd rejects sockaddr_storage-sized tolen for AF_INET with EINVAL. */
+    socklen_t salen = (socklen_t)sizeof(struct sockaddr_in);
+    ssize_t r = sendto(s, buf, len, flags, to, salen);
     if (r < 0) {
+        int err = errno;
+        if (dht_is_fatal_sock_errno(err))
+            dht_mark_socket_dead();
         static uint64_t last_log_ms = 0;
         static uint32_t suppressed = 0;
         uint64_t now = now_ms();
         if (now - last_log_ms >= 10000) {
             log_msg("[dht] sendto failed errno=%d suppressed=%u\n",
-                    errno, suppressed);
+                    err, suppressed);
             last_log_ms = now;
             suppressed = 0;
         } else {
             suppressed++;
         }
+        errno = err;
     }
     return (int)r;
 }
@@ -171,11 +208,61 @@ static struct {
     /* Engine-thread-only state. */
     int        bootstrapped;
     time_t     last_bootstrap;
+    atomic_int need_reopen;
+    uint64_t   last_reopen_ms;
 } g_dht = {
     .lifecycle_mu = PTHREAD_MUTEX_INITIALIZER,
     .jech_mu = PTHREAD_MUTEX_INITIALIZER,
     /* the rest zero-initialized */
 };
+
+static void dht_mark_socket_dead(void) {
+    atomic_store_explicit(&g_dht.need_reopen, 1, memory_order_release);
+}
+
+/* Caller holds g_dht.jech_mu. Recreate UDP socket after Switch Wi-Fi/sleep
+   invalidation (EPIPE / ENETDOWN / POLLERR) while preserving node_id and
+   re-pinging known nodes so DHT recovers instead of staying permanently dead. */
+static int dht_try_reopen_socket_locked(void) {
+    uint64_t now = now_ms();
+    if (g_dht.last_reopen_ms && now >= g_dht.last_reopen_ms &&
+        now - g_dht.last_reopen_ms < 1000)
+        return 0;
+    g_dht.last_reopen_ms = now;
+
+    struct sockaddr_in sins[128];
+    int num = 128, num6 = 0;
+    if (g_dht.fd != INVALID_SOCK)
+        dht_get_nodes(sins, &num, NULL, &num6);
+    else
+        num = 0;
+
+    socket_t new_fd = net_udp_socket(DHT_SHARED_PORT);
+    if (new_fd == INVALID_SOCK)
+        new_fd = net_udp_socket(0);
+    if (new_fd == INVALID_SOCK)
+        return 0;
+
+    if (g_dht.fd != INVALID_SOCK) {
+        dht_uninit();
+        net_close(g_dht.fd);
+        g_dht.fd = INVALID_SOCK;
+    }
+    if (dht_init(new_fd, -1, g_dht.node_id, (const uint8_t*)"PIPENSX1") < 0) {
+        net_close(new_fd);
+        return 0;
+    }
+    g_dht.fd = new_fd;
+    atomic_store_explicit(&g_dht.need_reopen, 0, memory_order_release);
+
+    for (int i = 0; i < num; i++)
+        dht_ping_node((struct sockaddr*)&sins[i], sizeof(sins[i]));
+    for (struct dht_session *s = g_dht.sessions; s; s = s->next)
+        s->last_search = 0;
+    g_dht.last_bootstrap = 0;
+    log_msg("[dht] socket recovered fd=%d repinged=%d\n", g_dht.fd, num);
+    return 1;
+}
 
 /* Keep the routing table warm across magnet → torrent (file picker). */
 #ifdef __SWITCH__
@@ -274,12 +361,22 @@ static void *dht_thread_main(void *arg) {
             g_dht.last_bootstrap = now_sec();
         }
 
-        /* Cap the poll timeout so the stop flag and the 30s/60s cadences
-           below stay responsive regardless of jech's tosleep. */
-        int timeout_ms = 250;
-        if (tosleep <= 0)
-            timeout_ms = 250;
-        else if (tosleep * 1000 < timeout_ms)
+        if (g_dht.fd == INVALID_SOCK ||
+            atomic_load_explicit(&g_dht.need_reopen, memory_order_acquire)) {
+            pthread_mutex_lock(&g_dht.jech_mu);
+            dht_try_reopen_socket_locked();
+            pthread_mutex_unlock(&g_dht.jech_mu);
+            if (g_dht.fd == INVALID_SOCK) {
+                struct timespec ts = {0, 50000000L}; /* 50 ms */
+                nanosleep(&ts, NULL);
+                continue;
+            }
+        }
+
+        /* Cap the poll timeout at 50ms so shutdown and socket recovery stay
+           responsive regardless of jech's tosleep (BUG-108). */
+        int timeout_ms = 50;
+        if (tosleep > 0 && tosleep * 1000 < timeout_ms)
             timeout_ms = (int)(tosleep * 1000);
         struct pollfd pfd;
         pfd.fd = g_dht.fd;
@@ -288,7 +385,11 @@ static void *dht_thread_main(void *arg) {
         int r = poll(&pfd, 1, timeout_ms);
 
         pthread_mutex_lock(&g_dht.jech_mu);
-        if (r > 0 && (pfd.revents & POLLIN)) {
+        if (r > 0 && (pfd.revents & (POLLERR | POLLHUP | POLLNVAL))) {
+            log_msg("[dht] socket poll error revents=0x%x, scheduling recovery\n",
+                    (unsigned)pfd.revents);
+            dht_mark_socket_dead();
+        } else if (r > 0 && (pfd.revents & POLLIN)) {
             /* Read all pending UDP datagrams. Leave one byte at the end so
                we can null-terminate: jech requires buf[buflen]=='\0'. */
             uint8_t buf[4096];
@@ -303,14 +404,19 @@ static void *dht_thread_main(void *arg) {
                 fromlen = sizeof(from);
                 ssize_t n = recvfrom(g_dht.fd, buf, sizeof(buf) - 1, 0,
                                      (struct sockaddr*)&from, &fromlen);
-                if (n < 0) break;
+                if (n < 0) {
+                    if (dht_is_fatal_sock_errno(errno))
+                        dht_mark_socket_dead();
+                    break;
+                }
                 buf[n] = '\0';
                 dht_periodic(buf, (int)n, (struct sockaddr*)&from,
                              (int)fromlen, &tosleep, dht_callback, NULL);
             }
         }
         /* Drive timers even when no datagram arrived. */
-        dht_periodic(NULL, 0, NULL, 0, &tosleep, dht_callback, NULL);
+        if (g_dht.fd != INVALID_SOCK)
+            dht_periodic(NULL, 0, NULL, 0, &tosleep, dht_callback, NULL);
 
         int g = 0, d = 0, c = 0, in = 0;
         dht_nodes(AF_INET, &g, &d, &c, &in);
@@ -394,6 +500,8 @@ static int dht_engine_start(void) {
         log_msg("[dht] cache: pinged %d nodes\n", cached_count);
 
     atomic_store(&g_dht.stop, 0);
+    atomic_store(&g_dht.need_reopen, 0);
+    g_dht.last_reopen_ms = 0;
     g_dht.bootstrapped = 0;
     g_dht.last_bootstrap = 0;
     if (pthread_create(&g_dht.thread, NULL, dht_thread_main, NULL) != 0) {
@@ -485,7 +593,7 @@ static void *dht_idle_stop_main(void *arg) {
     }
     uint64_t start = now_ms();
     while (now_ms() - start < (uint64_t)grace) {
-        struct timespec ts = {0, 100000000L}; /* 100 ms */
+        struct timespec ts = {0, 20000000L}; /* 20 ms */
         nanosleep(&ts, NULL);
         pthread_mutex_lock(&g_dht.lifecycle_mu);
         int cancel = (g_dht.refcount > 0 || g_dht.idle_gen != gen ||

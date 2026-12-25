@@ -864,40 +864,63 @@ void testHosCompatibilityAndKeyGeneration() {
     using pipensx::minHosVersionForKeyGeneration;
     using pipensx::parseRequiredHosFromNote;
 
-    // MasterKey -> min HOS mapping
+    // MasterKey -> min HOS mapping (verified against SwitchBrew NCA + Atmosphère pkg1_key_generation.hpp).
     assert(minHosVersionForKeyGeneration(0) == 0);
     assert(minHosVersionForKeyGeneration(1) == 0);
+    assert(minHosVersionForKeyGeneration(2) ==
+           makeRequiredSystemVersion(3, 0, 0));
+    assert(minHosVersionForKeyGeneration(3) ==
+           makeRequiredSystemVersion(3, 0, 1));
+    assert(minHosVersionForKeyGeneration(12) ==
+           makeRequiredSystemVersion(12, 1, 0));
+    assert(minHosVersionForKeyGeneration(13) ==
+           makeRequiredSystemVersion(13, 0, 0));
     assert(minHosVersionForKeyGeneration(18) ==
-           makeRequiredSystemVersion(17, 0, 0));
-    assert(minHosVersionForKeyGeneration(19) ==
            makeRequiredSystemVersion(18, 0, 0));
-    assert(minHosVersionForKeyGeneration(20) ==
+    assert(minHosVersionForKeyGeneration(19) ==
            makeRequiredSystemVersion(19, 0, 0));
-    assert(minHosVersionForKeyGeneration(21) ==
+    assert(minHosVersionForKeyGeneration(20) ==
            makeRequiredSystemVersion(20, 0, 0));
+    assert(minHosVersionForKeyGeneration(21) ==
+           makeRequiredSystemVersion(21, 0, 0));
+    assert(minHosVersionForKeyGeneration(22) ==
+           makeRequiredSystemVersion(22, 0, 0));
+    assert(minHosVersionForKeyGeneration(23) ==
+           makeRequiredSystemVersion(23, 0, 0));
+    assert(minHosVersionForKeyGeneration(0xFF) == 0);
 
     // Console HOS -> max supported keyGeneration
-    assert(maxKeyGenerationForHos(18, 1, 0) == 19);
-    assert(maxKeyGenerationForHos(19, 0, 1) == 20);
-    assert(maxKeyGenerationForHos(20, 0, 0) == 21);
+    assert(maxKeyGenerationForHos(18, 1, 0) == 18);
+    assert(maxKeyGenerationForHos(19, 0, 1) == 19);
+    assert(maxKeyGenerationForHos(20, 0, 0) == 20);
+    assert(maxKeyGenerationForHos(21, 0, 0) == 21);
+    assert(maxKeyGenerationForHos(22, 0, 0) == 22);
+    assert(maxKeyGenerationForHos(23, 0, 0) == 23);
 
     // Hard block on NCA keyGeneration > console max
     const auto blocked = evaluateHosCompatibility(
-        makeRequiredSystemVersion(19, 0, 0), /*ncaKeyGen=*/20, 18, 1, 0);
+        makeRequiredSystemVersion(19, 0, 0), /*ncaKeyGen=*/19, 18, 1, 0);
     assert(blocked.verdict == HosCompatVerdict::BlockKeyGeneration);
     assert(blocked.requiredHosText == "19.0.0");
     assert(blocked.consoleHosText == "18.1.0");
 
+    // HOS 20.0.0 must NOT be blocked by keygen 20 (master_key_13), only by 21 (master_key_14).
+    assert(evaluateHosCompatibility(0, /*ncaKeyGen=*/20, 20, 0, 0).verdict ==
+           HosCompatVerdict::Ok);
+    const auto blocked21 = evaluateHosCompatibility(0, /*ncaKeyGen=*/21, 20, 0, 0);
+    assert(blocked21.verdict == HosCompatVerdict::BlockKeyGeneration);
+    assert(blocked21.requiredHosText == "21.0.0");
+
     // Warn on CNMT required_system_version > console HOS when keygen fits
     const auto warned = evaluateHosCompatibility(
-        makeRequiredSystemVersion(19, 0, 1), /*ncaKeyGen=*/19, 18, 1, 0);
+        makeRequiredSystemVersion(19, 0, 1), /*ncaKeyGen=*/18, 18, 1, 0);
     assert(warned.verdict == HosCompatVerdict::WarnCnmtVersion);
     assert(warned.requiredHosText == "19.0.1");
     assert(warned.consoleHosText == "18.1.0");
 
     // OK when console satisfies both
     const auto ok = evaluateHosCompatibility(
-        makeRequiredSystemVersion(18, 1, 0), /*ncaKeyGen=*/19, 19, 0, 1);
+        makeRequiredSystemVersion(18, 1, 0), /*ncaKeyGen=*/18, 19, 0, 1);
     assert(ok.verdict == HosCompatVerdict::Ok);
 
     // Note parser extracts firmware requirements conservatively
@@ -913,6 +936,7 @@ void testDownloadSourcePolicy() {
     using pipensx::DebridProviderKind;
     using pipensx::InstallSourceAction;
     using pipensx::InstallSourceContext;
+    using pipensx::InstallSourceEmptyReason;
     using pipensx::UltraNxSourcePreference;
     using pipensx::planInstallSources;
     using pipensx::primarySourceDisplayName;
@@ -962,8 +986,8 @@ void testDownloadSourcePolicy() {
         assert(!plan.hasEshopOption());
     }
 
-    // Full app: TorrServer + notUltraNX + nativeBackgroundInstall + Ask
-    // -> offers all 4 with real backend names & eShop vs In-app
+    // Full app (BUG-092 Q8=A): TorrServer + notUltraNX + nativeBackgroundInstall + Ask
+    // -> compact 2 HOME options (not 4); in-app stays reachable via forcePicker ("Choose files").
     {
         InstallSourceContext ctx;
         ctx.settings.torrentingEnabled = false;
@@ -977,17 +1001,69 @@ void testDownloadSourcePolicy() {
         ctx.ultraNxAvailableForTitle = true;
         ctx.ultraNxAuthenticated = true;
         const auto plan = planInstallSources(ctx);
-        assert(plan.options.size() == 4);
+        assert(plan.options.size() == 2);
         assert(plan.options[0].action == InstallSourceAction::NativeEshopUltraNx);
         assert(plan.options[0].backendName == "notUltraNX");
-        assert(plan.options[1].action == InstallSourceAction::InAppUltraNx);
-        assert(plan.options[2].action == InstallSourceAction::NativeEshopTorrServer);
-        assert(plan.options[2].backendName == "TorrServer");
-        assert(plan.options[3].action == InstallSourceAction::InAppPrimary);
-        assert(plan.options[3].backendName == "TorrServer");
+        assert(plan.options[0].isEshopBackground);
+        assert(plan.options[1].action == InstallSourceAction::NativeEshopTorrServer);
+        assert(plan.options[1].backendName == "TorrServer");
+        assert(plan.options[1].isEshopBackground);
+
+        // With forcePicker=true ("Choose files"), offers the 2 in-app options.
+        ctx.forcePicker = true;
+        const auto pickerPlan = planInstallSources(ctx);
+        assert(pickerPlan.options.size() == 2);
+        assert(pickerPlan.options[0].action == InstallSourceAction::InAppUltraNx);
+        assert(!pickerPlan.options[0].isEshopBackground);
+        assert(pickerPlan.options[1].action == InstallSourceAction::InAppPrimary);
+        assert(!pickerPlan.options[1].isEshopBackground);
     }
 
-    // eShop mode: TorrServer + notUltraNX + Ask -> offers both eShop sources
+    // Full app (BUG-092 Q8=A): PreferUltraNx strictly honors notUltraNX without appending TorrServer/P2P.
+    for (bool useTorrServer : {false, true}) {
+        InstallSourceContext ctx;
+        ctx.settings.torrentingEnabled = !useTorrServer;
+        ctx.settings.debridProvider = useTorrServer
+            ? DebridProviderKind::TorrServer
+            : DebridProviderKind::TorBox;
+        ctx.settings.torrserverUrl = "http://192.168.1.10:8090";
+        ctx.settings.nativeBackgroundInstall = true;
+        ctx.settings.ultraNxEnabled = true;
+        ctx.settings.ultraNxPreference = UltraNxSourcePreference::PreferUltraNx;
+        ctx.hasTitleId = true;
+        ctx.hasCatalogTorrent = true;
+        ctx.ultraNxAvailableForTitle = true;
+        ctx.ultraNxAuthenticated = true;
+        const auto plan = planInstallSources(ctx);
+        assert(plan.options.size() == 1);
+        assert(plan.options[0].action == InstallSourceAction::NativeEshopUltraNx);
+    }
+
+    // Full app (BUG-092 Q9=A): P2P or Cloud Debrid with stale saved torrserverUrl
+    // MUST NOT offer TorrServer HOME even when nativeBackgroundInstall is true.
+    for (bool isP2P : {true, false}) {
+        InstallSourceContext ctx;
+        ctx.settings.torrentingEnabled = isP2P;
+        ctx.settings.debridProvider = DebridProviderKind::RealDebrid;
+        ctx.settings.torrserverUrl = "http://stale-torrserver.local";
+        ctx.settings.nativeBackgroundInstall = true;
+        ctx.settings.ultraNxEnabled = true;
+        ctx.settings.ultraNxPreference = UltraNxSourcePreference::Ask;
+        ctx.hasTitleId = true;
+        ctx.hasCatalogTorrent = true;
+        ctx.ultraNxAvailableForTitle = true;
+        ctx.ultraNxAuthenticated = false;
+        const auto plan = planInstallSources(ctx);
+        assert(plan.options.size() == 2);
+        assert(plan.options[0].action == InstallSourceAction::InAppPrimary);
+        assert(!plan.options[0].requiresSignIn);
+        assert(plan.options[1].action == InstallSourceAction::InAppUltraNx);
+        assert(plan.options[1].requiresSignIn);
+        assert(plan.defaultOptionIndex() == 0);
+        assert(!plan.hasEshopOption());
+    }
+
+    // eShop mode: TorrServer + notUltraNX (authenticated) + Ask -> offers both eShop sources.
     {
         InstallSourceContext ctx;
         ctx.eshopMode = true;
@@ -1002,6 +1078,54 @@ void testDownloadSourcePolicy() {
         assert(plan.options.size() == 2);
         assert(plan.options[0].action == InstallSourceAction::NativeEshopUltraNx);
         assert(plan.options[1].action == InstallSourceAction::NativeEshopTorrServer);
+    }
+
+    // eShop mode (BUG-092 Q8=A): TorrServer ready + notUltraNX enabled but signed out ->
+    // symmetrically includes notUltraNX (requiresSignIn=true) below working TorrServer.
+    {
+        InstallSourceContext ctx;
+        ctx.eshopMode = true;
+        ctx.settings.torrserverUrl = "http://192.168.1.10:8090";
+        ctx.settings.ultraNxEnabled = true;
+        ctx.settings.ultraNxPreference = UltraNxSourcePreference::Ask;
+        ctx.hasTitleId = true;
+        ctx.hasCatalogTorrent = true;
+        ctx.ultraNxAvailableForTitle = true;
+        ctx.ultraNxAuthenticated = false;
+        const auto plan = planInstallSources(ctx);
+        assert(plan.options.size() == 2);
+        assert(plan.options[0].action == InstallSourceAction::NativeEshopTorrServer);
+        assert(!plan.options[0].requiresSignIn);
+        assert(plan.options[1].action == InstallSourceAction::NativeEshopUltraNx);
+        assert(plan.options[1].requiresSignIn);
+        assert(plan.defaultOptionIndex() == 0);
+    }
+
+    // eShop mode empty reason distinction (BUG-092):
+    // 1. Title has catalog torrent, TorrServer URL is missing -> NeedsTorrServerUrl.
+    {
+        InstallSourceContext ctx;
+        ctx.eshopMode = true;
+        ctx.hasTitleId = true;
+        ctx.hasCatalogTorrent = true;
+        const auto plan = planInstallSources(ctx);
+        assert(plan.options.empty());
+        assert(plan.needsTorrServerUrl);
+        assert(!plan.noEshopSource);
+        assert(plan.emptyReason() == InstallSourceEmptyReason::NeedsTorrServerUrl);
+    }
+    // 2. Title has NO catalog torrent and NO notUltraNX (even if TorrServer URL is empty)
+    //    -> NoEshopSource, NOT false NeedsTorrServerUrl!
+    {
+        InstallSourceContext ctx;
+        ctx.eshopMode = true;
+        ctx.hasTitleId = true;
+        ctx.hasCatalogTorrent = false;
+        const auto plan = planInstallSources(ctx);
+        assert(plan.options.empty());
+        assert(!plan.needsTorrServerUrl);
+        assert(plan.noEshopSource);
+        assert(plan.emptyReason() == InstallSourceEmptyReason::NoEshopSource);
     }
 }
 

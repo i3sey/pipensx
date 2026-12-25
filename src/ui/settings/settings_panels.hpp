@@ -720,7 +720,7 @@ public:
                 if (manager_) manager_->setPreferMse(values.preferMse);
             });
         content_->addView(mseEncryption_);
-        addNote(content_, tr("pipensx/settings/mse_encryption_note"));
+        mseEncryptionNote_ = addNote(content_, tr("pipensx/settings/mse_encryption_note"));
 
         auto slowSkipIndex = [](uint32_t hours) -> int {
             for (size_t i = 0; i < sizeof(kSlowSkipHours) / sizeof(kSlowSkipHours[0]); ++i)
@@ -882,6 +882,11 @@ public:
             });
         content_->addView(screenSaver_);
         addNote(content_, tr("pipensx/settings/screen_saver_note"));
+        syncTorrentVisibility();
+    }
+
+    void onShown() override {
+        syncTorrentVisibility();
     }
 
     void applyValues() override {
@@ -938,9 +943,28 @@ public:
             manager_->setNcaVerifyMode(
                 ncaVerifyModeFor(values.ncaVerification));
         }
+        syncTorrentVisibility();
     }
 
 private:
+    void syncTorrentVisibility() {
+        const bool showP2p = settings_ && settings_->get().torrentingEnabled;
+        const brls::Visibility vis =
+            showP2p ? brls::Visibility::VISIBLE : brls::Visibility::GONE;
+        brls::View* focused = brls::Application::getCurrentFocus();
+        if (!showP2p && showCompleted_ &&
+            ((liveSeeding_ && viewContains(liveSeeding_, focused)) ||
+             (mseEncryption_ && viewContains(mseEncryption_, focused)))) {
+            brls::Application::giveFocus(showCompleted_);
+        }
+        if (liveSeeding_)
+            liveSeeding_->setVisibility(vis);
+        if (mseEncryption_)
+            mseEncryption_->setVisibility(vis);
+        if (mseEncryptionNote_)
+            mseEncryptionNote_->setVisibility(vis);
+    }
+
     AppSettings* settings_;
     DownloadManager* manager_;
     brls::SelectorCell* streamSelection_ = nullptr;
@@ -948,6 +972,7 @@ private:
     brls::BooleanCell* showCompleted_ = nullptr;
     brls::BooleanCell* liveSeeding_ = nullptr;
     brls::SelectorCell* mseEncryption_ = nullptr;
+    brls::Label* mseEncryptionNote_ = nullptr;
     brls::SelectorCell* slowSkipHours_ = nullptr;
     brls::BooleanCell* screenSaver_ = nullptr;
     brls::BooleanCell* sleepAfterDownloads_ = nullptr;
@@ -963,9 +988,11 @@ class SourcePanel : public SettingsPanel {
 public:
     SourcePanel(AppSettings* settings, DownloadManager* manager,
                 std::function<void()> onChangeSource,
-                UltraNxIndexService* ultraNxIndex = nullptr)
+                UltraNxIndexService* ultraNxIndex = nullptr,
+                std::function<void()> onOpenNativeWizard = {})
         : settings_(settings), manager_(manager),
           onChangeSource_(std::move(onChangeSource)),
+          onOpenNativeWizard_(std::move(onOpenNativeWizard)),
           ultraNxIndex_(ultraNxIndex),
           alive_(std::make_shared<std::atomic<bool>>(true)) {
         addSection(content_, tr("pipensx/settings/section_debrid"));
@@ -994,7 +1021,7 @@ public:
             chip->setBorderColor(nvgTransRGBA(theme::accent(), 90));
             chip->setBorderThickness(1.0f);
             auto* lbl = new brls::Label();
-            lbl->setText(tr("pipensx/eshop/badge"));
+            lbl->setText(tr("pipensx/native_install/badge_home_bg"));
             lbl->setFontSize(12.0f);
             lbl->setLineHeight(1.0f);
             lbl->setSingleLine(true);
@@ -1053,6 +1080,17 @@ public:
             content_->addView(spacer);
         }
         addSection(content_, tr("pipensx/native_install/section_title"));
+        if (onOpenNativeWizard_) {
+            auto* wizardCell = actionCell(
+                tr("pipensx/native_install/wizard_cell"),
+                tr("pipensx/native_install/wizard_detail"),
+                [this] {
+                    if (onOpenNativeWizard_)
+                        onOpenNativeWizard_();
+                });
+            wizardCell->setId("settings-native-wizard");
+            content_->addView(wizardCell);
+        }
         nativeBgToggle_ = new brls::BooleanCell();
         nativeBgToggle_->setId("settings-native-bg-install");
         nativeBgToggle_->init(
@@ -1067,9 +1105,14 @@ public:
                     nativeBgToggle_->setOn(previous, false);
                     return;
                 }
-                if (enabled && values.torrserverUrl.empty()) {
+                const bool hasUltraNx =
+                    values.ultraNxEnabled &&
+                    (!values.ultraNxAccessToken.empty() ||
+                     (!values.ultraNxUsername.empty() &&
+                      !values.ultraNxPassword.empty()));
+                if (enabled && values.torrserverUrl.empty() && !hasUltraNx) {
                     brls::Application::notify(
-                        tr("pipensx/native_install/need_torrserver_url"));
+                        tr("pipensx/native_install/need_compatible_source"));
                 }
                 refreshDetail();
             });
@@ -1153,7 +1196,10 @@ public:
                         brls::Application::pushActivity(
                             new UltraNxAccountActivity(
                                 settings_, manager_, ultraNxIndex_,
-                                [this] { applyValues(); }));
+                                [this, alive = alive_] {
+                                    if (alive->load())
+                                        applyValues();
+                                }));
                     } else if (ultraNxIndex_->count() == 0) {
                         if (!ultraNxRefreshing_) {
                             ultraNxRefreshing_ = true;
@@ -1177,7 +1223,10 @@ public:
                 tr("pipensx/ultranx/account_cell"), "", [this] {
                     brls::Application::pushActivity(new UltraNxAccountActivity(
                         settings_, manager_, ultraNxIndex_,
-                        [this] { applyValues(); }));
+                        [this, alive = alive_] {
+                            if (alive->load())
+                                applyValues();
+                        }));
                 });
             ultraNxAccount_->setId("settings-ultranx-account");
             content_->addView(ultraNxAccount_);
@@ -1276,7 +1325,8 @@ public:
                     ? tr("pipensx/settings/debrid_not_linked", provider)
                     : tr("pipensx/settings/debrid_linked", provider));
         }
-        const bool showTorrServer = torrserverModeActive(settings_) ||
+        const bool tsActive = torrserverModeActive(settings_);
+        const bool showTorrServer = tsActive ||
                                     values.nativeBackgroundInstall ||
                                     nativeInstallStatus_.exefsInstalled;
         const brls::Visibility torrserverVis =
@@ -1294,8 +1344,12 @@ public:
                         : formatUrlDetail(values.torrserverUrl));
             }
         }
-        if (torrserverUrlHint_)
+        if (torrserverUrlHint_) {
+            torrserverUrlHint_->setText(
+                tr(tsActive ? "pipensx/settings/torrserver_url_hint"
+                            : "pipensx/settings/torrserver_url_eshop_only_hint"));
             torrserverUrlHint_->setVisibility(torrserverVis);
+        }
         const bool showCloudDebrid = cloudDebridModeActive(settings_);
         const brls::Visibility debridVis =
             showCloudDebrid ? brls::Visibility::VISIBLE : brls::Visibility::GONE;
@@ -1560,15 +1614,11 @@ private:
         }
 
         if (nativeLiveStatus_.reachable) {
-            std::string status = tr(
-                "pipensx/native_install/status_running",
-                nativeLiveStatus_.version.empty() ? std::string("OK")
-                                                  : nativeLiveStatus_.version,
-                nativeLiveStatus_.torrserverOk
-                    ? (nativeLiveStatus_.torrserverVersion.empty()
-                           ? std::string("TorrServer OK")
-                           : nativeLiveStatus_.torrserverVersion)
-                    : tr("pipensx/native_install/torrserver_offline"));
+            std::string status = nativeInstallStatus_.updateAvailable
+                ? tr("pipensx/sysmods/native_status_update")
+                : tr(nativeLiveStatus_.torrserverOk
+                         ? "pipensx/sysmods/native_status_ready_both"
+                         : "pipensx/sysmods/native_status_ready_unx");
             if (nativeLiveStatus_.activeStreams > 0 &&
                 nativeLiveStatus_.activeTotal > 0) {
                 const int pct = static_cast<int>(
@@ -1578,8 +1628,8 @@ private:
             }
             nativeSysStatusValue_->setText(status);
             nativeSysStatusValue_->setTextColor(
-                nativeLiveStatus_.torrserverOk ? theme::success()
-                                               : theme::warning());
+                nativeInstallStatus_.updateAvailable ? theme::warning()
+                                                     : theme::success());
         } else {
             nativeSysStatusValue_->setText(
                 tr("pipensx/native_install/status_stopped"));
@@ -1866,6 +1916,7 @@ private:
     AppSettings* settings_;
     DownloadManager* manager_ = nullptr;
     std::function<void()> onChangeSource_;
+    std::function<void()> onOpenNativeWizard_;
     UltraNxIndexService* ultraNxIndex_ = nullptr;
     std::shared_ptr<std::atomic<bool>> alive_;
     std::shared_ptr<std::atomic<uint64_t>> torrserverValidationGen_ =
@@ -1906,7 +1957,8 @@ public:
     NetworkPanel(AppSettings* settings, DownloadManager* manager,
                  WebServer* webServer, std::string ipAddress)
         : settings_(settings), manager_(manager), webServer_(webServer),
-          ipAddress_(std::move(ipAddress)) {
+          ipAddress_(std::move(ipAddress)),
+          alive_(std::make_shared<std::atomic<bool>>(true)) {
         if (ipAddress_.empty())
             ipAddress_ = brls::Application::getPlatform()->getIpAddress();
 
@@ -1954,6 +2006,12 @@ public:
         refreshProxyDetail();
         addNote(content_, tr("pipensx/settings/proxy_note"));
 
+        clockSync_ = actionCell(tr("pipensx/network/sync_clock_ntp"), "",
+            [this] { runClockSync(); });
+        content_->addView(clockSync_);
+        refreshClockDetail();
+        addNote(content_, tr("pipensx/network/sync_clock_hint"));
+
         addSection(content_, tr("pipensx/diag/title"));
         internet_ = addHealthRow(tr("pipensx/diag/internet"));
         dht_ = addHealthRow(tr("pipensx/diag/dht"));
@@ -1972,9 +2030,12 @@ public:
         content_->addView(recheck);
     }
 
+    ~NetworkPanel() override { alive_->store(false); }
+
     void onShown() override {
         // The console may have joined/left Wi-Fi since the last visit, and
         // the health rows are only refreshed on demand — never by a timer.
+        refreshClockDetail();
         refreshHealth();
     }
 
@@ -2165,14 +2226,59 @@ private:
                        theme::textSecondary());
     }
 
+    void refreshClockDetail() {
+        if (!clockSync_)
+            return;
+        const SwitchClockSnapshot snap = pipensx::querySwitchClockSnapshot();
+        if (snap.networkClockDesynced) {
+            clockSync_->setDetailText(tr("pipensx/network/clock_desynced"));
+            clockSync_->setDetailTextColor(theme::warning());
+        } else {
+            clockSync_->setDetailText(snap.networkClockIso);
+            clockSync_->setDetailTextColor(theme::success());
+        }
+    }
+
+    void runClockSync() {
+        if (clockSyncInFlight_)
+            return;
+        clockSyncInFlight_ = true;
+        if (clockSync_)
+            clockSync_->setDetailText(tr("pipensx/network/syncing_clock"));
+        brls::Application::notify(tr("pipensx/network/syncing_clock"));
+        auto alive = alive_;
+        brls::async([this, alive] {
+            const NtpSyncResult res = pipensx::syncSwitchNetworkClockNtp();
+            brls::sync([this, alive, res] {
+                if (!alive->load())
+                    return;
+                clockSyncInFlight_ = false;
+                if (res.ok) {
+                    brls::Application::notify(
+                        tr("pipensx/network/sync_clock_ok",
+                           res.formattedUtc, res.server));
+                } else {
+                    brls::Application::notify(
+                        tr("pipensx/network/sync_clock_failed",
+                           res.error.empty() ? tr("pipensx/common/unknown")
+                                             : res.error));
+                }
+                refreshClockDetail();
+            });
+        });
+    }
+
     AppSettings* settings_;
     DownloadManager* manager_;
     WebServer* webServer_;
     std::string ipAddress_;
+    std::shared_ptr<std::atomic<bool>> alive_;
+    bool clockSyncInFlight_ = false;
     brls::BooleanCell* webToggle_ = nullptr;
     brls::DetailCell* webAddress_ = nullptr;
     brls::DetailCell* webPin_ = nullptr;
     brls::DetailCell* proxy_ = nullptr;
+    brls::DetailCell* clockSync_ = nullptr;
     brls::Label* internet_ = nullptr;
     brls::Label* dht_ = nullptr;
     brls::Label* peers_ = nullptr;
@@ -2375,7 +2481,17 @@ private:
                 if (!ok) {
                     diagnostic_error("catalog", "settings_refresh", "error=%s",
                                      error.c_str());
-                    brls::Application::notify(formatCatalogRefreshError(error));
+                    if (isCatalogTlsCertificateError(error) ||
+                        pipensx::querySwitchClockSnapshot()
+                            .networkClockDesynced) {
+                        showSslClockFixDialog(error, [this, alive] {
+                            if (alive->load())
+                                refreshCatalogNow();
+                        });
+                    } else {
+                        brls::Application::notify(
+                            formatCatalogRefreshError(error));
+                    }
                     return;
                 }
                 brls::Application::notify(
@@ -2517,7 +2633,7 @@ public:
         canFree_->setMarginTop(14);
         canFree_->setVisibility(brls::Visibility::GONE);
         content_->addView(canFree_);
-        meter_->setUnavailable();
+        meter_->setLoading();
         setLoading(true);
     }
 
