@@ -5,7 +5,17 @@ import { DatabaseSync } from "node:sqlite";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 
-import { handleRequest, sha256Hex, canonicalString, normalizeIpForRateLimit } from "../src/index.js";
+import {
+  handleRequest,
+  sha256Hex,
+  canonicalString,
+  normalizeIpForRateLimit,
+  MAX_COLLECTIONS_PER_PUBKEY,
+  MAX_INDEX_COLLECTIONS,
+  MAX_INDEX_BYTES,
+  INDEX_S_MAXAGE_SEC,
+  RATE_LIMITS,
+} from "../src/index.js";
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const SCHEMA_SQL = readFileSync(join(__dirname, "../schema.sql"), "utf8");
@@ -429,13 +439,16 @@ test("clock skew, tampered signature, and auth validation", async () => {
   }
 });
 
-test("rejects forbidden content, invalid title IDs, and enforces 20-collection quota", async () => {
+test("rejects forbidden content, invalid title IDs, and enforces 5-collection quota", async () => {
   const db = createMockD1();
   const env = { DB: db };
   const now = 1766000000;
   const alice = await generateIdentity();
 
   try {
+    assert.equal(MAX_COLLECTIONS_PER_PUBKEY, 5);
+    assert.deepEqual(RATE_LIMITS.write, { pubkey: 10, ip: 10 });
+
     const badPayloads = [
       [{ title: "See https://example.com", author: "Alice", title_ids: ["0100000000010000"] }, "forbidden_content"],
       [{ title: "Good Title", description: "magnet:?xt=urn:btih:1234", author: "Alice", title_ids: ["0100000000010000"] }, "forbidden_content"],
@@ -452,16 +465,19 @@ test("rejects forbidden content, invalid title IDs, and enforces 20-collection q
       [{ title: "Good Title", description: "x".repeat(281), author: "Alice", title_ids: ["0100000000010000"] }, "invalid_description"],
     ];
 
-    for (const [payload, expectedError] of badPayloads) {
-      const req = await signedRequest(alice, "POST", "/v1/collections", payload, { timestamp: now, ip: "203.0.113.1" });
-      const res = await handleRequest(req, env, null, { nowSec: now });
+    for (let i = 0; i < badPayloads.length; i++) {
+      const [payload, expectedError] = badPayloads[i];
+      // Spread across rate-limit windows so all 13 validation checks run without tripping 10/hr write cap.
+      const ts = now + Math.floor(i / 5) * 3601;
+      const req = await signedRequest(alice, "POST", "/v1/collections", payload, { timestamp: ts, ip: "203.0.113.1" });
+      const res = await handleRequest(req, env, null, { nowSec: ts });
       assert.equal(res.status, 400, `expected 400 for ${JSON.stringify(payload)}`);
       assert.equal((await res.json()).error, expectedError);
     }
 
-    // Create 20 collections cleanly, advancing window slightly past rate limit check by using a second test identity after 20
+    // Create MAX_COLLECTIONS_PER_PUBKEY (5) collections cleanly
     const bob = await generateIdentity();
-    for (let i = 0; i < 20; i++) {
+    for (let i = 0; i < MAX_COLLECTIONS_PER_PUBKEY; i++) {
       const req = await signedRequest(
         bob,
         "POST",
@@ -478,53 +494,66 @@ test("rejects forbidden content, invalid title IDs, and enforces 20-collection q
       assert.equal(res.status, 201, `collection ${i} should succeed`);
     }
 
-    // 21st collection hits quota limit (after rate limit window resets)
-    const overQuotaNow = now + 20 * 200 + 3601;
-    const req21 = await signedRequest(
+    // 6th collection hits quota limit (after rate limit window resets)
+    const overQuotaNow = now + MAX_COLLECTIONS_PER_PUBKEY * 200 + 3601;
+    const req6 = await signedRequest(
       bob,
       "POST",
       "/v1/collections",
-      { id: "col-21", title: "Too Many", author: "Bob", title_ids: ["0100000000010000"] },
+      { id: "col-06", title: "Too Many", author: "Bob", title_ids: ["0100000000010000"] },
       { timestamp: overQuotaNow }
     );
-    const res21 = await handleRequest(req21, env, null, { nowSec: overQuotaNow });
-    assert.equal(res21.status, 403);
-    assert.equal((await res21.json()).error, "limit_exceeded");
+    const res6 = await handleRequest(req6, env, null, { nowSec: overQuotaNow });
+    assert.equal(res6.status, 403);
+    assert.equal((await res6.json()).error, "limit_exceeded");
   } finally {
     db.close();
   }
 });
 
-test("enforces D1 rate limits on write endpoints", async () => {
+test("enforces D1 rate limits on write endpoints (pubkey=10, ip=10)", async () => {
   const db = createMockD1();
   const env = { DB: db };
   const now = 1766000000;
   const alice = await generateIdentity();
 
   try {
-    // 20 valid writes in one hour window hit rate limit on #21
-    for (let i = 0; i < 20; i++) {
+    // 10 valid writes in one hour window hit rate limit on #11
+    for (let i = 0; i < 10; i++) {
       const req = await signedRequest(
         alice,
         "POST",
         "/v1/collections",
         { id: "same-col", title: `Title ${i}`, author: "Alice", title_ids: ["0100000000010000"] },
-        { timestamp: now }
+        { timestamp: now, ip: "198.51.100.10" }
       );
       const res = await handleRequest(req, env, null, { nowSec: now });
       assert.equal(res.status, i === 0 ? 201 : 200);
     }
-    const req21 = await signedRequest(
+    const req11 = await signedRequest(
       alice,
       "POST",
       "/v1/collections",
-      { id: "same-col", title: "Title 21", author: "Alice", title_ids: ["0100000000010000"] },
-      { timestamp: now }
+      { id: "same-col", title: "Title 11", author: "Alice", title_ids: ["0100000000010000"] },
+      { timestamp: now, ip: "198.51.100.11" }
     );
-    const res21 = await handleRequest(req21, env, null, { nowSec: now });
-    assert.equal(res21.status, 429);
-    assert.equal((await res21.json()).error, "rate_limited");
-    assert.ok(Number(res21.headers.get("Retry-After")) > 0);
+    const res11 = await handleRequest(req11, env, null, { nowSec: now });
+    assert.equal(res11.status, 429);
+    assert.equal((await res11.json()).error, "rate_limited");
+    assert.ok(Number(res11.headers.get("Retry-After")) > 0);
+
+    // Different pubkey from the same IP already at 10 writes also hits IP rate limit (ip=10)
+    const bob = await generateIdentity();
+    const sameIpReq = await signedRequest(
+      bob,
+      "POST",
+      "/v1/collections",
+      { id: "bob-col", title: "Bob Title", author: "Bob", title_ids: ["0100000000010000"] },
+      { timestamp: now, ip: "198.51.100.10" }
+    );
+    const sameIpRes = await handleRequest(sameIpReq, env, null, { nowSec: now });
+    assert.equal(sameIpRes.status, 429);
+    assert.equal((await sameIpRes.json()).error, "rate_limited");
   } finally {
     db.close();
   }
@@ -705,12 +734,14 @@ test("supports per-game UTF-8 notes, items alias, validation, and 32 KiB body li
       ],
     ];
 
-    for (const [payload, expectedError] of badNoteCases) {
+    for (let i = 0; i < badNoteCases.length; i++) {
+      const [payload, expectedError] = badNoteCases[i];
+      const ts = now + 3601 + Math.floor(i / 5) * 3601;
       const res = await handleRequest(
-        await signedRequest(alice, "POST", "/v1/collections", payload, { timestamp: now + 3 }),
+        await signedRequest(alice, "POST", "/v1/collections", payload, { timestamp: ts }),
         env,
         ctx,
-        { nowSec: now + 3, cache }
+        { nowSec: ts, cache }
       );
       assert.equal(res.status, 400, `expected 400 for ${JSON.stringify(payload)}`);
       assert.equal((await res.json()).error, expectedError);
@@ -732,11 +763,12 @@ test("supports per-game UTF-8 notes, items alias, validation, and 32 KiB body li
     const byteLen = encoder.encode(JSON.stringify(largePayload)).byteLength;
     assert.ok(byteLen > 16384 && byteLen <= 32768, `expected 16KiB < ${byteLen} <= 32KiB`);
 
+    const largeTs = now + 3601 * 4;
     const largeRes = await handleRequest(
-      await signedRequest(alice, "POST", "/v1/collections", largePayload, { timestamp: now + 4 }),
+      await signedRequest(alice, "POST", "/v1/collections", largePayload, { timestamp: largeTs }),
       env,
       ctx,
-      { nowSec: now + 4, cache }
+      { nowSec: largeTs, cache }
     );
     assert.equal(largeRes.status, 201);
     const largeCreated = await largeRes.json();
@@ -912,6 +944,210 @@ test("hardening: zero title ID, bad percent-encoding, reserved authors, moderati
     );
     assert.equal(res.status, 403);
     assert.equal((await res.json()).error, "banned");
+  } finally {
+    db.close();
+  }
+});
+
+test("handleGetIndex enforces MAX_INDEX_COLLECTIONS cap with official priority and MAX_INDEX_BYTES budget", async () => {
+  // Part A: Collection count cap (1000) prioritizes official pubkeys ahead of higher-liked non-officials
+  {
+    const db = createMockD1();
+    const now = 1766200000;
+    const officialPk = "f".repeat(64);
+    const userPk = "1".repeat(64);
+    const env = { DB: db, OFFICIAL_PUBKEYS: officialPk };
+
+    try {
+      assert.equal(MAX_INDEX_COLLECTIONS, 1000);
+      assert.equal(MAX_INDEX_BYTES, 3500 * 1024);
+
+      const stmts = [];
+      for (let i = 0; i < 3; i++) {
+        stmts.push(
+          db.prepare(
+            `INSERT INTO collections (id, pubkey, title, description, author, title_ids_json, notes_json, likes_count, hidden, created_at, updated_at)
+             VALUES (?1, ?2, ?3, '', 'pipensx', '["0100000000010000"]', '{}', ?4, 0, ?5, ?5)`
+          ).bind(`official-0${i}`, officialPk, `Official ${i}`, i, now - 1000 + i)
+        );
+      }
+      for (let i = 0; i < 1010; i++) {
+        stmts.push(
+          db.prepare(
+            `INSERT INTO collections (id, pubkey, title, description, author, title_ids_json, notes_json, likes_count, hidden, created_at, updated_at)
+             VALUES (?1, ?2, ?3, '', 'User', '["0100000000010000"]', '{}', ?4, 0, ?5, ?5)`
+          ).bind(`user-${String(i).padStart(4, "0")}`, userPk, `User List ${i}`, 100 + i, now + i)
+        );
+      }
+      await db.batch(stmts);
+
+      const res = await handleRequest(new Request("https://collections.test/v1/index.json"), env, null, { nowSec: now });
+      assert.equal(res.status, 200);
+      const index = await res.json();
+      assert.equal(index.collections.length, MAX_INDEX_COLLECTIONS);
+
+      // Official collections come first (sorted by likes DESC among themselves)
+      assert.deepEqual(
+        index.collections.slice(0, 3).map((c) => c.id),
+        ["official-02", "official-01", "official-00"]
+      );
+      // Followed by the top 997 non-official collections (highest likes first)
+      assert.equal(index.collections[3].id, "user-1009");
+      assert.equal(index.collections[MAX_INDEX_COLLECTIONS - 1].id, "user-0013");
+    } finally {
+      db.close();
+    }
+  }
+
+  // Part B: Strict serialized byte budget (<= MAX_INDEX_BYTES, safely < 4 MiB) trims tail non-officials
+  {
+    const db = createMockD1();
+    const now = 1766200000;
+    const officialPk = "e".repeat(64);
+    const userPk = "2".repeat(64);
+    const env = { DB: db, OFFICIAL_PUBKEYS: officialPk };
+
+    try {
+      const manyIds = Array.from({ length: 150 }, (_, i) => `01000000${String(i).padStart(8, "0")}`);
+      const manyNotes = {};
+      for (const tid of manyIds) {
+        manyNotes[tid] = "A".repeat(120);
+      }
+      const idsJson = JSON.stringify(manyIds);
+      const notesJson = JSON.stringify(manyNotes);
+
+      const stmts = [];
+      for (let i = 0; i < 2; i++) {
+        stmts.push(
+          db.prepare(
+            `INSERT INTO collections (id, pubkey, title, description, author, title_ids_json, notes_json, likes_count, hidden, created_at, updated_at)
+             VALUES (?1, ?2, ?3, 'Official pick', 'pipensx', '["0100000000010000"]', '{}', 0, 0, ?4, ?4)`
+          ).bind(`official-keep-${i}`, officialPk, `Official Keep ${i}`, now - 10 + i)
+        );
+      }
+      // 180 heavy collections * ~22 KiB ≈ 4.0+ MiB, exceeding MAX_INDEX_BYTES (3.42 MiB)
+      for (let i = 0; i < 180; i++) {
+        stmts.push(
+          db.prepare(
+            `INSERT INTO collections (id, pubkey, title, description, author, title_ids_json, notes_json, likes_count, hidden, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, 'User', ?5, ?6, ?7, 0, ?8, ?8)`
+          ).bind(
+            `heavy-${String(i).padStart(3, "0")}`,
+            userPk,
+            `Heavy Collection ${i}`,
+            "D".repeat(250),
+            idsJson,
+            notesJson,
+            1000 + i,
+            now + i
+          )
+        );
+      }
+      await db.batch(stmts);
+
+      const res = await handleRequest(new Request("https://collections.test/v1/index.json"), env, null, { nowSec: now });
+      assert.equal(res.status, 200);
+      const text = await res.text();
+      const byteLen = encoder.encode(text).byteLength;
+      assert.ok(byteLen <= MAX_INDEX_BYTES, `expected ${byteLen} <= ${MAX_INDEX_BYTES}`);
+      assert.ok(byteLen < 4 * 1024 * 1024);
+
+      const index = JSON.parse(text);
+      assert.ok(index.collections.length < 182, "expected tail non-official entries to be trimmed");
+      assert.ok(index.collections.length > 100, "expected budget to retain >100 heavy collections");
+      assert.deepEqual(
+        index.collections.slice(0, 2).map((c) => c.id),
+        ["official-keep-1", "official-keep-0"]
+      );
+      // Highest-ranked non-official collections are retained first
+      assert.equal(index.collections[2].id, "heavy-179");
+    } finally {
+      db.close();
+    }
+  }
+});
+
+test("handleLike does not purge index cache and index Cache-Control uses 600s s-maxage", async () => {
+  const db = createMockD1();
+  const cache = createMockCache();
+  const ctx = { waitUntil(p) { return p; } };
+  const now = 1766300000;
+  const alice = await generateIdentity();
+  const bob = await generateIdentity();
+  const env = { DB: db };
+
+  try {
+    assert.equal(INDEX_S_MAXAGE_SEC, 600);
+
+    // Create a collection
+    let res = await handleRequest(
+      await signedRequest(alice, "POST", "/v1/collections", {
+        id: "like-cache-test",
+        title: "Like Cache Test",
+        author: "Alice",
+        title_ids: ["0100000000010000"],
+      }, { timestamp: now }),
+      env,
+      ctx,
+      { nowSec: now, cache }
+    );
+    assert.equal(res.status, 201);
+
+    // Warm both index caches and verify s-maxage=600
+    res = await handleRequest(new Request("https://collections.test/v1/index.json"), env, ctx, { nowSec: now + 1, cache });
+    assert.equal(res.status, 200);
+    assert.equal(res.headers.get("Cache-Control"), "public, max-age=60, s-maxage=600");
+    const cachedEtag = res.headers.get("ETag");
+
+    res = await handleRequest(new Request("https://collections.test/v1/index_summary.json"), env, ctx, { nowSec: now + 1, cache });
+    assert.equal(res.status, 200);
+    assert.equal(res.headers.get("Cache-Control"), "public, max-age=60, s-maxage=600");
+    assert.equal(cache.size(), 2);
+
+    // Like does NOT purge index caches
+    res = await handleRequest(
+      await signedRequest(bob, "POST", "/v1/collections/like-cache-test/like", null, { timestamp: now + 2 }),
+      env,
+      ctx,
+      { nowSec: now + 2, cache }
+    );
+    assert.equal(res.status, 200);
+    assert.deepEqual(await res.json(), { id: "like-cache-test", likes: 1, liked: true });
+    assert.equal(cache.size(), 2);
+
+    // Subsequent GET /v1/index.json hits edge cache (same ETag, 304 on If-None-Match)
+    res = await handleRequest(
+      new Request("https://collections.test/v1/index.json", { headers: { "If-None-Match": cachedEtag } }),
+      env,
+      ctx,
+      { nowSec: now + 3, cache }
+    );
+    assert.equal(res.status, 304);
+
+    // Unlike also does NOT purge index caches
+    res = await handleRequest(
+      await signedRequest(bob, "DELETE", "/v1/collections/like-cache-test/like", null, { timestamp: now + 4 }),
+      env,
+      ctx,
+      { nowSec: now + 4, cache }
+    );
+    assert.equal(res.status, 200);
+    assert.deepEqual(await res.json(), { id: "like-cache-test", likes: 0, liked: false });
+    assert.equal(cache.size(), 2);
+
+    // Collection write (PUT) STILL purges index caches
+    res = await handleRequest(
+      await signedRequest(alice, "PUT", "/v1/collections/like-cache-test", {
+        title: "Like Cache Test Updated",
+        author: "Alice",
+        title_ids: ["0100000000010000"],
+      }, { timestamp: now + 5 }),
+      env,
+      ctx,
+      { nowSec: now + 5, cache }
+    );
+    assert.equal(res.status, 200);
+    assert.equal(cache.size(), 0);
   } finally {
     db.close();
   }

@@ -77,7 +77,7 @@ public:
     static constexpr const char* kCommunityCollectionPrefix = "comm:";
     static constexpr size_t kMaxTitleIds = 150;
     static constexpr size_t kMaxNoteChars = 120;
-    static constexpr size_t kMaxCollectionsPerPubkey = 20;
+    static constexpr size_t kMaxCollectionsPerPubkey = 5;
     static constexpr size_t kMaxRequestBodyBytes = 32768;
 
     using ProgressCallback = std::function<void(float progress)>;
@@ -325,6 +325,7 @@ private:
     std::unordered_set<std::string> likedSet_;
 
     std::vector<CommunityCollection> communityCollections_;
+    std::unordered_map<std::string, int64_t> recentlyUnpublished_;
     int64_t communityGeneratedAt_ = 0;
     std::string communityEtag_;
     std::string communityEtagUrl_;

@@ -893,6 +893,290 @@ void testCdnFirstAndStaleCacheGuard(const std::string& dir) {
     assert(!svc.lastRefreshError().empty());
 }
 
+void testScaleHardeningAndNoWorkerStorm(const std::string& dir) {
+    using pipensx::CommunityRefreshSource;
+    IdentityService identity(dir);
+    std::string err;
+    UserCollectionsService svc(dir, &identity);
+
+    auto makeCollectionObj = [](const std::string& colId, const std::string& title,
+                                int64_t likes, int64_t updatedAt) {
+        return Json{
+            {"id", colId},
+            {"title", title},
+            {"description", "Desc"},
+            {"author", "Tester"},
+            {"pubkey", std::string(64, 'a')},
+            {"title_ids", Json::array({"0100000000010000"})},
+            {"notes", Json::object()},
+            {"likes", likes},
+            {"created_at", updatedAt - 10},
+            {"updated_at", updatedAt}
+        };
+    };
+
+    std::vector<std::string> requestedUrls;
+    std::vector<std::string> seenEtags;
+    bool failJsDelivr = false;
+    bool failRawGh = false;
+    bool failGitLab = false;
+    bool failWorkerIndex = false;
+    int64_t cdnGenAt = 1766000000;
+    int64_t gitlabGenAt = 1765990000;
+    Json cdnCollections = Json::array({
+        makeCollectionObj("cdn-base-0001", "CDN Base", 0, 1766000000)
+    });
+    Json gitlabCollections = Json::array({
+        makeCollectionObj("gitlab-stale-0001", "GitLab Stale", 1, 1765990000)
+    });
+
+    auto countWorkerIndexHits = [&]() {
+        size_t n = 0;
+        for (const auto& u : requestedUrls) {
+            if (u.find("workers.dev/v1/index.json") != std::string::npos)
+                ++n;
+        }
+        return n;
+    };
+
+    svc.setHttpTransport([&](const UserCollectionsService::HttpRequest& req) {
+        requestedUrls.push_back(req.url);
+        seenEtags.push_back(headerValue(req.headers, "If-None-Match"));
+        UserCollectionsService::HttpResult res;
+
+        if (req.method == "GET" && req.url.find("cdn.jsdelivr.net") != std::string::npos) {
+            if (failJsDelivr) { res.error = "timeout"; res.curlCode = 28; return res; }
+            res.status = 200;
+            res.etag = "\"cdn-" + std::to_string(cdnGenAt) + "\"";
+            res.body = Json{
+                {"schema_version", 1},
+                {"generated_at", cdnGenAt},
+                {"collections", cdnCollections}
+            }.dump();
+            return res;
+        }
+        if (req.method == "GET" && req.url.find("raw.githubusercontent.com") != std::string::npos) {
+            if (failRawGh) { res.error = "reset"; res.curlCode = 56; return res; }
+            res.status = 200;
+            res.body = Json{
+                {"schema_version", 1},
+                {"generated_at", cdnGenAt},
+                {"collections", cdnCollections}
+            }.dump();
+            return res;
+        }
+        if (req.method == "GET" && req.url.find("gitlab.com") != std::string::npos) {
+            if (failGitLab) { res.status = 502; return res; }
+            res.status = 200;
+            res.body = Json{
+                {"schema_version", 1},
+                {"generated_at", gitlabGenAt},
+                {"collections", gitlabCollections}
+            }.dump();
+            return res;
+        }
+        if (req.method == "GET" && req.url.find("workers.dev/v1/index.json") != std::string::npos) {
+            if (failWorkerIndex) { res.error = "blocked"; res.curlCode = 7; return res; }
+            res.status = 200;
+            res.body = Json{
+                {"schema_version", 1},
+                {"generated_at", cdnGenAt + 5000},
+                {"collections", Json::array({
+                    makeCollectionObj("worker-live-0001", "Worker Live", 5, cdnGenAt + 5000)
+                })}
+            }.dump();
+            return res;
+        }
+        if (req.method == "POST" && req.url.find("/v1/collections/cdn-base-0001/like") != std::string::npos) {
+            res.status = 200;
+            res.body = R"({"id":"cdn-base-0001","likes":1,"liked":true})";
+            return res;
+        }
+        if (req.method == "POST" && req.url.find("/v1/collections") != std::string::npos) {
+            Json body = Json::parse(req.body);
+            res.status = 201;
+            res.body = Json{
+                {"id", body["id"]},
+                {"title", body["title"]},
+                {"description", body["description"]},
+                {"author", body["author"]},
+                {"pubkey", headerValue(req.headers, "X-PubKey")},
+                {"title_ids", body["title_ids"]},
+                {"notes", body["notes"]},
+                {"likes", 0},
+                {"created_at", 1766005000},
+                {"updated_at", 1766005000}
+            }.dump();
+            return res;
+        }
+        if (req.method == "DELETE" && req.url.find("/v1/collections/") != std::string::npos) {
+            res.status = 200;
+            res.body = R"({"ok":true,"deleted":true})";
+            return res;
+        }
+        res.status = 404;
+        return res;
+    });
+
+    // 1. Liking a collection + refreshing uses PrimaryCdn and NEVER hits workers.dev!
+    assert(svc.refreshCommunityIndex("", err));
+    assert(svc.lastRefreshSource() == CommunityRefreshSource::PrimaryCdn);
+    assert(svc.communityGeneratedAt() == 1766000000);
+    assert(countWorkerIndexHits() == 0);
+
+    assert(svc.setCommunityLike("cdn-base-0001", true, "", err));
+    assert(svc.communityGeneratedAt() == 1766000000); // MUST NOT bump to std::time(nullptr)!
+    assert(svc.findCommunity("cdn-base-0001")->likes == 1);
+
+    requestedUrls.clear();
+    assert(svc.refreshCommunityIndex("", err));
+    assert(svc.lastRefreshSource() == CommunityRefreshSource::PrimaryCdn);
+    assert(countWorkerIndexHits() == 0);
+    assert(requestedUrls.size() == 1);
+    assert(requestedUrls[0].find("cdn.jsdelivr.net") != std::string::npos);
+    assert(svc.findCommunity("cdn-base-0001")->likes == 1); // BUG-087 #8 preserved
+
+    // 2. Publishing a collection + refreshing uses PrimaryCdn, NEVER hits workers.dev,
+    //    and keeps the newly published collection visible until CDN catches up!
+    auto localCol = svc.createLocal(
+        "My Fresh List", "New picks", "Alice",
+        {"0100000000010000", "01006a800016e000"},
+        {{"0100000000010000", "Must play"}}, err);
+    assert(localCol.has_value());
+    assert(svc.publishCollection(localCol->id, "", err));
+    assert(svc.communityGeneratedAt() == 1766000000); // MUST NOT bump!
+    assert(svc.findCommunity(localCol->id).has_value());
+
+    // CDN serves an updated snapshot (1766001000) that still predates our publish (1766005000).
+    cdnGenAt = 1766001000;
+    requestedUrls.clear();
+    assert(svc.refreshCommunityIndex("", err));
+    assert(svc.lastRefreshSource() == CommunityRefreshSource::PrimaryCdn);
+    assert(countWorkerIndexHits() == 0);
+    assert(svc.communityGeneratedAt() == 1766001000);
+    auto overlaid = svc.findCommunity(localCol->id);
+    assert(overlaid.has_value());
+    assert(overlaid->title == "My Fresh List");
+    assert(overlaid->notes.at("0100000000010000") == "Must play");
+
+    // Cold reload from disk still sees our overlaid published collection.
+    {
+        UserCollectionsService cold(dir, &identity);
+        assert(cold.load(err));
+        assert(cold.loadCachedCommunityIndex(err));
+        assert(cold.communityGeneratedAt() == 1766001000);
+        assert(cold.findCommunity(localCol->id).has_value());
+    }
+
+    // Once CDN catches up (generated_at >= remoteUpdatedAt), CDN version is used with no duplicate.
+    cdnGenAt = 1766010000;
+    cdnCollections.push_back(makeCollectionObj(localCol->id, "My Fresh List", 7, 1766005000));
+    requestedUrls.clear();
+    assert(svc.refreshCommunityIndex("", err));
+    assert(svc.lastRefreshSource() == CommunityRefreshSource::PrimaryCdn);
+    assert(countWorkerIndexHits() == 0);
+    assert(svc.findCommunity(localCol->id)->likes == 7);
+    assert(svc.listCommunity().size() == 2);
+
+    // Unpublishing does NOT bump communityGeneratedAt_, keeps it hidden on same-epoch CDN snapshot,
+    // and never hits workers.dev.
+    assert(svc.unpublishCollection(localCol->id, "", err));
+    assert(svc.communityGeneratedAt() == 1766010000);
+    assert(!svc.findCommunity(localCol->id).has_value());
+    requestedUrls.clear();
+    assert(svc.refreshCommunityIndex("", err));
+    assert(svc.lastRefreshSource() == CommunityRefreshSource::PrimaryCdn);
+    assert(countWorkerIndexHits() == 0);
+    assert(!svc.findCommunity(localCol->id).has_value());
+
+    // 3. Stale Mirror still does NOT overwrite a newer PrimaryCdn cache (BUG-104),
+    //    while a valid PrimaryCdn snapshot NEVER escalates to workers.dev even if
+    //    an earlier LiveWorker fallback left communityGeneratedAt_ higher!
+    failJsDelivr = true;
+    failRawGh = true;
+    failWorkerIndex = true;
+    gitlabGenAt = 1766005000; // older than cached 1766010000
+    requestedUrls.clear();
+    assert(svc.refreshCommunityIndex("", err));
+    assert(svc.lastRefreshSource() == CommunityRefreshSource::CacheOnly);
+    assert(svc.lastRefreshUsedFallback());
+    assert(svc.communityGeneratedAt() == 1766010000);
+    assert(svc.findCommunity("cdn-base-0001").has_value());
+    assert(!svc.findCommunity("gitlab-stale-0001").has_value());
+
+    // Let LiveWorker populate a newer cache (1766015000), then restore PrimaryCdn (1766010000):
+    // PrimaryCdn must NOT escalate to workers.dev!
+    failWorkerIndex = false;
+    assert(svc.refreshCommunityIndex("", err));
+    assert(svc.lastRefreshSource() == CommunityRefreshSource::LiveWorker);
+    assert(svc.communityGeneratedAt() == 1766015000);
+
+    failJsDelivr = false;
+    failRawGh = false;
+    requestedUrls.clear();
+    assert(svc.refreshCommunityIndex("", err));
+    assert(svc.lastRefreshSource() == CommunityRefreshSource::PrimaryCdn);
+    assert(countWorkerIndexHits() == 0);
+
+    // 4. Future-clock cached communityGeneratedAt_ (+1 year) does NOT block PrimaryCdn
+    //    refresh (and even Mirror heals it when PrimaryCdn is down).
+    const int64_t nowSec = static_cast<int64_t>(std::time(nullptr));
+    const int64_t futureGenAt = nowSec + 365 * 86400;
+    {
+        fs::create_directories(fs::path(svc.communityCachePath()).parent_path());
+        std::ofstream f(svc.communityCachePath(), std::ios::binary);
+        f << Json{
+            {"schema_version", 1},
+            {"generated_at", futureGenAt},
+            {"collections", Json::array({
+                makeCollectionObj("poisoned-future-01", "Poisoned Future", 1, futureGenAt)
+            })}
+        }.dump();
+        std::ofstream ef(dir + "/catalog/collections/community_index.etag", std::ios::binary);
+        ef << "\"stale-future-etag\"\n";
+    }
+    assert(svc.loadCachedCommunityIndex(err));
+    assert(svc.communityGeneratedAt() == futureGenAt);
+
+    cdnGenAt = nowSec - 300;
+    cdnCollections = Json::array({
+        makeCollectionObj("fresh-after-future-01", "Fresh After Future", 3, cdnGenAt)
+    });
+    requestedUrls.clear();
+    seenEtags.clear();
+    assert(svc.refreshCommunityIndex("", err));
+    assert(svc.lastRefreshSource() == CommunityRefreshSource::PrimaryCdn);
+    assert(countWorkerIndexHits() == 0);
+    assert(seenEtags.size() == 1 && seenEtags[0].empty()); // stale ETag skipped to heal cache
+    assert(svc.communityGeneratedAt() == cdnGenAt);
+    assert(svc.listCommunity().size() == 1);
+    assert(svc.listCommunity()[0].id == "fresh-after-future-01");
+
+    // Also verify Mirror heals a future-clock poisoned cache when PrimaryCdn fails.
+    {
+        std::ofstream f(svc.communityCachePath(), std::ios::binary);
+        f << Json{
+            {"schema_version", 1},
+            {"generated_at", futureGenAt},
+            {"collections", Json::array({
+                makeCollectionObj("poisoned-future-02", "Poisoned Future 2", 1, futureGenAt)
+            })}
+        }.dump();
+    }
+    assert(svc.loadCachedCommunityIndex(err));
+    failJsDelivr = true;
+    failRawGh = true;
+    failWorkerIndex = true;
+    gitlabGenAt = nowSec - 600;
+    gitlabCollections = Json::array({
+        makeCollectionObj("mirror-healed-01", "Mirror Healed", 2, gitlabGenAt)
+    });
+    assert(svc.refreshCommunityIndex("", err));
+    assert(svc.lastRefreshSource() == CommunityRefreshSource::Mirror);
+    assert(svc.communityGeneratedAt() == gitlabGenAt);
+    assert(svc.listCommunity()[0].id == "mirror-healed-01");
+}
+
 } // namespace
 
 int main() {
@@ -903,6 +1187,7 @@ int main() {
     fs::create_directories(root + "/favs");
     fs::create_directories(root + "/remote");
     fs::create_directories(root + "/cdn");
+    fs::create_directories(root + "/scale");
     testIdentityService(root + "/id");
     testValidationHelpers();
     testLocalCrudAndExportImport(root + "/crud");
@@ -910,6 +1195,7 @@ int main() {
     testExportFavoritesAndCatalogFilter(root + "/favs");
     testRemoteWorkerFlows(root + "/remote");
     testCdnFirstAndStaleCacheGuard(root + "/cdn");
+    testScaleHardeningAndNoWorkerStorm(root + "/scale");
     fs::remove_all(root);
     std::cout << "test_user_collections: all tests passed\n";
     return 0;

@@ -22,6 +22,7 @@ PACKAGE_VERSION = "latest"
 FILENAME = "index.json"
 REGISTRY = f"https://gitlab.com/api/v4/projects/{PROJECT_ID}/packages/generic/{PACKAGE_NAME}"
 MAX_BYTES = 4 * 1024 * 1024
+TARGET_MAX_BYTES = 3500 * 1024  # ~3.42 MiB safety ceiling, well below 4 MiB client limit
 
 COLLECTION_ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{2,63}$")
 HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
@@ -134,10 +135,46 @@ def validate_index(data):
     return value
 
 
+def _serialize_canonical(parsed):
+    return (
+        json.dumps(parsed, ensure_ascii=False, sort_keys=True, separators=(",", ":")) + "\n"
+    ).encode("utf-8")
+
+
+def trim_to_byte_budget(parsed, max_bytes=TARGET_MAX_BYTES):
+    canonical = _serialize_canonical(parsed)
+    if len(canonical) <= max_bytes:
+        return parsed, canonical
+
+    collections = list(parsed["collections"])
+    empty_obj = {**parsed, "collections": []}
+    total = len(_serialize_canonical(empty_obj))
+    kept = []
+    for item in collections:
+        item_bytes = len(
+            json.dumps(item, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
+        )
+        sep_bytes = 1 if kept else 0
+        if total + sep_bytes + item_bytes > max_bytes:
+            break
+        kept.append(item)
+        total += sep_bytes + item_bytes
+
+    trimmed = {**parsed, "collections": kept}
+    canonical = _serialize_canonical(trimmed)
+    while len(canonical) > max_bytes and kept:
+        kept.pop()
+        trimmed = {**parsed, "collections": kept}
+        canonical = _serialize_canonical(trimmed)
+    return trimmed, canonical
+
+
 def prepare(output, source_url=DEFAULT_SOURCE_URL):
     raw = download(source_url)
     parsed = validate_index(raw)
-    canonical = (json.dumps(parsed, ensure_ascii=False, sort_keys=True, separators=(",", ":")) + "\n").encode("utf-8")
+    original_count = len(parsed["collections"])
+    parsed, canonical = trim_to_byte_budget(parsed, TARGET_MAX_BYTES)
+    trimmed_count = original_count - len(parsed["collections"])
     digest = hashlib.sha256(canonical).hexdigest()
     output = Path(output)
     if output.suffix.lower() == ".json":
@@ -149,8 +186,9 @@ def prepare(output, source_url=DEFAULT_SOURCE_URL):
     tmp_path = path.with_name(path.name + ".tmp")
     tmp_path.write_bytes(canonical)
     os.replace(tmp_path, path)
+    suffix = f" (trimmed {trimmed_count} tail collections)" if trimmed_count else ""
     print(
-        f"{path.name}: {len(parsed['collections'])} collections, {len(canonical)} bytes, sha256={digest}",
+        f"{path.name}: {len(parsed['collections'])} collections, {len(canonical)} bytes, sha256={digest}{suffix}",
         flush=True,
     )
     return parsed, path

@@ -644,6 +644,7 @@ UserCollectionsService::HttpResult defaultCurlTransport(
     curl_easy_setopt(curl, CURLOPT_HEADERFUNCTION, curlHeaderCallback);
     curl_easy_setopt(curl, CURLOPT_HEADERDATA, &result.etag);
     curl_easy_setopt(curl, CURLOPT_USERAGENT, "pipensx-collections/1");
+    curl_easy_setopt(curl, CURLOPT_ACCEPT_ENCODING, "");
 
     struct ProgressState {
         const UserCollectionsService::ProgressCallback* cb = nullptr;
@@ -1835,8 +1836,13 @@ bool UserCollectionsService::refreshCommunityIndex(const std::string& proxyUrl,
     std::string etagUrl;
     {
         std::lock_guard<std::mutex> lock(mutex_);
-        etag = communityEtag_;
-        etagUrl = communityEtagUrl_;
+        const int64_t refreshNow = static_cast<int64_t>(std::time(nullptr));
+        const bool cachedTimestampUntrusted =
+            communityGeneratedAt_ > refreshNow + 86400;
+        if (!cachedTimestampUntrusted) {
+            etag = communityEtag_;
+            etagUrl = communityEtagUrl_;
+        }
 
         auto pushUnique = [&](const std::string& url,
                               CommunityRefreshSource src,
@@ -1919,10 +1925,18 @@ bool UserCollectionsService::refreshCommunityIndex(const std::string& proxyUrl,
         }
 
         std::lock_guard<std::mutex> lock(mutex_);
-        // Never overwrite a newer local cache with an older CDN/mirror snapshot
-        // (BUG-104). Allow continuing to later candidates (e.g. LiveWorker) to
-        // look for a fresher snapshot while keeping local cache intact.
-        if (!communityCollections_.empty() &&
+        const int64_t localNow = static_cast<int64_t>(std::time(nullptr));
+        const bool cachedTimestampUntrusted =
+            communityGeneratedAt_ > localNow + 86400;
+
+        // Guard against a stale secondary Mirror (GitLab) overwriting a newer
+        // PrimaryCdn cache (BUG-104). Never apply OlderThanCache to PrimaryCdn,
+        // so a valid PrimaryCdn snapshot NEVER escalates to LiveWorker (workers.dev).
+        // If cached communityGeneratedAt_ is >24h in the future (Switch clock was
+        // ahead), treat it as untrusted and accept the fresh snapshot.
+        if (cand.source == CommunityRefreshSource::Mirror &&
+            !cachedTimestampUntrusted &&
+            !communityCollections_.empty() &&
             communityGeneratedAt_ > 0 &&
             generatedAt < communityGeneratedAt_) {
             log_msg("[collections] ignoring older snapshot from %s "
@@ -1934,25 +1948,105 @@ bool UserCollectionsService::refreshCommunityIndex(const std::string& proxyUrl,
             return FetchOutcome::OlderThanCache;
         }
 
+        bool modifiedPayload = false;
+        std::unordered_map<std::string, CommunityCollection> prevById;
+        prevById.reserve(communityCollections_.size());
+        for (const CommunityCollection& prev : communityCollections_)
+            prevById[prev.id] = prev;
+
+        if (!cand.authoritative) {
+            // Keep locally-unpublished collections hidden while CDN/mirror is still
+            // serving the pre-unpublish snapshot, and prune once CDN moves ahead.
+            if (!recentlyUnpublished_.empty()) {
+                for (auto it = recentlyUnpublished_.begin(); it != recentlyUnpublished_.end(); ) {
+                    if (generatedAt > it->second)
+                        it = recentlyUnpublished_.erase(it);
+                    else
+                        ++it;
+                }
+                if (!recentlyUnpublished_.empty()) {
+                    const size_t beforeSize = parsed.size();
+                    parsed.erase(
+                        std::remove_if(parsed.begin(), parsed.end(),
+                                       [&](const CommunityCollection& c) {
+                                           auto uit = recentlyUnpublished_.find(c.id);
+                                           return uit != recentlyUnpublished_.end() &&
+                                                  generatedAt <= uit->second;
+                                       }),
+                        parsed.end());
+                    if (parsed.size() != beforeSize)
+                        modifiedPayload = true;
+                }
+            }
+
+            // Overlay locally-published collections whose remoteUpdatedAt > generatedAt
+            // (not yet in the 6h CDN snapshot) so the author keeps seeing them without
+            // bumping communityGeneratedAt_.
+            const std::string localPubkey =
+                (identity_ && identity_->hasIdentity()) ? identity_->pubkey() : std::string();
+            for (const UserCollection& local : localCollections_) {
+                if (!local.published || local.remoteId.empty() ||
+                    local.remoteUpdatedAt <= generatedAt) {
+                    continue;
+                }
+                auto parsedIt = std::find_if(
+                    parsed.begin(), parsed.end(),
+                    [&](const CommunityCollection& c) { return c.id == local.remoteId; });
+                if (parsedIt != parsed.end() &&
+                    parsedIt->updatedAt >= local.remoteUpdatedAt) {
+                    continue;
+                }
+
+                CommunityCollection overlay;
+                auto prevIt = prevById.find(local.remoteId);
+                if (prevIt != prevById.end() &&
+                    prevIt->second.updatedAt >= local.remoteUpdatedAt) {
+                    overlay = prevIt->second;
+                    if (local.remoteLikes > overlay.likes)
+                        overlay.likes = local.remoteLikes;
+                } else {
+                    overlay.id = local.remoteId;
+                    overlay.title = local.title;
+                    overlay.description = local.description;
+                    overlay.author = local.author;
+                    overlay.pubkey =
+                        (parsedIt != parsed.end() && !parsedIt->pubkey.empty())
+                            ? parsedIt->pubkey
+                            : localPubkey;
+                    overlay.titleIds = local.titleIds;
+                    overlay.notes = local.notes;
+                    overlay.likes = std::max<int64_t>(0, local.remoteLikes);
+                    overlay.createdAt =
+                        (parsedIt != parsed.end() && parsedIt->createdAt > 0)
+                            ? parsedIt->createdAt
+                            : local.createdAt;
+                    overlay.updatedAt = local.remoteUpdatedAt;
+                }
+                if (parsedIt != parsed.end()) {
+                    if (parsedIt->likes > overlay.likes)
+                        overlay.likes = parsedIt->likes;
+                    *parsedIt = std::move(overlay);
+                } else {
+                    parsed.push_back(std::move(overlay));
+                }
+                modifiedPayload = true;
+            }
+        }
+
         // Guard against stale mirror snapshots regressing locally-liked counts to 0
         // (BUG-087 #8), while reconciling stale local likes when authoritative Worker confirms 0.
         bool likesReconciled = false;
-        bool adjustedFromMirror = false;
-        std::unordered_map<std::string, int64_t> prevLikes;
-        for (const CommunityCollection& prev : communityCollections_)
-            prevLikes[prev.id] = prev.likes;
-
         for (CommunityCollection& col : parsed) {
             if (!likedSet_.count(col.id))
                 continue;
             if (col.likes == 0) {
                 if (!cand.authoritative) {
-                    const auto prevIt = prevLikes.find(col.id);
-                    col.likes = (prevIt != prevLikes.end() && prevIt->second > 0)
-                                    ? prevIt->second
+                    const auto prevIt = prevById.find(col.id);
+                    col.likes = (prevIt != prevById.end() && prevIt->second.likes > 0)
+                                    ? prevIt->second.likes
                                     : 1;
-                    adjustedFromMirror = true;
-                } else if (generatedAt > communityGeneratedAt_) {
+                    modifiedPayload = true;
+                } else if (cachedTimestampUntrusted || generatedAt > communityGeneratedAt_) {
                     likedSet_.erase(col.id);
                     likedIds_.erase(
                         std::remove(likedIds_.begin(), likedIds_.end(), col.id),
@@ -1969,7 +2063,7 @@ bool UserCollectionsService::refreshCommunityIndex(const std::string& proxyUrl,
         sortCommunityCollections(parsed);
         std::string saveErr;
         const std::string cachePayload =
-            adjustedFromMirror ? serializeCommunityIndex(parsed, generatedAt) : res.body;
+            modifiedPayload ? serializeCommunityIndex(parsed, generatedAt) : res.body;
         const std::string etagToPersist =
             (cand.source == CommunityRefreshSource::PrimaryCdn ||
              cand.source == CommunityRefreshSource::LiveWorker)
@@ -2205,6 +2299,7 @@ bool UserCollectionsService::publishCollection(const std::string& id,
             return false;
         localCollections_ = std::move(next);
     }
+    recentlyUnpublished_.erase(remote.id);
     upsertCommunityInMemoryLocked(remote);
     ++generation_;
     return true;
@@ -2262,6 +2357,8 @@ bool UserCollectionsService::unpublishCollection(const std::string& id,
         likedIds_ = std::move(nextLiked);
         likedSet_.erase(remoteId);
     }
+    if (communityGeneratedAt_ > 0)
+        recentlyUnpublished_[remoteId] = communityGeneratedAt_;
     removeCommunityInMemoryLocked(remoteId);
     ++generation_;
     return true;
@@ -2334,9 +2431,7 @@ bool UserCollectionsService::setCommunityLike(const std::string& collectionId,
             sortCommunityCollections(communityCollections_);
             // Persist updated like count to community_index.json so restart never
             // displays liked=true with stale likes=0 (BUG-087 #8).
-            const int64_t now = static_cast<int64_t>(std::time(nullptr));
-            if (now > communityGeneratedAt_)
-                communityGeneratedAt_ = now;
+            // Keep communityGeneratedAt_ tied to the actual snapshot timestamp.
             std::string cacheErr;
             saveCommunityCacheLocked(
                 serializeCommunityIndex(communityCollections_, communityGeneratedAt_),
@@ -2395,10 +2490,6 @@ void UserCollectionsService::upsertCommunityInMemoryLocked(
     else
         communityCollections_.push_back(col);
     sortCommunityCollections(communityCollections_);
-    const int64_t stamp = std::max<int64_t>(
-        col.updatedAt, static_cast<int64_t>(std::time(nullptr)));
-    if (stamp > communityGeneratedAt_)
-        communityGeneratedAt_ = stamp;
     std::string cacheErr;
     saveCommunityCacheLocked(
         serializeCommunityIndex(communityCollections_, communityGeneratedAt_),
@@ -2411,9 +2502,6 @@ void UserCollectionsService::removeCommunityInMemoryLocked(
                            [&](const CommunityCollection& c) { return c.id == id; });
     if (it != communityCollections_.end()) {
         communityCollections_.erase(it);
-        const int64_t now = static_cast<int64_t>(std::time(nullptr));
-        if (now > communityGeneratedAt_)
-            communityGeneratedAt_ = now;
         std::string cacheErr;
         saveCommunityCacheLocked(
             serializeCommunityIndex(communityCollections_, communityGeneratedAt_),

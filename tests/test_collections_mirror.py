@@ -197,6 +197,81 @@ class CollectionsMirrorTests(unittest.TestCase):
                 out_file.read_bytes(),
             )
 
+    def test_prepare_trims_tail_entries_safely_below_max_bytes(self):
+        title_ids = [f"01000000{i:08x}" for i in range(150)]
+        notes = {tid: "A" * 120 for tid in title_ids}
+        # ~170 heavy entries * ~22 KiB ≈ 3.75 MiB (> TARGET_MAX_BYTES 3.42 MiB, < MAX_BYTES 4 MiB)
+        collections = [
+            {
+                "id": f"heavy-col-{i:03d}",
+                "title": f"Heavy Collection {i}",
+                "description": "D" * 250,
+                "author": "Tester",
+                "pubkey": "b" * 64,
+                "title_ids": title_ids,
+                "notes": notes,
+                "likes": 1000 - i,
+                "created_at": 1766000000,
+                "updated_at": 1766000100 + i,
+            }
+            for i in range(170)
+        ]
+        upstream = json.dumps({
+            "schema_version": 1,
+            "generated_at": 1766000400,
+            "collections": collections,
+        }, separators=(",", ":")).encode("utf-8")
+        self.assertGreater(len(upstream), mirror.TARGET_MAX_BYTES)
+        self.assertLess(len(upstream), mirror.MAX_BYTES)
+
+        with tempfile.TemporaryDirectory() as directory:
+            out_file = Path(directory) / "index.json"
+            with patch.object(mirror, "download", return_value=upstream):
+                parsed, path = mirror.prepare(out_file)
+            written = path.read_bytes()
+            self.assertLessEqual(len(written), mirror.TARGET_MAX_BYTES)
+            self.assertLess(len(written), mirror.MAX_BYTES)
+            self.assertLess(len(parsed["collections"]), 170)
+            self.assertGreater(len(parsed["collections"]), 100)
+            # Preserves exact leading prefix order
+            self.assertEqual(parsed["collections"][0]["id"], "heavy-col-000")
+            self.assertEqual(
+                parsed["collections"][-1]["id"],
+                f"heavy-col-{len(parsed['collections']) - 1:03d}",
+            )
+
+    def test_prepare_validates_all_entries_even_in_trimmed_tail(self):
+        title_ids = [f"01000000{i:08x}" for i in range(150)]
+        notes = {tid: "A" * 120 for tid in title_ids}
+        collections = [
+            {
+                "id": f"heavy-col-{i:03d}",
+                "title": f"Heavy Collection {i}",
+                "description": "D" * 250,
+                "author": "Tester",
+                "pubkey": "b" * 64,
+                "title_ids": title_ids,
+                "notes": notes,
+                "likes": 1000 - i,
+                "created_at": 1766000000,
+                "updated_at": 1766000100,
+            }
+            for i in range(170)
+        ]
+        collections[-1] = {**collections[-1], "description": "https://forbidden.example"}
+        upstream = json.dumps({
+            "schema_version": 1,
+            "generated_at": 1766000400,
+            "collections": collections,
+        }, separators=(",", ":")).encode("utf-8")
+        self.assertLess(len(upstream), mirror.MAX_BYTES)
+
+        with tempfile.TemporaryDirectory() as directory:
+            out_file = Path(directory) / "index.json"
+            with patch.object(mirror, "download", return_value=upstream):
+                with self.assertRaises(ValueError):
+                    mirror.prepare(out_file)
+
 
 if __name__ == "__main__":
     unittest.main()

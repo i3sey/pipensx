@@ -4,15 +4,17 @@ const SCHEMA_VERSION = 1;
 
 const MAX_BODY_BYTES = 32 * 1024;
 const CLOCK_SKEW_SEC = 900; // ±15 minutes
-const MAX_COLLECTIONS_PER_PUBKEY = 20;
+export const MAX_COLLECTIONS_PER_PUBKEY = 5;
+export const MAX_INDEX_COLLECTIONS = 1000;
+export const MAX_INDEX_BYTES = 3500 * 1024;
 const MAX_TITLE_IDS = 150;
 const MAX_NOTE_LEN = 120;
 const INDEX_CACHE_TTL_SEC = 60;
-const INDEX_S_MAXAGE_SEC = 120;
+export const INDEX_S_MAXAGE_SEC = 600;
 const RATE_WINDOW_SEC = 3600;
 
-const RATE_LIMITS = {
-  write: { pubkey: 20, ip: 60 },
+export const RATE_LIMITS = {
+  write: { pubkey: 10, ip: 10 },
   like: { pubkey: 120, ip: 240 },
 };
 
@@ -145,14 +147,23 @@ export function normalizeIpForRateLimit(rawIp) {
   return `${full.slice(0, 4).map((g) => g.padStart(4, "0")).join(":")}::/64`;
 }
 
-function isOfficialPubkey(pubkey, env) {
+function getOfficialPubkeys(env) {
   const raw = env && typeof env.OFFICIAL_PUBKEYS === "string" ? env.OFFICIAL_PUBKEYS : "";
-  if (!raw) return false;
-  return raw
-    .split(",")
-    .map((s) => s.trim().toLowerCase())
-    .filter(Boolean)
-    .includes(pubkey);
+  if (!raw) return [];
+  const seen = new Set();
+  const out = [];
+  for (const part of raw.split(",")) {
+    const pk = part.trim().toLowerCase();
+    if (pk && !seen.has(pk)) {
+      seen.add(pk);
+      out.push(pk);
+    }
+  }
+  return out;
+}
+
+function isOfficialPubkey(pubkey, env) {
+  return getOfficialPubkeys(env).includes(pubkey);
 }
 
 function isReservedAuthor(author) {
@@ -583,24 +594,56 @@ async function handleGetIndex(request, env, ctx, nowSec, cacheOverride, { summar
     }
   }
 
-  const result = await env.DB
-    .prepare(
-      `SELECT c.id, c.pubkey, c.title, c.description, c.author, c.title_ids_json, c.notes_json,
-              c.likes_count, c.created_at, c.updated_at
-       FROM collections c
-       LEFT JOIN banned_pubkeys b ON b.pubkey = c.pubkey
-       WHERE c.hidden = 0 AND b.pubkey IS NULL
-       ORDER BY c.likes_count DESC, c.updated_at DESC, c.id ASC`
-    )
-    .all();
+  const officialPubkeys = getOfficialPubkeys(env);
+  let querySql;
+  let bindParams;
+  if (officialPubkeys.length > 0) {
+    const placeholders = officialPubkeys.map((_, idx) => `?${idx + 1}`).join(", ");
+    const limitParam = `?${officialPubkeys.length + 1}`;
+    querySql = `SELECT c.id, c.pubkey, c.title, c.description, c.author, c.title_ids_json, c.notes_json,
+                       c.likes_count, c.created_at, c.updated_at
+                FROM collections c
+                LEFT JOIN banned_pubkeys b ON b.pubkey = c.pubkey
+                WHERE c.hidden = 0 AND b.pubkey IS NULL
+                ORDER BY CASE WHEN c.pubkey IN (${placeholders}) THEN 0 ELSE 1 END ASC,
+                         c.likes_count DESC, c.updated_at DESC, c.id ASC
+                LIMIT ${limitParam}`;
+    bindParams = [...officialPubkeys, MAX_INDEX_COLLECTIONS];
+  } else {
+    querySql = `SELECT c.id, c.pubkey, c.title, c.description, c.author, c.title_ids_json, c.notes_json,
+                       c.likes_count, c.created_at, c.updated_at
+                FROM collections c
+                LEFT JOIN banned_pubkeys b ON b.pubkey = c.pubkey
+                WHERE c.hidden = 0 AND b.pubkey IS NULL
+                ORDER BY c.likes_count DESC, c.updated_at DESC, c.id ASC
+                LIMIT ?1`;
+    bindParams = [MAX_INDEX_COLLECTIONS];
+  }
+
+  const result = await env.DB.prepare(querySql).bind(...bindParams).all();
 
   const rows = result.results || [];
-  const collections = summary ? rows.map(formatSummaryRow) : rows.map(formatCollectionRow);
-  const payload = JSON.stringify({
-    schema_version: SCHEMA_VERSION,
-    generated_at: nowSec,
-    collections,
-  });
+  const formatted = summary ? rows.map(formatSummaryRow) : rows.map(formatCollectionRow);
+
+  // Enforce strict serialized byte budget (MAX_INDEX_BYTES < 4 MiB client/mirror ceiling).
+  // Official pubkeys are already ordered first, so breaking once the budget is reached
+  // trims tail non-official entries first while keeping ranking deterministic.
+  const prefix = `{"schema_version":${SCHEMA_VERSION},"generated_at":${nowSec},"collections":[`;
+  const suffix = `]}`;
+  let totalBytes = encoder.encode(prefix).byteLength + encoder.encode(suffix).byteLength;
+  const serializedItems = [];
+  for (const item of formatted) {
+    const itemJson = JSON.stringify(item);
+    const itemBytes = encoder.encode(itemJson).byteLength;
+    const sepBytes = serializedItems.length > 0 ? 1 : 0;
+    if (totalBytes + sepBytes + itemBytes > MAX_INDEX_BYTES) {
+      break;
+    }
+    serializedItems.push(itemJson);
+    totalBytes += sepBytes + itemBytes;
+  }
+
+  const payload = `${prefix}${serializedItems.join(",")}${suffix}`;
 
   const payloadBytes = encoder.encode(payload);
   const etag = `"${(await sha256Hex(payloadBytes)).slice(0, 32)}"`;
@@ -1024,7 +1067,7 @@ async function handleDeleteCollection(request, env, ctx, path, id, nowSec, cache
   return jsonResponse({ ok: true, deleted: true, id }, 200);
 }
 
-async function handleLike(request, env, ctx, path, id, addLike, nowSec, cacheOverride) {
+async function handleLike(request, env, ctx, path, id, addLike, nowSec) {
   if (!COLLECTION_ID_RE.test(id)) {
     return errorResponse("invalid_id", 400, "Collection id must match ^[a-z0-9][a-z0-9_-]{2,63}$.");
   }
@@ -1092,7 +1135,6 @@ async function handleLike(request, env, ctx, path, id, addLike, nowSec, cacheOve
       .bind(delta, id)
       .first();
     likes = Number(updated?.likes_count ?? Math.max(0, likes + delta));
-    purgeIndexCache(request.url, ctx, cacheOverride);
   }
 
   return jsonResponse({ id, likes, liked: addLike }, 200);
@@ -1166,10 +1208,10 @@ export async function handleRequest(request, env, ctx, options = {}) {
         return errorResponse("invalid_id", 400, "Collection id must match ^[a-z0-9][a-z0-9_-]{2,63}$.");
       }
       if (method === "POST") {
-        return await handleLike(request, env, ctx, path, id, true, nowSec, cacheOverride);
+        return await handleLike(request, env, ctx, path, id, true, nowSec);
       }
       if (method === "DELETE") {
-        return await handleLike(request, env, ctx, path, id, false, nowSec, cacheOverride);
+        return await handleLike(request, env, ctx, path, id, false, nowSec);
       }
       return errorResponse("method_not_allowed", 405, "Method not allowed.");
     }
