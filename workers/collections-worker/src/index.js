@@ -13,9 +13,14 @@ const INDEX_CACHE_TTL_SEC = 60;
 export const INDEX_S_MAXAGE_SEC = 600;
 const RATE_WINDOW_SEC = 3600;
 
+export const AUTO_HIDE_REPORT_THRESHOLD = 5;
+const REPORT_REASONS = new Set(["spam", "offensive", "links", "broken"]);
+
 export const RATE_LIMITS = {
   write: { pubkey: 10, ip: 10 },
   like: { pubkey: 120, ip: 240 },
+  report: { pubkey: 10, ip: 20 },
+  search: { ip: 60 },
 };
 
 const HEX64_RE = /^[0-9a-f]{64}$/;
@@ -507,12 +512,9 @@ async function consumeRateLimit(db, key, limit, nowSec) {
   return { allowed: true, retryAfter: 0 };
 }
 
-async function enforceRateLimits(request, env, pubkey, kind, nowSec, ctx) {
+async function enforceIpRateLimit(request, env, kind, nowSec, ctx) {
   const db = env.DB;
   const limits = RATE_LIMITS[kind];
-  const pkCheck = await consumeRateLimit(db, `pk:${pubkey}:${kind}`, limits.pubkey, nowSec);
-  if (!pkCheck.allowed) return pkCheck;
-
   const rawIp = request.headers.get("CF-Connecting-IP") || request.headers.get("X-Forwarded-For") || "unknown";
   const normalizedIp = normalizeIpForRateLimit(rawIp);
   const pepper = typeof env.IP_HASH_PEPPER === "string" ? env.IP_HASH_PEPPER : "";
@@ -530,8 +532,15 @@ async function enforceRateLimits(request, env, pubkey, kind, nowSec, ctx) {
       ctx.waitUntil(cleanup);
     }
   }
-
   return { allowed: true, retryAfter: 0 };
+}
+
+async function enforceRateLimits(request, env, pubkey, kind, nowSec, ctx) {
+  const db = env.DB;
+  const limits = RATE_LIMITS[kind];
+  const pkCheck = await consumeRateLimit(db, `pk:${pubkey}:${kind}`, limits.pubkey, nowSec);
+  if (!pkCheck.allowed) return pkCheck;
+  return await enforceIpRateLimit(request, env, kind, nowSec, ctx);
 }
 
 async function isPubkeyBanned(db, pubkey) {
@@ -685,17 +694,52 @@ async function handleGetIndex(request, env, ctx, nowSec, cacheOverride, { summar
   return new Response(headOnly ? null : payload, { status: 200, headers });
 }
 
-async function handleListCollections(request, env) {
+async function handleListCollections(request, env, ctx, nowSec, cacheOverride) {
   const url = new URL(request.url);
   const rawSort = (url.searchParams.get("sort") || "popular").toLowerCase();
   const sort = rawSort === "new" ? "new" : "popular";
   const rawOffset = Number.parseInt(url.searchParams.get("offset") || "0", 10);
   const rawLimit = Number.parseInt(url.searchParams.get("limit") || String(DEFAULT_PAGE_LIMIT), 10);
-  const offset = Number.isFinite(rawOffset) && rawOffset > 0 ? rawOffset : 0;
+  const offset = Number.isFinite(rawOffset) && rawOffset > 0
+    ? Math.min(MAX_INDEX_COLLECTIONS, rawOffset)
+    : 0;
   const limit = Number.isFinite(rawLimit)
     ? Math.max(1, Math.min(MAX_PAGE_LIMIT, rawLimit))
     : DEFAULT_PAGE_LIMIT;
-  const q = (url.searchParams.get("q") || "").trim();
+  const q = (url.searchParams.get("q") || "").trim().slice(0, 64);
+
+  const cache = cacheOverride !== undefined ? cacheOverride : globalThis.caches?.default;
+  const cacheUrl = new URL("/v1/collections", request.url);
+  cacheUrl.searchParams.set("sort", sort);
+  cacheUrl.searchParams.set("offset", String(offset));
+  cacheUrl.searchParams.set("limit", String(limit));
+  if (q.length > 0) cacheUrl.searchParams.set("q", q.toLowerCase());
+  const cacheKey = new Request(cacheUrl.toString(), { method: "GET" });
+
+  if (cache) {
+    const cached = await cache.match(cacheKey);
+    if (cached) {
+      const headers = new Headers(cached.headers);
+      for (const [k, v] of Object.entries(CORS_HEADERS)) {
+        headers.set(k, v);
+      }
+      return new Response(cached.body, { status: 200, headers });
+    }
+  }
+
+  // Guard D1 free-tier read quota against uncached LIKE-scan storms.
+  if (q.length > 0) {
+    const rl = await enforceIpRateLimit(request, env, "search", nowSec, ctx);
+    if (!rl.allowed) {
+      return errorResponse(
+        "rate_limited",
+        429,
+        "Too many search requests. Please retry later.",
+        { retry_after: rl.retryAfter },
+        { "Retry-After": String(rl.retryAfter) }
+      );
+    }
+  }
 
   const orderClause =
     sort === "new"
@@ -704,7 +748,7 @@ async function handleListCollections(request, env) {
 
   let whereClause = "WHERE c.hidden = 0 AND b.pubkey IS NULL";
   const bindParams = [];
-  if (q.length > 0 && q.length <= 64) {
+  if (q.length > 0) {
     const escaped = q.replace(/[\\%_]/g, "\\$&");
     whereClause +=
       " AND (LOWER(c.title) LIKE LOWER(?) ESCAPE '\\' OR LOWER(c.description) LIKE LOWER(?) ESCAPE '\\' OR LOWER(c.author) LIKE LOWER(?) ESCAPE '\\')";
@@ -735,18 +779,26 @@ async function handleListCollections(request, env) {
     .bind(...bindParams, limit, offset)
     .all();
 
-  return jsonResponse(
-    {
-      schema_version: SCHEMA_VERSION,
-      total: Number(totalRow?.cnt || 0),
-      offset,
-      limit,
-      sort,
-      collections: (rowsResult.results || []).map(formatSummaryRow),
-    },
-    200,
-    { "Cache-Control": `public, max-age=30, s-maxage=60` }
-  );
+  const payload = JSON.stringify({
+    schema_version: SCHEMA_VERSION,
+    total: Number(totalRow?.cnt || 0),
+    offset,
+    limit,
+    sort,
+    collections: (rowsResult.results || []).map(formatSummaryRow),
+  });
+  const headers = {
+    "Content-Type": "application/json; charset=utf-8",
+    "Cache-Control": "public, max-age=60, s-maxage=120",
+    ...CORS_HEADERS,
+  };
+  if (cache) {
+    const putPromise = cache.put(cacheKey, new Response(payload, { status: 200, headers })).catch(() => {});
+    if (ctx && typeof ctx.waitUntil === "function") {
+      ctx.waitUntil(putPromise);
+    }
+  }
+  return new Response(payload, { status: 200, headers });
 }
 
 async function handleGetCollection(db, id) {
@@ -766,7 +818,9 @@ async function handleGetCollection(db, id) {
   if (!row) {
     return errorResponse("not_found", 404, "Collection not found.");
   }
-  return jsonResponse(formatCollectionRow(row), 200);
+  return jsonResponse(formatCollectionRow(row), 200, {
+    "Cache-Control": "public, max-age=60, s-maxage=120",
+  });
 }
 
 function parseJsonBody(rawBytes) {
@@ -1059,6 +1113,7 @@ async function handleDeleteCollection(request, env, ctx, path, id, nowSec, cache
   }
 
   await env.DB.batch([
+    env.DB.prepare("DELETE FROM collection_reports WHERE collection_id = ?1").bind(id),
     env.DB.prepare("DELETE FROM collection_likes WHERE collection_id = ?1").bind(id),
     env.DB.prepare("DELETE FROM collections WHERE id = ?1 AND pubkey = ?2").bind(id, auth.pubkey),
   ]);
@@ -1140,6 +1195,417 @@ async function handleLike(request, env, ctx, path, id, addLike, nowSec) {
   return jsonResponse({ id, likes, liked: addLike }, 200);
 }
 
+let telegramWebhookEnsured = false;
+
+export async function deriveTelegramWebhookSecret(env) {
+  if (env && typeof env.TELEGRAM_WEBHOOK_SECRET === "string" && env.TELEGRAM_WEBHOOK_SECRET.trim()) {
+    return env.TELEGRAM_WEBHOOK_SECRET.trim();
+  }
+  if (!env || !env.TELEGRAM_BOT_TOKEN) return "";
+  const hash = await sha256Hex(encoder.encode(`pipensx-tg-webhook:${env.TELEGRAM_BOT_TOKEN}`));
+  return hash.slice(0, 48);
+}
+
+function buildModerationKeyboard(collectionId, { hidden = false, banned = false } = {}) {
+  if (banned) return { inline_keyboard: [] };
+  const shortId = collectionId.slice(0, 62);
+  const firstRow = hidden
+    ? [
+        { text: "👁 Вернуть (показать)", callback_data: `u:${shortId}` },
+        { text: "🚫 Забанить автора", callback_data: `b:${shortId}` },
+      ]
+    : [
+        { text: "🙈 Скрыть коллекцию", callback_data: `h:${shortId}` },
+        { text: "🚫 Забанить автора", callback_data: `b:${shortId}` },
+      ];
+  return {
+    inline_keyboard: [
+      firstRow,
+      [{ text: "✅ Оставить (сбросить жалобы)", callback_data: `k:${shortId}` }],
+    ],
+  };
+}
+
+export function formatTelegramReportText(info) {
+  const reasonLabels = {
+    spam: "Спам / дубликат",
+    offensive: "Оскорбления / мат",
+    links: "Ссылки / пиратский контент",
+    broken: "Битые игры / нерабочая",
+  };
+  const statusLine = info.autoHidden
+    ? "Статус: АВТОСКРЫТА (hidden=1)"
+    : info.isOfficial
+      ? "Статус: официальная (без автоскрытия)"
+      : "Статус: активна";
+
+  const lines = [
+    `[pipensx] Жалоба на коллекцию (#${info.reports})`,
+    `ID: ${info.id}`,
+    `Название: ${info.title}`,
+    `Автор: ${info.author} (${info.authorPubkey.slice(0, 12)}…)`,
+    `Причина: ${reasonLabels[info.reason] || info.reason}`,
+    `От: ${info.reporterPubkey.slice(0, 12)}…`,
+    statusLine,
+  ];
+
+  const desc = typeof info.description === "string" ? info.description.trim() : "";
+  lines.push("");
+  lines.push(`Описание: ${desc || "—"}`);
+
+  const titleIds = Array.isArray(info.titleIds) ? info.titleIds : [];
+  const notes = info.notes && typeof info.notes === "object" ? info.notes : {};
+  const notesCount = Object.keys(notes).length;
+  lines.push("");
+  lines.push(`Игры (${titleIds.length}), заметок (${notesCount}):`);
+
+  // Prioritize games that have user notes so moderators can inspect all free-text content first.
+  const orderedIds = [
+    ...titleIds.filter((tid) => typeof notes[tid] === "string" && notes[tid].length > 0),
+    ...titleIds.filter((tid) => !(typeof notes[tid] === "string" && notes[tid].length > 0)),
+  ];
+
+  const MAX_LEN = 3850;
+  let shown = 0;
+  for (const tid of orderedIds) {
+    const note = notes[tid];
+    const line = note ? `• ${tid} — «${note}»` : `• ${tid}`;
+    const candidate = `${lines.join("\n")}\n${line}`;
+    if (candidate.length > MAX_LEN) break;
+    lines.push(line);
+    shown++;
+  }
+  const remaining = orderedIds.length - shown;
+  if (remaining > 0) {
+    lines.push(`…и ещё ${remaining} игр(ы)`);
+  }
+
+  return lines.join("\n").slice(0, 4000);
+}
+
+async function ensureTelegramWebhook(env, requestUrl) {
+  if (telegramWebhookEnsured || !env || !env.TELEGRAM_BOT_TOKEN || !requestUrl) {
+    return;
+  }
+  const targetUrl = new URL("/v1/telegram/webhook", requestUrl).toString();
+  const base = `https://api.telegram.org/bot${env.TELEGRAM_BOT_TOKEN}`;
+  try {
+    const infoRes = await fetch(`${base}/getWebhookInfo`);
+    if (!infoRes.ok) return;
+    const infoJson = await infoRes.json();
+    const currentUrl = infoJson?.result?.url || "";
+    // Never overwrite a webhook pointing to a different service.
+    if (currentUrl && currentUrl !== targetUrl) {
+      telegramWebhookEnsured = true;
+      return;
+    }
+    const secretToken = await deriveTelegramWebhookSecret(env);
+    const setRes = await fetch(`${base}/setWebhook`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        url: targetUrl,
+        secret_token: secretToken,
+        allowed_updates: ["callback_query"],
+      }),
+    });
+    if (setRes.ok) {
+      telegramWebhookEnsured = true;
+    }
+  } catch (err) {
+    console.error("Failed to ensure Telegram webhook:", err);
+  }
+}
+
+async function sendTelegramReportAlert(env, requestUrl, info) {
+  if (!env || !env.TELEGRAM_BOT_TOKEN || !env.TELEGRAM_CHAT_ID) {
+    return false;
+  }
+  await ensureTelegramWebhook(env, requestUrl);
+  const text = formatTelegramReportText(info);
+  const replyMarkup = buildModerationKeyboard(info.id, { hidden: Boolean(info.autoHidden) });
+
+  try {
+    const res = await fetch(`https://api.telegram.org/bot${env.TELEGRAM_BOT_TOKEN}/sendMessage`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        chat_id: env.TELEGRAM_CHAT_ID,
+        text,
+        reply_markup: replyMarkup,
+      }),
+    });
+    return res.ok;
+  } catch (err) {
+    console.error("Failed to send Telegram report alert:", err);
+    return false;
+  }
+}
+
+async function resolveCollectionByShortId(db, shortId) {
+  if (!shortId || shortId.length < 3 || shortId.length > 64) return null;
+  const exact = await db
+    .prepare("SELECT id, pubkey, title, author, hidden FROM collections WHERE id = ?1")
+    .bind(shortId)
+    .first();
+  if (exact) return exact;
+  if (shortId.length === 62) {
+    const escaped = shortId.replace(/[\\%_]/g, "\\$&");
+    return await db
+      .prepare("SELECT id, pubkey, title, author, hidden FROM collections WHERE id LIKE ?1 ESCAPE '\\' LIMIT 1")
+      .bind(`${escaped}%`)
+      .first();
+  }
+  return null;
+}
+
+async function handleTelegramWebhook(request, env, ctx, nowSec, cacheOverride) {
+  if (!env || !env.TELEGRAM_BOT_TOKEN || !env.TELEGRAM_CHAT_ID) {
+    return errorResponse("not_configured", 503, "Telegram moderation is not configured.");
+  }
+  const expectedSecret = await deriveTelegramWebhookSecret(env);
+  const providedSecret = request.headers.get("X-Telegram-Bot-Api-Secret-Token") || "";
+  if (!expectedSecret || providedSecret !== expectedSecret) {
+    return errorResponse("unauthorized", 401, "Invalid Telegram webhook secret.");
+  }
+
+  let update;
+  try {
+    update = await request.json();
+  } catch {
+    return errorResponse("invalid_json", 400, "Invalid JSON payload.");
+  }
+
+  const cq = update?.callback_query;
+  if (!cq || typeof cq.data !== "string" || !cq.id) {
+    return jsonResponse({ ok: true, ignored: true }, 200);
+  }
+
+  const chatId = cq.message?.chat?.id;
+  if (String(chatId) !== String(env.TELEGRAM_CHAT_ID)) {
+    return errorResponse("forbidden", 403, "Unauthorized Telegram chat.");
+  }
+
+  const sep = cq.data.indexOf(":");
+  if (sep !== 1) {
+    return jsonResponse({ ok: true, ignored: true }, 200);
+  }
+  const action = cq.data.slice(0, 1);
+  const shortId = cq.data.slice(2);
+  const base = `https://api.telegram.org/bot${env.TELEGRAM_BOT_TOKEN}`;
+
+  const answerCallback = async (text) => {
+    await fetch(`${base}/answerCallbackQuery`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ callback_query_id: cq.id, text, show_alert: false }),
+    }).catch(() => {});
+  };
+
+  const editMessage = async (suffix, keyboard) => {
+    const origText = typeof cq.message?.text === "string" ? cq.message.text : "";
+    const cleaned = origText.replace(/\n\n(?:🙈|👁|🚫|✅) Действие:.*$/s, "");
+    const nextText = `${cleaned}\n\n${suffix}`.slice(0, 4096);
+    if (!cq.message?.message_id) return;
+    await fetch(`${base}/editMessageText`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        chat_id: chatId,
+        message_id: cq.message.message_id,
+        text: nextText,
+        reply_markup: keyboard,
+      }),
+    }).catch(() => {});
+  };
+
+  const col = await resolveCollectionByShortId(env.DB, shortId);
+  if (!col) {
+    await answerCallback("Коллекция не найдена (возможно уже удалена).");
+    return jsonResponse({ ok: true, action, status: "not_found" }, 200);
+  }
+
+  if (action === "h") {
+    await env.DB.prepare("UPDATE collections SET hidden = 1 WHERE id = ?1").bind(col.id).run();
+    purgeIndexCache(request.url, ctx, cacheOverride);
+    await answerCallback("Коллекция скрыта");
+    await editMessage("🙈 Действие: коллекция скрыта (hidden=1)", buildModerationKeyboard(col.id, { hidden: true }));
+    return jsonResponse({ ok: true, action: "hide", id: col.id }, 200);
+  }
+
+  if (action === "u") {
+    await env.DB.prepare("UPDATE collections SET hidden = 0 WHERE id = ?1").bind(col.id).run();
+    purgeIndexCache(request.url, ctx, cacheOverride);
+    await answerCallback("Коллекция возвращена в каталог");
+    await editMessage("👁 Действие: коллекция возвращена (hidden=0)", buildModerationKeyboard(col.id, { hidden: false }));
+    return jsonResponse({ ok: true, action: "unhide", id: col.id }, 200);
+  }
+
+  if (action === "k") {
+    await env.DB.batch([
+      env.DB.prepare("UPDATE collections SET hidden = 0 WHERE id = ?1").bind(col.id),
+      env.DB.prepare("DELETE FROM collection_reports WHERE collection_id = ?1").bind(col.id),
+    ]);
+    purgeIndexCache(request.url, ctx, cacheOverride);
+    await answerCallback("Жалобы сброшены, коллекция оставлена");
+    await editMessage("✅ Действие: жалобы сброшены, коллекция активна", buildModerationKeyboard(col.id, { hidden: false }));
+    return jsonResponse({ ok: true, action: "keep", id: col.id }, 200);
+  }
+
+  if (action === "b") {
+    if (isOfficialPubkey(col.pubkey, env)) {
+      await answerCallback("Нельзя забанить официальный ключ pipensx!");
+      return jsonResponse({ ok: false, error: "cannot_ban_official", id: col.id }, 200);
+    }
+    await env.DB.batch([
+      env.DB
+        .prepare("INSERT OR IGNORE INTO banned_pubkeys (pubkey, reason, created_at) VALUES (?1, ?2, ?3)")
+        .bind(col.pubkey, `telegram_mod:${col.id}`, nowSec),
+      env.DB.prepare("UPDATE collections SET hidden = 1 WHERE pubkey = ?1").bind(col.pubkey),
+    ]);
+    purgeIndexCache(request.url, ctx, cacheOverride);
+    await answerCallback("Автор забанен, все его коллекции скрыты");
+    await editMessage(
+      `🚫 Действие: автор (${col.pubkey.slice(0, 12)}…) забанен, коллекции скрыты`,
+      buildModerationKeyboard(col.id, { banned: true })
+    );
+    return jsonResponse({ ok: true, action: "ban", id: col.id, pubkey: col.pubkey }, 200);
+  }
+
+  return jsonResponse({ ok: true, ignored: true }, 200);
+}
+
+async function handleReport(request, env, ctx, path, id, nowSec, cacheOverride) {
+  if (!COLLECTION_ID_RE.test(id)) {
+    return errorResponse("invalid_id", 400, "Collection id must match ^[a-z0-9][a-z0-9_-]{2,63}$.");
+  }
+
+  const bodyRead = await readRawBody(request);
+  if (bodyRead.error) {
+    return errorResponse(bodyRead.error, 400, `Request body exceeds ${MAX_BODY_BYTES} bytes.`);
+  }
+
+  const auth = await verifySignedRequest(request, path, bodyRead.bytes, nowSec);
+  if (auth.error) {
+    return errorResponse(auth.error, auth.status, auth.message, auth.extra);
+  }
+
+  if (await isPubkeyBanned(env.DB, auth.pubkey)) {
+    return errorResponse("banned", 403, "This identity is banned.");
+  }
+
+  let reason = "spam";
+  if (bodyRead.bytes.byteLength > 0) {
+    const parsed = parseJsonBody(bodyRead.bytes);
+    if (parsed.error) {
+      return errorResponse(parsed.error, 400, parsed.message);
+    }
+    if (!parsed.data || typeof parsed.data !== "object" || Array.isArray(parsed.data)) {
+      return errorResponse("invalid_json", 400, "Request body must be a JSON object.");
+    }
+    if (parsed.data.reason !== undefined && parsed.data.reason !== null && parsed.data.reason !== "") {
+      if (typeof parsed.data.reason !== "string") {
+        return errorResponse("invalid_reason", 400, "Invalid report reason.");
+      }
+      const norm = parsed.data.reason.trim().toLowerCase();
+      if (!REPORT_REASONS.has(norm)) {
+        return errorResponse("invalid_reason", 400, "Reason must be one of: spam, offensive, links, broken.");
+      }
+      reason = norm;
+    }
+  }
+
+  const rl = await enforceRateLimits(request, env, auth.pubkey, "report", nowSec, ctx);
+  if (!rl.allowed) {
+    return errorResponse(
+      "rate_limited",
+      429,
+      "Too many reports. Please retry later.",
+      { retry_after: rl.retryAfter },
+      { "Retry-After": String(rl.retryAfter) }
+    );
+  }
+
+  const existing = await env.DB
+    .prepare(
+      `SELECT c.id, c.pubkey, c.title, c.description, c.author, c.title_ids_json, c.notes_json
+       FROM collections c
+       LEFT JOIN banned_pubkeys b ON b.pubkey = c.pubkey
+       WHERE c.id = ?1 AND c.hidden = 0 AND b.pubkey IS NULL`
+    )
+    .bind(id)
+    .first();
+  if (!existing) {
+    return errorResponse("not_found", 404, "Collection not found.");
+  }
+
+  const insertRes = await env.DB
+    .prepare(
+      `INSERT OR IGNORE INTO collection_reports (collection_id, pubkey, reason, created_at)
+       VALUES (?1, ?2, ?3, ?4)`
+    )
+    .bind(id, auth.pubkey, reason, nowSec)
+    .run();
+
+  const changed = Number(insertRes?.meta?.changes || 0) > 0;
+  const countRow = await env.DB
+    .prepare("SELECT COUNT(*) AS cnt FROM collection_reports WHERE collection_id = ?1")
+    .bind(id)
+    .first();
+  const reports = Number(countRow?.cnt || 0);
+
+  const isOfficial = isOfficialPubkey(existing.pubkey, env);
+  const rawThreshold = Number.parseInt(String(env.AUTO_HIDE_REPORT_THRESHOLD || ""), 10);
+  const threshold = Number.isFinite(rawThreshold) && rawThreshold > 0
+    ? rawThreshold
+    : AUTO_HIDE_REPORT_THRESHOLD;
+  let autoHidden = false;
+
+  if (changed && !isOfficial && reports >= threshold) {
+    await env.DB
+      .prepare("UPDATE collections SET hidden = 1 WHERE id = ?1")
+      .bind(id)
+      .run();
+    purgeIndexCache(request.url, ctx, cacheOverride);
+    autoHidden = true;
+  }
+
+  if (changed) {
+    const formatted = formatCollectionRow(existing);
+    const alertPromise = sendTelegramReportAlert(env, request.url, {
+      id: formatted.id,
+      title: formatted.title,
+      description: formatted.description,
+      author: formatted.author,
+      authorPubkey: formatted.pubkey,
+      titleIds: formatted.title_ids,
+      notes: formatted.notes,
+      reporterPubkey: auth.pubkey,
+      reason,
+      reports,
+      isOfficial,
+      autoHidden,
+    });
+    if (ctx && typeof ctx.waitUntil === "function") {
+      ctx.waitUntil(alertPromise);
+    } else {
+      await alertPromise;
+    }
+  }
+
+  return jsonResponse(
+    {
+      ok: true,
+      id,
+      reported: true,
+      already_reported: !changed,
+      reports,
+      auto_hidden: autoHidden,
+    },
+    200
+  );
+}
+
 function parsePathCollectionId(rawSegment) {
   // Valid IDs are strictly [a-z0-9][a-z0-9_-]{2,63}; reject percent-encoded or malformed segments
   // before signature checks so url.pathname is always canonical and decodeURIComponent never throws.
@@ -1160,6 +1626,13 @@ export async function handleRequest(request, env, ctx, options = {}) {
   const method = request.method.toUpperCase();
 
   try {
+    if (path === "/v1/telegram/webhook") {
+      if (method !== "POST") {
+        return errorResponse("method_not_allowed", 405, "Method not allowed.");
+      }
+      return await handleTelegramWebhook(request, env, ctx, nowSec, cacheOverride);
+    }
+
     if (path === "/v1/health") {
       if (method !== "GET" && method !== "HEAD") {
         return errorResponse("method_not_allowed", 405, "Method not allowed.");
@@ -1196,8 +1669,20 @@ export async function handleRequest(request, env, ctx, options = {}) {
     }
 
     if (path === "/v1/collections") {
-      if (method === "GET") return await handleListCollections(request, env);
+      if (method === "GET") return await handleListCollections(request, env, ctx, nowSec, cacheOverride);
       if (method === "POST") return await handlePostCollection(request, env, ctx, path, nowSec, cacheOverride);
+      return errorResponse("method_not_allowed", 405, "Method not allowed.");
+    }
+
+    const reportMatch = path.match(/^\/v1\/collections\/([^/]+)\/report$/);
+    if (reportMatch) {
+      const id = parsePathCollectionId(reportMatch[1]);
+      if (!id) {
+        return errorResponse("invalid_id", 400, "Collection id must match ^[a-z0-9][a-z0-9_-]{2,63}$.");
+      }
+      if (method === "POST") {
+        return await handleReport(request, env, ctx, path, id, nowSec, cacheOverride);
+      }
       return errorResponse("method_not_allowed", 405, "Method not allowed.");
     }
 

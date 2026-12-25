@@ -1912,12 +1912,15 @@ private:
             cols->setPreferRuMirror(preferRu);
             std::string err;
             const bool ok = cols->refreshCommunityIndex(proxy, err);
-            const bool usedFallback = cols->lastRefreshUsedFallback();
-            brls::sync([this, alive, settings, ok, usedFallback] {
+            const auto source = cols->lastRefreshSource();
+            brls::sync([this, alive, settings, ok, source] {
                 if (!alive->load())
                     return;
                 collectionsRefreshInFlight_ = false;
-                if (ok && !usedFallback && settings) {
+                const bool fetchedFresh =
+                    ok && source != CommunityRefreshSource::CacheOnly &&
+                    source != CommunityRefreshSource::None;
+                if (fetchedFresh && settings) {
                     AppSettingsData values = settings->get();
                     values.lastCollectionsRefreshWallSec =
                         static_cast<uint64_t>(time(nullptr));

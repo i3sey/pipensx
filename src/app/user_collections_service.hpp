@@ -136,6 +136,7 @@ public:
     uint64_t generation() const;
 
     // --- Validation helpers (matching Worker contract verbatim) ---
+    static bool isOfficialPubkey(const std::string& pubkey);
     static bool isValidCollectionId(const std::string& id);
     static std::string normalizeTitleId(const std::string& raw);
     static bool isValidNote(const std::string& note, std::string& outError);
@@ -285,6 +286,14 @@ public:
                           bool like,
                           const std::string& proxyUrl,
                           std::string& outError);
+
+    // Signs POST /v1/collections/<id>/report with a reason enum
+    // ("spam", "offensive", "links", "broken"), handles clock_skew retry once.
+    bool reportCommunityCollection(const std::string& collectionId,
+                                   const std::string& reason,
+                                   const std::string& proxyUrl,
+                                   std::string& outError,
+                                   bool* outAlreadyReported = nullptr);
 
     // Returns a short share URL for QR/sharing: Worker URL when published or
     // found in community index; local Web Companion link otherwise.

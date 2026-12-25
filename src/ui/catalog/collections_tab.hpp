@@ -81,6 +81,98 @@ inline bool isBetterCatalogMatch(const CatalogEntry& candidate,
     return false;
 }
 
+inline std::string lowerUtf8Basic(const std::string& input) {
+    std::string out;
+    out.reserve(input.size());
+    for (size_t i = 0; i < input.size(); ) {
+        const unsigned char c0 = static_cast<unsigned char>(input[i]);
+        if (c0 < 0x80) {
+            out.push_back(static_cast<char>(std::tolower(c0)));
+            ++i;
+            continue;
+        }
+        if (i + 1 < input.size()) {
+            const unsigned char c1 = static_cast<unsigned char>(input[i + 1]);
+            // Cyrillic: Ё (U+0401: D0 81 -> D1 91), А-П (U+0410..041F: D0 90..9F -> D0 B0..BF),
+            // Р-Я (U+0420..042F: D0 A0..AF -> D1 80..8F).
+            if (c0 == 0xD0) {
+                if (c1 == 0x81) {
+                    out.push_back(static_cast<char>(0xD1));
+                    out.push_back(static_cast<char>(0x91));
+                    i += 2;
+                    continue;
+                }
+                if (c1 >= 0x90 && c1 <= 0x9F) {
+                    out.push_back(static_cast<char>(0xD0));
+                    out.push_back(static_cast<char>(c1 + 0x20));
+                    i += 2;
+                    continue;
+                }
+                if (c1 >= 0xA0 && c1 <= 0xAF) {
+                    out.push_back(static_cast<char>(0xD1));
+                    out.push_back(static_cast<char>(c1 - 0x20));
+                    i += 2;
+                    continue;
+                }
+            }
+            // Latin-1 uppercase À-Ö, Ø-Þ (U+00C0..00DE except U+00D7: C3 80..9E -> C3 A0..BE).
+            if (c0 == 0xC3 && c1 >= 0x80 && c1 <= 0x9E && c1 != 0x97) {
+                out.push_back(static_cast<char>(0xC3));
+                out.push_back(static_cast<char>(c1 + 0x20));
+                i += 2;
+                continue;
+            }
+        }
+        out.push_back(static_cast<char>(c0));
+        ++i;
+    }
+    return out;
+}
+
+inline std::unordered_map<std::string, size_t> buildTitleIdIndexLookup(
+    const CatalogService* catalog,
+    const std::vector<std::string>& wantedTitleIds,
+    std::shared_ptr<const std::vector<CatalogEntry>>& outEntries) {
+    std::unordered_map<std::string, size_t> result;
+    outEntries.reset();
+    if (!catalog || wantedTitleIds.empty())
+        return result;
+
+    std::unordered_set<std::string> wanted;
+    wanted.reserve(wantedTitleIds.size());
+    for (const auto& raw : wantedTitleIds) {
+        const std::string norm = UserCollectionsService::normalizeTitleId(raw);
+        if (!norm.empty())
+            wanted.insert(norm);
+    }
+    if (wanted.empty())
+        return result;
+
+    const auto entriesPtr = catalog->sharedEntries();
+    if (!entriesPtr || entriesPtr->empty())
+        return result;
+
+    const auto& entries = *entriesPtr;
+    auto consider = [&](const std::string& rawTid, size_t idx) {
+        const std::string norm = UserCollectionsService::normalizeTitleId(rawTid);
+        if (norm.empty() || wanted.count(norm) == 0)
+            return;
+        auto it = result.find(norm);
+        if (it == result.end() ||
+            isBetterCatalogMatch(entries[idx], entries[it->second])) {
+            result[norm] = idx;
+        }
+    };
+
+    for (size_t i = 0; i < entries.size(); ++i) {
+        consider(entries[i].titleId, i);
+        for (const auto& t : entries[i].titles)
+            consider(t.titleId, i);
+    }
+    outEntries = entriesPtr;
+    return result;
+}
+
 inline std::unordered_map<std::string, CatalogEntry> buildTitleIdLookup(
     const CatalogService* catalog,
     const std::vector<std::string>& wantedTitleIds) {
@@ -518,6 +610,41 @@ struct ResolvedCover {
     bool preserveAspect = false;
 };
 
+inline std::vector<ResolvedCover> collectResolvedCoversFromIndex(
+    const std::vector<std::string>& titleIds,
+    const std::shared_ptr<const std::vector<CatalogEntry>>& entriesPtr,
+    const std::unordered_map<std::string, size_t>& resolvedIndices,
+    GameMetadataService* metadata,
+    size_t maxCount = 4) {
+    std::vector<ResolvedCover> covers;
+    if (!metadata || !entriesPtr || maxCount == 0)
+        return covers;
+    const auto& entries = *entriesPtr;
+    covers.reserve(std::min(maxCount, titleIds.size()));
+    std::unordered_set<std::string> seenUrls;
+    for (const auto& rawTid : titleIds) {
+        if (covers.size() >= maxCount)
+            break;
+        const std::string tid = UserCollectionsService::normalizeTitleId(rawTid);
+        if (tid.empty())
+            continue;
+        auto it = resolvedIndices.find(tid);
+        if (it == resolvedIndices.end() || it->second >= entries.size())
+            continue;
+        const CatalogEntry& entry = entries[it->second];
+        const GameMetadata* meta = metadata->findByInfoHash(
+            entry.infoHash, entry.titleId);
+        const CatalogRowPresentation rowPres =
+            resolveCatalogRow(entry, meta);
+        const auto& poster = entry.posterUrl;
+        const auto& url = poster.empty() ? rowPres.iconUrl : poster;
+        if (url.empty() || !seenUrls.insert(url).second)
+            continue;
+        covers.push_back({url, !poster.empty() || rowPres.iconPreserveAspect});
+    }
+    return covers;
+}
+
 inline std::vector<ResolvedCover> collectResolvedCovers(
     const std::vector<std::string>& titleIds,
     const std::unordered_map<std::string, CatalogEntry>& resolvedEntries,
@@ -768,6 +895,13 @@ public:
                 [this] { showQr(); });
             actionsRow->addView(qrBtn_);
             actionButtons_.push_back(qrBtn_);
+
+            reportBtn_ = collections_detail::makeCompactButton(
+                tr("pipensx/collections/report_short"),
+                &brls::BUTTONSTYLE_DEFAULT,
+                [this] { openReportSheet(); });
+            actionsRow->addView(reportBtn_);
+            actionButtons_.push_back(reportBtn_);
         } else {
             editBtn_ = collections_detail::makeCompactButton(
                 tr("pipensx/collections/edit_short"),
@@ -796,6 +930,13 @@ public:
                 [this] { showQr(); });
             actionsRow->addView(qrBtn_);
             actionButtons_.push_back(qrBtn_);
+
+            reportBtn_ = collections_detail::makeCompactButton(
+                tr("pipensx/collections/report_short"),
+                &brls::BUTTONSTYLE_DEFAULT,
+                [this] { openReportSheet(); });
+            actionsRow->addView(reportBtn_);
+            actionButtons_.push_back(reportBtn_);
 
             exportBtn_ = collections_detail::makeCompactButton(
                 tr("pipensx/collections/export_sd_short"),
@@ -868,6 +1009,10 @@ private:
         if (likeBtn_) {
             likeBtn_->setState(busy ? brls::ButtonState::DISABLED
                                     : brls::ButtonState::ENABLED);
+        }
+        if (reportBtn_) {
+            reportBtn_->setState(busy ? brls::ButtonState::DISABLED
+                                      : brls::ButtonState::ENABLED);
         }
         if (publishBtn_) {
             publishBtn_->setState(busy ? brls::ButtonState::DISABLED
@@ -1468,6 +1613,57 @@ private:
         notifyChanged();
     }
 
+    void openReportSheet() {
+        if (!ctx_.userCollections || !isCommunity_ || networkBusy_)
+            return;
+        const std::vector<std::string> reasons = {
+            "spam", "offensive", "links", "broken"
+        };
+        const std::vector<std::string> labels = {
+            tr("pipensx/collections/report_reason_spam"),
+            tr("pipensx/collections/report_reason_offensive"),
+            tr("pipensx/collections/report_reason_links"),
+            tr("pipensx/collections/report_reason_broken"),
+        };
+        auto* sheet = new collections_detail::ActionSheetActivity(
+            tr("pipensx/collections/report_title"), labels,
+            [this, alive = alive_, reasons](int index) {
+                if (!alive->load() || index < 0 ||
+                    static_cast<size_t>(index) >= reasons.size()) {
+                    return;
+                }
+                reportAsync(reasons[static_cast<size_t>(index)]);
+            });
+        brls::Application::pushActivity(sheet);
+    }
+
+    void reportAsync(const std::string& reason) {
+        if (!ctx_.userCollections || !isCommunity_ || networkBusy_)
+            return;
+        setBusy(true, tr("pipensx/collections/reporting"));
+        const std::string proxy = currentProxyUrl();
+        const std::string id = collectionId_;
+        UserCollectionsService* cols = ctx_.userCollections;
+        auto alive = alive_;
+        brls::async([this, alive, cols, id, reason, proxy] {
+            std::string err;
+            bool alreadyReported = false;
+            const bool ok = cols->reportCommunityCollection(
+                id, reason, proxy, err, &alreadyReported);
+            brls::sync([this, alive, ok, alreadyReported, err] {
+                if (!alive->load())
+                    return;
+                setBusy(false, ok ? "" : formatCollectionError(err));
+                brls::Application::notify(
+                    ok ? tr(alreadyReported
+                                ? "pipensx/collections/report_already"
+                                : "pipensx/collections/report_sent")
+                       : tr("pipensx/collections/action_failed",
+                            formatCollectionError(err)));
+            });
+        });
+    }
+
     void showQr() {
         if (!ctx_.userCollections)
             return;
@@ -1728,6 +1924,7 @@ private:
     brls::Button* publishBtn_ = nullptr;
     brls::Button* unpublishBtn_ = nullptr;
     brls::Button* qrBtn_ = nullptr;
+    brls::Button* reportBtn_ = nullptr;
     brls::Button* exportBtn_ = nullptr;
     brls::Button* deleteBtn_ = nullptr;
     std::vector<brls::Button*> actionButtons_;
@@ -1998,20 +2195,16 @@ private:
         updateStatusLabel();
     }
 
-    void ensureTabCatalogCache(const std::vector<CommunityCollection>& communities,
-                               const std::vector<UserCollection>& locals) {
+    void ensureVisibleCatalogCache(const std::vector<std::string>& wantedTitleIds) {
         const uint64_t catGen = ctx_.catalog ? ctx_.catalog->generation() : 0;
         const uint64_t colGen = ctx_.userCollections ? ctx_.userCollections->generation() : 0;
-        if (cacheValid_ && cacheCatalogGen_ == catGen && cacheColGen_ == colGen)
+        if (cacheValid_ && cacheCatalogGen_ == catGen && cacheColGen_ == colGen &&
+            cachedWantedTitleIds_ == wantedTitleIds) {
             return;
-
-        std::vector<std::string> allWanted;
-        for (const auto& c : communities)
-            allWanted.insert(allWanted.end(), c.titleIds.begin(), c.titleIds.end());
-        for (const auto& c : locals)
-            allWanted.insert(allWanted.end(), c.titleIds.begin(), c.titleIds.end());
-        resolvedEntries_ = collections_detail::buildTitleIdLookup(
-            ctx_.catalog, allWanted);
+        }
+        resolvedEntryIndices_ = collections_detail::buildTitleIdIndexLookup(
+            ctx_.catalog, wantedTitleIds, cachedCatalogEntries_);
+        cachedWantedTitleIds_ = wantedTitleIds;
         cacheCatalogGen_ = catGen;
         cacheColGen_ = colGen;
         cacheValid_ = true;
@@ -2084,8 +2277,8 @@ private:
         constexpr size_t columns = 6;
         constexpr float height = 125.0f;
         constexpr float gap = 8.0f;
-        const auto covers = collections_detail::collectResolvedCovers(
-            titleIds, resolvedEntries_, ctx_.metadata, columns);
+        const auto covers = collections_detail::collectResolvedCoversFromIndex(
+            titleIds, cachedCatalogEntries_, resolvedEntryIndices_, ctx_.metadata, columns);
         if (covers.empty()) {
             auto* empty = collections_detail::makeEmptyArtworkPanel(height, 10.0f, 30.0f);
             empty->setMarginBottom(8.0f);
@@ -2397,9 +2590,9 @@ private:
                                    const std::string& author) {
         if (queryLower.empty())
             return true;
-        return storefront::lowerAscii(title).find(queryLower) != std::string::npos ||
-               storefront::lowerAscii(desc).find(queryLower) != std::string::npos ||
-               storefront::lowerAscii(author).find(queryLower) != std::string::npos;
+        return collections_detail::lowerUtf8Basic(title).find(queryLower) != std::string::npos ||
+               collections_detail::lowerUtf8Basic(desc).find(queryLower) != std::string::npos ||
+               collections_detail::lowerUtf8Basic(author).find(queryLower) != std::string::npos;
     }
 
     void rebuildList() {
@@ -2420,7 +2613,6 @@ private:
         auto communities = ctx_.userCollections->listCommunity();
         auto locals = ctx_.userCollections->listLocal();
         observedGeneration_ = ctx_.userCollections->generation();
-        ensureTabCatalogCache(communities, locals);
 
         if (sortBtn_) {
             sortBtn_->setText(
@@ -2444,9 +2636,10 @@ private:
         communityBtn_->setStyle(showLocal_ ? &brls::BUTTONSTYLE_DEFAULT : &brls::BUTTONSTYLE_PRIMARY);
         localBtn_->setStyle(showLocal_ ? &brls::BUTTONSTYLE_PRIMARY : &brls::BUTTONSTYLE_DEFAULT);
 
-        const std::string queryLower = storefront::lowerAscii(searchQuery_);
+        const std::string queryLower = collections_detail::lowerUtf8Basic(searchQuery_);
         size_t totalMatching = 0;
 
+        constexpr size_t kMaxCoverScanPerCard = 16;
         if (!showLocal_) {
             if (sortNewest_) {
                 std::sort(communities.begin(), communities.end(),
@@ -2485,6 +2678,15 @@ private:
                 }
             } else {
                 const size_t showCount = std::min(filtered.size(), visibleLimit_);
+                std::vector<std::string> visibleWanted;
+                visibleWanted.reserve(showCount * 8);
+                for (size_t i = 0; i < showCount; ++i) {
+                    const auto& tids = filtered[i].titleIds;
+                    const size_t take = std::min(tids.size(), kMaxCoverScanPerCard);
+                    visibleWanted.insert(visibleWanted.end(), tids.begin(), tids.begin() + take);
+                }
+                ensureVisibleCatalogCache(visibleWanted);
+
                 std::vector<std::pair<std::string, collections_detail::StorefrontCard*>> items;
                 items.reserve(showCount);
                 for (size_t i = 0; i < showCount; ++i) {
@@ -2525,6 +2727,15 @@ private:
                 }
             } else {
                 const size_t showCount = std::min(filtered.size(), visibleLimit_);
+                std::vector<std::string> visibleWanted;
+                visibleWanted.reserve(showCount * 8);
+                for (size_t i = 0; i < showCount; ++i) {
+                    const auto& tids = filtered[i].titleIds;
+                    const size_t take = std::min(tids.size(), kMaxCoverScanPerCard);
+                    visibleWanted.insert(visibleWanted.end(), tids.begin(), tids.begin() + take);
+                }
+                ensureVisibleCatalogCache(visibleWanted);
+
                 std::vector<std::pair<std::string, collections_detail::StorefrontCard*>> items;
                 items.reserve(showCount);
                 for (size_t i = 0; i < showCount; ++i) {
@@ -2689,11 +2900,15 @@ private:
                 });
             };
             const bool ok = cols->refreshCommunityIndex(proxy, err, onProgress);
+            const auto source = cols->lastRefreshSource();
             const bool usedFallback = cols->lastRefreshUsedFallback();
-            brls::sync([this, alive, settings, ok, usedFallback, err, silent] {
+            brls::sync([this, alive, settings, ok, source, usedFallback, err, silent] {
                 if (!alive->load())
                     return;
-                if (ok && !usedFallback && settings) {
+                const bool fetchedFresh =
+                    ok && source != CommunityRefreshSource::CacheOnly &&
+                    source != CommunityRefreshSource::None;
+                if (fetchedFresh && settings) {
                     AppSettingsData values = settings->get();
                     values.lastCollectionsRefreshWallSec =
                         static_cast<uint64_t>(time(nullptr));
@@ -2744,7 +2959,9 @@ private:
     bool cacheValid_ = false;
     uint64_t cacheCatalogGen_ = 0;
     uint64_t cacheColGen_ = 0;
-    std::unordered_map<std::string, CatalogEntry> resolvedEntries_;
+    std::vector<std::string> cachedWantedTitleIds_;
+    std::shared_ptr<const std::vector<CatalogEntry>> cachedCatalogEntries_;
+    std::unordered_map<std::string, size_t> resolvedEntryIndices_;
 };
 
 } // namespace pipensx::ui

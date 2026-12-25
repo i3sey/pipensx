@@ -185,7 +185,15 @@ export default {
     }
 
     if (request.method === "OPTIONS") {
-      return jsonResponse({ ok: true }, 204, corsOrigin);
+      return new Response(null, {
+        status: 204,
+        headers: {
+          "Access-Control-Allow-Methods": "POST, OPTIONS",
+          "Access-Control-Allow-Headers": "Content-Type",
+          "Access-Control-Allow-Origin": corsOrigin,
+          Vary: "Origin"
+        }
+      });
     }
 
     if (request.method !== "POST") {

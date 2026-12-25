@@ -1,5 +1,6 @@
 #include "app/catalog_presentation.hpp"
 #include "app/catalog_service.hpp"
+#include "app/catalog_urls.hpp"
 #include "app/favorites_service.hpp"
 #include "app/identity_service.hpp"
 #include "app/user_collections_service.hpp"
@@ -1175,6 +1176,79 @@ void testScaleHardeningAndNoWorkerStorm(const std::string& dir) {
     assert(svc.lastRefreshSource() == CommunityRefreshSource::Mirror);
     assert(svc.communityGeneratedAt() == gitlabGenAt);
     assert(svc.listCommunity()[0].id == "mirror-healed-01");
+
+    // 5. Official pubkey collections stay pinned ahead of newer / more-liked user collections.
+    failJsDelivr = false;
+    cdnGenAt = nowSec - 120;
+    cdnCollections = Json::array({
+        makeCollectionObj("user-fresh-0001", "User Fresh", 50, cdnGenAt),
+        Json{
+            {"id", "official-zelda-0001"},
+            {"title", "Official Zelda"},
+            {"description", "Curated"},
+            {"author", "pipensx"},
+            {"pubkey", kCommunityCollectionsOfficialPubkey},
+            {"title_ids", Json::array({"0100000000010000"})},
+            {"notes", Json::object()},
+            {"likes", 0},
+            {"created_at", cdnGenAt - 10000},
+            {"updated_at", cdnGenAt - 10000}
+        }
+    });
+    assert(svc.refreshCommunityIndex("", err));
+    const auto ranked = svc.listCommunity();
+    assert(ranked.size() == 2);
+    assert(ranked[0].id == "official-zelda-0001");
+    assert(ranked[1].id == "user-fresh-0001");
+
+    // 6. unpublishCollection() clears local published state when server returns 404
+    //    (e.g. collection was removed by moderation).
+    auto modCol = svc.createLocal(
+        "Mod Deleted Test", "Desc", "Alice", {"0100000000010000"}, err);
+    assert(modCol.has_value());
+    assert(svc.publishCollection(modCol->id, "", err));
+    assert(svc.findLocal(modCol->id)->published);
+    svc.setHttpTransport([](const UserCollectionsService::HttpRequest& req) {
+        UserCollectionsService::HttpResult res;
+        if (req.method == "DELETE") {
+            res.status = 404;
+            res.body = R"({"error":"not_found","message":"Collection not found."})";
+            return res;
+        }
+        res.status = 500;
+        return res;
+    });
+    assert(svc.unpublishCollection(modCol->id, "", err));
+    const auto afterModDel = svc.findLocal(modCol->id);
+    assert(afterModDel.has_value());
+    assert(!afterModDel->published);
+    assert(afterModDel->remoteId.empty());
+
+    // 7. reportCommunityCollection() validates reason, signs POST /v1/collections/:id/report,
+    //    and reports already_reported idempotently.
+    assert(!svc.reportCommunityCollection("official-zelda-0001", "bogus", "", err));
+    int reportCalls = 0;
+    svc.setHttpTransport([&](const UserCollectionsService::HttpRequest& req) {
+        UserCollectionsService::HttpResult res;
+        if (req.method == "POST" && req.url.find("/v1/collections/official-zelda-0001/report") != std::string::npos) {
+            assert(verifyRequestSignature(req, "/v1/collections/official-zelda-0001/report"));
+            const Json b = Json::parse(req.body);
+            assert(b["reason"] == "spam");
+            ++reportCalls;
+            res.status = 200;
+            res.body = reportCalls == 1
+                ? R"({"ok":true,"id":"official-zelda-0001","reported":true,"already_reported":false,"reports":1})"
+                : R"({"ok":true,"id":"official-zelda-0001","reported":true,"already_reported":true,"reports":1})";
+            return res;
+        }
+        res.status = 404;
+        return res;
+    });
+    bool alreadyReported = false;
+    assert(svc.reportCommunityCollection("official-zelda-0001", "spam", "", err, &alreadyReported));
+    assert(!alreadyReported);
+    assert(svc.reportCommunityCollection("official-zelda-0001", "spam", "", err, &alreadyReported));
+    assert(alreadyReported);
 }
 
 } // namespace

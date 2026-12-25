@@ -15,6 +15,8 @@ import {
   MAX_INDEX_BYTES,
   INDEX_S_MAXAGE_SEC,
   RATE_LIMITS,
+  deriveTelegramWebhookSecret,
+  formatTelegramReportText,
 } from "../src/index.js";
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
@@ -1149,6 +1151,354 @@ test("handleLike does not purge index cache and index Cache-Control uses 600s s-
     assert.equal(res.status, 200);
     assert.equal(cache.size(), 0);
   } finally {
+    db.close();
+  }
+});
+
+test("GET /v1/collections caches responses and rate-limits uncached search queries", async () => {
+  const db = createMockD1();
+  const env = { DB: db };
+  const cache = createMockCache();
+  const ctx = { waitUntil() {} };
+  const now = 1766500000;
+
+  try {
+    const alice = await generateIdentity();
+    let res = await handleRequest(
+      await signedRequest(alice, "POST", "/v1/collections", {
+        id: "search-guard-001",
+        title: "Search Guard List",
+        author: "Alice",
+        title_ids: ["0100000000010000"],
+      }, { timestamp: now }),
+      env,
+      ctx,
+      { nowSec: now, cache }
+    );
+    assert.equal(res.status, 201);
+
+    // Repeated identical GET /v1/collections hits edge cache without extra D1 scans
+    res = await handleRequest(
+      new Request("https://collections.test/v1/collections?sort=popular&limit=10&offset=0"),
+      env,
+      ctx,
+      { nowSec: now + 1, cache }
+    );
+    assert.equal(res.status, 200);
+    assert.equal(cache.size(), 1);
+    const body1 = await res.json();
+    assert.equal(body1.total, 1);
+
+    // Unique uncached search queries from the same IP hit the search rate limit (60/hr)
+    for (let i = 0; i < RATE_LIMITS.search.ip; i++) {
+      res = await handleRequest(
+        new Request(`https://collections.test/v1/collections?q=probe${i}`, {
+          headers: { "CF-Connecting-IP": "198.51.100.77" },
+        }),
+        env,
+        ctx,
+        { nowSec: now + 2, cache }
+      );
+      assert.equal(res.status, 200);
+    }
+    res = await handleRequest(
+      new Request("https://collections.test/v1/collections?q=probe-overflow", {
+        headers: { "CF-Connecting-IP": "198.51.100.77" },
+      }),
+      env,
+      ctx,
+      { nowSec: now + 2, cache }
+    );
+    assert.equal(res.status, 429);
+    assert.equal((await res.json()).error, "rate_limited");
+  } finally {
+    db.close();
+  }
+});
+
+test("POST /v1/collections/:id/report records reports, is idempotent, and auto-hides non-official only", async () => {
+  const db = createMockD1();
+  const official = await generateIdentity();
+  const alice = await generateIdentity();
+  const env = { DB: db, OFFICIAL_PUBKEYS: official.pubkey, AUTO_HIDE_REPORT_THRESHOLD: "3" };
+  const cache = createMockCache();
+  const ctx = { waitUntil() {} };
+  const now = 1766600000;
+
+  try {
+    // Publish one official and one user collection
+    let res = await handleRequest(
+      await signedRequest(official, "POST", "/v1/collections", {
+        id: "official-picks-01",
+        title: "Official Picks",
+        author: "pipensx",
+        title_ids: ["0100000000010000"],
+      }, { timestamp: now }),
+      env,
+      ctx,
+      { nowSec: now, cache }
+    );
+    assert.equal(res.status, 201);
+
+    res = await handleRequest(
+      await signedRequest(alice, "POST", "/v1/collections", {
+        id: "user-spam-01",
+        title: "User Spam",
+        author: "Alice",
+        title_ids: ["0100000000010000"],
+      }, { timestamp: now }),
+      env,
+      ctx,
+      { nowSec: now, cache }
+    );
+    assert.equal(res.status, 201);
+
+    const r1 = await generateIdentity();
+    const r2 = await generateIdentity();
+    const r3 = await generateIdentity();
+
+    // Invalid reason rejected with 400
+    res = await handleRequest(
+      await signedRequest(r1, "POST", "/v1/collections/user-spam-01/report", { reason: "invalid_reason" }, { timestamp: now + 1 }),
+      env,
+      ctx,
+      { nowSec: now + 1, cache }
+    );
+    assert.equal(res.status, 400);
+    assert.equal((await res.json()).error, "invalid_reason");
+
+    // First report succeeds
+    res = await handleRequest(
+      await signedRequest(r1, "POST", "/v1/collections/user-spam-01/report", { reason: "spam" }, { timestamp: now + 2 }),
+      env,
+      ctx,
+      { nowSec: now + 2, cache }
+    );
+    assert.equal(res.status, 200);
+    assert.deepEqual(await res.json(), {
+      ok: true,
+      id: "user-spam-01",
+      reported: true,
+      already_reported: false,
+      reports: 1,
+      auto_hidden: false,
+    });
+
+    // Duplicate report from same pubkey is idempotent and does not increment count
+    res = await handleRequest(
+      await signedRequest(r1, "POST", "/v1/collections/user-spam-01/report", { reason: "offensive" }, { timestamp: now + 3 }),
+      env,
+      ctx,
+      { nowSec: now + 3, cache }
+    );
+    assert.equal(res.status, 200);
+    assert.deepEqual(await res.json(), {
+      ok: true,
+      id: "user-spam-01",
+      reported: true,
+      already_reported: true,
+      reports: 1,
+      auto_hidden: false,
+    });
+
+    // 2nd and 3rd unique reporters trigger auto-hide for non-official collection
+    res = await handleRequest(
+      await signedRequest(r2, "POST", "/v1/collections/user-spam-01/report", { reason: "links" }, { timestamp: now + 4 }),
+      env,
+      ctx,
+      { nowSec: now + 4, cache }
+    );
+    assert.equal(res.status, 200);
+    assert.equal((await res.json()).auto_hidden, false);
+
+    res = await handleRequest(
+      await signedRequest(r3, "POST", "/v1/collections/user-spam-01/report", { reason: "broken" }, { timestamp: now + 5 }),
+      env,
+      ctx,
+      { nowSec: now + 5, cache }
+    );
+    assert.equal(res.status, 200);
+    assert.deepEqual(await res.json(), {
+      ok: true,
+      id: "user-spam-01",
+      reported: true,
+      already_reported: false,
+      reports: 3,
+      auto_hidden: true,
+    });
+
+    // Hidden user collection no longer appears in GET /v1/collections/:id
+    res = await handleRequest(new Request("https://collections.test/v1/collections/user-spam-01"), env, ctx, { nowSec: now + 6 });
+    assert.equal(res.status, 404);
+
+    // Official collection accepts reports but NEVER auto-hides even at threshold
+    for (const [idx, reporter] of [r1, r2, r3].entries()) {
+      res = await handleRequest(
+        await signedRequest(reporter, "POST", "/v1/collections/official-picks-01/report", { reason: "broken" }, { timestamp: now + 10 + idx }),
+        env,
+        ctx,
+        { nowSec: now + 10 + idx, cache }
+      );
+      assert.equal(res.status, 200);
+      const data = await res.json();
+      assert.equal(data.auto_hidden, false);
+      assert.equal(data.reports, idx + 1);
+    }
+    res = await handleRequest(new Request("https://collections.test/v1/collections/official-picks-01"), env, ctx, { nowSec: now + 20 });
+    assert.equal(res.status, 200);
+  } finally {
+    db.close();
+  }
+});
+
+test("Telegram report formatting and webhook moderation buttons (hide/unhide/keep/ban)", async () => {
+  const db = createMockD1();
+  const official = await generateIdentity();
+  const alice = await generateIdentity();
+  const env = {
+    DB: db,
+    OFFICIAL_PUBKEYS: official.pubkey,
+    TELEGRAM_BOT_TOKEN: "123456:TEST_TOKEN",
+    TELEGRAM_CHAT_ID: "987654321",
+  };
+  const cache = createMockCache();
+  const ctx = { waitUntil() {} };
+  const now = 1766700000;
+
+  const formatted = formatTelegramReportText({
+    id: "bad-col-01",
+    title: "Bad List",
+    description: "Collection description text",
+    author: "Alice",
+    authorPubkey: alice.pubkey,
+    titleIds: ["0100000000010000", "01006a800016e000"],
+    notes: { "0100000000010000": "Game note here" },
+    reporterPubkey: official.pubkey,
+    reason: "offensive",
+    reports: 1,
+    isOfficial: false,
+    autoHidden: false,
+  });
+  assert.ok(formatted.includes("Collection description text"));
+  assert.ok(formatted.includes("0100000000010000 — «Game note here»"));
+  assert.ok(formatted.includes("01006a800016e000"));
+
+  const origFetch = globalThis.fetch;
+  globalThis.fetch = async () => new Response(JSON.stringify({ ok: true }), { status: 200 });
+
+  try {
+    let res = await handleRequest(
+      await signedRequest(alice, "POST", "/v1/collections", {
+        id: "mod-test-01",
+        title: "Mod Test",
+        description: "Test desc",
+        author: "Alice",
+        title_ids: ["0100000000010000"],
+      }, { timestamp: now }),
+      env,
+      ctx,
+      { nowSec: now, cache }
+    );
+    assert.equal(res.status, 201);
+
+    const secret = await deriveTelegramWebhookSecret(env);
+
+    // Wrong secret rejected
+    res = await handleRequest(
+      new Request("https://collections.test/v1/telegram/webhook", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "X-Telegram-Bot-Api-Secret-Token": "wrong" },
+        body: JSON.stringify({}),
+      }),
+      env,
+      ctx,
+      { nowSec: now + 1, cache }
+    );
+    assert.equal(res.status, 401);
+
+    // Wrong chat ID rejected
+    res = await handleRequest(
+      new Request("https://collections.test/v1/telegram/webhook", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "X-Telegram-Bot-Api-Secret-Token": secret },
+        body: JSON.stringify({
+          callback_query: { id: "cq0", data: "h:mod-test-01", message: { message_id: 1, text: "x", chat: { id: 11111 } } },
+        }),
+      }),
+      env,
+      ctx,
+      { nowSec: now + 1, cache }
+    );
+    assert.equal(res.status, 403);
+
+    // Hide collection
+    res = await handleRequest(
+      new Request("https://collections.test/v1/telegram/webhook", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "X-Telegram-Bot-Api-Secret-Token": secret },
+        body: JSON.stringify({
+          callback_query: { id: "cq1", data: "h:mod-test-01", message: { message_id: 10, text: "Report", chat: { id: 987654321 } } },
+        }),
+      }),
+      env,
+      ctx,
+      { nowSec: now + 2, cache }
+    );
+    assert.equal(res.status, 200);
+    assert.equal((await res.json()).action, "hide");
+    res = await handleRequest(new Request("https://collections.test/v1/collections/mod-test-01"), env, ctx, { nowSec: now + 3 });
+    assert.equal(res.status, 404);
+
+    // Unhide collection
+    res = await handleRequest(
+      new Request("https://collections.test/v1/telegram/webhook", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "X-Telegram-Bot-Api-Secret-Token": secret },
+        body: JSON.stringify({
+          callback_query: { id: "cq2", data: "u:mod-test-01", message: { message_id: 10, text: "Report", chat: { id: 987654321 } } },
+        }),
+      }),
+      env,
+      ctx,
+      { nowSec: now + 4, cache }
+    );
+    assert.equal(res.status, 200);
+    res = await handleRequest(new Request("https://collections.test/v1/collections/mod-test-01"), env, ctx, { nowSec: now + 5 });
+    assert.equal(res.status, 200);
+
+    // Ban author hides collection and blocks future publishes
+    res = await handleRequest(
+      new Request("https://collections.test/v1/telegram/webhook", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "X-Telegram-Bot-Api-Secret-Token": secret },
+        body: JSON.stringify({
+          callback_query: { id: "cq3", data: "b:mod-test-01", message: { message_id: 10, text: "Report", chat: { id: 987654321 } } },
+        }),
+      }),
+      env,
+      ctx,
+      { nowSec: now + 6, cache }
+    );
+    assert.equal(res.status, 200);
+    assert.equal((await res.json()).action, "ban");
+    res = await handleRequest(new Request("https://collections.test/v1/collections/mod-test-01"), env, ctx, { nowSec: now + 7 });
+    assert.equal(res.status, 404);
+
+    res = await handleRequest(
+      await signedRequest(alice, "POST", "/v1/collections", {
+        id: "mod-test-02",
+        title: "After Ban",
+        author: "Alice",
+        title_ids: ["0100000000010000"],
+      }, { timestamp: now + 8 }),
+      env,
+      ctx,
+      { nowSec: now + 8, cache }
+    );
+    assert.equal(res.status, 403);
+    assert.equal((await res.json()).error, "banned");
+  } finally {
+    globalThis.fetch = origFetch;
     db.close();
   }
 });

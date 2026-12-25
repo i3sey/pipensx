@@ -95,6 +95,8 @@ inline constexpr char kCommunityCollectionsRawGitHubUrl[] =
 inline constexpr char kCommunityCollectionsMirrorUrl[] =
     "https://gitlab.com/api/v4/projects/88330126/packages/generic/"
     "community-collections/latest/index.json";
+inline constexpr char kCommunityCollectionsOfficialPubkey[] =
+    "ff2d19d2ee60ef440ab4e43cb1243d876b113a405bda65170be4cd2977eb3378";
 
 inline std::string langegenCatalogFile(const std::string& url) {
     if (url.rfind(kCatalogCollectionBaseUrl, 0) != 0)

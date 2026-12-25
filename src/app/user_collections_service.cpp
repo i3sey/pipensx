@@ -498,6 +498,10 @@ bool parseCommunityIndexJson(const std::string& rawJson,
 void sortCommunityCollections(std::vector<CommunityCollection>& list) {
     std::sort(list.begin(), list.end(),
               [](const CommunityCollection& a, const CommunityCollection& b) {
+                  const bool aOff = UserCollectionsService::isOfficialPubkey(a.pubkey);
+                  const bool bOff = UserCollectionsService::isOfficialPubkey(b.pubkey);
+                  if (aOff != bOff)
+                      return aOff;
                   if (a.likes != b.likes)
                       return a.likes > b.likes;
                   if (a.updatedAt != b.updatedAt)
@@ -811,6 +815,11 @@ std::string UserCollectionsService::apiBaseUrl() const {
 std::string UserCollectionsService::mirrorUrl() const {
     std::lock_guard<std::mutex> lock(mutex_);
     return mirrorUrl_;
+}
+
+bool UserCollectionsService::isOfficialPubkey(const std::string& pubkey) {
+    return !pubkey.empty() &&
+           lowerAscii(pubkey) == kCommunityCollectionsOfficialPubkey;
 }
 
 bool UserCollectionsService::isValidCollectionId(const std::string& id) {
@@ -2329,7 +2338,9 @@ bool UserCollectionsService::unpublishCollection(const std::string& id,
     const HttpResult res = performSignedRequest("DELETE", apiPath, "", proxyUrl, outError);
     if (!res.error.empty())
         return false;
-    if (res.status < 200 || res.status >= 300) {
+    // If the collection was already removed server-side (e.g. moderation or another device),
+    // treat 404 as already unpublished so the local collection doesn't get stuck published.
+    if (res.status != 404 && (res.status < 200 || res.status >= 300)) {
         outError = extractErrorMessage(res.body, res.status);
         return false;
     }
@@ -2440,6 +2451,47 @@ bool UserCollectionsService::setCommunityLike(const std::string& collectionId,
         }
     }
     ++generation_;
+    return true;
+}
+
+bool UserCollectionsService::reportCommunityCollection(
+    const std::string& collectionId,
+    const std::string& reason,
+    const std::string& proxyUrl,
+    std::string& outError,
+    bool* outAlreadyReported) {
+    outError.clear();
+    if (outAlreadyReported)
+        *outAlreadyReported = false;
+    if (!isValidCollectionId(collectionId)) {
+        outError = "Invalid collection ID.";
+        return false;
+    }
+    const std::string normReason = lowerAscii(trimAsciiSpace(reason));
+    if (normReason != "spam" && normReason != "offensive" &&
+        normReason != "links" && normReason != "broken") {
+        outError = "Invalid report reason.";
+        return false;
+    }
+
+    Json payload = Json::object();
+    payload["reason"] = normReason;
+    const std::string apiPath = "/v1/collections/" + collectionId + "/report";
+    const HttpResult res =
+        performSignedRequest("POST", apiPath, payload.dump(), proxyUrl, outError);
+    if (!res.error.empty())
+        return false;
+    if (res.status < 200 || res.status >= 300) {
+        outError = extractErrorMessage(res.body, res.status);
+        return false;
+    }
+    if (outAlreadyReported) {
+        const Json resp = Json::parse(res.body, nullptr, false);
+        if (resp.is_object() && resp.contains("already_reported") &&
+            resp["already_reported"].is_boolean()) {
+            *outAlreadyReported = resp["already_reported"].get<bool>();
+        }
+    }
     return true;
 }
 

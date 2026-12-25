@@ -33,6 +33,17 @@ CREATE TABLE IF NOT EXISTS collection_likes (
 
 CREATE INDEX IF NOT EXISTS idx_collection_likes_pubkey ON collection_likes(pubkey);
 
+CREATE TABLE IF NOT EXISTS collection_reports (
+  collection_id TEXT NOT NULL,
+  pubkey TEXT NOT NULL,
+  reason TEXT NOT NULL,
+  created_at INTEGER NOT NULL,
+  PRIMARY KEY (collection_id, pubkey),
+  FOREIGN KEY (collection_id) REFERENCES collections(id) ON DELETE CASCADE
+);
+
+CREATE INDEX IF NOT EXISTS idx_collection_reports_created ON collection_reports(created_at);
+
 CREATE TABLE IF NOT EXISTS rate_limits (
   bucket_key TEXT PRIMARY KEY,
   window_start INTEGER NOT NULL,
