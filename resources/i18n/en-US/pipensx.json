@@ -1623,8 +1623,8 @@
   },
   "native_install": {
     "hos_required": "Background installation requires HOS 23.0.0 or later.",
-    "window_offer": "This package needs more memory than the background module has. Install it with pipensx open?",
-    "window_title_mode": "This package needs more memory. Open pipensx in Title Mode and install it in the app.",
+    "window_offer": "This game cannot be installed in the background yet. Install it with pipensx open?",
+    "window_title_mode": "This game cannot be installed in the background yet. Open pipensx in Title Mode and install it in the app.",
     "section_title": "Background install on HOME",
     "enable_toggle": "Use native background install",
     "install_cell": "Install sysmodule",

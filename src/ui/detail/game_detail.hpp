@@ -1578,7 +1578,7 @@ private:
                     refreshButtons();
                     showNativeHandoffStartedDialog(res.updateOnly);
                 } else if (res.windowTooLarge) {
-                    operationMessage_ = res.error;
+                    operationMessage_.clear();
                     refreshButtons();
                     offerForegroundInstall([this, alive] {
                         if (alive->load()) launchUltraNx(false);
@@ -1713,7 +1713,7 @@ private:
                     refreshButtons();
                     showNativeHandoffStartedDialog(res.updateOnly);
                 } else if (res.windowTooLarge) {
-                    operationMessage_ = res.error;
+                    operationMessage_.clear();
                     refreshButtons();
                     offerForegroundInstall([this, alive] {
                         if (alive->load()) startInstall(false);

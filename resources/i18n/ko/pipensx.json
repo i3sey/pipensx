@@ -1623,8 +1623,8 @@
   },
   "native_install": {
     "hos_required": "백그라운드 설치에는 HOS 23.0.0 이상이 필요합니다.",
-    "window_offer": "백그라운드 모듈의 메모리가 부족합니다. pipensx를 열어 둔 채 설치할까요?",
-    "window_title_mode": "더 많은 메모리가 필요합니다. Title Mode에서 pipensx를 열고 앱에서 설치하세요.",
+    "window_offer": "이 게임은 아직 백그라운드에서 설치할 수 없습니다. pipensx를 열어 둔 채 설치할까요?",
+    "window_title_mode": "이 게임은 아직 백그라운드에서 설치할 수 없습니다. Title Mode에서 pipensx를 열고 앱에서 설치하세요.",
     "section_title": "HOME 백그라운드 설치",
     "enable_toggle": "네이티브 백그라운드 설치 사용",
     "install_cell": "시스템 모듈 설치",

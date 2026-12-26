@@ -1623,8 +1623,8 @@
   },
   "native_install": {
     "hos_required": "L’installation en arrière-plan nécessite HOS 23.0.0 ou ultérieur.",
-    "window_offer": "Le module en arrière-plan manque de mémoire pour ce paquet. L’installer en gardant pipensx ouvert ?",
-    "window_title_mode": "Ce paquet nécessite plus de mémoire. Ouvrez pipensx en Title Mode et installez-le dans l’application.",
+    "window_offer": "Ce jeu ne peut pas encore être installé en arrière-plan. L’installer en gardant pipensx ouvert ?",
+    "window_title_mode": "Ce jeu ne peut pas encore être installé en arrière-plan. Ouvrez pipensx en Title Mode et installez-le dans l’application.",
     "section_title": "Installation en arrière-plan sur HOME",
     "enable_toggle": "Utiliser l'installation native en arrière-plan",
     "install_cell": "Installer le module système",

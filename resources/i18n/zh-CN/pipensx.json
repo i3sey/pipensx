@@ -1623,8 +1623,8 @@
   },
   "native_install": {
     "hos_required": "后台安装需要 HOS 23.0.0 或更高版本。",
-    "window_offer": "后台模块内存不足，无法安装此软件包。要保持 pipensx 打开并安装吗？",
-    "window_title_mode": "此软件包需要更多内存。请在 Title Mode 下打开 pipensx 并在应用内安装。",
+    "window_offer": "此游戏暂不支持后台安装。要保持 pipensx 打开并安装吗？",
+    "window_title_mode": "此游戏暂不支持后台安装。请在 Title Mode 下打开 pipensx 并在应用内安装。",
     "section_title": "HOME 后台安装",
     "enable_toggle": "启用原生后台安装",
     "install_cell": "安装系统模块",

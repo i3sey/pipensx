@@ -1623,8 +1623,8 @@
   },
   "native_install": {
     "hos_required": "A instalação em segundo plano requer HOS 23.0.0 ou superior.",
-    "window_offer": "O módulo em segundo plano não tem memória suficiente para este pacote. Instalar com o pipensx aberto?",
-    "window_title_mode": "É preciso mais memória. Abra o pipensx em Title Mode e instale o pacote no aplicativo.",
+    "window_offer": "Ainda não é possível instalar este jogo em segundo plano. Instalar com o pipensx aberto?",
+    "window_title_mode": "Ainda não é possível instalar este jogo em segundo plano. Abra o pipensx em Title Mode e instale-o no aplicativo.",
     "section_title": "Instalação em segundo plano na HOME",
     "enable_toggle": "Usar instalação nativa em segundo plano",
     "install_cell": "Instalar módulo do sistema",

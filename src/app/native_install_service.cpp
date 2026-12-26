@@ -1929,13 +1929,13 @@ bool NativeInstallService::checkPackages(NativeHandoffResult& result) const {
         req.timeoutSeconds = 60;
 
         NativeHttpResponse resp;
-        for (int attempt = 0; attempt < 2; ++attempt) {
+        for (int attempt = 0; attempt < 3; ++attempt) {
             resp = NativeHttpResponse{};
             error.clear();
             if (http_(req, resp, error))
                 break;
-            if (attempt == 0)
-                std::this_thread::sleep_for(std::chrono::milliseconds(200));
+            if (attempt < 2)
+                std::this_thread::sleep_for(std::chrono::milliseconds(300 * (attempt + 1)));
         }
         if (!error.empty())
             return false;

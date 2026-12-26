@@ -1623,8 +1623,8 @@
   },
   "native_install": {
     "hos_required": "L’installazione in background richiede HOS 23.0.0 o successivo.",
-    "window_offer": "Il modulo in background non ha memoria sufficiente per questo pacchetto. Installarlo con pipensx aperto?",
-    "window_title_mode": "Serve più memoria. Apri pipensx in Title Mode e installa il pacchetto nell’app.",
+    "window_offer": "Per ora questo gioco non può essere installato in background. Installarlo con pipensx aperto?",
+    "window_title_mode": "Per ora questo gioco non può essere installato in background. Apri pipensx in Title Mode e installalo nell’app.",
     "section_title": "Installazione in background su HOME",
     "enable_toggle": "Usa installazione nativa in background",
     "install_cell": "Installa modulo di sistema",

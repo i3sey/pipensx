@@ -164,8 +164,16 @@ NczResult pkg_check_ncz(const PkgSession *s, const TsConfig *cfg) {
             if (!ts_http_range_fetch(cfg, s->play_path, meta.stream_abs_offset,
                                      len, header, &got) || got != len)
                 result = NCZ_INVALID;
-            else
+            else {
                 result = ncz_check_frame(header, len);
+                if (result != NCZ_OK) {
+                    ZSTD_frameHeader fh;
+                    unsigned long long win =
+                        ZSTD_getFrameHeader(&fh, header, len) == 0 ? (unsigned long long)fh.windowSize : 0ULL;
+                    sys_log("[pkg] NCZ %s frame rejected result=%d window=%llu B\n",
+                            e->cid, (int)result, win);
+                }
+            }
         }
         pkg_free_nca_meta(&meta);
         if (result != NCZ_OK) return result;

@@ -577,6 +577,8 @@ static void handle_pipensx_task(mbedtls_ssl_context *ssl, const TsConfig *cfg,
     free(entry);
     NczResult result = prepared ? pkg_check_ncz(session, cfg) : NCZ_INVALID;
     if (result != NCZ_OK) {
+        sys_log("[nim] task/check tid=%s rejected prepared=%d result=%d\n",
+                tid, (int)prepared, (int)result);
         if (session) pkg_session_close(session);
         free(session);
         if (result == NCZ_TOO_LARGE)
@@ -585,6 +587,8 @@ static void handle_pipensx_task(mbedtls_ssl_context *ssl, const TsConfig *cfg,
             send_json(ssl, 502, "{\"ok\":false,\"error\":\"Invalid or incomplete package metadata\"}", is_head);
         return;
     }
+    sys_log("[nim] task/check tid=%s ok cnmt=%zu tik=%d\n",
+            tid, session->cnmt_size, (int)(session->tik_buf && session->tik_size));
     size_t cnmt_sz = session->cnmt_size;
     bool has_tik = session->tik_buf && session->tik_size;
     uint32_t req_sys_ver = session->required_system_version;
@@ -1547,9 +1551,15 @@ bool nim_server_run(volatile bool *running) {
 
         bool sock_bad = (pr < 0 && errno != EINTR) ||
                         (pfd.revents & (POLLERR | POLLHUP | POLLNVAL));
+        bool has_client = (pr > 0) && (pfd.revents & POLLIN) && !sock_bad;
         bool tick_jump = (gap_ns > 5000000000ULL);
         bool wake_cd_ok = (last_wake_tick == 0 || armTicksToNs(now_tick - last_wake_tick) > 5000000000ULL);
-        if (sock_bad || ((wake_edge || tick_jump) && wake_cd_ok)) {
+        if (has_client && (wake_edge || tick_jump) && wake_cd_ok) {
+            // Listening socket is alive and already has an incoming connection;
+            // clear DNS cache without closing listen_fd and resetting the client.
+            last_wake_tick = now_tick;
+            refresh_network_after_wake(wake_edge ? "wake-dns-only" : "tick-jump-dns-only");
+        } else if (sock_bad || ((wake_edge || tick_jump) && wake_cd_ok)) {
             const char *reason = wake_edge ? (cur_half_awake ? "half-awake-enter" : "half-awake-exit")
                                : tick_jump ? "tick-jump>5s"
                                            : "listen-sock-error";
@@ -1610,6 +1620,7 @@ bool nim_server_run(volatile bool *running) {
             slot->active = false;
             mbedtls_net_free(&slot->client_fd);
         }
+        last_loop_tick = armGetSystemTick();
     }
 
     for (int i = 0; i < MAX_WORKERS; i++) {

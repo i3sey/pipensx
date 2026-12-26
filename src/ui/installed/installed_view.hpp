@@ -1251,8 +1251,8 @@ private:
                         status_->setText(msg);
                     showNativeHandoffStartedDialog(true);
                 } else if (res.windowTooLarge) {
-                    if (status_ && !res.error.empty())
-                        status_->setText(res.error);
+                    if (status_)
+                        status_->setText("");
                     offerForegroundInstall([this, alive, retryTid, retryGame] {
                         if (alive->load()) enqueueUltraNxUpdateForTitle(retryTid, retryGame);
                     });
@@ -1338,8 +1338,8 @@ private:
                         status_->setText(msg);
                     showNativeHandoffStartedDialog(true);
                 } else if (res.windowTooLarge) {
-                    if (status_ && !res.error.empty())
-                        status_->setText(res.error);
+                    if (status_)
+                        status_->setText("");
                     offerForegroundInstall([this, alive, titleId, foundVersion] {
                         if (alive->load()) openCatalogPage(titleId, true, foundVersion);
                     });
