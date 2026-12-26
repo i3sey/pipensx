@@ -1,6 +1,7 @@
 #pragma once
 
 #include "config.h"
+#include "ncz_decoder.h"
 #include "torrserver_client.h"
 
 #include <stdbool.h>
@@ -87,15 +88,10 @@ bool pkg_session_open(PkgSession *s, const TsConfig *cfg, const TsTitleEntry *en
 void pkg_session_close(PkgSession *s);
 const PkgPfsEntry *pkg_find_cid(const PkgSession *s, const char *cid_hex);
 
-#define PKG_MAX_NCZ_WINDOW (12ULL * 1024 * 1024)
-
-// Remove any leftover temporary SD window file from an interrupted stream.
-void pkg_stream_cleanup_temp(void);
-
 bool pkg_prepare_nca(const PkgSession *s, const TsConfig *cfg,
                      const PkgPfsEntry *entry, PkgNcaMeta *meta);
 void pkg_free_nca_meta(PkgNcaMeta *meta);
-uint64_t pkg_ncz_max_window(const PkgSession *s, const TsConfig *cfg);
+NczResult pkg_check_ncz(const PkgSession *s, const TsConfig *cfg);
 
 bool pkg_stream_nca(const PkgSession *s, const TsConfig *cfg,
                     const PkgNcaMeta *meta,

@@ -687,7 +687,9 @@ private:
         }
 
         const bool showLive =
-            !busy_ && info_.installed && !info_.requiresReboot && !info_.protectedFromStop;
+            !busy_ && info_.installed && !info_.protectedFromStop &&
+            (!info_.requiresReboot || (info_.bundledNative && info_.running &&
+                                       !info_.nativeLive.activeStreams));
         if (liveBtn_) {
             liveBtn_->setText(info_.running ? tr("pipensx/sysmods/action_stop")
                                             : tr("pipensx/sysmods/action_start"));
@@ -823,13 +825,21 @@ private:
     }
 
     void onInstallClicked() {
+        if (info_.bundledNative && !nativeHosAvailable(true)) return;
         if (busy_)
             return;
         if (info_.bundledNative) {
+            const bool sameRunning = isSameNativeBinaryRunning(
+                info_.nativeInstall, info_.nativeLive);
+            if (info_.running && !sameRunning) {
+                brls::Application::notify(
+                    "Stop the old background module before updating.");
+                return;
+            }
             const SystemMemorySnapshot mem = manager_->queryMemory();
             const NativeRamCheckResult ram = evaluateNativeSystemRam(
                 mem.available && mem.system.valid, mem.system.freeBytes,
-                info_.running);
+                sameRunning);
             if (!ram.sufficient) {
                 memory_ = mem;
                 refreshControls();
@@ -841,7 +851,8 @@ private:
                     [this, job] {
                         if (job->alive.load())
                             enableExosphereMemModeAsync();
-                    });
+                    },
+                    ram.checked);
                 return;
             }
         }
@@ -883,37 +894,42 @@ private:
         brls::async([this, job, mgr, tid, tsUrl, isNative] {
             if (isNative) {
                 NativeInstallService svc;
+                const NativeSysmoduleInstallStatus st =
+                    svc.inspectInstallStatus();
                 NativeSysmoduleLiveStatus preLive{};
                 std::string preErr;
-                const bool alreadyRunning =
+                const bool liveReachable =
                     svc.probeLiveStatus(preLive, preErr) && preLive.reachable;
-                const SystemMemorySnapshot preMem = mgr->queryMemory();
-                const NativeRamCheckResult ram = evaluateNativeSystemRam(
-                    preMem.available && preMem.system.valid,
-                    preMem.system.freeBytes, alreadyRunning);
-                if (!ram.sufficient) {
-                    const NativeSysmoduleInstallStatus st =
-                        svc.inspectInstallStatus();
-                    brls::sync([this, job, preMem, ram, st] {
-                        if (!job->alive.load())
-                            return;
-                        busy_ = false;
-                        memory_ = preMem;
-                        info_.nativeInstall = st;
-                        progressLabel_->setVisibility(brls::Visibility::GONE);
-                        refreshControls();
-                        if (brls::View* fb = firstVisibleControl())
-                            brls::Application::giveFocus(fb);
-                        showNativeRamBlockedDialog(
-                            formatRamShort(ram.freeBytes),
-                            formatRamShort(ram.requiredBytes),
-                            st.exosphereMemModeEnabled,
-                            [this, job] {
-                                if (job->alive.load())
-                                    enableExosphereMemModeAsync();
-                            });
-                    });
-                    return;
+                const bool sameRunning =
+                    isSameNativeBinaryRunning(st, preLive);
+                if (!liveReachable || sameRunning) {
+                    const SystemMemorySnapshot preMem = mgr->queryMemory();
+                    const NativeRamCheckResult ram = evaluateNativeSystemRam(
+                        preMem.available && preMem.system.valid,
+                        preMem.system.freeBytes, sameRunning);
+                    if (!ram.sufficient) {
+                        brls::sync([this, job, preMem, ram, st] {
+                            if (!job->alive.load())
+                                return;
+                            busy_ = false;
+                            memory_ = preMem;
+                            info_.nativeInstall = st;
+                            progressLabel_->setVisibility(brls::Visibility::GONE);
+                            refreshControls();
+                            if (brls::View* fb = firstVisibleControl())
+                                brls::Application::giveFocus(fb);
+                            showNativeRamBlockedDialog(
+                                formatRamShort(ram.freeBytes),
+                                formatRamShort(ram.requiredBytes),
+                                st.exosphereMemModeEnabled,
+                                [this, job] {
+                                    if (job->alive.load())
+                                        enableExosphereMemModeAsync();
+                                },
+                                ram.checked);
+                        });
+                        return;
+                    }
                 }
             }
             SysmoduleInstallResult res = mgr->installFromCatalog(
@@ -1020,10 +1036,13 @@ private:
             return;
         const bool next = !info_.bootEnabled;
         if (next && info_.bundledNative) {
+            if (!nativeHosAvailable(true)) return;
+            const bool sameRunning = isSameNativeBinaryRunning(
+                info_.nativeInstall, info_.nativeLive);
             const SystemMemorySnapshot mem = manager_->queryMemory();
             const NativeRamCheckResult ram = evaluateNativeSystemRam(
                 mem.available && mem.system.valid, mem.system.freeBytes,
-                info_.running);
+                sameRunning);
             if (!ram.sufficient) {
                 memory_ = mem;
                 refreshControls();
@@ -1035,7 +1054,8 @@ private:
                     [this, job] {
                         if (job->alive.load())
                             enableExosphereMemModeAsync();
-                    });
+                    },
+                    ram.checked);
                 return;
             }
         }
@@ -1057,6 +1077,8 @@ private:
         if (!settings_)
             return;
         AppSettingsData vals = settings_->get();
+        if (!vals.nativeBackgroundInstall && !nativeHosAvailable(true))
+            return;
         vals.nativeBackgroundInstall = !vals.nativeBackgroundInstall;
         std::string err;
         if (!settings_->update(vals, err)) {

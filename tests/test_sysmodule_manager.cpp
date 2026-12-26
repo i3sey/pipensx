@@ -115,10 +115,54 @@ void testParseExefsRamFootprint(const fs::path& dir) {
     const uint64_t expected = 0x2000ULL + 0x1000ULL + 0x1801000ULL + 0x20000ULL;
     assert(ram == expected);
 
+    // A readable NPDM alone would severely underestimate the module.
+    writeTextFile(p, nsp.substr(0, nsp.size() - 0x60));
+    assert(!parseExefsRamFootprint(p.string(), ram));
+    writeTextFile(p, buildFakeExefsNsp(0x1000, 0, 0, 0, 0));
+    assert(!parseExefsRamFootprint(p.string(), ram));
+
     // Invalid file returns false
     const fs::path bad = dir / "bad.nsp";
     writeTextFile(bad, "not-a-pfs0");
     assert(!parseExefsRamFootprint(bad.string(), ram));
+}
+
+void testNativeStart(const fs::path& dir) {
+    auto root = dir / "guard";
+    auto installed = root / "atmosphere/contents" / kNativeSysmoduleTitleId;
+    auto bundled = root / "romfs/native-install/exefs.nsp";
+    const auto binary = buildFakeExefsNsp(0x1000, 0x1000, 0, 16 << 20, 0x20000);
+    writeTextFile(bundled, binary);
+    writeTextFile(installed / "exefs.nsp", binary);
+    bool started = false;
+    SystemMemorySnapshot snapshot{};
+    SysmoduleManager::Hooks hooks;
+    hooks.queryMemory = [&] { return snapshot; };
+    hooks.nativeHttp = [](const NativeHttpRequest&, NativeHttpResponse& resp, std::string&) {
+        resp.status = 503;
+        return true;
+    };
+    hooks.startProcess = [&](uint64_t, std::string&) { return started = true; };
+    SysmoduleManager mgr(root.string(), root.string(), (root / "romfs").string(), hooks);
+    std::string err;
+    assert(!mgr.setBootEnabled(kNativeSysmoduleTitleId, true, err));
+    assert(!mgr.startRunning(kNativeSysmoduleTitleId, nullptr, err) && !started);
+    snapshot.available = snapshot.system.valid = true;
+    snapshot.system.freeBytes = kNativeSysmoduleMinFreeRamBytes - 1;
+    assert(!mgr.setBootEnabled(kNativeSysmoduleTitleId, true, err));
+    ++snapshot.system.freeBytes;
+    assert(mgr.setBootEnabled(kNativeSysmoduleTitleId, true, err));
+    assert(mgr.startRunning(kNativeSysmoduleTitleId, nullptr, err) && started);
+    // An oversized binary (> kNativeFootprintBytes) must be rejected.
+    const auto oversized = buildFakeExefsNsp(0x1000, 0x1000, 0, 32 << 20, 0x20000);
+    writeTextFile(bundled, oversized);
+    writeTextFile(installed / "exefs.nsp", oversized);
+    assert(mgr.setBootEnabled(kNativeSysmoduleTitleId, false, err));
+    assert(!mgr.setBootEnabled(kNativeSysmoduleTitleId, true, err));
+    writeTextFile(bundled, binary);
+    writeTextFile(installed / "exefs.nsp", "old");
+    assert(!mgr.setBootEnabled(kNativeSysmoduleTitleId, true, err));
+    assert(!fs::exists(installed / "flags/boot2.flag"));
 }
 
 void testGithubReleaseParser() {
@@ -334,6 +378,7 @@ int main() {
 
     testCatalogSanity();
     testParseExefsRamFootprint(tmp);
+    testNativeStart(tmp);
     testGithubReleaseParser();
     testOverlayHeapDetection(tmp);
     testRamBreakdown();

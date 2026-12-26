@@ -1622,6 +1622,9 @@
     "nca_warn_continue": "Всё равно установить"
   },
   "native_install": {
+    "hos_required": "Для фоновой установки нужна HOS 23.0.0 или новее.",
+    "window_offer": "Для этого пакета не хватает памяти фонового модуля. Установить в открытом pipensx?",
+    "window_title_mode": "Для этого пакета нужно больше памяти. Откройте pipensx в Title Mode и установите пакет в приложении.",
     "section_title": "Фоновая установка на HOME",
     "enable_toggle": "Нативная фоновая установка",
     "install_cell": "Установить системный модуль",
@@ -1694,6 +1697,7 @@
     "configs_auto_updated_body": "Правила hosts и system_settings.ini автоматически обновлены для фоновой установки (резервная копия сохранена в system_settings.ini.bak; блокировка телеметрии не тронута).\n\nПерезагрузите Switch для применения.",
     "ram_blocked_body": "Недостаточно свободной System RAM для безопасного запуска сис-модуля фоновой установки.\n\nСвободно: {}  ·  Нужно минимум: {}\n\nУстановка заблокирована, чтобы консоль не ушла в чёрный экран при перезагрузке. Отключите лишние сис-модули (например, SysDVR, MissionControl, emuiibo) во вкладке «Сис-модули», перезагрузите Switch и повторите попытку.",
     "ram_blocked_mem_mode_body": "Недостаточно свободной System RAM для запуска сис-модуля фоновой установки.\n\nСвободно: {}  ·  Нужно минимум: {}\n\nОтключите лишние сис-модули (SysDVR, MissionControl, emuiibo) во вкладке «Сис-модули» или включите enable_mem_mode=1 в exosphere.ini (+33 МБ к System RAM; копия сохранится в exosphere.ini.bak).\n\nМинусы enable_mem_mode=1:\n• Забирает ~33 МБ у апплетов (Альбом, браузер, eShop-апплет)\n• Работает только на патченой Atmosphère (UltraNX / OC-сборки); стоковая его игнорирует\n• При обновлении HOS нужно ждать обновление вашей сборки",
+    "ram_unknown_body": "Не удалось определить объём свободной System RAM.\n\nНужно минимум: {}\n\nУстановка и автозапуск заблокированы, пока нельзя подтвердить запас System RAM.",
     "btn_enable_mem_mode": "Включить enable_mem_mode=1",
     "mem_mode_enabled_restart_body": "Параметр enable_mem_mode=1 записан в exosphere.ini (бэкап сохранён в exosphere.ini.bak; blank_prodinfo не тронут).\n\nПерезагрузите Switch и повторите установку сис-модуля — если ваша Atmosphère поддерживает enable_mem_mode, свободной System RAM станет на ~33 МБ больше.",
     "mem_mode_enable_failed": "Не удалось обновить exosphere.ini."
@@ -1979,7 +1983,7 @@
     "nw_btn_go_update_sysmod": "Обновить системный модуль",
     "hints_welcome_whatsnew": "A  Выбрать    ·    B  Закрыть",
     "hints_select_with_shot": "A  Выбрать    ·    B  Назад    ·    X  Другой кадр",
-    "nw_ram_warning": "Внимание: свободно только {} System RAM, а модулю нужно ~21 МБ. Сначала отключите лишние модули во вкладке «Сис-модули», иначе возможна ошибка 2162-0002 при запуске.",
+    "nw_ram_warning": "Внимание: свободно только {} System RAM, а модулю нужно ~23 МиБ. Сначала отключите лишние модули во вкладке «Сис-модули», иначе возможна ошибка 2162-0002 при запуске.",
     "nw_eshop_requirements_note": "Важно: через eShop открывается облегчённая версия pipensx (только фоновая установка из notUltraNX и TorrServer, без торрентов и портов). Нужен привязанный аккаунт (Nintendo Account или Linkalho). Чтобы открыть обычный eShop, удерживайте R.",
     "post_source_native_prompt": "Выбранный источник поддерживает фоновую установку прямо на экране HOME (как в eShop — можно закрыть pipensx или усыпить консоль).\n\nЗапустить пошаговую настройку сейчас?",
     "native_optin_body": "Экспериментальная бета-функция: позволяет скачивать игры прямо на экране HOME (как в eShop), но требует отдельный системный модуль и имеет ограничения.",
@@ -1988,7 +1992,7 @@
     "native_tradeoffs_heading": "Что важно знать о бете",
     "native_tradeoff_source_title": "Только notUltraNX или TorrServer",
     "native_tradeoff_source_desc": "Прямые торренты и Debrid в фоне на HOME не работают.",
-    "native_tradeoff_ram_title": "~21 МБ System RAM",
+    "native_tradeoff_ram_title": "~23 МиБ System RAM",
     "native_tradeoff_ram_desc": "Фоновый системный модуль Atmosphère постоянно занимает память.",
     "native_tradeoff_reboot_title": "Требуется перезагрузка",
     "native_tradeoff_reboot_desc": "После установки модуля нужно перезагрузить Switch. Настроить можно и позже во вкладке «Сис-модули».",

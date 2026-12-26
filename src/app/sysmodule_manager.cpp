@@ -517,7 +517,7 @@ const std::vector<SysmoduleCatalogEntry>& builtinSysmoduleCatalog() {
             {},
             PIPENSX_VERSION,
             "",
-            21ULL * kMiB,
+            kNativeFootprintBytes,
             true,
             true,
             false,
@@ -829,7 +829,7 @@ bool parseExefsRamFootprint(const std::string& exefsNspPath,
 
     const uint64_t dataBase = 16ULL + entriesBytes + strTableSize;
     uint64_t totalRam = 0;
-    bool foundAny = false;
+    bool foundMain = false, foundStack = false;
 
     for (uint32_t i = 0; i < fileCount; ++i) {
         const uint8_t* ent = table.data() + static_cast<size_t>(i) * 24;
@@ -854,7 +854,7 @@ bool parseExefsRamFootprint(const std::string& exefsNspPath,
                 std::memcmp(meta, "META", 4) == 0) {
                 const uint32_t stackSize = readLe32(meta + 0x1C);
                 totalRam += alignPage4k(stackSize);
-                foundAny = true;
+                foundStack = stackSize != 0;
             }
         } else if (fileSz >= 0x40) {
             uint8_t nso[0x40];
@@ -867,13 +867,13 @@ bool parseExefsRamFootprint(const std::string& exefsNspPath,
                 const uint64_t bssSz = readLe32(nso + 0x3C);
                 totalRam += alignPage4k(textSz) + alignPage4k(roSz) +
                             alignPage4k(dataSz + bssSz);
-                foundAny = true;
+                if (name == "main" && textSz) foundMain = true;
             }
         }
     }
 
     std::fclose(f);
-    if (!foundAny || totalRam == 0)
+    if (!foundMain || !foundStack || totalRam == 0)
         return false;
     ramBytesOut = totalRam;
     return true;
@@ -1265,6 +1265,9 @@ bool SysmoduleManager::setBootEnabled(const std::string& titleId,
         return false;
     }
 
+    if (enabled && tid == kNativeSysmoduleTitleId && !checkNativeStart(error))
+        return false;
+
     // Locate the actual directory name on SD (preserve existing case if present).
     std::string folderName = tid;
     const std::string contentsDir = sdPath("atmosphere/contents");
@@ -1298,6 +1301,30 @@ bool SysmoduleManager::setBootEnabled(const std::string& titleId,
     return true;
 }
 
+bool SysmoduleManager::checkNativeStart(std::string& error) const {
+    if (!checkNativeHos(error)) return false;
+    NativeInstallService svc(sdRoot_, romfsRoot_, hooks_.nativeHttp);
+    const auto status = svc.inspectInstallStatus();
+    uint64_t footprint = 0;
+    if (!status.bundledAvailable || !status.exefsInstalled || status.updateAvailable ||
+        !parseExefsRamFootprint(sdPath(std::string("atmosphere/contents/") +
+            kNativeSysmoduleTitleId + "/exefs.nsp"), footprint) || footprint > kNativeFootprintBytes) {
+        error = "Update the background module before starting it.";
+        return false;
+    }
+    const auto mem = queryMemory();
+    NativeSysmoduleLiveStatus live;
+    std::string ignored;
+    const bool running =
+        svc.probeLiveStatus(live, ignored) && live.reachable && live.protocol == 2;
+    if (!evaluateNativeSystemRam(mem.available && mem.system.valid,
+                                  mem.system.freeBytes, running).sufficient) {
+        error = "Cannot confirm sufficient free System RAM.";
+        return false;
+    }
+    return true;
+}
+
 bool SysmoduleManager::startRunning(const std::string& titleId,
                                     uint64_t* ramDeltaOut,
                                     std::string& error) const {
@@ -1308,6 +1335,8 @@ bool SysmoduleManager::startRunning(const std::string& titleId,
         error = "Invalid Title ID.";
         return false;
     }
+    if (normalizeSysmoduleTid(titleId) == kNativeSysmoduleTitleId && !checkNativeStart(error))
+        return false;
     const SystemMemorySnapshot before = queryMemory();
     bool ok = false;
     if (hooks_.startProcess) {

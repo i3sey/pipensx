@@ -377,7 +377,9 @@ static bool ts_http_perform(const TsConfig *cfg, const char *method,
     size_t extra_len = hpos - hdr_bytes;
     uint8_t *extra = (uint8_t *)(hbuf + hdr_bytes);
 
-    if (stream_cb && (status == 200 || status == 206)) {
+    if (status == 200 && range_hdr && range_hdr[0] && strncmp(range_hdr, "0-", 2)) {
+        ok = false;
+    } else if (stream_cb && (status == 200 || status == 206)) {
         uint64_t read_total = 0;
         uint64_t t_read_ticks = 0;
         uint64_t t_cb_ticks = 0;
@@ -942,29 +944,32 @@ static bool ts_http_perform_url(const TsConfig *cfg, const char *initial_url,
     return false;
 }
 
+typedef struct {
+    uint8_t *dst;
+    size_t capacity;
+    size_t used;
+} RangeBuffer;
+
+static size_t copy_range_chunk(const uint8_t *data, size_t size, void *ctx) {
+    RangeBuffer *buf = ctx;
+    if (size > buf->capacity - buf->used) return 0;
+    memcpy(buf->dst + buf->used, data, size);
+    buf->used += size;
+    return size;
+}
+
 bool ts_http_range_fetch(const TsConfig *cfg, const char *path,
                          uint64_t start, size_t len,
                          uint8_t *out_buf, size_t *out_read) {
+    // In particular, never buffer a second NCZBLOCK in the small BSD/TLS heap.
     *out_read = 0;
-    if (len == 0) return true;
-    char range_hdr[96];
-    snprintf(range_hdr, sizeof(range_hdr), "%llu-%llu",
-             (unsigned long long)start, (unsigned long long)(start + len - 1));
-
-    HttpResp resp;
-    memset(&resp, 0, sizeof(resp));
-    bool ok = is_direct_url(path)
-        ? ts_http_perform_url(cfg, path, range_hdr, NULL, NULL, &resp)
-        : ts_http_perform(cfg, "GET", path, NULL, range_hdr, NULL, NULL, &resp);
-    if (ok && (resp.status == 200 || resp.status == 206) && resp.body.data) {
-        size_t copy = resp.body.size < len ? resp.body.size : len;
-        memcpy(out_buf, resp.body.data, copy);
-        *out_read = copy;
-        free(resp.body.data);
-        return true;
-    }
-    free(resp.body.data);
-    return false;
+    if (!len) return true;
+    if (!out_buf || len > UINT64_MAX - start) return false;
+    RangeBuffer buf = {out_buf, len, 0};
+    if (!ts_http_stream_range(cfg, path, start, start + len - 1, copy_range_chunk, &buf))
+        return false;
+    *out_read = buf.used;
+    return true;
 }
 
 bool ts_http_stream_range(const TsConfig *cfg, const char *path,
@@ -1556,52 +1561,6 @@ void ts_reload_tasks_file(bool force) {
     mutexLock(&g_ts_mutex);
     load_tasks_file_locked(force);
     mutexUnlock(&g_ts_mutex);
-}
-
-bool ts_upsert_pinned_task(const TsTitleEntry *entry, bool clear_family) {
-    if (!entry || strlen(entry->base_tid) != 16 || strlen(entry->title_id) != 16)
-        return false;
-    bool has_url = is_direct_url(entry->direct_url);
-    bool has_ts = (strlen(entry->hash) == 40 && entry->file_id > 0);
-    if (!has_url && !has_ts)
-        return false;
-
-    TsTitleEntry *norm = (TsTitleEntry *)calloc(1, sizeof(TsTitleEntry));
-    if (!norm) return false;
-    norm->is_patch = entry->is_patch ? 1 : 0;
-    lower_copy(norm->base_tid, sizeof(norm->base_tid), entry->base_tid);
-    lower_copy(norm->title_id, sizeof(norm->title_id), entry->title_id);
-    norm->version = entry->version;
-    if (has_url) {
-        snprintf(norm->direct_url, sizeof(norm->direct_url), "%s", entry->direct_url);
-    } else {
-        lower_copy(norm->hash, sizeof(norm->hash), entry->hash);
-        norm->file_id = entry->file_id;
-    }
-    norm->file_size = entry->file_size;
-    norm->is_nsz = entry->is_nsz;
-
-    mutexLock(&g_ts_mutex);
-    load_tasks_file_locked(false);
-    if (clear_family) {
-        clear_pinned_family_locked(norm->base_tid);
-    }
-    upsert_pinned_locked(norm);
-    save_tasks_file_locked();
-    mutexUnlock(&g_ts_mutex);
-    if (has_url) {
-        sys_log("[ts-tasks] pinned %s base=%s tid=%s v%u URL %lluB %s (clear_family=%d)\n",
-                norm->is_patch ? "PATCH" : "APP", norm->base_tid, norm->title_id, norm->version,
-                (unsigned long long)norm->file_size, norm->is_nsz ? "NSZ" : "NSP",
-                (int)clear_family);
-    } else {
-        sys_log("[ts-tasks] pinned %s base=%s tid=%s v%u hash=%.8s.. #%u %lluB %s (clear_family=%d)\n",
-                norm->is_patch ? "PATCH" : "APP", norm->base_tid, norm->title_id, norm->version,
-                norm->hash, norm->file_id, (unsigned long long)norm->file_size,
-                norm->is_nsz ? "NSZ" : "NSP", (int)clear_family);
-    }
-    free(norm);
-    return true;
 }
 
 bool ts_clear_pinned_family(const char *base_tid_hex) {

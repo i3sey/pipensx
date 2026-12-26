@@ -984,6 +984,7 @@ private:
 
         InstallSourceContext ctx;
         ctx.settings = vals;
+        if (!nativeHosAvailable()) ctx.settings.nativeBackgroundInstall = false;
         ctx.eshopMode = isEshopAppletMode();
         ctx.forcePicker = needReview;
         ctx.hasTitleId = !titleId.empty();
@@ -1249,6 +1250,12 @@ private:
                     if (status_)
                         status_->setText(msg);
                     showNativeHandoffStartedDialog(true);
+                } else if (res.windowTooLarge) {
+                    if (status_ && !res.error.empty())
+                        status_->setText(res.error);
+                    offerForegroundInstall([this, alive, retryTid, retryGame] {
+                        if (alive->load()) enqueueUltraNxUpdateForTitle(retryTid, retryGame);
+                    });
                 } else {
                     const std::string err = res.error.empty()
                         ? tr("pipensx/native_install/handoff_failed")
@@ -1330,6 +1337,12 @@ private:
                     if (status_)
                         status_->setText(msg);
                     showNativeHandoffStartedDialog(true);
+                } else if (res.windowTooLarge) {
+                    if (status_ && !res.error.empty())
+                        status_->setText(res.error);
+                    offerForegroundInstall([this, alive, titleId, foundVersion] {
+                        if (alive->load()) openCatalogPage(titleId, true, foundVersion);
+                    });
                 } else {
                     const std::string err = res.error.empty()
                         ? tr("pipensx/native_install/handoff_failed")

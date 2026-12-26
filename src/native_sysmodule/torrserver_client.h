@@ -42,10 +42,6 @@ void ts_get_counts(size_t *indexed_out, size_t *pinned_out);
 // Reload pinned task overrides from sdmc:/switch/torrserver-cache/tasks.txt.
 void ts_reload_tasks_file(bool force);
 
-// Upsert an explicitly handed-off task from pipensx (and persist to tasks.txt).
-// When clear_family is true, removes prior pinned entries for entry->base_tid first.
-bool ts_upsert_pinned_task(const TsTitleEntry *entry, bool clear_family);
-
 // Remove all pinned entries for a base Title ID (and persist).
 bool ts_clear_pinned_family(const char *base_tid_hex);
 

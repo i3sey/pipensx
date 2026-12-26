@@ -1100,6 +1100,10 @@ public:
             [this](bool enabled) {
                 auto values = settings_->get();
                 const bool previous = values.nativeBackgroundInstall;
+                if (enabled && !nativeHosAvailable(true)) {
+                    nativeBgToggle_->setOn(previous, false);
+                    return;
+                }
                 values.nativeBackgroundInstall = enabled;
                 if (!persistSettings(settings_, values,
                                      "native_background_install")) {
@@ -1691,6 +1695,7 @@ private:
     }
 
     void onInstallNativeSysmodule() {
+        if (!nativeHosAvailable(true)) return;
         if (nativeBusy_)
             return;
         nativeBusy_ = true;
@@ -1699,35 +1704,40 @@ private:
         auto alive = alive_;
         brls::async([this, alive, tsUrl] {
             NativeInstallService svc;
+            NativeSysmoduleInstallStatus preSt = svc.inspectInstallStatus();
             NativeSysmoduleLiveStatus preLive;
             std::string preErr;
-            const bool alreadyRunning =
+            const bool liveReachable =
                 svc.probeLiveStatus(preLive, preErr) && preLive.reachable;
-            const SystemMemorySnapshot mem = queryHorizonSystemMemory();
-            const NativeRamCheckResult ram = evaluateNativeSystemRam(
-                mem.available && mem.system.valid, mem.system.freeBytes,
-                alreadyRunning);
-            if (!ram.sufficient) {
-                NativeSysmoduleInstallStatus st = svc.inspectInstallStatus();
-                brls::sync([this, alive, ram, st = std::move(st),
-                            preLive = std::move(preLive)]() mutable {
-                    if (!alive->load())
-                        return;
-                    nativeBusy_ = false;
-                    nativeStatusLoaded_ = true;
-                    nativeInstallStatus_ = std::move(st);
-                    nativeLiveStatus_ = std::move(preLive);
-                    refreshDetail();
-                    showNativeRamBlockedDialog(
-                        formatBytes(ram.freeBytes),
-                        formatBytes(ram.requiredBytes),
-                        nativeInstallStatus_.exosphereMemModeEnabled,
-                        [this, alive] {
-                            if (alive->load())
-                                onEnableExosphereMemMode();
-                        });
-                });
-                return;
+            const bool sameRunning =
+                isSameNativeBinaryRunning(preSt, preLive);
+            if (!liveReachable || sameRunning) {
+                const SystemMemorySnapshot mem = queryHorizonSystemMemory();
+                const NativeRamCheckResult ram = evaluateNativeSystemRam(
+                    mem.available && mem.system.valid, mem.system.freeBytes,
+                    sameRunning);
+                if (!ram.sufficient) {
+                    brls::sync([this, alive, ram, st = std::move(preSt),
+                                preLive = std::move(preLive)]() mutable {
+                        if (!alive->load())
+                            return;
+                        nativeBusy_ = false;
+                        nativeStatusLoaded_ = true;
+                        nativeInstallStatus_ = std::move(st);
+                        nativeLiveStatus_ = std::move(preLive);
+                        refreshDetail();
+                        showNativeRamBlockedDialog(
+                            formatBytes(ram.freeBytes),
+                            formatBytes(ram.requiredBytes),
+                            nativeInstallStatus_.exosphereMemModeEnabled,
+                            [this, alive] {
+                                if (alive->load())
+                                    onEnableExosphereMemMode();
+                            },
+                            ram.checked);
+                    });
+                    return;
+                }
             }
             bool needsReboot = false;
             std::string error;

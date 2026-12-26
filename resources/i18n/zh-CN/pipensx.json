@@ -1622,6 +1622,9 @@
     "nca_warn_continue": "仍要安装"
   },
   "native_install": {
+    "hos_required": "后台安装需要 HOS 23.0.0 或更高版本。",
+    "window_offer": "后台模块内存不足，无法安装此软件包。要保持 pipensx 打开并安装吗？",
+    "window_title_mode": "此软件包需要更多内存。请在 Title Mode 下打开 pipensx 并在应用内安装。",
     "section_title": "HOME 后台安装",
     "enable_toggle": "启用原生后台安装",
     "install_cell": "安装系统模块",
@@ -1694,6 +1697,7 @@
     "configs_auto_updated_body": "已自动为后台安装更新 Atmosphère hosts 与 system_settings.ini（备份保存在 system_settings.ini.bak，遥测拦截保持不变）。\n\n请重启 Switch 以生效。",
     "ram_blocked_body": "可用 System RAM 不足，无法安全启动后台安装系统模块。\n\n可用：{}  ·  最低需要：{}\n\n为防止重启黑屏，已阻止安装。请在“系统模块”标签页关闭不需要的模块（如 SysDVR、MissionControl、emuiibo），重启 Switch 后再试。",
     "ram_blocked_mem_mode_body": "可用 System RAM 不足，无法安全启动后台安装系统模块。\n\n可用：{}  ·  最低需要：{}\n\n你可以在“系统模块”中关闭不需要的模块（如 SysDVR、MissionControl、emuiibo），或在 exosphere.ini 中开启 enable_mem_mode=1（增加约 33 MiB System RAM，原文件备份为 exosphere.ini.bak）。\n\n开启 enable_mem_mode=1 的缺点：\n• 会从 Applet 内存池占用约 33 MiB（相册/浏览器/eShop 可用内存减少）\n• 仅在 UltraNX / OC 等魔改 Atmosphère 中生效，官方原版会忽略该项\n• 升级系统固件时需等待整合包适配",
+    "ram_unknown_body": "当前无法读取可用的 System RAM。\n\n最低需要：{}\n\n在确认可用 System RAM 之前，安装和自动启动已被阻止。",
     "btn_enable_mem_mode": "开启 enable_mem_mode=1",
     "mem_mode_enabled_restart_body": "已将 enable_mem_mode=1 写入 exosphere.ini（备份位于 exosphere.ini.bak，blank_prodinfo 保持不变）。\n\n请重启 Switch 后再次尝试安装系统模块。",
     "mem_mode_enable_failed": "无法更新 exosphere.ini。"
@@ -1979,7 +1983,7 @@
     "nw_btn_go_update_sysmod": "立即更新系统模块",
     "hints_welcome_whatsnew": "A  选择    ·    B  关闭",
     "hints_select_with_shot": "A  选择    ·    B  返回    ·    X  切换画面",
-    "nw_ram_warning": "注意：当前仅剩 {} System RAM（模块需约 21 MB）。请先在“系统模块”关闭多余模块，以免重启出现 2162-0002 报错。",
+    "nw_ram_warning": "注意：当前仅剩 {} System RAM（模块需约 23 MiB）。请先在“系统模块”关闭多余模块，以免重启出现 2162-0002 报错。",
     "nw_eshop_requirements_note": "重要：eShop 模式为轻量小程序（仅支持 notUltraNX/TorrServer 后台安装，不支持 P2P 种子或移植）。需要已关联账号（Nintendo Account 或 Linkalho）。按住 R 可打开原版 eShop。",
     "post_source_native_prompt": "所选下载源支持 Switch 主界面 HOME 后台安装（类似 eShop）。\n\n现在运行分步配置向导吗？",
     "native_optin_body": "实验性测试功能：像 eShop 一样直接在 Switch 主界面下载游戏，但需要安装额外后台系统模块，并存在以下限制。",
@@ -1988,7 +1992,7 @@
     "native_tradeoffs_heading": "开启测试版前需了解",
     "native_tradeoff_source_title": "仅支持 notUltraNX 或 TorrServer",
     "native_tradeoff_source_desc": "直连 BT 种子和 Debrid 无法在主界面后台下载。",
-    "native_tradeoff_ram_title": "占用约 21 MB 系统内存",
+    "native_tradeoff_ram_title": "占用约 23 MiB 系统内存",
     "native_tradeoff_ram_desc": "Atmosphère 后台系统模块会常驻系统内存。",
     "native_tradeoff_reboot_title": "需要重启主机",
     "native_tradeoff_reboot_desc": "安装模块后需重启 Switch 才能生效，也可以稍后在“系统模块”中开启。",

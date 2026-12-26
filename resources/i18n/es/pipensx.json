@@ -1622,6 +1622,9 @@
     "nca_warn_continue": "Instalar de todos modos"
   },
   "native_install": {
+    "hos_required": "La instalación en segundo plano requiere HOS 23.0.0 o posterior.",
+    "window_offer": "El módulo en segundo plano no tiene suficiente memoria para este paquete. ¿Instalarlo con pipensx abierto?",
+    "window_title_mode": "Se necesita más memoria. Abre pipensx en Title Mode e instala el paquete en la aplicación.",
     "section_title": "Instalación en segundo plano en HOME",
     "enable_toggle": "Usar instalación nativa en segundo plano",
     "install_cell": "Instalar módulo del sistema",
@@ -1694,6 +1697,7 @@
     "configs_auto_updated_body": "Los archivos hosts y system_settings.ini de Atmosphère se actualizaron automáticamente para las descargas en segundo plano (copia guardada en system_settings.ini.bak; la telemetría sigue bloqueada).\n\nReinicia la Switch para aplicar.",
     "ram_blocked_body": "No hay suficiente System RAM libre para iniciar de forma segura el sysmodule de instalación en segundo plano.\n\nLibre: {}  ·  Mínimo requerido: {}\n\nSe bloqueó la instalación para evitar una pantalla negra al reiniciar. Desactiva sysmodules que no uses (como SysDVR, MissionControl o emuiibo) en la pestaña Sysmods, reinicia la Switch e inténtalo de nuevo.",
     "ram_blocked_mem_mode_body": "No hay suficiente System RAM libre para iniciar el sysmodule en segundo plano.\n\nLibre: {}  ·  Mínimo requerido: {}\n\nDesactiva sysmodules que no uses (SysDVR, MissionControl, emuiibo) en Sysmods, o activa enable_mem_mode=1 en exosphere.ini (+33 MiB a System RAM; copia en exosphere.ini.bak).\n\nDesventajas de enable_mem_mode=1:\n• Quita ~33 MiB al pool de applets (Álbum, navegador, eShop)\n• Solo funciona en forks de Atmosphère (UltraNX / OC); la versión oficial lo ignora\n• Al actualizar HOS depende del paquete modificado",
+    "ram_unknown_body": "No se puede leer la System RAM disponible en este momento.\n\nMínimo requerido: {}\n\nLa instalación y el inicio automático quedan bloqueados hasta confirmar la System RAM.",
     "btn_enable_mem_mode": "Activar enable_mem_mode=1",
     "mem_mode_enabled_restart_body": "Se guardó enable_mem_mode=1 en exosphere.ini (copia en exosphere.ini.bak; blank_prodinfo sin cambios).\n\nReinicia la Switch e intenta instalar de nuevo el sysmodule.",
     "mem_mode_enable_failed": "No se pudo actualizar exosphere.ini."
@@ -1979,7 +1983,7 @@
     "nw_btn_go_update_sysmod": "Actualizar módulo ahora",
     "hints_welcome_whatsnew": "A  Elegir    ·    B  Cerrar",
     "hints_select_with_shot": "A  Elegir    ·    B  Atrás    ·    X  Otra captura",
-    "nw_ram_warning": "Aviso: solo quedan {} libres de System RAM (el sysmodule necesita ~21 MB). Desactiva módulos en Sysmodules para evitar el error 2162-0002.",
+    "nw_ram_warning": "Aviso: solo quedan {} libres de System RAM (el sysmodule necesita ~23 MiB). Desactiva módulos en Sysmodules para evitar el error 2162-0002.",
     "nw_eshop_requirements_note": "Importante: el modo eShop es un applet ligero (solo descargas en HOME por notUltraNX/TorrServer, sin torrents P2P ni ports). Requiere perfil vinculado (Nintendo Account o Linkalho). Mantén R para la eShop original.",
     "post_source_native_prompt": "La fuente elegida admite descargas en segundo plano en la pantalla HOME (como en la eShop).\n\n¿Abrir el asistente de configuración ahora?",
     "native_optin_body": "Función beta experimental: descarga juegos directamente en la pantalla HOME (como la eShop), pero requiere un sysmodule en segundo plano y tiene limitaciones.",
@@ -1988,7 +1992,7 @@
     "native_tradeoffs_heading": "Qué debes saber antes de probar la Beta",
     "native_tradeoff_source_title": "Requiere notUltraNX o TorrServer",
     "native_tradeoff_source_desc": "Los torrents directos y Debrid no funcionan en segundo plano en HOME.",
-    "native_tradeoff_ram_title": "Usa ~21 MB de RAM del sistema",
+    "native_tradeoff_ram_title": "Usa ~23 MiB de RAM del sistema",
     "native_tradeoff_ram_desc": "El sysmodule de Atmosphère permanece activo en memoria.",
     "native_tradeoff_reboot_title": "Requiere reiniciar",
     "native_tradeoff_reboot_desc": "Deberás reiniciar la Switch tras configurarlo. También puedes activarlo luego en Sysmodules.",

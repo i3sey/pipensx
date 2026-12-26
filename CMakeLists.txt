@@ -362,16 +362,6 @@ add_custom_command(
         "${CMAKE_CURRENT_SOURCE_DIR}/src/native_sysmodule/data/mirror_key.der"
     VERBATIM
 )
-add_custom_command(
-    OUTPUT "${NATIVE_SYSMODULE_GEN_DIR}/zstd_paged_block.c"
-    COMMAND ${Python3_EXECUTABLE} "${CMAKE_CURRENT_SOURCE_DIR}/scripts/gen_zstd_paged_block.py"
-        "${CMAKE_CURRENT_SOURCE_DIR}/vendor/zstd/lib/decompress/zstd_decompress_block.c"
-        "${NATIVE_SYSMODULE_GEN_DIR}/zstd_paged_block.c"
-    DEPENDS
-        "${CMAKE_CURRENT_SOURCE_DIR}/scripts/gen_zstd_paged_block.py"
-        "${CMAKE_CURRENT_SOURCE_DIR}/vendor/zstd/lib/decompress/zstd_decompress_block.c"
-    VERBATIM
-)
 set(NATIVE_SYSMODULE_ZSTD_SOURCES
     vendor/zstd/lib/common/entropy_common.c
     vendor/zstd/lib/common/error_private.c
@@ -381,13 +371,13 @@ set(NATIVE_SYSMODULE_ZSTD_SOURCES
     vendor/zstd/lib/decompress/huf_decompress.c
     vendor/zstd/lib/decompress/zstd_ddict.c
     vendor/zstd/lib/decompress/zstd_decompress.c
-    "${NATIVE_SYSMODULE_GEN_DIR}/zstd_paged_block.c"
+    vendor/zstd/lib/decompress/zstd_decompress_block.c
 )
 set_source_files_properties(${NATIVE_SYSMODULE_ZSTD_SOURCES} PROPERTIES
     COMPILE_OPTIONS "-Wno-unused-parameter;-Wno-sign-compare;-Wno-implicit-fallthrough"
 )
 program_target(pipensx_native_sysmodule
-    "src/native_sysmodule/main.c;src/native_sysmodule/config.c;src/native_sysmodule/log.c;src/native_sysmodule/gcm_arm64.c;src/native_sysmodule/torrserver_client.c;src/native_sysmodule/paged_zstd.c;src/native_sysmodule/pkg_stream.c;src/native_sysmodule/nim_server.c;${NATIVE_SYSMODULE_ZSTD_SOURCES};${NATIVE_SYSMODULE_GEN_DIR}/mirror_crt_bin.h;${NATIVE_SYSMODULE_GEN_DIR}/mirror_key_bin.h")
+    "src/native_sysmodule/main.c;src/native_sysmodule/config.c;src/native_sysmodule/log.c;src/native_sysmodule/gcm_arm64.c;src/native_sysmodule/torrserver_client.c;src/native_sysmodule/ncz_decoder.c;src/native_sysmodule/ncz_metadata.c;src/native_sysmodule/pkg_stream.c;src/native_sysmodule/nim_server.c;${NATIVE_SYSMODULE_ZSTD_SOURCES};${NATIVE_SYSMODULE_GEN_DIR}/mirror_crt_bin.h;${NATIVE_SYSMODULE_GEN_DIR}/mirror_key_bin.h")
 set_target_properties(pipensx_native_sysmodule PROPERTIES
     C_STANDARD 11
 )
@@ -403,7 +393,6 @@ target_compile_definitions(pipensx_native_sysmodule PRIVATE
     PIPENSX_VERSION="${PIPENSX_VERSION}"
     ZSTD_DISABLE_ASM
     ZSTD_FORCE_DECOMPRESS_SEQUENCES_SHORT
-    ZSTD_PAGED_HISTORY
     XXH_NAMESPACE=ZSTD_
 )
 target_compile_options(pipensx_native_sysmodule PRIVATE

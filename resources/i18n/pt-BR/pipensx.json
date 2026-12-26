@@ -1622,6 +1622,9 @@
     "nca_warn_continue": "Instalar mesmo assim"
   },
   "native_install": {
+    "hos_required": "A instalação em segundo plano requer HOS 23.0.0 ou superior.",
+    "window_offer": "O módulo em segundo plano não tem memória suficiente para este pacote. Instalar com o pipensx aberto?",
+    "window_title_mode": "É preciso mais memória. Abra o pipensx em Title Mode e instale o pacote no aplicativo.",
     "section_title": "Instalação em segundo plano na HOME",
     "enable_toggle": "Usar instalação nativa em segundo plano",
     "install_cell": "Instalar módulo do sistema",
@@ -1694,6 +1697,7 @@
     "configs_auto_updated_body": "As regras de hosts e system_settings.ini do Atmosphère foram atualizados automaticamente para instalações em segundo plano (backup salvo em system_settings.ini.bak; telemetria mantida bloqueada).\n\nReinicie o Switch para aplicar.",
     "ram_blocked_body": "System RAM livre insuficiente para iniciar com segurança o sysmodule de instalação em segundo plano.\n\nLivre: {}  ·  Mínimo necessário: {}\n\nA instalação foi bloqueada para evitar tela preta ao reiniciar. Desative sysmodules sem uso (como SysDVR, MissionControl ou emuiibo) na aba Sysmods, reinicie o Switch e tente novamente.",
     "ram_blocked_mem_mode_body": "System RAM livre insuficiente para iniciar o sysmodule de instalação em segundo plano.\n\nLivre: {}  ·  Mínimo necessário: {}\n\nDesative sysmodules sem uso (SysDVR, MissionControl, emuiibo) na aba Sysmods, ou ative enable_mem_mode=1 em exosphere.ini (+33 MiB na System RAM; backup em exosphere.ini.bak).\n\nDesvantagens do enable_mem_mode=1:\n• Retira ~33 MiB do pool de Applets (Álbum, navegador, eShop)\n• Só funciona em forks do Atmosphère (UltraNX / OC); o oficial ignora\n• Atualizações do HOS dependem do pacote modificado",
+    "ram_unknown_body": "Não foi possível ler a System RAM disponível no momento.\n\nMínimo necessário: {}\n\nA instalação e o início automático ficam bloqueados até confirmar a System RAM.",
     "btn_enable_mem_mode": "Ativar enable_mem_mode=1",
     "mem_mode_enabled_restart_body": "enable_mem_mode=1 salvo em exosphere.ini (backup em exosphere.ini.bak; blank_prodinfo mantido).\n\nReinicie o Switch e tente instalar o sysmodule novamente.",
     "mem_mode_enable_failed": "Não foi possível atualizar exosphere.ini."
@@ -1979,7 +1983,7 @@
     "nw_btn_go_update_sysmod": "Atualizar módulo agora",
     "hints_welcome_whatsnew": "A  Selecionar    ·    B  Fechar",
     "hints_select_with_shot": "A  Selecionar    ·    B  Voltar    ·    X  Outra tela",
-    "nw_ram_warning": "Atenção: restam apenas {} de System RAM (~21 MB necessários). Desative módulos sem uso em Sysmodules para evitar erro 2162-0002.",
+    "nw_ram_warning": "Atenção: restam apenas {} de System RAM (~23 MiB necessários). Desative módulos sem uso em Sysmodules para evitar erro 2162-0002.",
     "nw_eshop_requirements_note": "Importante: o modo eShop é um applet leve (só downloads na HOME via notUltraNX/TorrServer, sem P2P ou ports). Exige perfil vinculado (Nintendo Account ou Linkalho). Segure R para a eShop original.",
     "post_source_native_prompt": "Sua fonte suporta instalação em segundo plano na tela HOME (como na eShop).\n\nAbrir a configuração passo a passo agora?",
     "native_optin_body": "Recurso beta experimental: baixa jogos direto na tela HOME do Switch (como na eShop), mas exige um sysmodule em segundo plano e tem limitações.",
@@ -1988,7 +1992,7 @@
     "native_tradeoffs_heading": "O que saber antes de usar a Beta",
     "native_tradeoff_source_title": "Requer notUltraNX ou TorrServer",
     "native_tradeoff_source_desc": "Torrents diretos e serviços Debrid não funcionam em segundo plano na HOME.",
-    "native_tradeoff_ram_title": "Usa ~21 MB de RAM do sistema",
+    "native_tradeoff_ram_title": "Usa ~23 MiB de RAM do sistema",
     "native_tradeoff_ram_desc": "O sysmodule do Atmosphère permanece residente na memória.",
     "native_tradeoff_reboot_title": "Requer reinicialização",
     "native_tradeoff_reboot_desc": "É preciso reiniciar o Switch após configurar. Também dá para ativar depois em Sysmodules.",

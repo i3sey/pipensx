@@ -1181,3 +1181,7 @@ $(BUILD_DIR)/tests/test_switch_clock_sync: tests/test_switch_clock_sync.cpp \
 		$(BUILD_DIR)/src/core/util.o
 	@mkdir -p $(dir $@)
 	$(CXX) $(CXXFLAGS) -Isrc -o $@ $^ $(LDFLAGS)
+
+$(BUILD_DIR)/tests/test_ncz_decoder: tests/test_ncz_decoder.c src/native_sysmodule/ncz_decoder.c src/native_sysmodule/ncz_metadata.c src/native_sysmodule/pkg_stream.h src/native_sysmodule/ncz_decoder.h
+	@mkdir -p $(@D)
+	$(CC) $(CFLAGS) -Isrc/native_sysmodule -o $@ $(filter %.c,$^) -lzstd

@@ -224,6 +224,7 @@ public:
     bool uninstall(const std::string& titleId, std::string& error) const;
 
 private:
+    bool checkNativeStart(std::string& error) const;
     std::string sdPath(const std::string& rel) const;
     std::string receiptPath(const std::string& tidUpper) const;
     bool commitSd() const;

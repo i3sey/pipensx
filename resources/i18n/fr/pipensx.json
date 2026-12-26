@@ -1622,6 +1622,9 @@
     "nca_warn_continue": "Installer quand même"
   },
   "native_install": {
+    "hos_required": "L’installation en arrière-plan nécessite HOS 23.0.0 ou ultérieur.",
+    "window_offer": "Le module en arrière-plan manque de mémoire pour ce paquet. L’installer en gardant pipensx ouvert ?",
+    "window_title_mode": "Ce paquet nécessite plus de mémoire. Ouvrez pipensx en Title Mode et installez-le dans l’application.",
     "section_title": "Installation en arrière-plan sur HOME",
     "enable_toggle": "Utiliser l'installation native en arrière-plan",
     "install_cell": "Installer le module système",
@@ -1694,6 +1697,7 @@
     "configs_auto_updated_body": "Les règles hosts et system_settings.ini d'Atmosphère ont été mis à jour automatiquement pour les installations en arrière-plan (sauvegarde dans system_settings.ini.bak ; la télémétrie reste bloquée).\n\nRedémarrez la Switch pour appliquer.",
     "ram_blocked_body": "Mémoire System RAM libre insuffisante pour démarrer sans risque le sysmodule d'installation en arrière-plan.\n\nLibre : {}  ·  Minimum requis : {}\n\nL'installation a été bloquée pour éviter un écran noir au redémarrage. Désactivez les sysmodules inutilisés (comme SysDVR, MissionControl ou emuiibo) dans l'onglet Sysmods, redémarrez la Switch et réessayez.",
     "ram_blocked_mem_mode_body": "System RAM libre insuffisante pour lancer le sysmodule d'installation en arrière-plan.\n\nLibre : {}  ·  Minimum requis : {}\n\nDésactivez les sysmodules inutilisés (SysDVR, MissionControl, emuiibo) dans Sysmods, ou activez enable_mem_mode=1 dans exosphere.ini (+33 Mio en System RAM ; sauvegarde exosphere.ini.bak).\n\nInconvénients de enable_mem_mode=1 :\n• Retire ~33 Mio au pool Applet (Album, navigateur, eShop)\n• Ne fonctionne que sur des forks Atmosphère (UltraNX / OC) ; la version officielle l'ignore\n• Dépend de votre pack lors des mises à jour HOS",
+    "ram_unknown_body": "Impossible de lire la System RAM disponible actuellement.\n\nMinimum requis : {}\n\nL'installation et le démarrage automatique sont bloqués tant que la System RAM ne peut pas être vérifiée.",
     "btn_enable_mem_mode": "Activer enable_mem_mode=1",
     "mem_mode_enabled_restart_body": "enable_mem_mode=1 enregistré dans exosphere.ini (sauvegarde exosphere.ini.bak ; blank_prodinfo inchangé).\n\nRedémarrez la Switch puis réessayez d'installer le sysmodule.",
     "mem_mode_enable_failed": "Impossible de mettre à jour exosphere.ini."
@@ -1979,7 +1983,7 @@
     "nw_btn_go_update_sysmod": "Mettre à jour le module",
     "hints_welcome_whatsnew": "A  Choisir    ·    B  Fermer",
     "hints_select_with_shot": "A  Choisir    ·    B  Retour    ·    X  Autre vue",
-    "nw_ram_warning": "Attention : seulement {} de System RAM libre (~21 Mo requis). Désactivez des modules inutilisés dans Sysmodules pour éviter un crash 2162-0002.",
+    "nw_ram_warning": "Attention : seulement {} de System RAM libre (~23 Mio requis). Désactivez des modules inutilisés dans Sysmodules pour éviter un crash 2162-0002.",
     "nw_eshop_requirements_note": "Important : le mode eShop est un applet léger (uniquement fond HOME via notUltraNX/TorrServer, sans P2P ni ports). Un profil lié (Nintendo Account ou Linkalho) est requis. Maintenez R pour l'eShop d'origine.",
     "post_source_native_prompt": "Votre source prend en charge l'installation en arrière-plan sur l'écran HOME (comme l'eShop).\n\nLancer la configuration guidée maintenant ?",
     "native_optin_body": "Fonction bêta expérimentale : télécharge les jeux directement sur l'écran HOME (comme l'eShop), mais nécessite un sysmodule en arrière-plan et comporte des limites.",
@@ -1988,7 +1992,7 @@
     "native_tradeoffs_heading": "À savoir avant d'essayer la bêta",
     "native_tradeoff_source_title": "Nécessite notUltraNX ou TorrServer",
     "native_tradeoff_source_desc": "Les torrents directs et services Debrid ne fonctionnent pas sur HOME.",
-    "native_tradeoff_ram_title": "Utilise ~21 Mo de RAM système",
+    "native_tradeoff_ram_title": "Utilise ~23 Mio de RAM système",
     "native_tradeoff_ram_desc": "Le sysmodule Atmosphère reste résident en mémoire système.",
     "native_tradeoff_reboot_title": "Redémarrage requis",
     "native_tradeoff_reboot_desc": "Un redémarrage de la Switch est nécessaire après l'installation. Configurable plus tard dans Sysmodules.",

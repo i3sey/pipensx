@@ -133,7 +133,7 @@ static void testLowSystemRamWarningOnlyWhenNotInstalled() {
     st.sysmoduleInstalled = true;
     assert(!st.lowSystemRamWarning());
     st.sysmoduleInstalled = false;
-    st.freeSystemRamBytes = 28ULL * 1024ULL * 1024ULL;
+    st.freeSystemRamBytes = NativeWizardState::kRecommendedMinFreeSystemRam;
     assert(!st.lowSystemRamWarning());
 }
 

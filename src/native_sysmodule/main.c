@@ -10,9 +10,8 @@
 #include <stdlib.h>
 
 // 4.5 MiB heap: ~2.2 MiB libnx bsd transfer memory (sb_efficiency=4, 256K tx/rx)
-// + ~2.3 MiB for TLS workers, JSON /torrents list (<=1 MiB), sessions, ZSTD_DCtx.
-// The unified 14 MiB hot/cold arena + batch/block buffers live in dedicated
-// page-aligned static BSS in paged_zstd.c.
+// + ~2.3 MiB for TLS workers, JSON /torrents list (<=1 MiB), sessions.
+// NCZ streams and blocks share a separate static workspace.
 #define INNER_HEAP_SIZE 0x480000
 
 u32 __nx_applet_type = AppletType_None;
@@ -56,12 +55,19 @@ void __appInit(void) {
     if (R_FAILED(rc))
         diagAbortWithResult(MAKERESULT(Module_Libnx, LibnxError_InitFail_SM));
 
+    bool supported = false;
     rc = setsysInitialize();
     if (R_SUCCEEDED(rc)) {
         SetSysFirmwareVersion fw;
-        if (R_SUCCEEDED(setsysGetFirmwareVersion(&fw)))
+        if (R_SUCCEEDED(setsysGetFirmwareVersion(&fw))) {
+            supported = fw.major >= 23;
             hosversionSet(MAKEHOSVERSION(fw.major, fw.minor, fw.micro));
+        }
         setsysExit();
+    }
+    if (!supported) {
+        smExit();
+        svcExitProcess();
     }
 
     rc = timeInitialize();
@@ -156,7 +162,6 @@ int main(int argc, char *argv[]) {
 
     sys_log_init();
     ts_client_init();
-    pkg_stream_cleanup_temp();
     ts_reload_tasks_file(true);
 
     bool gcm_ce_ok = gcm_arm64_self_test();
@@ -190,7 +195,6 @@ int main(int argc, char *argv[]) {
         threadWaitForExit(&warmup_th);
         threadClose(&warmup_th);
     }
-    pkg_stream_cleanup_temp();
     sys_log("=== torrserver-sysmodule exiting ===\n");
     sys_log_flush();
     return 0;

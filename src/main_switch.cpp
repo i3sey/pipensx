@@ -2003,6 +2003,7 @@ int main(int argc, char** argv) {
                             !torrenting &&
                             provider != pipensx::DebridProviderKind::UltraNx;
                         const bool offerNativeWizard =
+                            pipensx::ui::nativeHosAvailable() &&
                             pipensx::shouldOfferPostSourceNativeWizard(
                                 chainDisclaimer, betaOptIn,
                                 vals.nativeBackgroundInstall,

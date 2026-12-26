@@ -11,6 +11,7 @@ extern "C" {
 #include <curl/curl.h>
 
 #ifdef __SWITCH__
+#include "sysmodule_manager.hpp"
 #include <switch.h>
 #include <switch-ipcext.h>
 #endif
@@ -1309,6 +1310,20 @@ NativeSysmoduleInstallStatus NativeInstallService::inspectInstallStatus() const 
     return st;
 }
 
+bool checkNativeHos(std::string& error) {
+#ifdef __SWITCH__
+    unsigned major, minor, micro;
+    queryConsoleHosVersion(major, minor, micro);
+    if (!supportsNativeBackground(major)) {
+        error = "Background installation requires HOS 23.0.0 or later.";
+        return false;
+    }
+#else
+    (void)error;
+#endif
+    return true;
+}
+
 bool NativeInstallService::installSysmodule(const std::string& torrserverUrl,
                                             bool& needsReboot,
                                             std::string& error) const {
@@ -1327,6 +1342,28 @@ bool NativeInstallService::installSysmodule(const std::string& torrserverUrl,
     const std::string bootFlagDst = contentBase + "/flags/boot2.flag";
     const std::string toolboxSrc = romfsPath("native-install/toolbox.json");
     const std::string toolboxDst = contentBase + "/toolbox.json";
+
+    if (!checkNativeHos(error)) return false;
+#ifdef __SWITCH__
+    uint64_t footprint = 0;
+    if (!parseExefsRamFootprint(bundledExefs, footprint) || footprint > kNativeFootprintBytes) {
+        error = "Unverified background module size.";
+        return false;
+    }
+    NativeSysmoduleLiveStatus beforeInstall;
+    std::string ignored;
+    const bool running = probeLiveStatus(beforeInstall, ignored);
+    if (running && (beforeInstall.protocol != 2 || !filesHaveSameContent(bundledExefs, exefsDst))) {
+        error = "Stop the old background module before updating.";
+        return false;
+    }
+    const auto mem = queryHorizonSystemMemory();
+    if (!evaluateNativeSystemRam(mem.available && mem.system.valid,
+                                  mem.system.freeBytes, running).sufficient) {
+        error = "Cannot confirm sufficient free System RAM.";
+        return false;
+    }
+#endif
 
     bool exefsChanged = false;
     if (!copyFileIfChanged(bundledExefs, exefsDst, exefsChanged, error))
@@ -1837,6 +1874,10 @@ bool NativeInstallService::upsertTasksFile(
         }
     }
 
+    if (current.size() > 16) {
+        error = "Background task list is full.";
+        return false;
+    }
     std::ostringstream out;
     for (const NativeInstallTaskSpec& e : current) {
         if (!e.directUrl.empty()) {
@@ -1857,27 +1898,15 @@ bool NativeInstallService::upsertTasksFile(
     return true;
 }
 
-bool NativeInstallService::registerTasks(
-    const std::vector<NativeInstallTaskSpec>& tasks,
-    bool clearFamily,
-    bool prepare,
-    std::string& error,
-    uint32_t* outRequiredSystemVersion,
-    uint8_t* outRequiredKeyGeneration) const {
-    error.clear();
-    if (outRequiredSystemVersion)
-        *outRequiredSystemVersion = 0;
-    if (outRequiredKeyGeneration)
-        *outRequiredKeyGeneration = 0;
-    if (tasks.empty()) {
-        error = "No installable NSP/NSZ package selected.";
-        return false;
-    }
-    if (!upsertTasksFile(tasks, clearFamily, error))
-        return false;
-
+bool NativeInstallService::checkPackages(NativeHandoffResult& result) const {
+    const auto& tasks = result.tasks;
+    auto& error = result.error;
     for (size_t i = 0; i < tasks.size(); ++i) {
         const NativeInstallTaskSpec& t = tasks[i];
+        if (t.directUrl.size() >= 2048 || t.directUrl.find_first_of(" \t\r\n") != std::string::npos) {
+            error = "Invalid direct download URL.";
+            return false;
+        }
         Json payload;
         payload["base_tid"] = lowerAscii(t.baseTitleId);
         payload["title_id"] = lowerAscii(t.titleId);
@@ -1891,15 +1920,13 @@ bool NativeInstallService::registerTasks(
         }
         payload["file_size"] = t.fileSize;
         payload["is_nsz"] = t.isNsz;
-        payload["clear_family"] = (i == 0 && clearFamily);
-        payload["prepare"] = prepare;
 
         NativeHttpRequest req;
         req.method = "POST";
-        req.path = "/pipensx/task";
+        req.path = "/pipensx/task/check";
         req.body = payload.dump();
         // Cold-starting a torrent on TorrServer for PFS0+CNMT can take ~25s.
-        req.timeoutSeconds = prepare ? 60 : 10;
+        req.timeoutSeconds = 60;
 
         NativeHttpResponse resp;
         for (int attempt = 0; attempt < 2; ++attempt) {
@@ -1917,37 +1944,56 @@ bool NativeInstallService::registerTasks(
             if (!errJson.is_discarded() && errJson.is_object() &&
                 errJson.contains("error") && errJson["error"].is_string()) {
                 error = errJson["error"].get<std::string>();
+                result.windowTooLarge = resp.status == 422 && error == "ncz_window_too_large";
+                if (result.windowTooLarge) error = "NCZ window exceeds the background memory limit.";
             } else {
                 error = "Sysmodule rejected task (HTTP " +
                         std::to_string(resp.status) + ").";
             }
             return false;
         }
-        if (outRequiredSystemVersion || outRequiredKeyGeneration) {
-            Json okJson = Json::parse(resp.body, nullptr, false);
-            if (!okJson.is_discarded() && okJson.is_object()) {
-                if (outRequiredSystemVersion &&
-                    okJson.contains("required_system_version") &&
-                    okJson["required_system_version"].is_number_unsigned()) {
-                    const uint32_t v =
-                        okJson["required_system_version"].get<uint32_t>();
-                    if (v > *outRequiredSystemVersion)
-                        *outRequiredSystemVersion = v;
-                }
-                if (outRequiredKeyGeneration &&
-                    okJson.contains("key_generation") &&
-                    okJson["key_generation"].is_number_unsigned()) {
-                    const uint32_t kg =
-                        okJson["key_generation"].get<uint32_t>();
-                    if (kg <= 255 &&
-                        static_cast<uint8_t>(kg) > *outRequiredKeyGeneration) {
-                        *outRequiredKeyGeneration = static_cast<uint8_t>(kg);
-                    }
-                }
-            }
+        Json data = Json::parse(resp.body, nullptr, false);
+        if (!data.is_object() || data["ok"] != true || data["prepared"] != true) {
+            error = "Incomplete package metadata.";
+            return false;
         }
+        if (data["required_system_version"].is_number_unsigned())
+            result.requiredSystemVersion = std::max(result.requiredSystemVersion,
+                data["required_system_version"].get<uint32_t>());
+        if (data["key_generation"].is_number_unsigned() && data["key_generation"] <= 255)
+            result.requiredKeyGeneration = std::max(result.requiredKeyGeneration,
+                data["key_generation"].get<uint8_t>());
     }
     return true;
+}
+
+bool NativeInstallService::startCheckedDownload(const std::string& baseTitleId, bool updateOnly,
+                                               InstallLocation location, NativeHandoffResult& result) const {
+    const std::string path = sdPath("switch/torrserver-cache/tasks.txt");
+    std::string previous;
+    const bool existed = fileExists(path);
+    if (existed && !readFileAll(path, previous)) {
+        result.error = "Unable to read the current background task list.";
+        return false;
+    }
+    if (!upsertTasksFile(result.tasks, true, result.error)) return false;
+    NativeSysmoduleLiveStatus live;
+    if (reloadSysmodule(live, result.error) && live.protocol == 2 &&
+        triggerSystemDownload(baseTitleId, updateOnly, location, result.error))
+        return true;
+
+    if (result.error.empty()) result.error = "Background module changed during installation.";
+    std::string ignored;
+    const bool restored = existed
+        ? writeFileAtomic(path, previous.data(), previous.size(), ignored)
+        : unlink(path.c_str()) == 0 || errno == ENOENT;
+    if (restored) {
+        commitSd();
+        reloadSysmodule(live, ignored);
+    } else {
+        result.error += " Could not restore the previous task list.";
+    }
+    return false;
 }
 
 #ifdef __SWITCH__
@@ -2205,6 +2251,7 @@ NativeHandoffResult NativeInstallService::handoff(
     const NativeHandoffProgress& progress) const {
     NativeHandoffResult res;
     res.updateOnly = req.updateOnly;
+    if (!checkNativeHos(res.error)) return res;
 
     if (req.torrserverUrl.empty()) {
         res.error = "TorrServer address is not configured.";
@@ -2223,6 +2270,10 @@ NativeHandoffResult NativeInstallService::handoff(
                     "Settings -> Source and restart the console.";
         if (!liveErr.empty())
             res.error += " (" + liveErr + ")";
+        return res;
+    }
+    if (live.protocol != 2) {
+        res.error = "Update the background module and restart it before installing.";
         return res;
     }
     const std::string normalizedUrl =
@@ -2312,12 +2363,10 @@ NativeHandoffResult NativeInstallService::handoff(
         return res;
     }
 
-    // 4. Register task(s) with sysmodule and pre-warm PFS0 + CNMT cache.
+    // 4. Validate every package before changing the pinned family.
     if (progress)
         progress(NativeHandoffStage::PreparingMetadata);
-    if (!registerTasks(res.tasks, /*clearFamily=*/true, /*prepare=*/true,
-                       res.error, &res.requiredSystemVersion,
-                       &res.requiredKeyGeneration)) {
+    if (!checkPackages(res)) {
         return res;
     }
 
@@ -2349,8 +2398,7 @@ NativeHandoffResult NativeInstallService::handoff(
     // 5. Hand off to Horizon OS nim.
     if (progress)
         progress(NativeHandoffStage::StartingSystemDownload);
-    if (!triggerSystemDownload(req.baseTitleId, req.updateOnly,
-                               req.installLocation, res.error)) {
+    if (!startCheckedDownload(req.baseTitleId, req.updateOnly, req.installLocation, res)) {
         return res;
     }
 
@@ -2364,6 +2412,7 @@ NativeHandoffResult NativeInstallService::handoffUltraNx(
     const NativeHandoffProgress& progress) const {
     NativeHandoffResult res;
     res.updateOnly = req.updateOnly;
+    if (!checkNativeHos(res.error)) return res;
 
     if (!req.creds.hasAuth()) {
         res.error = "notUltraNX account is not signed in.";
@@ -2396,6 +2445,10 @@ NativeHandoffResult NativeInstallService::handoffUltraNx(
         return res;
     }
 
+    if (live.protocol != 2) {
+        res.error = "Update the background module and restart it before installing.";
+        return res;
+    }
     if (cancelled.load()) {
         res.error = "Cancelled.";
         return res;
@@ -2475,12 +2528,10 @@ NativeHandoffResult NativeInstallService::handoffUltraNx(
         return res;
     }
 
-    // 3. Register task(s) with sysmodule and pre-warm PFS0 + CNMT cache.
+    // 3. Validate every package before changing the pinned family.
     if (progress)
         progress(NativeHandoffStage::PreparingMetadata);
-    if (!registerTasks(res.tasks, /*clearFamily=*/true, /*prepare=*/true,
-                       res.error, &res.requiredSystemVersion,
-                       &res.requiredKeyGeneration)) {
+    if (!checkPackages(res)) {
         return res;
     }
 
@@ -2512,8 +2563,7 @@ NativeHandoffResult NativeInstallService::handoffUltraNx(
     // 4. Hand off to Horizon OS nim.
     if (progress)
         progress(NativeHandoffStage::StartingSystemDownload);
-    if (!triggerSystemDownload(baseTid, req.updateOnly, req.installLocation,
-                               res.error)) {
+    if (!startCheckedDownload(baseTid, req.updateOnly, req.installLocation, res)) {
         return res;
     }
 

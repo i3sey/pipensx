@@ -1622,6 +1622,9 @@
     "nca_warn_continue": "그래도 설치"
   },
   "native_install": {
+    "hos_required": "백그라운드 설치에는 HOS 23.0.0 이상이 필요합니다.",
+    "window_offer": "백그라운드 모듈의 메모리가 부족합니다. pipensx를 열어 둔 채 설치할까요?",
+    "window_title_mode": "더 많은 메모리가 필요합니다. Title Mode에서 pipensx를 열고 앱에서 설치하세요.",
     "section_title": "HOME 백그라운드 설치",
     "enable_toggle": "네이티브 백그라운드 설치 사용",
     "install_cell": "시스템 모듈 설치",
@@ -1694,6 +1697,7 @@
     "configs_auto_updated_body": "백그라운드 설치를 위해 Atmosphère hosts 및 system_settings.ini가 자동 업데이트되었습니다 (백업: system_settings.ini.bak, 텔레메트리 차단은 유지됨).\n\n적용하려면 Switch를 재시작하세요.",
     "ram_blocked_body": "백그라운드 설치 시스모듈을 안전하게 실행할 System RAM이 부족합니다.\n\n여유: {}  ·  최소 필요: {}\n\n재부팅 시 검은 화면을 방지하기 위해 설치가 차단되었습니다. 시스모듈 탭에서 사용하지 않는 모듈(SysDVR, MissionControl, emuiibo 등)을 끄고 Switch를 재시작한 뒤 다시 시도하세요.",
     "ram_blocked_mem_mode_body": "백그라운드 설치 시스모듈을 실행할 System RAM이 부족합니다.\n\n여유: {}  ·  최소 필요: {}\n\n시스모듈 탭에서 불필요한 모듈(SysDVR, MissionControl, emuiibo 등)을 끄거나, exosphere.ini에서 enable_mem_mode=1을 켤 수 있습니다 (System RAM +33 MiB, 백업: exosphere.ini.bak).\n\nenable_mem_mode=1 단점:\n• Applet 풀에서 약 33 MiB를 가져옵니다 (앨범/브라우저/eShop 메모리 감소)\n• UltraNX / OC 등 패치된 Atmosphère에서만 동작하며 순정 Atmosphère는 무시합니다\n• HOS 업데이트 시 해당 팩 업데이트를 기다려야 합니다",
+    "ram_unknown_body": "현재 사용 가능한 System RAM을 확인할 수 없습니다.\n\n최소 필요: {}\n\nSystem RAM을 확인할 수 있을 때까지 설치와 자동 시작이 차단됩니다.",
     "btn_enable_mem_mode": "enable_mem_mode=1 켜기",
     "mem_mode_enabled_restart_body": "exosphere.ini에 enable_mem_mode=1을 저장했습니다 (백업: exosphere.ini.bak, blank_prodinfo 유지).\n\nSwitch를 재시작한 뒤 시스모듈 설치를 다시 시도하세요.",
     "mem_mode_enable_failed": "exosphere.ini를 업데이트할 수 없습니다."
@@ -1979,7 +1983,7 @@
     "nw_btn_go_update_sysmod": "시스템 모듈 업데이트",
     "hints_welcome_whatsnew": "A  선택    ·    B  닫기",
     "hints_select_with_shot": "A  선택    ·    B  뒤로    ·    X  다른 화면",
-    "nw_ram_warning": "주의: 남은 System RAM이 {}뿐입니다 (~21 MB 필요). 재부팅 시 2162-0002 충돌을 막으려면 시스모듈 탭에서 불필요한 모듈을 먼저 끄세요.",
+    "nw_ram_warning": "주의: 남은 System RAM이 {}뿐입니다 (~23 MiB 필요). 재부팅 시 2162-0002 충돌을 막으려면 시스모듈 탭에서 불필요한 모듈을 먼저 끄세요.",
     "nw_eshop_requirements_note": "중요: eShop 모드는 경량 애플릿입니다 (notUltraNX/TorrServer 백그라운드 전용, P2P/포트 불가). 연동된 프로필(Nintendo Account 또는 Linkalho)이 필요하며, R을 누른 채 열면 원래 eShop이 열립니다.",
     "post_source_native_prompt": "선택한 소스는 Switch HOME 백그라운드 설치(eShop 방식)를 지원합니다.\n\n지금 단계별 설정을 시작할까요?",
     "native_optin_body": "실험적 베타 기능: eShop처럼 Switch HOME 화면에서 직접 게임을 다운로드하지만, 별도 시스모듈이 필요하며 제약 사항이 있습니다.",
@@ -1988,7 +1992,7 @@
     "native_tradeoffs_heading": "베타 사용 전 확인 사항",
     "native_tradeoff_source_title": "notUltraNX 또는 TorrServer 필요",
     "native_tradeoff_source_desc": "직접 토렌트와 Debrid는 HOME 백그라운드 설치를 지원하지 않습니다.",
-    "native_tradeoff_ram_title": "시스템 RAM 약 21 MB 사용",
+    "native_tradeoff_ram_title": "시스템 RAM 약 23 MiB 사용",
     "native_tradeoff_ram_desc": "Atmosphère 백그라운드 시스모듈이 메모리에 상주합니다.",
     "native_tradeoff_reboot_title": "재부팅 필요",
     "native_tradeoff_reboot_desc": "설치 후 Switch를 재부팅해야 합니다. 나중에 시스모듈 탭에서도 설정할 수 있습니다.",

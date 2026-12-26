@@ -1274,7 +1274,7 @@ private:
                 ultraNxPill_->setBorderColor(
                     nvgRGBAf(col.r, col.g, col.b, 0.50f));
                 ultraNxPillLabel_->setTextColor(col);
-                const bool bgHome = authed && settings_ &&
+                const bool bgHome = authed && settings_ && nativeHosAvailable() &&
                                     settings_->get().nativeBackgroundInstall &&
                                     !entry_.isAutorun();
                 setTextIfChanged(
@@ -1306,6 +1306,7 @@ private:
             return {};
         InstallSourceContext ctx;
         ctx.settings = settings_->get();
+        if (!nativeHosAvailable()) ctx.settings.nativeBackgroundInstall = false;
         ctx.eshopMode = isEshopAppletMode();
         ctx.forcePicker = false;
         ctx.hasTitleId = !titleId_.empty();
@@ -1576,6 +1577,12 @@ private:
                             : "pipensx/native_install/handoff_install_started");
                     refreshButtons();
                     showNativeHandoffStartedDialog(res.updateOnly);
+                } else if (res.windowTooLarge) {
+                    operationMessage_ = res.error;
+                    refreshButtons();
+                    offerForegroundInstall([this, alive] {
+                        if (alive->load()) launchUltraNx(false);
+                    });
                 } else {
                     operationMessage_ = res.error.empty()
                         ? tr("pipensx/native_install/handoff_failed")
@@ -1629,6 +1636,7 @@ private:
 
     bool nativeBackgroundAvailable() const {
         return settings_ &&
+               nativeHosAvailable() &&
                settings_->get().nativeBackgroundInstall &&
                !settings_->get().torrserverUrl.empty() &&
                !titleId_.empty() &&
@@ -1704,6 +1712,12 @@ private:
                             : "pipensx/native_install/handoff_install_started");
                     refreshButtons();
                     showNativeHandoffStartedDialog(res.updateOnly);
+                } else if (res.windowTooLarge) {
+                    operationMessage_ = res.error;
+                    refreshButtons();
+                    offerForegroundInstall([this, alive] {
+                        if (alive->load()) startInstall(false);
+                    });
                 } else {
                     operationMessage_ = res.error.empty()
                         ? tr("pipensx/native_install/handoff_failed")
@@ -1775,6 +1789,7 @@ private:
         InstallSourceContext ctx;
         if (settings_)
             ctx.settings = settings_->get();
+        if (!nativeHosAvailable()) ctx.settings.nativeBackgroundInstall = false;
         ctx.eshopMode = isEshopAppletMode();
         ctx.forcePicker = forcePicker;
         ctx.hasTitleId = !titleId_.empty();

@@ -148,7 +148,7 @@ void testInstallLifecycleAndHandoff() {
         if (req.path == "/pipensx/status" || req.path == "/pipensx/reload") {
             resp.status = 200;
             resp.body =
-                "{\"ok\":true,\"version\":\"1.9.0\",\"protocol\":1,"
+                "{\"ok\":true,\"version\":\"1.9.0\",\"protocol\":2,"
                 "\"torrserver_url\":\"http://torrserver.home\","
                 "\"torrserver_ok\":true,\"torrserver_version\":\"MatriX.147\","
                 "\"indexed_titles\":2,\"pinned_tasks\":1,"
@@ -156,7 +156,7 @@ void testInstallLifecycleAndHandoff() {
                 "\"active_bytes\":0,\"active_total\":0}";
             return true;
         }
-        if (req.path == "/pipensx/task") {
+        if (req.path == "/pipensx/task/check") {
             seenTaskBodies.push_back(req.body);
             resp.status = 200;
             resp.body = "{\"ok\":true,\"prepared\":true,\"cnmt_size\":6144,\"has_tik\":true}";
@@ -235,9 +235,6 @@ void testInstallLifecycleAndHandoff() {
     assert(hres.tasks[0].isPatch && hres.tasks[0].fileId == 469u);
     assert(stages.size() == 4);
     assert(seenTaskBodies.size() == 1);
-    assert(seenTaskBodies[0].find("\"clear_family\":true") != std::string::npos);
-    assert(seenTaskBodies[0].find("\"prepare\":true") != std::string::npos);
-
     const std::string tasksFile =
         readText(sd / "switch/torrserver-cache/tasks.txt");
     assert(tasksFile.find("TASK 1 01009b90006dc000 01009b90006dc800 458752") !=
@@ -452,18 +449,29 @@ void testUltraNxHandoff() {
     fs::remove_all(tmp, ec);
     fs::create_directories(tmp);
 
+    bool rejectUpdate = true;
+    bool failReload = false;
     std::vector<NativeHttpRequest> posted;
     NativeHttpTransport mockNative =
         [&](const NativeHttpRequest& req, NativeHttpResponse& resp,
             std::string&) -> bool {
-        if (req.path == "/pipensx/status") {
-            resp.status = 200;
-            resp.body =
-                R"({"ok":true,"version":"0.1.0","protocol":1,"torrserver_url":"","torrserver_ok":false,"indexed_titles":0,"pinned_tasks":0,"active_streams":0})";
+        if (failReload && req.path == "/pipensx/reload") {
+            resp.status = 503;
             return true;
         }
-        if (req.path == "/pipensx/task") {
+        if (req.path == "/pipensx/status" || req.path == "/pipensx/reload") {
+            resp.status = 200;
+            resp.body =
+                R"({"ok":true,"version":"0.1.0","protocol":2,"torrserver_url":"","torrserver_ok":false,"indexed_titles":0,"pinned_tasks":0,"active_streams":0})";
+            return true;
+        }
+        if (req.path == "/pipensx/task/check") {
             posted.push_back(req);
+            if (rejectUpdate && posted.size() == 2) {
+                resp.status = 422;
+                resp.body = R"({"error":"ncz_window_too_large"})";
+                return true;
+            }
             resp.status = 200;
             resp.body = R"({"ok":true,"prepared":true,"cnmt_size":512,"has_tik":true})";
             return true;
@@ -504,6 +512,17 @@ void testUltraNxHandoff() {
     req.transport = mockUnx;
 
     std::atomic<bool> cancelled{false};
+    auto rejected = svc.handoffUltraNx(req, cancelled);
+    assert(!rejected.ok && rejected.windowTooLarge);
+    assert(!fs::exists(tmp / "switch/torrserver-cache/tasks.txt"));
+    rejectUpdate = false;
+    failReload = true;
+    const auto path = tmp / "switch/torrserver-cache/tasks.txt";
+    writeText(path, "previous task list\n");
+    assert(!svc.handoffUltraNx(req, cancelled).ok);
+    assert(readText(path) == "previous task list\n");
+    failReload = false;
+    posted.clear();
     NativeHandoffResult res = svc.handoffUltraNx(req, cancelled);
     assert(res.ok);
     assert(res.tasks.size() == 2);
@@ -599,21 +618,34 @@ int main() {
     testSleepDownloadsSystemSettings();
     // System RAM safety guard tests:
     {
-        // Unknown memory (PC/restricted) allows install.
-        const auto unknown = evaluateNativeSystemRam(false, 0, false);
-        assert(!unknown.checked && unknown.sufficient);
-        // 7 MiB free while stopped -> blocked!
-        const auto low = evaluateNativeSystemRam(true, 7ULL * 1024ULL * 1024ULL, false);
-        assert(low.checked && !low.sufficient);
-        // 12.8 MiB free while stopped -> still blocked (< 22 MiB)!
-        const auto mid = evaluateNativeSystemRam(true, 13421772ULL, false);
-        assert(mid.checked && !mid.sufficient);
-        // 22 MiB free while stopped -> allowed!
-        const auto exact = evaluateNativeSystemRam(true, kNativeSysmoduleMinFreeRamBytes, false);
-        assert(exact.checked && exact.sufficient);
-        // 5 MiB free while ALREADY running -> allowed (update/reinstall uses 0 extra RAM)!
-        const auto running = evaluateNativeSystemRam(true, 5ULL * 1024ULL * 1024ULL, true);
-        assert(running.checked && running.sufficient);
+        assert(kNativeFootprintBytes == (23ULL << 20));
+        assert(kNativeReserveBytes == (8ULL << 20));
+        assert(kNativeSysmoduleMinFreeRamBytes == (31ULL << 20));
+        assert(!supportsNativeBackground(0) && !supportsNativeBackground(22));
+        assert(supportsNativeBackground(23) && supportsNativeBackground(24));
+        for (bool same : {false, true}) {
+            auto required = same ? kNativeReserveBytes : kNativeSysmoduleMinFreeRamBytes;
+            const auto unknown = evaluateNativeSystemRam(false, UINT64_MAX, same);
+            assert(!unknown.checked && !unknown.sufficient);
+            assert(!evaluateNativeSystemRam(true, required - 1, same).sufficient);
+            assert(evaluateNativeSystemRam(true, required, same).sufficient);
+        }
+        // Only an up-to-date protocol 2 binary may be credited as already running.
+        NativeSysmoduleInstallStatus st{};
+        NativeSysmoduleLiveStatus live{};
+        st.exefsInstalled = true;
+        st.updateAvailable = false;
+        live.reachable = true;
+        live.protocol = 2;
+        assert(isSameNativeBinaryRunning(st, live));
+        live.protocol = 1;
+        assert(!isSameNativeBinaryRunning(st, live));
+        live.protocol = 2;
+        st.updateAvailable = true;
+        assert(!isSameNativeBinaryRunning(st, live));
+        st.updateAvailable = false;
+        live.reachable = false;
+        assert(!isSameNativeBinaryRunning(st, live));
     }
     // Exosphere enable_mem_mode=1 helper + backup/restore tests:
     {

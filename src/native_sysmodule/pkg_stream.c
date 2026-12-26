@@ -1,11 +1,8 @@
 #include "pkg_stream.h"
 #include "log.h"
-#include "paged_zstd.h"
 
 #include <switch.h>
 #include <mbedtls/sha256.h>
-#define ZSTD_STATIC_LINKING_ONLY
-#include <zstd.h>
 
 #include <ctype.h>
 #include <stdio.h>
@@ -15,7 +12,6 @@
 #include <unistd.h>
 
 #define CACHE_DIR "sdmc:/switch/torrserver-cache"
-#define ZSTD_WIN_TEMP_PATH "/switch/torrserver-cache/zstd_win.tmp"
 #define PFS_CACHE_MAGIC 0x50465345U // "PFSE" (v2: includes required_system_version & key_generation)
 
 // Static SPSC pipeline buffers (net -64 KiB BSS after shrinking MAX_WORKERS 6->4
@@ -30,27 +26,15 @@ typedef struct {
     bool valid;
     char title_id[17];
     char cid[33];
+    char path[TS_DIRECT_URL_MAX];
+    uint64_t stream_start, stream_end;
     uint32_t version;
     uint64_t http_pos;
     uint64_t nca_off;
     uint64_t last_tick;
-    PagedZstd *pz;
 } SolidParkState;
 
 static SolidParkState g_park;
-
-static void park_clear(void) {
-    if (g_park.pz) {
-        paged_zstd_destroy(g_park.pz);
-        g_park.pz = NULL;
-    }
-    memset(&g_park, 0, sizeof(g_park));
-}
-
-void pkg_stream_cleanup_temp(void) {
-    park_clear();
-    paged_zstd_cleanup_temp(ZSTD_WIN_TEMP_PATH);
-}
 
 static uint16_t rd_u16(const uint8_t *p) {
     return (uint16_t)p[0] | ((uint16_t)p[1] << 8);
@@ -490,7 +474,7 @@ bool pkg_session_open(PkgSession *s, const TsConfig *cfg, const TsTitleEntry *en
         ts_wake_torrent(cfg, entry->hash);
     }
 
-    if (pfs_cache_load(s, entry)) {
+    if (!entry->direct_url[0] && pfs_cache_load(s, entry)) {
         return true;
     }
 
@@ -533,12 +517,15 @@ bool pkg_session_open(PkgSession *s, const TsConfig *cfg, const TsTitleEntry *en
         uint64_t sz = rd_u64(ent + 8);
         uint32_t name_off = rd_u32(ent + 16);
         PkgPfsEntry *e = &s->entries[i];
+        if (off > UINT64_MAX - data_off || sz > UINT64_MAX - data_off - off ||
+            name_off >= strtab_sz || !memchr(hdr + strtab_off + name_off, 0, strtab_sz - name_off) ||
+            strlen((const char *)hdr + strtab_off + name_off) >= sizeof e->name) {
+            free(hdr);
+            return false;
+        }
         e->abs_offset = data_off + off;
         e->size = sz;
-        if (strtab_off + name_off < got) {
-            snprintf(e->name, sizeof(e->name), "%s",
-                     (const char *)(hdr + strtab_off + name_off));
-        }
+        strcpy(e->name, (const char *)hdr + strtab_off + name_off);
         e->is_ncz = ends_with_ci(e->name, ".ncz");
         e->is_cnmt = ends_with_ci(e->name, ".cnmt.nca");
         e->is_tik = ends_with_ci(e->name, ".tik");
@@ -608,7 +595,7 @@ bool pkg_session_open(PkgSession *s, const TsConfig *cfg, const TsTitleEntry *en
     }
 
     pkg_extract_hos_meta(s, cfg);
-    pfs_cache_save(s);
+    if (!entry->direct_url[0]) pfs_cache_save(s);
     sys_log("[pkg] opened %s %s v%u: entries=%u cnmt=%s sha=%.16s.. (%zu B) tik=%zu(%s) cert=%zu\n",
             s->title.is_patch ? "Patch" : "App",
             s->title.title_id, s->title.version, s->entry_count,
@@ -631,143 +618,6 @@ const PkgPfsEntry *pkg_find_cid(const PkgSession *s, const char *cid_hex) {
         }
     }
     return NULL;
-}
-
-bool pkg_prepare_nca(const PkgSession *s, const TsConfig *cfg,
-                     const PkgPfsEntry *entry, PkgNcaMeta *meta) {
-    memset(meta, 0, sizeof(*meta));
-    meta->entry = entry;
-    meta->is_ncz = entry->is_ncz;
-
-    if (!entry->is_ncz) {
-        meta->total_size = entry->size;
-        return true;
-    }
-
-    meta->nca_header = (uint8_t *)malloc(0x4010);
-    if (!meta->nca_header) return false;
-
-    size_t rd = 0;
-    if (!ts_http_range_fetch(cfg, s->play_path, entry->abs_offset, 0x4010,
-                             meta->nca_header, &rd) || rd < 0x4010) {
-        pkg_free_nca_meta(meta);
-        return false;
-    }
-
-    if (memcmp(meta->nca_header + 0x4000, "NCZSECTN", 8) != 0) {
-        sys_log("[pkg] missing NCZSECTN in %s\n", entry->name);
-        pkg_free_nca_meta(meta);
-        return false;
-    }
-
-    uint64_t sec_cnt = rd_u64(meta->nca_header + 0x4008);
-    if (sec_cnt == 0 || sec_cnt > 4096) {
-        pkg_free_nca_meta(meta);
-        return false;
-    }
-    meta->section_count = (uint32_t)sec_cnt;
-    meta->sections = (NczSection *)calloc(meta->section_count, sizeof(NczSection));
-    if (!meta->sections) { pkg_free_nca_meta(meta); return false; }
-
-    size_t sec_bytes = (size_t)sec_cnt * 0x40;
-    size_t peek_len = sec_bytes + 16;
-    uint8_t *sec_buf = (uint8_t *)malloc(peek_len);
-    if (!sec_buf) { pkg_free_nca_meta(meta); return false; }
-
-    if (!ts_http_range_fetch(cfg, s->play_path, entry->abs_offset + 0x4010,
-                             peek_len, sec_buf, &rd) || rd < sec_bytes + 8) {
-        free(sec_buf);
-        pkg_free_nca_meta(meta);
-        return false;
-    }
-
-    uint64_t max_end = 0x4000;
-    for (uint32_t i = 0; i < meta->section_count; i++) {
-        const uint8_t *p = sec_buf + i * 0x40;
-        meta->sections[i].offset = rd_u64(p + 0x00);
-        meta->sections[i].size = rd_u64(p + 0x08);
-        meta->sections[i].crypto_type = rd_u64(p + 0x10);
-        memcpy(meta->sections[i].key, p + 0x20, 16);
-        memcpy(meta->sections[i].counter, p + 0x30, 16);
-        uint64_t end = meta->sections[i].offset + meta->sections[i].size;
-        if (end > max_end) max_end = end;
-    }
-    meta->total_size = max_end;
-    meta->stream_abs_offset = entry->abs_offset + 0x4010 + sec_bytes;
-
-    if (memcmp(sec_buf + sec_bytes, "NCZBLOCK", 8) == 0) {
-        meta->is_block = true;
-        uint8_t hdr8[16];
-        if (!ts_http_range_fetch(cfg, s->play_path, meta->stream_abs_offset, 16, hdr8, &rd) || rd < 16) {
-            free(sec_buf);
-            pkg_free_nca_meta(meta);
-            return false;
-        }
-        meta->block_size = 1ULL << hdr8[11];
-        meta->block_count = rd_u32(hdr8 + 12);
-        meta->block_sizes = (uint32_t *)malloc((size_t)meta->block_count * sizeof(uint32_t));
-        if (!meta->block_sizes) { free(sec_buf); pkg_free_nca_meta(meta); return false; }
-
-        size_t btbl_sz = (size_t)meta->block_count * sizeof(uint32_t);
-        uint8_t *btbl = (uint8_t *)malloc(btbl_sz);
-        if (!btbl || !ts_http_range_fetch(cfg, s->play_path, meta->stream_abs_offset + 16,
-                                          btbl_sz, btbl, &rd) || rd != btbl_sz) {
-            free(btbl);
-            free(sec_buf);
-            pkg_free_nca_meta(meta);
-            return false;
-        }
-        for (uint32_t i = 0; i < meta->block_count; i++) {
-            meta->block_sizes[i] = rd_u32(btbl + i * 4);
-        }
-        free(btbl);
-        meta->stream_abs_offset += 16 + btbl_sz;
-    }
-
-    free(sec_buf);
-    sys_log("[pkg] prepared NCZ %s: total=%llu sections=%u block=%d\n",
-            entry->cid, (unsigned long long)meta->total_size,
-            meta->section_count, (int)meta->is_block);
-    return true;
-}
-
-void pkg_free_nca_meta(PkgNcaMeta *meta) {
-    free(meta->nca_header);
-    free(meta->sections);
-    free(meta->block_sizes);
-    memset(meta, 0, sizeof(*meta));
-}
-
-uint64_t pkg_ncz_max_window(const PkgSession *s, const TsConfig *cfg) {
-    uint64_t max_win = 0;
-    for (uint32_t i = 0; i < s->entry_count; i++) {
-        const PkgPfsEntry *e = &s->entries[i];
-        if (!e->is_ncz) continue;
-
-        uint8_t sec_hdr[16];
-        size_t rd = 0;
-        if (!ts_http_range_fetch(cfg, s->play_path, e->abs_offset + 0x4000,
-                                 sizeof(sec_hdr), sec_hdr, &rd) ||
-            rd < 16 || memcmp(sec_hdr, "NCZSECTN", 8) != 0) {
-            continue;
-        }
-        uint64_t sec_cnt = rd_u64(sec_hdr + 8);
-        if (sec_cnt == 0 || sec_cnt > 4096) continue;
-
-        uint64_t zoff = e->abs_offset + 0x4010 + sec_cnt * 0x40;
-        uint8_t zbuf[32];
-        if (!ts_http_range_fetch(cfg, s->play_path, zoff, sizeof(zbuf), zbuf, &rd) ||
-            rd < 8) {
-            continue;
-        }
-        if (memcmp(zbuf, "NCZBLOCK", 8) == 0) continue;
-
-        ZSTD_frameHeader fh;
-        if (ZSTD_getFrameHeader(&fh, zbuf, rd) == 0 && fh.windowSize > max_win) {
-            max_win = fh.windowSize;
-        }
-    }
-    return max_win;
 }
 
 // Cached AES-128-CTR context: avoids recreating the key schedule on every block.
@@ -1009,7 +859,8 @@ static bool spsc_is_aborted(SpscRing *r) {
 
 static size_t http_rx_cb(const uint8_t *data, size_t len, void *ctx) {
     HttpRxArgs *a = (HttpRxArgs *)ctx;
-    if (!spsc_push(a->in_ring, data, len)) {
+    if (len > a->end - a->start + 1 - a->received ||
+        !spsc_push(a->in_ring, data, len)) {
         a->aborted = true;
         return 0;
     }
@@ -1039,7 +890,7 @@ static void http_rx_thread_fn(void *arg) {
         uint64_t before = a->received;
         bool ok = ts_http_stream_range(a->cfg, a->play_path, cur_start, a->end,
                                        http_rx_cb, a);
-        if (ok) {
+        if (ok && a->received == a->end - a->start + 1) {
             a->http_ok = true;
             break;
         }
@@ -1091,7 +942,7 @@ typedef struct {
     SpscRing *out_ring;
     PkgWriteFn write_fn;
     void *write_ctx;
-    volatile bool tx_err;
+    atomic_bool tx_err;
     uint64_t t_write_ticks;
 } TlsTxArgs;
 
@@ -1162,7 +1013,6 @@ typedef struct {
     uint64_t range_start;
     uint64_t range_end;
     uint64_t cur_nca_off;
-    PagedZstd *pz;
     SpscRing *out_ring;
     TlsTxArgs *tx_args;
     bool zstd_err;
@@ -1189,15 +1039,11 @@ static bool solid_emit_cb(uint8_t *data, size_t len, void *ctx) {
     }
 
     uint64_t chunk_start = sc->cur_nca_off;
-    uint64_t chunk_end = chunk_start + len - 1;
-    // paged_zstd already copied the full block into its hot RAM ring before invoking emit_cb.
     sc->cur_nca_off += len;
 
-    if (chunk_end >= sc->range_start && chunk_start <= sc->range_end) {
-        uint64_t s_off = (sc->range_start > chunk_start) ? (sc->range_start - chunk_start) : 0;
-        uint64_t e_off = (sc->range_end < chunk_end) ? (sc->range_end - chunk_start) : (len - 1);
-        size_t slice_len = (size_t)(e_off - s_off + 1);
-
+    size_t s_off = 0;
+    size_t slice_len = ncz_slice(chunk_start, len, sc->range_start, sc->range_end, &s_off);
+    if (slice_len) {
         uint64_t ta0 = armGetSystemTick();
         apply_ncz_aes_cached(sc->meta, &sc->aes_cache, chunk_start + s_off,
                              data + s_off, slice_len);
@@ -1237,21 +1083,11 @@ static bool solid_emit_cb(uint8_t *data, size_t len, void *ctx) {
     if (armTicksToNs(now - sc->t_last_log) >= 5000000000ULL) {
         uint64_t dt_ms = armTicksToNs(now - sc->t_start) / 1000000ULL;
         uint64_t kbps = dt_ms ? (sc->sent_bytes * 1000ULL / dt_ms / 1024ULL) : 0;
-        const PagedZstdStats *ps = paged_zstd_stats(sc->pz);
-        sys_log("[prof-out] ncz sent=%llu B dt=%llums rate=%lluKB/s zstd=%llums aes=%llums push=%llums rd=%llu/%lluM wr=%llu/%lluM zskip=%llu\n",
-                (unsigned long long)sc->sent_bytes, (unsigned long long)dt_ms,
-                (unsigned long long)kbps,
-                (unsigned long long)(ps ? ps->zstd_us / 1000ULL : 0),
-                (unsigned long long)(armTicksToNs(sc->t_aes_ticks) / 1000000ULL),
-                (unsigned long long)(armTicksToNs(sc->t_push_ticks) / 1000000ULL),
-                (unsigned long long)(ps ? ps->sd_read_calls : 0),
-                (unsigned long long)(ps ? ps->sd_read_bytes / (1024 * 1024) : 0),
-                (unsigned long long)(ps ? ps->sd_write_calls : 0),
-                (unsigned long long)(ps ? ps->sd_write_bytes / (1024 * 1024) : 0),
-                (unsigned long long)(ps ? ps->zero_pages_skipped : 0));
+        sys_log("[prof-out] ncz sent=%llu B rate=%lluKB/s\n",
+                (unsigned long long)sc->sent_bytes, (unsigned long long)kbps);
         sc->t_last_log = now;
     }
-    if (sc->cur_nca_off > sc->range_end) {
+    if (sc->cur_nca_off > sc->range_end && sc->range_end + 1 < sc->meta->total_size) {
         sc->finished = true;
         return false;
     }
@@ -1262,6 +1098,7 @@ bool pkg_stream_nca(const PkgSession *s, const TsConfig *cfg,
                     const PkgNcaMeta *meta,
                     uint64_t range_start, uint64_t range_end,
                     PkgWriteFn write_fn, void *write_ctx) {
+    if (!meta->total_size) return false;
     if (range_end >= meta->total_size) range_end = meta->total_size - 1;
     if (range_start > range_end) return false;
 
@@ -1311,7 +1148,6 @@ bool pkg_stream_nca(const PkgSession *s, const TsConfig *cfg,
         bool reused_park = false;
         uint64_t resume_http_pos = meta->stream_abs_offset;
         uint64_t start_nca_off = 0x4000;
-        uint64_t replay_bytes = 0;
 
         SolidStreamCtx sc;
         memset(&sc, 0, sizeof(sc));
@@ -1330,88 +1166,25 @@ bool pkg_stream_nca(const PkgSession *s, const TsConfig *cfg,
             atomic_store_explicit(&g_prog_phase, PKG_PHASE_STREAMING, memory_order_relaxed);
         }
 
-        // Check if a parked decoder can serve this Range retry directly from RAM/SD.
-        if (!cfg->use_park && g_park.valid) {
-            park_clear();
+        // An overlapping or backward Range needs plaintext already emitted.
+        // Restart at the frame start and discard up to the requested byte.
+        reused_park = cfg->use_park && g_park.valid &&
+            !strcasecmp(g_park.title_id, s->title.title_id) &&
+            !strcasecmp(g_park.cid, meta->entry->cid) &&
+            g_park.version == s->title.version &&
+            !strcmp(g_park.path, s->play_path) &&
+            g_park.stream_start == meta->stream_abs_offset && g_park.stream_end == entry_end &&
+            armTicksToNs(t0 - g_park.last_tick) < PARK_IDLE_NS &&
+            body_ra >= g_park.nca_off && g_park.http_pos <= entry_end;
+        g_park.valid = false;
+        if (reused_park) {
+            resume_http_pos = g_park.http_pos;
+            start_nca_off = g_park.nca_off;
+        } else if (!ncz_begin(meta->total_size - 0x4000)) {
+            return false;
         }
-        if (cfg->use_park && g_park.valid && g_park.pz) {
-            bool same = (strcasecmp(g_park.title_id, s->title.title_id) == 0 &&
-                         strcasecmp(g_park.cid, meta->entry->cid) == 0 &&
-                         g_park.version == s->title.version);
-            bool fresh = (armTicksToNs(t0 - g_park.last_tick) < PARK_IDLE_NS);
-            size_t rcap = paged_zstd_ram_cap(g_park.pz);
-            uint64_t min_ra = (g_park.nca_off > 0x4000 + rcap)
-                                  ? (g_park.nca_off - rcap)
-                                  : 0x4000;
-            if (same && fresh && body_ra >= min_ra && body_ra <= g_park.nca_off) {
-                sc.pz = g_park.pz;
-                g_park.pz = NULL;
-                g_park.valid = false;
-                resume_http_pos = g_park.http_pos;
-                start_nca_off = g_park.nca_off;
-                reused_park = true;
-                paged_zstd_resume(sc.pz);
-            } else {
-                park_clear();
-            }
-        }
-
-        if (!sc.pz) {
-            PagedZstdConfig pcfg = {
-                .max_ram_ring_bytes = 10ULL * 1024 * 1024,
-                .cold_cache_bytes = 4ULL * 1024 * 1024,
-                .write_buf_bytes = 0,
-                .expected_uncomp_size = (meta->total_size > 0x4000) ? (meta->total_size - 0x4000) : 0,
-                .sd_temp_path = ZSTD_WIN_TEMP_PATH,
-                .emit_fn = solid_emit_cb,
-                .emit_ctx = &sc,
-            };
-            sc.pz = paged_zstd_create(&pcfg);
-            if (!sc.pz) return false;
-        } else {
-            paged_zstd_set_emit(sc.pz, solid_emit_cb, &sc);
-        }
-
         sc.cur_nca_off = start_nca_off;
 
-        // If reusing a parked decoder with an overlapped Range retry, replay [body_ra, start_nca_off)
-        // straight out of the hot RAM ring (encrypted with AES-CTR) before resuming HTTP!
-        if (reused_park && body_ra < start_nca_off) {
-            uint64_t rep_cur = body_ra;
-            uint64_t rep_end = (range_end + 1 < start_nca_off) ? (range_end + 1) : start_nca_off;
-            uint8_t *rep_buf = g_pipe_pop_out; // safe: tx thread not started yet
-            while (rep_cur < rep_end) {
-                size_t step = (rep_end - rep_cur < 65536ULL) ? (size_t)(rep_end - rep_cur) : 65536U;
-                uint64_t hist_off = rep_cur - 0x4000;
-                if (!paged_zstd_read_recent(sc.pz, hist_off, rep_buf, step)) {
-                    sc.zstd_err = true;
-                    break;
-                }
-                uint64_t ta0 = armGetSystemTick();
-                apply_ncz_aes_cached(meta, &sc.aes_cache, rep_cur, rep_buf, step);
-                sc.t_aes_ticks += armGetSystemTick() - ta0;
-                if (!write_fn(rep_buf, step, write_ctx)) {
-                    sc.tx_err = true;
-                    break;
-                }
-                rep_cur += step;
-                replay_bytes += step;
-                sc.sent_bytes += step;
-            }
-            sys_log("[pkg-park] REUSED cid=%s replay=%llu B resume_http=%llu (range=%llu..%llu)\n",
-                    meta->entry->cid, (unsigned long long)replay_bytes,
-                    (unsigned long long)resume_http_pos,
-                    (unsigned long long)range_start, (unsigned long long)range_end);
-            if (!sc.zstd_err && !sc.tx_err && rep_cur > range_end) {
-                sc.finished = true;
-            }
-        } else if (reused_park) {
-            sys_log("[pkg-park] REUSED cid=%s exact resume_http=%llu nca_off=%llu\n",
-                    meta->entry->cid, (unsigned long long)resume_http_pos,
-                    (unsigned long long)start_nca_off);
-        }
-
-        // 3-stage SPSC pipeline: http_rx_th -> ZSTD+batch-SD (this thread) -> tls_tx_th
         SpscRing in_ring, out_ring;
         spsc_init(&in_ring, g_pipe_in_buf, PIPE_IN_CAP);
         spsc_init(&out_ring, g_pipe_out_buf, PIPE_OUT_CAP);
@@ -1461,14 +1234,13 @@ bool pkg_stream_nca(const PkgSession *s, const TsConfig *cfg,
                     if (aborted) break;
                     if (n > 0) {
                         size_t consumed = 0;
-                        PagedZstdStatus st = paged_zstd_feed_ex(sc.pz, g_pipe_pop_in, n, &consumed);
+                        NczResult st = ncz_feed(g_pipe_pop_in, n, &consumed, solid_emit_cb, &sc);
                         total_consumed += consumed;
-                        if (st == PAGED_ZSTD_STOPPED) {
-                            break;
-                        }
-                        if (st != PAGED_ZSTD_OK) {
-                            const PagedZstdStats *ps = paged_zstd_stats(sc.pz);
-                            sys_log("[pkg] paged ZSTD err: %s\n", ps ? ps->error : "unknown");
+                        if (st == NCZ_STOP) break;
+                        if (st != NCZ_OK) {
+                            sys_log("[pkg] %s\n", st == NCZ_TOO_LARGE
+                                    ? "NCZ frame window exceeds background limit"
+                                    : "invalid NCZ stream");
                             sc.zstd_err = true;
                             break;
                         }
@@ -1489,36 +1261,11 @@ bool pkg_stream_nca(const PkgSession *s, const TsConfig *cfg,
             if (has_tx) { threadWaitForExit(&tx_th); threadClose(&tx_th); }
             if (tx_args.tx_err) sc.tx_err = true;
 
-            if (!sc.finished && !sc.zstd_err && !sc.tx_err && rx_args.http_ok) {
-                if (paged_zstd_finish(sc.pz) != PAGED_ZSTD_OK) {
-                    sc.zstd_err = true;
-                }
-            }
+            if (!sc.finished && !sc.zstd_err && !sc.tx_err && rx_args.http_ok)
+                sc.finished = ncz_complete() && resume_http_pos + total_consumed == entry_end + 1;
         }
-
-        const PagedZstdStats *ps = paged_zstd_stats(sc.pz);
-        uint64_t dt_ms = armTicksToNs(armGetSystemTick() - sc.t_start) / 1000000ULL;
-        uint64_t kbps = dt_ms ? (sc.sent_bytes * 1000ULL / dt_ms / 1024ULL) : 0;
-        sys_log("[prof-out] DONE ncz sent=%llu B dt=%llums rate=%lluKB/s win=%lluM ram=%.1fM cold=%.1fM sd=%d hits=%llu miss=%llu rd=%llu/%lluM/%llums wr=%llu/%lluM/%llums zskip=%llu zstd=%llums aes=%llums write=%llums park=%d fin=%d err=%d txerr=%d\n",
-                (unsigned long long)sc.sent_bytes, (unsigned long long)dt_ms,
-                (unsigned long long)kbps,
-                (unsigned long long)(ps ? ps->declared_window / (1024 * 1024) : 0),
-                ps ? (double)ps->actual_ram_ring / 1048576.0 : 0.0,
-                ps ? (double)ps->actual_cold_cache / 1048576.0 : 0.0,
-                (int)(ps ? ps->used_sd : false),
-                (unsigned long long)(ps ? ps->cold_hits : 0),
-                (unsigned long long)(ps ? ps->cold_misses : 0),
-                (unsigned long long)(ps ? ps->sd_read_calls : 0),
-                (unsigned long long)(ps ? ps->sd_read_bytes / (1024 * 1024) : 0),
-                (unsigned long long)(ps ? ps->sd_read_us / 1000ULL : 0),
-                (unsigned long long)(ps ? ps->sd_write_calls : 0),
-                (unsigned long long)(ps ? ps->sd_write_bytes / (1024 * 1024) : 0),
-                (unsigned long long)(ps ? ps->sd_write_us / 1000ULL : 0),
-                (unsigned long long)(ps ? ps->zero_pages_skipped : 0),
-                (unsigned long long)(ps ? ps->zstd_us / 1000ULL : 0),
-                (unsigned long long)(armTicksToNs(sc.t_aes_ticks) / 1000000ULL),
-                (unsigned long long)(armTicksToNs(tx_args.t_write_ticks) / 1000000ULL),
-                (int)reused_park, (int)sc.finished, (int)sc.zstd_err, (int)sc.tx_err);
+        sys_log("[prof-out] NCZ sent=%llu park=%d finished=%d error=%d txerr=%d\n",
+                (unsigned long long)sc.sent_bytes, reused_park, sc.finished, sc.zstd_err, sc.tx_err);
 
         bool completed_eof = (sc.finished && range_end + 1 >= meta->total_size) ||
                              (!sc.zstd_err && !sc.tx_err && rx_args.http_ok &&
@@ -1531,28 +1278,25 @@ bool pkg_stream_nca(const PkgSession *s, const TsConfig *cfg,
             snprintf(g_park.title_id, sizeof(g_park.title_id), "%s", s->title.title_id);
             snprintf(g_park.cid, sizeof(g_park.cid), "%s", meta->entry->cid);
             g_park.version = s->title.version;
+            snprintf(g_park.path, sizeof g_park.path, "%s", s->play_path);
+            g_park.stream_start = meta->stream_abs_offset;
+            g_park.stream_end = entry_end;
             g_park.http_pos = resume_http_pos + total_consumed;
-            g_park.nca_off = 0x4000 + paged_zstd_hist_written(sc.pz);
+            g_park.nca_off = 0x4000 + ncz_position();
             g_park.last_tick = armGetSystemTick();
-            g_park.pz = sc.pz;
             sys_log("[pkg-park] parked cid=%s nca_off=%llu http_pos=%llu (txerr=%d http_ok=%d)\n",
                     g_park.cid, (unsigned long long)g_park.nca_off,
                     (unsigned long long)g_park.http_pos,
                     (int)sc.tx_err, (int)rx_args.http_ok);
-        } else {
-            paged_zstd_destroy(sc.pz);
         }
         pkg_prog_reset();
-        return (sc.finished || (!sc.zstd_err && !sc.tx_err && rx_args.http_ok)) &&
-               !sc.zstd_err && !sc.tx_err;
+        return sc.finished && !sc.zstd_err && !sc.tx_err;
     }
 
     // NCZBLOCK path
     uint64_t blk_abs = meta->stream_abs_offset;
     uint64_t nca_off = 0x4000;
-    uint8_t *decomp = (uint8_t *)malloc((size_t)meta->block_size);
-    if (!decomp) return false;
-
+    g_park.valid = false;
     bool ok = true;
     for (uint32_t i = 0; i < meta->block_count; i++) {
         uint32_t csz = meta->block_sizes[i];
@@ -1561,26 +1305,17 @@ bool pkg_stream_nca(const PkgSession *s, const TsConfig *cfg,
         uint64_t b_end = nca_off + usz - 1;
 
         if (b_end >= range_start && nca_off <= range_end) {
-            uint8_t *cbuf = (uint8_t *)malloc(csz);
             size_t rd = 0;
-            if (!cbuf || !ts_http_range_fetch(cfg, s->play_path, blk_abs, csz, cbuf, &rd) || rd != csz) {
-                free(cbuf);
-                ok = false;
-                break;
-            }
-            if (csz < usz) {
-                size_t dz = ZSTD_decompress(decomp, (size_t)usz, cbuf, csz);
-                free(cbuf);
-                if (ZSTD_isError(dz) || dz != usz) { ok = false; break; }
-            } else {
-                memcpy(decomp, cbuf, (size_t)usz);
-                free(cbuf);
-            }
+            if (csz > NCZ_MAX_BLOCK ||
+                !ts_http_range_fetch(cfg, s->play_path, blk_abs, csz, ncz_block_input(), &rd) ||
+                rd != csz) { ok = false; break; }
+            uint8_t *decomp = ncz_decode_block(csz, usz);
+            if (!decomp) { ok = false; break; }
             apply_ncz_aes(meta, nca_off, decomp, (size_t)usz);
 
-            uint64_t s_off = (range_start > nca_off) ? (range_start - nca_off) : 0;
-            uint64_t e_off = (range_end < b_end) ? (range_end - nca_off) : (usz - 1);
-            if (!write_fn(decomp + s_off, (size_t)(e_off - s_off + 1), write_ctx)) {
+            size_t skip = 0;
+            size_t size = ncz_slice(nca_off, usz, range_start, range_end, &skip);
+            if (!size || !write_fn(decomp + skip, size, write_ctx)) {
                 ok = false;
                 break;
             }
@@ -1589,6 +1324,5 @@ bool pkg_stream_nca(const PkgSession *s, const TsConfig *cfg,
         nca_off += usz;
         if (nca_off > range_end) break;
     }
-    free(decomp);
     return ok;
 }

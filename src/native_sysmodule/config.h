@@ -21,7 +21,7 @@ typedef struct {
     bool bsd_system;     // false = BsdServiceType_User (default), true = System
     bool cnmt_cid_from_hash; // if true, send SHA-256[:16] as X-Nintendo-Content-ID for CNMT
     bool gcm_ce;         // true = ARMv8 CE AES-GCM (default), false = software fallback
-    bool use_park;       // true = park/reuse PagedZstd across Range retries (default)
+    bool use_park;       // true = park/reuse the DStream across Range retries (default)
 } TsConfig;
 
 void ts_config_defaults(TsConfig *cfg);

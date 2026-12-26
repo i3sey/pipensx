@@ -302,7 +302,8 @@ static SessionSlot *acquire_session(const TsConfig *cfg, const char *tid_hex) {
             strcasecmp(g_sessions[i].sess.title.title_id, entry.title_id) == 0 &&
             g_sessions[i].sess.title.version == entry.version &&
             strcasecmp(g_sessions[i].sess.title.hash, entry.hash) == 0 &&
-            g_sessions[i].sess.title.file_id == entry.file_id) {
+            g_sessions[i].sess.title.file_id == entry.file_id &&
+            !strcmp(g_sessions[i].sess.title.direct_url, entry.direct_url)) {
             g_sessions[i].refcount++;
             g_sessions[i].last_used = ++g_session_seq;
             mutexUnlock(&g_sess_mutex);
@@ -323,7 +324,8 @@ static SessionSlot *acquire_session(const TsConfig *cfg, const char *tid_hex) {
             strcasecmp(g_sessions[i].sess.title.title_id, entry.title_id) == 0 &&
             g_sessions[i].sess.title.version == entry.version &&
             strcasecmp(g_sessions[i].sess.title.hash, entry.hash) == 0 &&
-            g_sessions[i].sess.title.file_id == entry.file_id) {
+            g_sessions[i].sess.title.file_id == entry.file_id &&
+            !strcmp(g_sessions[i].sess.title.direct_url, entry.direct_url)) {
             g_sessions[i].refcount++;
             g_sessions[i].last_used = ++g_session_seq;
             mutexUnlock(&g_sess_mutex);
@@ -498,7 +500,7 @@ static void send_pipensx_status(mbedtls_ssl_context *ssl, const TsConfig *cfg, b
     char out[1280];
     snprintf(out, sizeof(out),
              "{\"ok\":true,\"name\":\"pipensx-native-sysmodule\","
-             "\"version\":\"%s\",\"protocol\":1,"
+             "\"version\":\"%s\",\"protocol\":2,"
              "\"torrserver_url\":\"%s\",\"torrserver_ok\":%s,"
              "\"torrserver_version\":\"%s\","
              "\"indexed_titles\":%zu,\"pinned_tasks\":%zu,"
@@ -535,8 +537,6 @@ static void handle_pipensx_task(mbedtls_ssl_context *ssl, const TsConfig *cfg,
     json_get_u64(body, "file_size", &fsz);
     bool is_patch = json_get_bool(body, "is_patch", false);
     bool is_nsz = json_get_bool(body, "is_nsz", false);
-    bool clear_family = json_get_bool(body, "clear_family", false);
-    bool prepare = json_get_bool(body, "prepare", true);
 
     bool is_direct_url = have_url &&
         (strncmp(entry->direct_url, "https://", 8) == 0 ||
@@ -571,46 +571,26 @@ static void handle_pipensx_task(mbedtls_ssl_context *ssl, const TsConfig *cfg,
     entry->file_size = fsz;
     entry->is_nsz = is_nsz;
 
-    if (!ts_upsert_pinned_task(entry, clear_family)) {
-        free(entry);
-        send_json(ssl, 500, "{\"ok\":false,\"error\":\"failed to save task\"}", is_head);
+    // Validate the candidate directly, before replacing any pinned task.
+    PkgSession *session = calloc(1, sizeof *session);
+    bool prepared = session && pkg_session_open(session, cfg, entry);
+    free(entry);
+    NczResult result = prepared ? pkg_check_ncz(session, cfg) : NCZ_INVALID;
+    if (result != NCZ_OK) {
+        if (session) pkg_session_close(session);
+        free(session);
+        if (result == NCZ_TOO_LARGE)
+            send_json(ssl, 422, "{\"ok\":false,\"error\":\"ncz_window_too_large\"}", is_head);
+        else
+            send_json(ssl, 502, "{\"ok\":false,\"error\":\"Invalid or incomplete package metadata\"}", is_head);
         return;
     }
-    invalidate_sessions(clear_family ? entry->base_tid : entry->title_id, clear_family);
-
-    bool prepared = false;
-    size_t cnmt_sz = 0;
-    bool has_tik = false;
-    uint32_t req_sys_ver = 0;
-    uint8_t key_gen = 0;
-    if (prepare) {
-        SessionSlot *slot = acquire_session(cfg, entry->title_id);
-        if (slot) {
-            if (entry->is_nsz) {
-                uint64_t max_win = pkg_ncz_max_window(&slot->sess, cfg);
-                if (max_win > PKG_MAX_NCZ_WINDOW) {
-                    unsigned long long win_mb =
-                        (unsigned long long)((max_win + (1024 * 1024 - 1)) / (1024 * 1024));
-                    sys_log("[nim] accepting large NSZ tid=%s: ZSTD window=%llu MiB (using paged SD-backed window)\n",
-                            entry->title_id, win_mb);
-                }
-            }
-            prepared = true;
-            cnmt_sz = slot->sess.cnmt_size;
-            has_tik = (slot->sess.tik_buf != NULL && slot->sess.tik_size > 0);
-            req_sys_ver = slot->sess.required_system_version;
-            key_gen = slot->sess.key_generation;
-            release_session(slot);
-        } else {
-            const char *err_json = is_direct_url
-                ? "{\"ok\":false,\"prepared\":false,\"error\":\"unable to read NSP/NSZ metadata from direct URL\"}"
-                : "{\"ok\":false,\"prepared\":false,\"error\":\"unable to read NSP/NSZ metadata from TorrServer\"}";
-            free(entry);
-            send_json(ssl, 502, err_json, is_head);
-            return;
-        }
-    }
-    free(entry);
+    size_t cnmt_sz = session->cnmt_size;
+    bool has_tik = session->tik_buf && session->tik_size;
+    uint32_t req_sys_ver = session->required_system_version;
+    uint8_t key_gen = session->key_generation;
+    pkg_session_close(session);
+    free(session);
 
     char out[320];
     snprintf(out, sizeof(out),
@@ -929,7 +909,7 @@ static void handle_request(mbedtls_ssl_context *ssl, NetBioCtx *nb, const TsConf
         send_pipensx_status(ssl, &fresh, is_head);
         return;
     }
-    if (strcmp(path, "/pipensx/task") == 0) {
+    if (strcmp(path, "/pipensx/task/check") == 0) {
         handle_pipensx_task(ssl, cfg, body, is_head);
         return;
     }

@@ -17,6 +17,7 @@ extern "C" {
 #include "core/util.h"
 }
 #include "app/app_settings.hpp"
+#include "app/native_install_service.hpp"
 #include "app/catalog_service.hpp"
 #include "app/catalog_urls.hpp"
 #include "app/download_manager.hpp"
@@ -25,6 +26,7 @@ extern "C" {
 #include "app/game_metadata_service.hpp"
 #include "app/installed_title_service.hpp"
 #include "install/install_backend.hpp"
+#include "install/package_stream.hpp"
 #include "platform/switch_crashlog.h"
 #include "ui/i18n.hpp"
 #include "ui/theme.hpp"
@@ -742,11 +744,40 @@ inline void openPortNoticeDialog(std::function<void()> onDetails = nullptr) {
     dialog->open();
 }
 
+inline bool nativeHosAvailable(bool notify = false) {
+    std::string error;
+    if (checkNativeHos(error)) return true;
+    if (notify) brls::Application::notify(tr("pipensx/native_install/hos_required"));
+    return false;
+}
+
+inline void offerForegroundInstall(std::function<void()> install) {
+    const bool ready = isApplicationMode() && !isEshopAppletMode() &&
+                       pipensx::install::nczDecodeArenaCapacity() >= (128ULL << 20);
+    auto* dialog = new brls::Dialog(tr(ready ? "pipensx/native_install/window_offer"
+                                              : "pipensx/native_install/window_title_mode"));
+    if (ready) {
+        dialog->addButton(tr("pipensx/common/cancel"), [] {});
+        dialog->addButton(tr("pipensx/common/install"), std::move(install));
+    } else {
+        dialog->addButton(tr("pipensx/common/ok"), [] {});
+    }
+    dialog->open();
+}
+
 inline void showNativeRamBlockedDialog(
     const std::string& freeText,
     const std::string& requiredText,
     bool memModeAlreadyEnabled,
-    std::function<void()> onEnableMemMode = nullptr) {
+    std::function<void()> onEnableMemMode = nullptr,
+    bool ramChecked = true) {
+    if (!ramChecked) {
+        auto* dlg = new brls::Dialog(tr(
+            "pipensx/native_install/ram_unknown_body", requiredText));
+        dlg->addButton(tr("pipensx/common/ok"), [] {});
+        dlg->open();
+        return;
+    }
     if (!memModeAlreadyEnabled && onEnableMemMode) {
         auto* dlg = new brls::Dialog(tr(
             "pipensx/native_install/ram_blocked_mem_mode_body",

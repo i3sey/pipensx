@@ -1,6 +1,7 @@
 #pragma once
 
 #include "app_settings.hpp"
+#include "native_memory.hpp"
 #include "debrid_provider.hpp"
 #include "game_update_install.hpp"
 #include "torrserver_provider.hpp"
@@ -15,37 +16,12 @@
 namespace pipensx {
 
 inline constexpr const char* kNativeSysmoduleTitleId = "4200000000004155";
-inline constexpr uint64_t kNativeSysmoduleMinFreeRamBytes =
-    22ULL * 1024ULL * 1024ULL;
 inline constexpr const char* kNativeHostsMarkerStart =
     "# >>> pipensx-native-install >>>";
 inline constexpr const char* kNativeHostsMarkerEnd =
     "# <<< pipensx-native-install <<<";
 
-struct NativeRamCheckResult {
-    bool checked = false;
-    bool sufficient = true;
-    uint64_t freeBytes = 0;
-    uint64_t requiredBytes = kNativeSysmoduleMinFreeRamBytes;
-};
-
-// Evaluate whether the Switch System RAM pool has enough headroom to boot
-// pipensx-native-sysmodule without causing a boot2 OOM black screen.
-// When the sysmodule is already running in memory, its ~21 MiB footprint is
-// already counted in usedBytes, so updates/reinstalls need no additional RAM.
-inline NativeRamCheckResult evaluateNativeSystemRam(bool memValid,
-                                                    uint64_t freeBytes,
-                                                    bool alreadyRunning) {
-    NativeRamCheckResult res;
-    res.checked = memValid;
-    res.freeBytes = freeBytes;
-    if (!memValid || alreadyRunning) {
-        res.sufficient = true;
-        return res;
-    }
-    res.sufficient = (freeBytes >= res.requiredBytes);
-    return res;
-}
+bool checkNativeHos(std::string& error);
 
 enum class SwitchMmcTarget {
     Auto,
@@ -98,6 +74,12 @@ struct NativeSysmoduleLiveStatus {
     uint32_t retryCount = 0;
 };
 
+inline bool isSameNativeBinaryRunning(const NativeSysmoduleInstallStatus& st,
+                                      const NativeSysmoduleLiveStatus& live) {
+    return live.reachable && live.protocol == 2 &&
+           st.exefsInstalled && !st.updateAvailable;
+}
+
 struct NativePinnedTask {
     std::string baseTitleId;
     std::string titleId;
@@ -125,7 +107,7 @@ struct NativeInstallTaskSpec {
 
 struct NativeHttpRequest {
     std::string method; // "GET" or "POST"
-    std::string path;   // "/pipensx/status", "/pipensx/reload", "/pipensx/task"
+    std::string path;   // "/pipensx/status", "/pipensx/reload", "/pipensx/task/check"
     std::string body;
     long timeoutSeconds = 5;
 };
@@ -178,6 +160,7 @@ struct NativeHandoffResult {
     uint32_t requiredSystemVersion = 0;
     uint8_t requiredKeyGeneration = 0;
     HosCompatibilityResult hosCheck;
+    bool windowTooLarge = false;
     bool needsHosConfirmation = false;
 };
 
@@ -283,22 +266,6 @@ public:
     bool removePinnedTask(const std::string& baseTitleId,
                           std::string& error) const;
 
-    // Persist pinned task(s) to SD tasks.txt and push them to the running
-    // sysmodule (optionally pre-warming PFS0+CNMT metadata before nim starts).
-    bool registerTasks(const std::vector<NativeInstallTaskSpec>& tasks,
-                       bool clearFamily,
-                       bool prepare,
-                       std::string& error,
-                       uint32_t* outRequiredSystemVersion = nullptr,
-                       uint8_t* outRequiredKeyGeneration = nullptr) const;
-
-    // Trigger Horizon OS native background download (cmd 85 for updateOnly,
-    // cmd 82 DownloadApplication for full install).
-    bool triggerSystemDownload(const std::string& baseTitleId,
-                               bool updateOnly,
-                               InstallLocation location,
-                               std::string& error) const;
-
     // Full end-to-end handoff: add torrent to TorrServer -> fetch files ->
     // select Base/Patch -> sync config -> register + pre-warm sysmodule ->
     // trigger Horizon OS nim download.
@@ -315,6 +282,11 @@ public:
         const NativeHandoffProgress& progress = {}) const;
 
 private:
+    bool checkPackages(NativeHandoffResult& result) const;
+    bool startCheckedDownload(const std::string& baseTitleId, bool updateOnly,
+                              InstallLocation location, NativeHandoffResult& result) const;
+    bool triggerSystemDownload(const std::string& baseTitleId, bool updateOnly,
+                               InstallLocation location, std::string& error) const;
     std::string sdPath(const std::string& rel) const;
     std::string romfsPath(const std::string& rel) const;
     bool isSysmmcActive() const;

@@ -1622,6 +1622,9 @@
     "nca_warn_continue": "Install anyway"
   },
   "native_install": {
+    "hos_required": "Background installation requires HOS 23.0.0 or later.",
+    "window_offer": "This package needs more memory than the background module has. Install it with pipensx open?",
+    "window_title_mode": "This package needs more memory. Open pipensx in Title Mode and install it in the app.",
     "section_title": "Background install on HOME",
     "enable_toggle": "Use native background install",
     "install_cell": "Install sysmodule",
@@ -1694,6 +1697,7 @@
     "configs_auto_updated_body": "Atmosphère hosts and system_settings.ini were updated automatically for background installs (backup saved to system_settings.ini.bak; telemetry blocks were kept untouched).\n\nRestart your Switch to apply.",
     "ram_blocked_body": "Not enough free System RAM to safely start the background install sysmodule.\n\nFree: {}  ·  Minimum required: {}\n\nInstallation was blocked to prevent a black screen on reboot. Disable unused sysmodules (such as SysDVR, MissionControl, or emuiibo) in the Sysmods tab, restart your Switch, and try again.",
     "ram_blocked_mem_mode_body": "Not enough free System RAM to safely start the background install sysmodule.\n\nFree: {}  ·  Minimum required: {}\n\nYou can either disable unused sysmodules (SysDVR, MissionControl, emuiibo) in the Sysmods tab, or enable enable_mem_mode=1 in exosphere.ini (+33 MiB to System RAM; backup saved to exosphere.ini.bak).\n\nDownsides of enable_mem_mode=1:\n• Takes ~33 MiB from the Applet pool (Album/browser/eShop applet get less RAM)\n• Only works on custom Atmosphère forks (UltraNX / OC builds); stock Atmosphère ignores it\n• Updates require matching patched kernel/exosphere from your pack",
+    "ram_unknown_body": "Cannot read available System RAM right now.\n\nMinimum required: {}\n\nInstallation and auto-start are blocked until System RAM can be verified.",
     "btn_enable_mem_mode": "Enable enable_mem_mode=1",
     "mem_mode_enabled_restart_body": "Saved enable_mem_mode=1 in exosphere.ini (backup saved to exosphere.ini.bak; blank_prodinfo was kept untouched).\n\nRestart your Switch and try installing the sysmodule again — if your Atmosphère supports enable_mem_mode, free System RAM will increase by ~33 MiB.",
     "mem_mode_enable_failed": "Unable to update exosphere.ini."
@@ -1979,7 +1983,7 @@
     "nw_btn_go_update_sysmod": "Update sysmodule now",
     "hints_welcome_whatsnew": "A  Select    ·    B  Close",
     "hints_select_with_shot": "A  Select    ·    B  Back    ·    X  Next shot",
-    "nw_ram_warning": "Warning: only {} of System RAM is free (the sysmodule needs ~21 MB). Disable unused modules in Sysmodules first to avoid a 2162-0002 boot crash.",
+    "nw_ram_warning": "Warning: only {} of System RAM is free (the sysmodule needs ~23 MiB). Disable unused modules in Sysmodules first to avoid a 2162-0002 boot crash.",
     "nw_eshop_requirements_note": "Important: eShop mode is a lightweight applet (only notUltraNX / TorrServer background installs; no P2P torrents or ports). Horizon OS requires a linked profile (Nintendo Account or Linkalho). Hold R to open the real eShop.",
     "post_source_native_prompt": "Your selected source supports background installs on the Switch HOME screen (like eShop — you can close pipensx or sleep the console).\n\nRun the step-by-step setup now?",
     "native_optin_body": "Experimental beta feature: downloads games directly on the Switch HOME screen (like eShop), but installs an extra background sysmodule and has trade-offs.",
@@ -1988,7 +1992,7 @@
     "native_tradeoffs_heading": "What to know before trying Beta",
     "native_tradeoff_source_title": "Requires notUltraNX or TorrServer",
     "native_tradeoff_source_desc": "Direct P2P torrents and Debrid services cannot download on HOME.",
-    "native_tradeoff_ram_title": "Uses ~21 MB of System RAM",
+    "native_tradeoff_ram_title": "Uses ~23 MiB of System RAM",
     "native_tradeoff_ram_desc": "The background Atmosphère sysmodule stays resident in system memory.",
     "native_tradeoff_reboot_title": "Reboot required",
     "native_tradeoff_reboot_desc": "You need to reboot Switch after setup. You can also enable it later in Sysmodules.",

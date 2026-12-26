@@ -6,6 +6,7 @@
 // setting enablement) is directly covered by PC unit tests.
 
 #include "app_settings.hpp"
+#include "native_memory.hpp"
 
 #include <cctype>
 #include <string>
@@ -44,10 +45,10 @@ struct NativeWizardState {
     uint64_t freeSystemRamBytes = 0;
 
     static constexpr uint64_t kRecommendedMinFreeSystemRam =
-        22ULL * 1024ULL * 1024ULL;
+        kNativeSysmoduleMinFreeRamBytes;
 
     bool lowSystemRamWarning() const {
-        return !sysmoduleInstalled && systemRamChecked &&
+        return (!sysmoduleInstalled || sysmoduleUpdatePending) && systemRamChecked &&
                freeSystemRamBytes < kRecommendedMinFreeSystemRam;
     }
 
