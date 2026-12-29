@@ -262,7 +262,7 @@ static bool dns_resolve_ipv4_lan(const char *host, char *ip_out, size_t ip_sz) {
     return false;
 }
 
-// --- Plain HTTP/1.1 client ---
+// --- HTTP/1.1 & HTTPS client ---
 
 typedef struct {
     char *data;
@@ -288,6 +288,37 @@ static bool sock_send_all(int fd, const uint8_t *buf, size_t len) {
         sent += (size_t)r;
     }
     return true;
+}
+
+static bool tls_send_all(mbedtls_ssl_context *ssl, const uint8_t *buf, size_t len) {
+    size_t sent = 0;
+    while (sent < len) {
+        int r = mbedtls_ssl_write(ssl, buf + sent, len - sent);
+        if (r == MBEDTLS_ERR_SSL_WANT_READ || r == MBEDTLS_ERR_SSL_WANT_WRITE)
+            continue;
+        if (r <= 0) return false;
+        sent += (size_t)r;
+    }
+    return true;
+}
+
+static ssize_t url_io_recv(bool is_https, int fd, mbedtls_ssl_context *ssl,
+                           uint8_t *buf, size_t len) {
+    if (!is_https) {
+        while (1) {
+            ssize_t r = recv(fd, buf, len, 0);
+            if (r < 0 && errno == EINTR) continue;
+            return r;
+        }
+    }
+    while (1) {
+        int r = mbedtls_ssl_read(ssl, buf, len);
+        if (r == MBEDTLS_ERR_SSL_WANT_READ || r == MBEDTLS_ERR_SSL_WANT_WRITE)
+            continue;
+        if (r == MBEDTLS_ERR_SSL_PEER_CLOSE_NOTIFY)
+            return 0;
+        return (ssize_t)r;
+    }
 }
 
 static bool ts_http_perform(const TsConfig *cfg, const char *method,
@@ -322,51 +353,117 @@ static bool ts_http_perform(const TsConfig *cfg, const char *method,
     inet_aton(ip, &sa.sin_addr);
 
     if (connect(fd, (struct sockaddr *)&sa, sizeof(sa)) != 0) {
-        sys_log("[ts-http] connect %s:%u (%s) fail errno=%d\n", cfg->host, cfg->port, ip, errno);
+        sys_log("[ts-http] connect %s://%s:%u (%s) fail errno=%d\n",
+                cfg->is_https ? "https" : "http", cfg->host, cfg->port, ip, errno);
         close(fd);
         return false;
     }
 
-    char *req = (char *)malloc(2048);
-    if (!req) { close(fd); return false; }
+    mbedtls_net_context net;
+    mbedtls_ssl_context ssl;
+    mbedtls_ssl_config conf;
+    bool tls_init = false;
+    bool tls_handshake_ok = false;
+    char *req = NULL;
+    char *hbuf = NULL;
+    bool ok = false;
+
+    if (cfg->is_https) {
+        if (!g_tls_rng_ready) {
+            sys_log("[ts-http] TLS RNG not ready\n");
+            goto cleanup;
+        }
+        mbedtls_net_init(&net);
+        mbedtls_ssl_init(&ssl);
+        mbedtls_ssl_config_init(&conf);
+        tls_init = true;
+        net.fd = fd;
+
+        int rc = mbedtls_ssl_config_defaults(&conf,
+                                             MBEDTLS_SSL_IS_CLIENT,
+                                             MBEDTLS_SSL_TRANSPORT_STREAM,
+                                             MBEDTLS_SSL_PRESET_DEFAULT);
+        if (rc == 0) {
+            mbedtls_ssl_conf_authmode(&conf, MBEDTLS_SSL_VERIFY_NONE);
+            mbedtls_ssl_conf_rng(&conf, tls_client_random, NULL);
+            rc = mbedtls_ssl_setup(&ssl, &conf);
+        }
+        if (rc == 0) {
+            rc = mbedtls_ssl_set_hostname(&ssl, cfg->host);
+        }
+        if (rc == 0) {
+            mbedtls_ssl_set_bio(&ssl, &net, mbedtls_net_send, mbedtls_net_recv, NULL);
+            while ((rc = mbedtls_ssl_handshake(&ssl)) != 0) {
+                if (rc != MBEDTLS_ERR_SSL_WANT_READ && rc != MBEDTLS_ERR_SSL_WANT_WRITE)
+                    break;
+            }
+        }
+        if (rc != 0) {
+            sys_log("[ts-http] TLS handshake %s:%u failed -0x%04x\n",
+                    cfg->host, cfg->port, -rc);
+            goto cleanup;
+        }
+        tls_handshake_ok = true;
+    }
+
+    req = (char *)malloc(2048);
+    if (!req) goto cleanup;
+
+    char host_hdr[160];
+    const uint16_t default_port = cfg->is_https ? 443 : 80;
+    if (cfg->port != default_port) {
+        snprintf(host_hdr, sizeof(host_hdr), "%s:%u", cfg->host, cfg->port);
+    } else {
+        snprintf(host_hdr, sizeof(host_hdr), "%s", cfg->host);
+    }
 
     size_t body_len = (json_body && json_body[0]) ? strlen(json_body) : 0;
     int rn = snprintf(req, 2048,
-                      "%s %s HTTP/1.1\r\n"
+                      "%s %s%s HTTP/1.1\r\n"
                       "Host: %s\r\n"
                       "User-Agent: pipensx-torrserver-sys/0.1\r\n"
                       "Accept: */*\r\n"
                       "Connection: close\r\n",
-                      method, path, cfg->host);
-    if (cfg->auth_b64[0]) {
+                      method, cfg->base_path, path, host_hdr);
+    if (rn > 0 && rn < 2048 && cfg->auth_b64[0]) {
         rn += snprintf(req + rn, 2048 - rn, "Authorization: Basic %s\r\n", cfg->auth_b64);
     }
-    if (range_hdr && range_hdr[0]) {
+    if (rn > 0 && rn < 2048 && range_hdr && range_hdr[0]) {
         rn += snprintf(req + rn, 2048 - rn, "Range: bytes=%s\r\n", range_hdr);
     }
-    if (body_len > 0) {
+    if (rn > 0 && rn < 2048 && body_len > 0) {
         rn += snprintf(req + rn, 2048 - rn,
                        "Content-Type: application/json\r\n"
                        "Content-Length: %zu\r\n", body_len);
     }
-    rn += snprintf(req + rn, 2048 - rn, "\r\n");
-
-    bool ok = sock_send_all(fd, (const uint8_t *)req, (size_t)rn) &&
-              (body_len == 0 || sock_send_all(fd, (const uint8_t *)json_body, body_len));
-    free(req);
-    if (!ok) {
-        sys_log("[ts-http] send fail %s %s errno=%d\n", method, path, errno);
-        close(fd);
-        return false;
+    if (rn > 0 && rn < 2048) {
+        rn += snprintf(req + rn, 2048 - rn, "\r\n");
     }
 
-    char *hbuf = (char *)malloc(16384);
-    if (!hbuf) { close(fd); return false; }
+    ok = (rn > 0 && rn < 2048) &&
+         (cfg->is_https
+              ? (tls_send_all(&ssl, (const uint8_t *)req, (size_t)rn) &&
+                 (body_len == 0 || tls_send_all(&ssl, (const uint8_t *)json_body, body_len)))
+              : (sock_send_all(fd, (const uint8_t *)req, (size_t)rn) &&
+                 (body_len == 0 || sock_send_all(fd, (const uint8_t *)json_body, body_len))));
+    free(req);
+    req = NULL;
+    if (!ok) {
+        sys_log("[ts-http] send fail %s %s%s (%s errno=%d)\n",
+                method, cfg->base_path, path, cfg->is_https ? "https" : "http", errno);
+        goto cleanup;
+    }
+
+    hbuf = (char *)malloc(16384);
+    if (!hbuf) {
+        ok = false;
+        goto cleanup;
+    }
     size_t hpos = 0;
     char *hdr_end = NULL;
     while (hpos < 16383) {
-        ssize_t r = recv(fd, hbuf + hpos, 16383 - hpos, 0);
-        if (r < 0 && errno == EINTR) continue;
+        ssize_t r = url_io_recv(cfg->is_https, fd, &ssl,
+                                (uint8_t *)hbuf + hpos, 16383 - hpos);
         if (r <= 0) break;
         hpos += (size_t)r;
         hbuf[hpos] = '\0';
@@ -374,10 +471,10 @@ static bool ts_http_perform(const TsConfig *cfg, const char *method,
         if (hdr_end) break;
     }
     if (!hdr_end) {
-        sys_log("[ts-http] no hdr_end %s %s (hpos=%zu errno=%d)\n", method, path, hpos, errno);
-        free(hbuf);
-        close(fd);
-        return false;
+        sys_log("[ts-http] no hdr_end %s %s%s (hpos=%zu %s errno=%d)\n",
+                method, cfg->base_path, path, hpos, cfg->is_https ? "https" : "http", errno);
+        ok = false;
+        goto cleanup;
     }
 
     size_t hdr_bytes = (size_t)(hdr_end - hbuf) + 4;
@@ -427,9 +524,8 @@ static bool ts_http_perform(const TsConfig *cfg, const char *method,
         uint8_t *sbuf = (uint8_t *)malloc(65536);
         while (ok && sbuf && (clen < 0 || (int64_t)read_total < clen)) {
             uint64_t tr0 = armGetSystemTick();
-            ssize_t r = recv(fd, sbuf, 65536, 0);
+            ssize_t r = url_io_recv(cfg->is_https, fd, &ssl, sbuf, 65536);
             t_read_ticks += armGetSystemTick() - tr0;
-            if (r < 0 && errno == EINTR) continue;
             if (r <= 0) {
                 if (clen >= 0 && (int64_t)read_total < clen) {
                     sys_log("[ts-http] short read r=%zd errno=%d read=%llu/%lld\n",
@@ -495,8 +591,9 @@ static bool ts_http_perform(const TsConfig *cfg, const char *method,
                 mb->data = nb;
                 mb->cap = ncap;
             }
-            ssize_t r = recv(fd, mb->data + mb->size, mb->cap - mb->size - 1, 0);
-            if (r < 0 && errno == EINTR) continue;
+            ssize_t r = url_io_recv(cfg->is_https, fd, &ssl,
+                                    (uint8_t *)mb->data + mb->size,
+                                    mb->cap - mb->size - 1);
             if (r <= 0) break;
             mb->size += (size_t)r;
         }
@@ -520,7 +617,15 @@ static bool ts_http_perform(const TsConfig *cfg, const char *method,
         }
     }
 
+cleanup:
+    free(req);
     free(hbuf);
+    if (tls_init) {
+        if (tls_handshake_ok)
+            mbedtls_ssl_close_notify(&ssl);
+        mbedtls_ssl_free(&ssl);
+        mbedtls_ssl_config_free(&conf);
+    }
     close(fd);
     return ok;
 }
@@ -618,37 +723,6 @@ static bool parse_direct_url(const char *url, bool *is_https_out,
     *is_https_out = is_https;
     *port_out = port;
     return true;
-}
-
-static bool tls_send_all(mbedtls_ssl_context *ssl, const uint8_t *buf, size_t len) {
-    size_t sent = 0;
-    while (sent < len) {
-        int r = mbedtls_ssl_write(ssl, buf + sent, len - sent);
-        if (r == MBEDTLS_ERR_SSL_WANT_READ || r == MBEDTLS_ERR_SSL_WANT_WRITE)
-            continue;
-        if (r <= 0) return false;
-        sent += (size_t)r;
-    }
-    return true;
-}
-
-static ssize_t url_io_recv(bool is_https, int fd, mbedtls_ssl_context *ssl,
-                           uint8_t *buf, size_t len) {
-    if (!is_https) {
-        while (1) {
-            ssize_t r = recv(fd, buf, len, 0);
-            if (r < 0 && errno == EINTR) continue;
-            return r;
-        }
-    }
-    while (1) {
-        int r = mbedtls_ssl_read(ssl, buf, len);
-        if (r == MBEDTLS_ERR_SSL_WANT_READ || r == MBEDTLS_ERR_SSL_WANT_WRITE)
-            continue;
-        if (r == MBEDTLS_ERR_SSL_PEER_CLOSE_NOTIFY)
-            return 0;
-        return (ssize_t)r;
-    }
 }
 
 static bool redir_cache_lookup(const char *orig, char *target_out, size_t target_sz) {

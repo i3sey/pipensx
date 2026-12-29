@@ -180,9 +180,14 @@ $(BUILD_DIR)/src/app/native_install_service.o: src/app/native_install_service.cp
 	@mkdir -p $(dir $@)
 	$(CXX) $(CXXFLAGS) -Isrc -c -o $@ $<
 
+$(BUILD_DIR)/src/native_sysmodule/config.o: src/native_sysmodule/config.c src/native_sysmodule/config.h src/native_sysmodule/log.h
+	@mkdir -p $(dir $@)
+	$(CC) $(CFLAGS) -Isrc/native_sysmodule -c -o $@ $<
+
 $(BUILD_DIR)/tests/test_native_install: tests/test_native_install.cpp \
 		$(BUILD_DIR)/src/app/native_install_service.o \
 		$(BUILD_DIR)/src/app/ssl_patcher.o \
+		$(BUILD_DIR)/src/native_sysmodule/config.o \
 		src/app/game_update_install.cpp \
 		$(BUILD_DIR)/src/app/torrserver_provider.o \
 		$(BUILD_DIR)/src/app/ultranx_client.o \

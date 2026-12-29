@@ -1,4 +1,5 @@
 #include "app/native_install_service.hpp"
+#include "native_sysmodule/config.h"
 
 #include <atomic>
 #include <cassert>
@@ -47,6 +48,52 @@ void testConfigMerge() {
     assert(updated.find("tls_chunk=2048") != std::string::npos);
     assert(updated.find("yield_us=50") != std::string::npos);
     assert(updated.find("old.local") == std::string::npos);
+
+    // HTTPS with Basic Auth and optional reverse-proxy path prefix.
+    const std::string httpsCfg = mergeTorrserverConfig(
+        "", "https://alice:s3cr3t@ts.example.com/torrserver/");
+    assert(parseTorrserverConfigUrl(httpsCfg) ==
+           "https://alice:s3cr3t@ts.example.com/torrserver");
+
+    // Sysmodule config URL parsing for HTTP, HTTPS, Basic Auth, ports, and subpaths.
+    {
+        TsConfig cfg;
+        ts_config_defaults(&cfg);
+        assert(!cfg.is_https);
+        assert(cfg.port == 80);
+        assert(std::string(cfg.host) == "torrserver.home");
+        assert(std::string(cfg.base_path).empty());
+        assert(std::string(cfg.auth_b64).empty());
+
+        std::snprintf(cfg.url, sizeof(cfg.url),
+                      "https://alice:s3cr3t@ts.example.com");
+        ts_config_parse_url(&cfg);
+        assert(cfg.is_https);
+        assert(cfg.port == 443);
+        assert(std::string(cfg.host) == "ts.example.com");
+        assert(std::string(cfg.base_path).empty());
+        // base64("alice:s3cr3t") == "YWxpY2U6czNjcjN0"
+        assert(std::string(cfg.auth_b64) == "YWxpY2U6czNjcjN0");
+
+        ts_config_defaults(&cfg);
+        std::snprintf(cfg.url, sizeof(cfg.url),
+                      "https://user:p@ss@ts.example.com:8443/torrserver/");
+        ts_config_parse_url(&cfg);
+        assert(cfg.is_https);
+        assert(cfg.port == 8443);
+        assert(std::string(cfg.host) == "ts.example.com");
+        assert(std::string(cfg.base_path) == "/torrserver");
+        // base64("user:p@ss") == "dXNlcjpwQHNz"
+        assert(std::string(cfg.auth_b64) == "dXNlcjpwQHNz");
+
+        ts_config_defaults(&cfg);
+        std::snprintf(cfg.url, sizeof(cfg.url), "http://192.168.1.50:8090/");
+        ts_config_parse_url(&cfg);
+        assert(!cfg.is_https);
+        assert(cfg.port == 8090);
+        assert(std::string(cfg.host) == "192.168.1.50");
+        assert(std::string(cfg.base_path).empty());
+    }
 }
 
 void testHostsMergeAndRemove() {

@@ -3,10 +3,16 @@
 #include <stdbool.h>
 #include <stdint.h>
 
+#ifdef __cplusplus
+extern "C" {
+#endif
+
 typedef struct {
-    char url[256];       // e.g. "http://torrserver.home" or "http://192.168.1.126:80"
+    char url[256];       // e.g. "https://user:pass@torrserver.example.com" or "http://192.168.1.126:8090"
     char host[128];
+    char base_path[128]; // optional reverse-proxy prefix without trailing '/', e.g. "/torrserver"
     uint16_t port;
+    bool is_https;
     char auth_b64[256];  // optional Basic base64(user:pass)
 
     // Live-tunable loopback / TLS parameters (reloaded per stream from CFG)
@@ -25,4 +31,9 @@ typedef struct {
 } TsConfig;
 
 void ts_config_defaults(TsConfig *cfg);
+void ts_config_parse_url(TsConfig *cfg);
 void ts_config_load(TsConfig *cfg);
+
+#ifdef __cplusplus
+}
+#endif

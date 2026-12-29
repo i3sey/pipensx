@@ -231,7 +231,9 @@ static void warmup_thread_fn(void *arg) {
     for (int attempt = 0; attempt < 15 && g_running; attempt++) {
         char ver[64] = {0};
         if (ts_echo(&cfg, ver, sizeof(ver))) {
-            sys_log("[sys] TorrServer OK: %s (%s:%u)\n", ver, cfg.host, cfg.port);
+            sys_log("[sys] TorrServer OK: %s (%s://%s:%u%s)\n",
+                    ver, cfg.is_https ? "https" : "http",
+                    cfg.host, cfg.port, cfg.base_path);
             ts_refresh_index(&cfg, true);
             return;
         }
@@ -266,11 +268,13 @@ int main(int argc, char *argv[]) {
 
     TsConfig cfg;
     ts_config_load(&cfg);
-    sys_log("\n=== pipensx-native-sysmodule %s starting (sock=0x%08x tier=%d bsd=%s gcm_ce=%d bgtc=%d url=%s tls_chunk=%u maxseg=%d sndbuf=%d prio=%d) ===\n",
+    sys_log("\n=== pipensx-native-sysmodule %s starting (sock=0x%08x tier=%d bsd=%s gcm_ce=%d bgtc=%d ts=%s://%s:%u%s auth=%d tls_chunk=%u maxseg=%d sndbuf=%d prio=%d) ===\n",
             PIPENSX_VERSION, g_sock_rc, g_sock_tier,
             g_used_system_bsd ? "system" : "user",
             (int)gcm_ce_ok, (int)g_bgtc_ok,
-            cfg.url, cfg.tls_chunk, cfg.tcp_maxseg, cfg.sndbuf, cfg.worker_prio);
+            cfg.is_https ? "https" : "http", cfg.host, cfg.port, cfg.base_path,
+            cfg.auth_b64[0] != '\0' ? 1 : 0,
+            cfg.tls_chunk, cfg.tcp_maxseg, cfg.sndbuf, cfg.worker_prio);
 
     Thread warmup_th;
     bool has_warmup = R_SUCCEEDED(threadCreate(&warmup_th, warmup_thread_fn, NULL,

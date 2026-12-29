@@ -5,6 +5,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 
 #define CFG_PATH "sdmc:/switch/torrserver-sys.cfg"
 
@@ -36,15 +37,43 @@ static void b64_encode(const char *in, char *out, size_t out_sz) {
     out[o] = '\0';
 }
 
-static void parse_url(TsConfig *cfg) {
+void ts_config_parse_url(TsConfig *cfg) {
+    cfg->is_https = false;
+    cfg->host[0] = '\0';
+    cfg->base_path[0] = '\0';
+
     const char *p = cfg->url;
-    if (strncasecmp(p, "http://", 7) == 0) p += 7;
-    else if (strncasecmp(p, "https://", 8) == 0) p += 8;
+    if (strncasecmp(p, "https://", 8) == 0) {
+        cfg->is_https = true;
+        p += 8;
+    } else if (strncasecmp(p, "http://", 7) == 0) {
+        cfg->is_https = false;
+        p += 7;
+    }
 
     const char *slash = strchr(p, '/');
     size_t auth_host_len = slash ? (size_t)(slash - p) : strlen(p);
 
-    const char *at = memchr(p, '@', auth_host_len);
+    if (slash) {
+        size_t plen = 0;
+        while (slash[plen] != '\0' && slash[plen] != '?' && slash[plen] != '#')
+            plen++;
+        while (plen > 0 && slash[plen - 1] == '/')
+            plen--;
+        if (plen > 0) {
+            if (plen >= sizeof(cfg->base_path))
+                plen = sizeof(cfg->base_path) - 1;
+            memcpy(cfg->base_path, slash, plen);
+            cfg->base_path[plen] = '\0';
+        }
+    }
+
+    // Use the last '@' before the path so passwords containing '@' still parse.
+    const char *at = NULL;
+    for (size_t i = 0; i < auth_host_len; i++) {
+        if (p[i] == '@')
+            at = p + i;
+    }
     if (at) {
         char creds[192] = {0};
         size_t clen = (size_t)(at - p);
@@ -60,8 +89,14 @@ static void parse_url(TsConfig *cfg) {
     if (hlen >= sizeof(cfg->host)) hlen = sizeof(cfg->host) - 1;
     memcpy(cfg->host, p, hlen);
     cfg->host[hlen] = '\0';
-    cfg->port = colon ? (uint16_t)atoi(colon + 1) : 80;
-    if (cfg->port == 0) cfg->port = 80;
+
+    const uint16_t default_port = cfg->is_https ? 443 : 80;
+    cfg->port = default_port;
+    if (colon) {
+        long pv = strtol(colon + 1, NULL, 10);
+        if (pv > 0 && pv <= 65535)
+            cfg->port = (uint16_t)pv;
+    }
 }
 
 void ts_config_defaults(TsConfig *cfg) {
@@ -80,7 +115,7 @@ void ts_config_defaults(TsConfig *cfg) {
     cfg->cnmt_cid_from_hash = false;
     cfg->gcm_ce      = true;
     cfg->use_park    = true;
-    parse_url(cfg);
+    ts_config_parse_url(cfg);
 }
 
 void ts_config_load(TsConfig *cfg) {
@@ -133,5 +168,5 @@ void ts_config_load(TsConfig *cfg) {
         }
     }
     fclose(f);
-    parse_url(cfg);
+    ts_config_parse_url(cfg);
 }
