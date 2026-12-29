@@ -202,21 +202,26 @@ class ScreenshotViewerActivity : public brls::Activity {
         auto current = [state = state_, generation] {
             return state->generation.load() == generation;
         };
-        if (!metadata_ || url.empty()) {
+        const std::vector<std::string> candidates =
+            GameMetadataService::fullResImageCandidates(url);
+        if (!metadata_ || candidates.empty()) {
             showPlate(tr("pipensx/detail/screenshot_unavailable"));
             return;
         }
-        // Already decoded at full size (paging back to a seen shot): straight
-        // to the sharp texture, no placeholder step.
-        if (GameMetadataService::ImageData full = metadata_->cachedImage(
-                url, GameMetadataService::kImageDimFull)) {
-            awaitingFull_ = true;
-            hidePlate();
-            std::shared_ptr<const std::vector<uint8_t>> pixels(
-                full, &full->pixels);
-            image_->setRgbaNow(std::move(pixels), full->width, full->height,
-                               current);
-            return;
+        // Already decoded at full size (paging back to a seen shot): check all
+        // full-res candidates so a resolved /big/ (.jpg or .png) hits memory
+        // immediately without re-probing failed extensions.
+        for (const std::string& candidate : candidates) {
+            if (GameMetadataService::ImageData full = metadata_->cachedImage(
+                    candidate, GameMetadataService::kImageDimFull)) {
+                awaitingFull_ = true;
+                hidePlate();
+                std::shared_ptr<const std::vector<uint8_t>> pixels(
+                    full, &full->pixels);
+                image_->setRgbaNow(std::move(pixels), full->width, full->height,
+                                   current);
+                return;
+            }
         }
         // Otherwise show the rail's card-class decode (it is in memory — the
         // detail page just drew it) while the full decode is produced, and fall
@@ -230,25 +235,38 @@ class ScreenshotViewerActivity : public brls::Activity {
         } else {
             showPlate(tr("pipensx/detail/screenshot_loading"));
         }
-        requestFull(url, generation);
+        requestFullCandidates(candidates, 0, generation);
     }
 
     // Deliberately not loadImageInto(): that clears the view first, which would
     // throw away the placeholder we just painted, and it swallows the failure
-    // the plate needs to report.
-    void requestFull(const std::string& url, uint64_t generation) {
+    // the plate needs to report. Tries full-res candidates (e.g. fastpic /big/
+    // .jpg -> .png -> original /thumb/) sequentially so missing originals fall
+    // back seamlessly to the preview image.
+    void requestFullCandidates(std::vector<std::string> candidates,
+                               size_t candidateIndex, uint64_t generation) {
+        if (candidateIndex >= candidates.size()) {
+            image_->resetArtwork();
+            showPlate(tr("pipensx/detail/screenshot_unavailable"));
+            return;
+        }
+        const std::string candidateUrl = candidates[candidateIndex];
         auto state = state_;
         std::weak_ptr<bool> alive = alive_;
-        metadata_->requestImage(url, [this, alive, state, generation](
-            GameMetadataService::ImageData bytes) {
+        metadata_->requestImage(candidateUrl,
+            [this, alive, state, generation,
+             candidates = std::move(candidates), candidateIndex](
+            GameMetadataService::ImageData bytes) mutable {
             // Worker thread: nothing here may touch a view directly.
-            brls::sync([this, alive, state, generation, bytes] {
+            brls::sync([this, alive, state, generation,
+                        candidates = std::move(candidates), candidateIndex,
+                        bytes = std::move(bytes)]() mutable {
                 if (alive.expired() ||
                     state->generation.load() != generation)
                     return;
                 if (!bytes || bytes->pixels.empty()) {
-                    image_->resetArtwork();
-                    showPlate(tr("pipensx/detail/screenshot_unavailable"));
+                    requestFullCandidates(std::move(candidates),
+                                          candidateIndex + 1, generation);
                     return;
                 }
                 awaitingFull_ = true;

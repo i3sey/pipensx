@@ -196,6 +196,10 @@ public:
     // so Switch relay fanout applies, and rewrites *.fastpic.ru -> *.fastpic.org)
     // before cache lookup or network fetch.
     static std::string normalizeImageUrl(const std::string& url);
+    // Ordered list of URLs to attempt when loading a fullscreen screenshot:
+    // upgrades fastpic /thumb/ URLs to /big/ (.jpg, .png) and imageban /thumbs/
+    // to /out/ while always keeping the normalized original as final fallback.
+    static std::vector<std::string> fullResImageCandidates(const std::string& url);
     // Jobs are scheduled Current -> Visible -> Prefetch. `current` lets the
     // service discard a recycled UI cell's superseded request before doing
     // I/O; callbacks are still completed with nullptr when discarded.

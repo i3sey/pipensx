@@ -4087,6 +4087,117 @@ void testNormalizeImageUrl() {
     assert(GameMetadataService::normalizeImageUrl("") == "");
 }
 
+void testFullResScreenshotCandidatesAndScaling() {
+    // Fastpic /thumb/ URLs expand to /big/ (.jpg, .png) with /thumb/ fallback.
+    {
+        const auto c = GameMetadataService::fullResImageCandidates(
+            "https://i120.fastpic.org/thumb/2022/1025/b7/58246874e956795f2c48299474a150b7.jpeg");
+        assert(c.size() == 3);
+        assert(c[0] == "https://i120.fastpic.org/big/2022/1025/b7/58246874e956795f2c48299474a150b7.jpg");
+        assert(c[1] == "https://i120.fastpic.org/big/2022/1025/b7/58246874e956795f2c48299474a150b7.png");
+        assert(c[2] == "https://i120.fastpic.org/thumb/2022/1025/b7/58246874e956795f2c48299474a150b7.jpeg");
+    }
+    // Legacy fastpic.ru + wsrv.nl proxy unwraps and still upgrades /thumb/ -> /big/.
+    {
+        const auto c = GameMetadataService::fullResImageCandidates(
+            "https://wsrv.nl/?url=http://i90.fastpic.ru/thumb/2019/0721/b6/abc.jpeg&output=jpg");
+        assert(c.size() == 3);
+        assert(c[0] == "https://i90.fastpic.org/big/2019/0721/b6/abc.jpg");
+        assert(c[1] == "https://i90.fastpic.org/big/2019/0721/b6/abc.png");
+        assert(c[2] == "https://i90.fastpic.org/thumb/2019/0721/b6/abc.jpeg");
+    }
+    // Anti-hotlink '_' fastpic thumbs stay on /thumb/ (no wasted /big/ HTML probes).
+    {
+        const auto c = GameMetadataService::fullResImageCandidates(
+            "https://i114.fastpic.org/thumb/2020/1106/04/_7a73e3a5.jpeg");
+        assert(c.size() == 1);
+        assert(c[0] == "https://i114.fastpic.org/thumb/2020/1106/04/_7a73e3a5.jpeg");
+    }
+    // Nintendo eShop screenshots stay single-URL.
+    {
+        const auto c = GameMetadataService::fullResImageCandidates(
+            "https://img-eshop.cdn.nintendo.net/i/abc123.jpg");
+        assert(c.size() == 1);
+        assert(c[0] == "https://img-eshop.cdn.nintendo.net/i/abc123.jpg");
+    }
+    // imageban /thumbs/ upgrades to /out/ with fallback.
+    {
+        const auto c = GameMetadataService::fullResImageCandidates(
+            "https://i2.imageban.ru/thumbs/2023.07.29/e361e5d9.jpg");
+        assert(c.size() == 3);
+        assert(c[0] == "https://i2.imageban.ru/out/2023.07.29/e361e5d9.jpg");
+        assert(c[1] == "https://i2.imageban.ru/out/2023.07.29/e361e5d9.png");
+        assert(c[2] == "https://i2.imageban.ru/thumbs/2023.07.29/e361e5d9.jpg");
+    }
+    assert(GameMetadataService::fullResImageCandidates("").empty());
+
+    // 1920x1080 decoded at kImageDimFull (1280) must land on exact 1280x720
+    // (not 960x540 from integer 2x decimation).
+    char temporary[] = "/tmp/pipensx-fullscale-XXXXXX";
+    const char* directory = mkdtemp(temporary);
+    assert(directory);
+    const std::string root = directory;
+    const std::string source = root + "/shot1080p.bmp";
+    {
+        constexpr int width = 1920;
+        constexpr int height = 1080;
+        // 8-bit indexed BMP (~2.07 MB < 3 MB kMaxImageBytes) with solid RGB(40, 140, 220).
+        constexpr size_t paletteBytes = 4 * 256;
+        constexpr size_t dataOffset = 54 + paletteBytes;
+        const size_t totalBytes = dataOffset + static_cast<size_t>(width) * height;
+        std::vector<uint8_t> bmp(totalBytes, 0);
+        auto put32 = [&](size_t offset, uint32_t value) {
+            for (int b = 0; b < 4; ++b)
+                bmp[offset + b] = static_cast<uint8_t>(value >> (b * 8));
+        };
+        bmp[0] = 'B';
+        bmp[1] = 'M';
+        put32(2, static_cast<uint32_t>(totalBytes));
+        put32(10, static_cast<uint32_t>(dataOffset));
+        put32(14, 40);
+        put32(18, width);
+        put32(22, height);
+        bmp[26] = 1;
+        bmp[28] = 8; // 8 bpp indexed
+        put32(46, 256);
+        // Palette entry 0: BGRX = (220, 140, 40, 0) -> RGB(40, 140, 220).
+        bmp[54 + 0] = 220;
+        bmp[54 + 1] = 140;
+        bmp[54 + 2] = 40;
+        bmp[54 + 3] = 0;
+        std::ofstream output(source, std::ios::binary);
+        output.write(reinterpret_cast<const char*>(bmp.data()),
+                     static_cast<std::streamsize>(bmp.size()));
+        assert(output.good());
+    }
+    {
+        GameMetadataService service(root, root + "/missing.json");
+        std::mutex mutex;
+        std::condition_variable ready;
+        bool done = false;
+        GameMetadataService::ImageData result;
+        service.requestImage(
+            source,
+            [&](GameMetadataService::ImageData data) {
+                std::lock_guard<std::mutex> lock(mutex);
+                result = std::move(data);
+                done = true;
+                ready.notify_all();
+            },
+            GameMetadataService::kImageDimFull);
+        std::unique_lock<std::mutex> lock(mutex);
+        assert(ready.wait_for(lock, std::chrono::seconds(10),
+                              [&] { return done; }));
+        assert(result);
+        assert(result->width == 1280 && result->height == 720);
+        assert(result->pixels.size() == 1280u * 720u * 4u);
+        assert(result->pixels[0] == 40 && result->pixels[1] == 140 &&
+               result->pixels[2] == 220 && result->pixels[3] == 255);
+    }
+    const int cleanup = std::system(("rm -rf " + root).c_str());
+    assert(cleanup == 0);
+}
+
 void testCatalogTlsCertificateErrorHint() {
     const std::string peerErr =
         pipensx::formatCatalogCurlError(CURLE_PEER_FAILED_VERIFICATION);
@@ -4379,6 +4490,7 @@ int main() {
     testImageNetworkThrottledDuringActiveTransfer();
     testLocalImageBypassesBlockedNetworkWorkers();
     testNormalizeImageUrl();
+    testFullResScreenshotCandidatesAndScaling();
     testCatalogTlsCertificateErrorHint();
     testEtagHeaderParsing();
     testJsDelivrAuxiliaryFallback();

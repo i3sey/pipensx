@@ -15,6 +15,7 @@ extern "C" {
 #include <atomic>
 #include <cerrno>
 #include <chrono>
+#include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <curl/curl.h>
@@ -631,6 +632,76 @@ std::vector<uint8_t> sizedRgba(const uint8_t* pixels, int& width, int& height,
     if (maxDim <= 0 || longEdge <= maxDim)
         return std::vector<uint8_t>(
             pixels, pixels + static_cast<size_t>(width) * height * 4);
+    // Fullscreen screenshots (e.g. 1920x1080 -> 1280x720) use exact area-box
+    // downscaling instead of coarse integer decimation (which drops 1080p to
+    // 960x540 and forces NanoVG to upscale it back up).
+    if (maxDim >= GameMetadataService::kImageDimFull) {
+        const int dw = std::max(1, static_cast<int>(std::lround(
+            static_cast<double>(width) * maxDim / longEdge)));
+        const int dh = std::max(1, static_cast<int>(std::lround(
+            static_cast<double>(height) * maxDim / longEdge)));
+        if (dw < width || dh < height) {
+            std::vector<uint8_t> out(static_cast<size_t>(dw) * dh * 4);
+            const double scaleX = static_cast<double>(width) / dw;
+            const double scaleY = static_cast<double>(height) / dh;
+            for (int y = 0; y < dh; ++y) {
+                const double sy0 = y * scaleY;
+                const double sy1 = std::min(static_cast<double>(height),
+                                            (y + 1) * scaleY);
+                const int iy0 = static_cast<int>(std::floor(sy0));
+                const int iy1 = std::min(
+                    height - 1, std::max(iy0, static_cast<int>(std::ceil(sy1)) - 1));
+                for (int x = 0; x < dw; ++x) {
+                    const double sx0 = x * scaleX;
+                    const double sx1 = std::min(static_cast<double>(width),
+                                                (x + 1) * scaleX);
+                    const int ix0 = static_cast<int>(std::floor(sx0));
+                    const int ix1 = std::min(
+                        width - 1, std::max(ix0, static_cast<int>(std::ceil(sx1)) - 1));
+                    double r = 0.0, g = 0.0, b = 0.0, a = 0.0, totalW = 0.0;
+                    for (int iy = iy0; iy <= iy1; ++iy) {
+                        const double wy =
+                            std::min(static_cast<double>(iy + 1), sy1) -
+                            std::max(static_cast<double>(iy), sy0);
+                        if (wy <= 0.0)
+                            continue;
+                        const uint8_t* row =
+                            pixels + static_cast<size_t>(iy) * width * 4;
+                        for (int ix = ix0; ix <= ix1; ++ix) {
+                            const double wx =
+                                std::min(static_cast<double>(ix + 1), sx1) -
+                                std::max(static_cast<double>(ix), sx0);
+                            if (wx <= 0.0)
+                                continue;
+                            const double w = wx * wy;
+                            const uint8_t* p = row + static_cast<size_t>(ix) * 4;
+                            r += p[0] * w;
+                            g += p[1] * w;
+                            b += p[2] * w;
+                            a += p[3] * w;
+                            totalW += w;
+                        }
+                    }
+                    uint8_t* dst =
+                        out.data() + (static_cast<size_t>(y) * dw + x) * 4;
+                    if (totalW > 0.0) {
+                        const double inv = 1.0 / totalW;
+                        dst[0] = static_cast<uint8_t>(std::clamp(
+                            static_cast<int>(std::lround(r * inv)), 0, 255));
+                        dst[1] = static_cast<uint8_t>(std::clamp(
+                            static_cast<int>(std::lround(g * inv)), 0, 255));
+                        dst[2] = static_cast<uint8_t>(std::clamp(
+                            static_cast<int>(std::lround(b * inv)), 0, 255));
+                        dst[3] = static_cast<uint8_t>(std::clamp(
+                            static_cast<int>(std::lround(a * inv)), 0, 255));
+                    }
+                }
+            }
+            width = dw;
+            height = dh;
+            return out;
+        }
+    }
     const int factor = (longEdge + maxDim - 1) / maxDim;
     const int dw = width / factor;
     const int dh = height / factor;
@@ -1839,6 +1910,86 @@ std::string GameMetadataService::normalizeImageUrl(const std::string& rawUrl) {
         return out;
     }
     return url;
+}
+
+std::vector<std::string> GameMetadataService::fullResImageCandidates(
+    const std::string& rawUrl) {
+    const std::string normalized = normalizeImageUrl(rawUrl);
+    if (normalized.empty())
+        return {};
+
+    std::vector<std::string> out;
+    auto pushUnique = [&](std::string candidate) {
+        if (candidate.empty())
+            return;
+        if (std::find(out.begin(), out.end(), candidate) == out.end())
+            out.push_back(std::move(candidate));
+    };
+
+    const size_t schemeEnd = normalized.find("://");
+    if (schemeEnd != std::string::npos) {
+        const size_t hostStart = schemeEnd + 3;
+        const size_t pathStart = normalized.find('/', hostStart);
+        if (pathStart != std::string::npos && pathStart > hostStart) {
+            const size_t hostEnd = normalized.find_first_of(":/?#", hostStart);
+            std::string hostLower = normalized.substr(
+                hostStart,
+                (hostEnd == std::string::npos ? pathStart : std::min(hostEnd, pathStart)) -
+                    hostStart);
+            for (char& ch : hostLower) {
+                if (ch >= 'A' && ch <= 'Z')
+                    ch = static_cast<char>(ch + ('a' - 'A'));
+            }
+            const size_t pathEnd = normalized.find_first_of("?#", pathStart);
+            const std::string path = normalized.substr(
+                pathStart,
+                pathEnd == std::string::npos ? std::string::npos
+                                             : pathEnd - pathStart);
+            const std::string origin = normalized.substr(0, pathStart);
+
+            const bool isFastpic =
+                hostLower == "fastpic.org" ||
+                (hostLower.size() > 12 &&
+                 hostLower.compare(hostLower.size() - 12, 12, ".fastpic.org") == 0);
+            if (isFastpic && path.compare(0, 7, "/thumb/") == 0) {
+                const size_t lastSlash = path.find_last_of('/');
+                if (lastSlash != std::string::npos &&
+                    lastSlash + 1 < path.size() &&
+                    path[lastSlash + 1] != '_') {
+                    const size_t dot = path.find_last_of('.');
+                    const std::string restWithoutExt =
+                        (dot != std::string::npos && dot > lastSlash)
+                            ? path.substr(7, dot - 7)
+                            : path.substr(7);
+                    if (!restWithoutExt.empty()) {
+                        pushUnique(origin + "/big/" + restWithoutExt + ".jpg");
+                        pushUnique(origin + "/big/" + restWithoutExt + ".png");
+                    }
+                }
+            } else {
+                const bool isImageban =
+                    hostLower == "imageban.ru" ||
+                    (hostLower.size() > 12 &&
+                     hostLower.compare(hostLower.size() - 12, 12, ".imageban.ru") == 0);
+                if (isImageban && path.compare(0, 8, "/thumbs/") == 0 &&
+                    path.size() > 8) {
+                    const size_t lastSlash = path.find_last_of('/');
+                    const size_t dot = path.find_last_of('.');
+                    const std::string rest = path.substr(8);
+                    pushUnique(origin + "/out/" + rest);
+                    if (dot != std::string::npos && lastSlash != std::string::npos &&
+                        dot > lastSlash) {
+                        const std::string stem = path.substr(8, dot - 8);
+                        pushUnique(origin + "/out/" + stem + ".png");
+                        pushUnique(origin + "/out/" + stem + ".jpg");
+                    }
+                }
+            }
+        }
+    }
+
+    pushUnique(normalized);
+    return out;
 }
 
 bool GameMetadataService::loadImage(const std::string& rawUrl,
