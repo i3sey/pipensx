@@ -15,6 +15,7 @@
 #include "app/ultranx_client.hpp"
 #include "app/ultranx_provider.hpp"
 #include "ui/common/qr_view.hpp"
+#include "ui/common/smooth_recycler.hpp"
 #include "ui/common/ui_helpers.hpp"
 #include "ui/i18n.hpp"
 #include "ui/theme.hpp"
@@ -147,6 +148,57 @@ inline void loadOrRefreshUltraNxIndexAsync(
     });
 }
 
+// Recycled row cell for UltraNxFilePickerActivity. Keeping a bounded pool of
+// cells avoids Deko3D's 128 KiB dynamic command buffer overflow on titles with
+// dozens or hundreds of DLC files.
+class UltraNxFileCell : public brls::RecyclerCell {
+public:
+    UltraNxFileCell() {
+        setFocusable(true);
+        setAxis(brls::Axis::ROW);
+        setAlignItems(brls::AlignItems::CENTER);
+        setJustifyContent(brls::JustifyContent::SPACE_BETWEEN);
+        setHeight(60.0f);
+        setPadding(8, 20, 8, 20);
+        setCornerRadius(theme::kRadiusSmall);
+        setHighlightCornerRadius(theme::kRadiusSmall);
+        setLineBottom(1.0f);
+        setLineColor(nvgTransRGBA(theme::meterBorder(), 48));
+
+        titleLabel_ = new brls::Label();
+        titleLabel_->setFontSize(theme::kFontBody);
+        titleLabel_->setTextColor(theme::textPrimary());
+        titleLabel_->setSingleLine(true);
+        titleLabel_->setGrow(1.0f);
+        titleLabel_->setShrink(1.0f);
+        titleLabel_->setMinWidth(0.0f);
+        titleLabel_->setMarginRight(16.0f);
+        addView(titleLabel_);
+
+        stateLabel_ = new brls::Label();
+        stateLabel_->setFontSize(theme::kFontSmall);
+        stateLabel_->setSingleLine(true);
+        stateLabel_->setShrink(0.0f);
+        addView(stateLabel_);
+    }
+
+    void setItem(const std::string& label, bool selected) {
+        setTextIfChanged(titleLabel_, label);
+        setSelected(selected);
+    }
+
+    void setSelected(bool selected) {
+        const std::string text = selected ? "ON" : "OFF";
+        setTextIfChanged(stateLabel_, text);
+        stateLabel_->setTextColor(selected ? theme::accent()
+                                           : theme::textTertiary());
+    }
+
+private:
+    brls::Label* titleLabel_ = nullptr;
+    brls::Label* stateLabel_ = nullptr;
+};
+
 // File picker activity for choosing Base / Update / DLCs and Install vs Download.
 class UltraNxFilePickerActivity : public brls::Activity {
 public:
@@ -179,38 +231,37 @@ public:
         summaryLabel_->setMarginBottom(16);
         root->addView(summaryLabel_);
 
-        auto* scroll = new brls::ScrollingFrame();
-        scroll->setGrow(1.0f);
-        auto* list = new brls::Box(brls::Axis::COLUMN);
-        list->setPadding(0, 4, 8, 4);
-
         selected_.assign(files_.size(), true);
-        brls::BooleanCell* lastCell = nullptr;
-        for (size_t i = 0; i < files_.size(); ++i) {
-            const auto& f = files_[i];
-            std::string label;
+        labels_.reserve(files_.size());
+        for (const auto& f : files_) {
             if (f.id == "base") {
-                label = tr("pipensx/ultranx/file_base", formatBytes(f.bytes));
+                labels_.push_back(
+                    tr("pipensx/ultranx/file_base", formatBytes(f.bytes)));
             } else if (f.id == "update") {
                 std::string ver = game_.updateVersion.empty()
                                       ? ""
                                       : (" " + game_.updateVersion);
-                label = tr("pipensx/ultranx/file_update", ver,
-                           formatBytes(f.bytes));
+                labels_.push_back(tr("pipensx/ultranx/file_update", ver,
+                                     formatBytes(f.bytes)));
             } else {
-                label = f.path + " (" + formatBytes(f.bytes) + ")";
+                labels_.push_back(f.path + " (" + formatBytes(f.bytes) + ")");
             }
-            auto* cell = new brls::BooleanCell();
-            cell->init(label, true, [this, i](bool on) {
-                if (i < selected_.size())
-                    selected_[i] = on;
-                updateSummary();
-            });
-            list->addView(cell);
-            lastCell = cell;
         }
-        scroll->setContentView(list);
-        root->addView(scroll);
+
+        recycler_ = new SmoothRecyclerFrame();
+        recycler_->setGrow(1.0f);
+        recycler_->estimatedRowHeight = 60.0f;
+        recycler_->setPadding(0, 24, 8, 0);
+        recycler_->registerCell("file", []() { return new UltraNxFileCell(); });
+        dataSource_ = new FileListDataSource(this);
+        recycler_->setDataSource(dataSource_, /*deleteDataSource=*/true);
+        recycler_->setDefaultCellFocus(brls::IndexPath(0, 0));
+
+        recyclerHost_ = recyclerHost(recycler_);
+        recyclerHost_->setShrink(1.0f);
+        if (files_.empty())
+            recyclerHost_->setVisibility(brls::Visibility::GONE);
+        root->addView(recyclerHost_);
 
         auto* actions = new brls::Box(brls::Axis::ROW);
         actions->setMarginTop(16);
@@ -242,13 +293,11 @@ public:
         });
         actions->addView(downloadBtn_);
 
-        if (lastCell) {
-            lastCell->setCustomNavigationRoute(brls::FocusDirection::DOWN,
-                                               installBtn_);
+        if (!files_.empty()) {
             installBtn_->setCustomNavigationRoute(brls::FocusDirection::UP,
-                                                  lastCell);
+                                                  recycler_);
             downloadBtn_->setCustomNavigationRoute(brls::FocusDirection::UP,
-                                                   lastCell);
+                                                   recycler_);
         }
 
         root->addView(actions);
@@ -262,6 +311,52 @@ public:
     }
 
 private:
+    class FileListDataSource : public brls::RecyclerDataSource {
+    public:
+        explicit FileListDataSource(UltraNxFilePickerActivity* owner)
+            : owner_(owner) {}
+
+        int numberOfSections(brls::RecyclerFrame*) override { return 1; }
+
+        int numberOfRows(brls::RecyclerFrame*, int) override {
+            return static_cast<int>(owner_->files_.size());
+        }
+
+        brls::RecyclerCell* cellForRow(brls::RecyclerFrame* recycler,
+                                       brls::IndexPath index) override {
+            auto* cell = static_cast<UltraNxFileCell*>(
+                recycler->dequeueReusableCell("file"));
+            const size_t i = static_cast<size_t>(index.row);
+            if (i < owner_->labels_.size() && i < owner_->selected_.size())
+                cell->setItem(owner_->labels_[i], owner_->selected_[i]);
+            return cell;
+        }
+
+        float heightForRow(brls::RecyclerFrame*, brls::IndexPath) override {
+            return 60.0f;
+        }
+
+        void didSelectRowAt(brls::RecyclerFrame*,
+                            brls::IndexPath index) override {
+            owner_->toggleRow(index.row);
+        }
+
+    private:
+        UltraNxFilePickerActivity* owner_ = nullptr;
+    };
+
+    void toggleRow(int row) {
+        if (row < 0 || static_cast<size_t>(row) >= selected_.size())
+            return;
+        const size_t idx = static_cast<size_t>(row);
+        selected_[idx] = !selected_[idx];
+        for (auto* cell : visibleCells<UltraNxFileCell>(recycler_)) {
+            if (cell->getIndexPath().row == row)
+                cell->setSelected(selected_[idx]);
+        }
+        updateSummary();
+    }
+
     void updateSummary() {
         size_t count = 0;
         uint64_t bytes = 0;
@@ -312,7 +407,11 @@ private:
     DownloadManager* manager_ = nullptr;
     std::function<void()> onQueued_;
     std::vector<DebridFile> files_;
+    std::vector<std::string> labels_;
     std::vector<bool> selected_;
+    SmoothRecyclerFrame* recycler_ = nullptr;
+    brls::Box* recyclerHost_ = nullptr;
+    FileListDataSource* dataSource_ = nullptr;
     brls::Label* summaryLabel_ = nullptr;
     brls::Button* installBtn_ = nullptr;
     brls::Button* downloadBtn_ = nullptr;

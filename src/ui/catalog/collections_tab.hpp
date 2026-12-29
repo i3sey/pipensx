@@ -30,7 +30,7 @@
 #include "app/user_collections_service.hpp"
 #include "ui/catalog/collections_sheet.hpp"
 #include "ui/common/async_image.hpp"
-#include "ui/common/stick_scrolling_frame.hpp"
+#include "ui/common/smooth_recycler.hpp"
 #include "ui/common/ui_helpers.hpp"
 #include "ui/detail/game_detail.hpp"
 #include "ui/i18n.hpp"
@@ -396,6 +396,17 @@ public:
         setHeight(std::ceil(static_cast<float>(maxLines_) * fontSize_ * lineHeight_));
     }
 
+    void setText(std::string text) {
+        if (text_ == text)
+            return;
+        text_ = std::move(text);
+        layoutDirty_ = true;
+    }
+
+    void setTextColor(NVGcolor color) {
+        textColor_ = color;
+    }
+
     void draw(NVGcontext* vg, float x, float y, float width, float height,
               brls::Style, brls::FrameContext*) override {
         if (text_.empty() || width <= 4.0f)
@@ -499,6 +510,8 @@ public:
     void draw(NVGcontext* vg, float x, float y, float width, float height,
               brls::Style style, brls::FrameContext* ctx) override {
         brls::Box::draw(vg, x, y, width, height, style, ctx);
+        if (y + height < -32.0f || y > 752.0f)
+            return;
         nvgSave(vg);
         nvgBeginPath(vg);
         nvgRoundedRect(vg, x + 0.5f, y + 0.5f, width - 1.0f, height - 1.0f, radius_);
@@ -521,10 +534,11 @@ public:
     StorefrontCard(brls::Axis axis,
                    float radius,
                    NVGcolor bgColor,
-                   std::function<void()> onClick,
+                   std::function<void()> onClick = {},
                    std::function<void()> onFocus = {})
         : brls::Box(axis),
           radius_(radius), baseColor_(bgColor),
+          onClick_(std::move(onClick)),
           onFocus_(std::move(onFocus)) {
         setFocusable(true);
         setBackgroundColor(bgColor);
@@ -532,14 +546,31 @@ public:
         setHighlightCornerRadius(radius);
         setClipsToBounds(false);
         setShrink(0.0f);
-        if (onClick) {
-            registerClickAction([onClick = std::move(onClick)](brls::View*) {
-                onClick();
+        registerClickAction([this](brls::View*) {
+            if (onClick_) {
+                onClick_();
                 return true;
-            });
-            updateActionHint(brls::BUTTON_A, tr("pipensx/catalog/random_open"));
-        }
+            }
+            return false;
+        });
+        updateActionHint(brls::BUTTON_A, tr("pipensx/catalog/random_open"));
         addGestureRecognizer(new brls::TapGestureRecognizer(this));
+    }
+
+    void setCallbacks(std::function<void()> onClick,
+                      std::function<void()> onFocus = {}) {
+        onClick_ = std::move(onClick);
+        onFocus_ = std::move(onFocus);
+    }
+
+    void resetFocusVisual() {
+        focusAnimFrom_ = 0.0f;
+        focusAnimTarget_ = 0.0f;
+        focusAnimStartMs_ = 0;
+        if (lastAppliedMix_ != 0.0f) {
+            lastAppliedMix_ = 0.0f;
+            setBackgroundColor(baseColor_);
+        }
     }
 
     void onFocusGained() override {
@@ -547,6 +578,7 @@ public:
         focusAnimFrom_ = currentFocusMix();
         focusAnimTarget_ = 1.0f;
         focusAnimStartMs_ = now_ms();
+        lastAppliedMix_ = focusAnimFrom_;
         setBackgroundColor(nvgLerpRGBA(baseColor_, theme::accent(), 0.14f * focusAnimFrom_));
         if (onFocus_)
             onFocus_();
@@ -562,8 +594,15 @@ public:
     void draw(NVGcontext* vg, float x, float y, float width, float height,
               brls::Style style, brls::FrameContext* ctx) override {
         const float mix = currentFocusMix();
-        setBackgroundColor(nvgLerpRGBA(baseColor_, theme::accent(), 0.14f * mix));
+        if (focusAnimStartMs_ != 0 && std::abs(mix - focusAnimTarget_) < 0.001f)
+            focusAnimStartMs_ = 0;
+        if (std::abs(mix - lastAppliedMix_) > 0.001f) {
+            lastAppliedMix_ = mix;
+            setBackgroundColor(nvgLerpRGBA(baseColor_, theme::accent(), 0.14f * mix));
+        }
         brls::Box::draw(vg, x, y, width, height, style, ctx);
+        if (y + height < -32.0f || y > 752.0f)
+            return;
         nvgSave(vg);
         nvgBeginPath(vg);
         if (mix > 0.02f) {
@@ -599,9 +638,11 @@ private:
 
     float radius_ = 16.0f;
     NVGcolor baseColor_;
+    std::function<void()> onClick_;
     std::function<void()> onFocus_;
     float focusAnimFrom_ = 0.0f;
     float focusAnimTarget_ = 0.0f;
+    float lastAppliedMix_ = 0.0f;
     uint64_t focusAnimStartMs_ = 0;
 };
 
@@ -762,6 +803,622 @@ inline void setLockedPercentColumn(brls::View* view, float percent) {
     YGNodeStyleSetMaxWidthPercent(view->getYGNode(), percent);
 }
 
+inline size_t countUtf8Codepoints(const std::string& s) {
+    size_t n = 0;
+    for (unsigned char c : s) {
+        if ((c & 0xC0) != 0x80)
+            ++n;
+    }
+    return n;
+}
+
+// Precomputed row metadata for CollectionDetailActivity's RecyclerFrame.
+struct CollectionGameRowData {
+    std::string tid;
+    bool resolved = false;
+    size_t catalogIndex = 0;
+    std::string displayTitle;
+    std::string rightMeta;
+    std::string subMeta;
+    std::string note;
+    std::string iconUrl;
+    bool iconPreserveAspect = false;
+};
+
+inline float estimateCollectionGameRowHeight(const CollectionGameRowData& row) {
+    constexpr float kBaseRowHeight = 130.0f;
+    if (row.note.empty())
+        return kBaseRowHeight;
+    size_t lines = 1;
+    size_t lineChars = 0;
+    for (size_t i = 0; i < row.note.size(); ++i) {
+        const unsigned char c = static_cast<unsigned char>(row.note[i]);
+        if (c == '\n') {
+            ++lines;
+            lineChars = 0;
+            continue;
+        }
+        if ((c & 0xC0) != 0x80) {
+            ++lineChars;
+            if (lineChars >= 70) {
+                ++lines;
+                lineChars = 0;
+            }
+        }
+    }
+    lines = std::clamp<size_t>(lines, 1, 5);
+    return std::max(kBaseRowHeight, 108.0f + static_cast<float>(lines) * 24.0f);
+}
+
+// Recycled game row for CollectionDetailActivity. Keeps a fixed number of
+// Deko3D views and GPU textures alive regardless of collection size (15..200+).
+class CollectionGameRowCell : public brls::RecyclerCell {
+public:
+    using RowCallback = std::function<void(const CollectionGameRowData&)>;
+
+    CollectionGameRowCell(bool isCommunity,
+                          RowCallback onOpen,
+                          RowCallback onEditNote,
+                          RowCallback onRemove)
+        : onOpen_(std::move(onOpen)),
+          onEditNote_(std::move(onEditNote)),
+          onRemove_(std::move(onRemove)) {
+        setFocusable(false);
+        setAxis(brls::Axis::COLUMN);
+        setPadding(0.0f, 18.0f, 10.0f, 4.0f);
+        setLineBottom(0);
+        setLineColor(brls::TRANSPARENT);
+        registerAction("", brls::BUTTON_A, [](brls::View*) { return false; },
+                       /*hidden=*/true);
+
+        card_ = new StorefrontCard(brls::Axis::ROW, 14.0f, theme::surface(),
+                                   [this] {
+                                       if (hasRow_ && onOpen_)
+                                           onOpen_(row_);
+                                   });
+        card_->setAlignItems(brls::AlignItems::CENTER);
+        card_->setPadding(12, 16, 12, 16);
+        card_->setWidthPercentage(100.0f);
+        card_->setGrow(1.0f);
+
+        if (!isCommunity) {
+            card_->registerAction(
+                tr("pipensx/collections/note_action"), brls::BUTTON_X,
+                [this](brls::View*) {
+                    if (hasRow_ && onEditNote_)
+                        onEditNote_(row_);
+                    return true;
+                });
+            card_->registerAction(
+                tr("pipensx/collections/remove_game_action"), brls::BUTTON_Y,
+                [this](brls::View*) {
+                    if (hasRow_ && onRemove_)
+                        onRemove_(row_);
+                    return true;
+                });
+        }
+
+        auto* coverFrame = new BorderedPanel(
+            brls::Axis::COLUMN, 12.0f, theme::meterTrack(), 40);
+        coverFrame->setWidth(96.0f);
+        coverFrame->setHeight(96.0f);
+        coverFrame->setMarginRight(18.0f);
+        coverFrame->setAlignItems(brls::AlignItems::CENTER);
+        coverFrame->setJustifyContent(brls::JustifyContent::CENTER);
+        coverFrame->setClipsToBounds(true);
+
+        cover_ = new AsyncRgbaImage();
+        cover_->setWidth(96.0f);
+        cover_->setHeight(96.0f);
+        cover_->setCornerRadius(11.0f);
+        cover_->setClipsToBounds(true);
+        coverFrame->addView(cover_);
+
+        starLabel_ = new brls::Label();
+        starLabel_->setText("★");
+        starLabel_->setFontSize(26.0f);
+        starLabel_->setTextColor(nvgTransRGBA(theme::textTertiary(), 120));
+        starLabel_->setVisibility(brls::Visibility::GONE);
+        coverFrame->addView(starLabel_);
+        card_->addView(coverFrame);
+
+        auto* infoCol = new brls::Box(brls::Axis::COLUMN);
+        infoCol->setGrow(1.0f);
+        infoCol->setShrink(1.0f);
+        infoCol->setMinWidth(0.0f);
+        infoCol->setJustifyContent(brls::JustifyContent::CENTER);
+
+        auto* topLine = new brls::Box(brls::Axis::ROW);
+        topLine->setAlignItems(brls::AlignItems::CENTER);
+
+        titleLabel_ = new brls::Label();
+        titleLabel_->setFontSize(22.0f);
+        titleLabel_->setTextColor(theme::textPrimary());
+        titleLabel_->setSingleLine(true);
+        titleLabel_->setGrow(1.0f);
+        titleLabel_->setShrink(1.0f);
+        titleLabel_->setMarginRight(12);
+        topLine->addView(titleLabel_);
+
+        metaPill_ = makePill("", theme::panel(), theme::textSecondary(),
+                             &metaLabel_, 13.0f, 0.0f);
+        metaPill_->setVisibility(brls::Visibility::GONE);
+        topLine->addView(metaPill_);
+        infoCol->addView(topLine);
+
+        subLabel_ = new brls::Label();
+        subLabel_->setFontSize(14.5f);
+        subLabel_->setTextColor(theme::textTertiary());
+        subLabel_->setSingleLine(true);
+        subLabel_->setMarginTop(4);
+        infoCol->addView(subLabel_);
+
+        noteBox_ = new brls::Box(brls::Axis::ROW);
+        noteBox_->setAlignItems(brls::AlignItems::CENTER);
+        noteBox_->setBackgroundColor(nvgTransRGBA(theme::accent(), 30));
+        noteBox_->setCornerRadius(8.0f);
+        noteBox_->setPadding(5, 12, 5, 8);
+        noteBox_->setMarginTop(8);
+        noteBox_->setVisibility(brls::Visibility::GONE);
+
+        auto* bar = new brls::Box();
+        bar->setWidth(3.5f);
+        bar->setMinHeight(20.0f);
+        bar->setCornerRadius(1.75f);
+        bar->setBackgroundColor(theme::accent());
+        bar->setMarginRight(10);
+        bar->setShrink(0.0f);
+        YGNodeStyleSetAlignSelf(bar->getYGNode(), YGAlignStretch);
+        noteBox_->addView(bar);
+
+        noteLabel_ = new brls::Label();
+        noteLabel_->setFontSize(16.0f);
+        noteLabel_->setTextColor(theme::accent());
+        noteLabel_->setSingleLine(false);
+        noteLabel_->setGrow(1.0f);
+        noteLabel_->setShrink(1.0f);
+        noteBox_->addView(noteLabel_);
+        infoCol->addView(noteBox_);
+
+        card_->addView(infoCol);
+        addView(card_);
+    }
+
+    void setRow(const CollectionGameRowData& row, GameMetadataService* metadata) {
+        row_ = row;
+        hasRow_ = true;
+
+        setTextIfChanged(titleLabel_, row.displayTitle);
+        titleLabel_->setTextColor(row.resolved ? theme::textPrimary()
+                                               : theme::textSecondary());
+
+        if (!row.rightMeta.empty()) {
+            setTextIfChanged(metaLabel_, row.rightMeta);
+            setVisibilityIfChanged(metaPill_, brls::Visibility::VISIBLE);
+        } else {
+            setVisibilityIfChanged(metaPill_, brls::Visibility::GONE);
+        }
+
+        if (!row.subMeta.empty()) {
+            setTextIfChanged(subLabel_, row.subMeta);
+            setVisibilityIfChanged(subLabel_, brls::Visibility::VISIBLE);
+        } else {
+            setVisibilityIfChanged(subLabel_, brls::Visibility::GONE);
+        }
+
+        if (!row.note.empty()) {
+            setTextIfChanged(noteLabel_, std::string("«") + row.note + "»");
+            setVisibilityIfChanged(noteBox_, brls::Visibility::VISIBLE);
+        } else {
+            setVisibilityIfChanged(noteBox_, brls::Visibility::GONE);
+        }
+
+        if (row.resolved && metadata && !row.iconUrl.empty()) {
+            setVisibilityIfChanged(starLabel_, brls::Visibility::GONE);
+            setVisibilityIfChanged(cover_, brls::Visibility::VISIBLE);
+            const auto scaling = row.iconPreserveAspect
+                ? brls::ImageScalingType::FIT
+                : brls::ImageScalingType::FILL;
+            if (cover_->getScalingType() != scaling)
+                cover_->setScalingType(scaling);
+            // Decode at kImageDimGrid (180px) for a 96x96 slot: crisp 1.87x
+            // supersampling at 4x less GPU memory than kImageDimCard (360px).
+            setArtworkUrl(cover_, metadata, row.iconUrl, currentIconUrl_,
+                          imageState_, GameMetadataService::kImageDimGrid,
+                          GameMetadataService::ImagePriority::Visible);
+        } else {
+            resetCover();
+            setVisibilityIfChanged(cover_, brls::Visibility::GONE);
+            setVisibilityIfChanged(starLabel_, brls::Visibility::VISIBLE);
+        }
+    }
+
+    void prepareForReuse() override {
+        brls::RecyclerCell::prepareForReuse();
+        hasRow_ = false;
+        card_->resetFocusVisual();
+        resetCover();
+    }
+
+    brls::View* getDefaultFocus() override { return card_; }
+
+    const std::string& titleId() const { return row_.tid; }
+
+private:
+    void resetCover() {
+        currentIconUrl_.clear();
+        if (imageState_) {
+            imageState_->generation.fetch_add(1);
+            imageState_->pending = false;
+        }
+        if (cover_)
+            cover_->resetArtwork();
+    }
+
+    StorefrontCard* card_ = nullptr;
+    AsyncRgbaImage* cover_ = nullptr;
+    brls::Label* starLabel_ = nullptr;
+    brls::Label* titleLabel_ = nullptr;
+    brls::Box* metaPill_ = nullptr;
+    brls::Label* metaLabel_ = nullptr;
+    brls::Label* subLabel_ = nullptr;
+    brls::Box* noteBox_ = nullptr;
+    brls::Label* noteLabel_ = nullptr;
+    std::string currentIconUrl_;
+    std::shared_ptr<ImageRequestState> imageState_ =
+        std::make_shared<ImageRequestState>();
+    CollectionGameRowData row_;
+    bool hasRow_ = false;
+    RowCallback onOpen_;
+    RowCallback onEditNote_;
+    RowCallback onRemove_;
+};
+
+// Precomputed card model for CollectionsTabView's 2-column RecyclerFrame.
+struct CollectionCardData {
+    std::string key;
+    bool isCommunity = false;
+    std::string id;
+    std::string title;
+    std::string description;
+    bool hasDescription = false;
+    std::string summary;
+    // Community cards use plain likes text; local cards use a pill badge.
+    std::string likesText;
+    bool liked = false;
+    std::string pillText;
+    bool pillSuccess = false;
+    std::vector<ResolvedCover> covers;
+    std::string overflowBadge;
+};
+
+// Recycled storefront card for a single collection in the 2-column grid.
+class CollectionCardView : public StorefrontCard {
+public:
+    static constexpr size_t kCoverSlots = 6;
+    static constexpr float kCoverHeight = 125.0f;
+    static constexpr float kCardHeight = 254.0f;
+
+    CollectionCardView()
+        : StorefrontCard(brls::Axis::COLUMN, 16.0f, theme::surface()) {
+        setPadding(12, 14, 11, 14);
+        setWidthPercentage(100.0f);
+        setHeight(kCardHeight);
+        setGrow(0.0f);
+        setShrink(0.0f);
+
+        emptyCover_ = makeEmptyArtworkPanel(kCoverHeight, 10.0f, 30.0f);
+        emptyCover_->setMarginBottom(8.0f);
+        addView(emptyCover_);
+
+        coverStrip_ = new brls::Box(brls::Axis::ROW);
+        coverStrip_->setWidthPercentage(100.0f);
+        coverStrip_->setHeight(kCoverHeight);
+        coverStrip_->setMarginBottom(8.0f);
+        coverStrip_->setShrink(0.0f);
+        coverStrip_->setVisibility(brls::Visibility::GONE);
+
+        constexpr float kGap = 8.0f;
+        for (size_t i = 0; i < kCoverSlots; ++i) {
+            auto* cell = new brls::Box(brls::Axis::COLUMN);
+            cell->setHeight(kCoverHeight);
+            cell->setPadding(0, kGap * (kCoverSlots - 1 - i) / kCoverSlots,
+                             0, kGap * i / kCoverSlots);
+            setLockedPercentColumn(cell, 100.0f / kCoverSlots);
+
+            auto* slot = new brls::Box();
+            slot->setWidthPercentage(100.0f);
+            slot->setHeight(kCoverHeight);
+            slot->setCornerRadius(8.0f);
+            slot->setBackgroundColor(theme::meterTrack());
+            slot->setAlignItems(brls::AlignItems::CENTER);
+            slot->setJustifyContent(brls::JustifyContent::CENTER);
+            slot->setClipsToBounds(true);
+
+            auto* img = new AsyncRgbaImage();
+            img->setPositionType(brls::PositionType::ABSOLUTE);
+            img->setPositionTop(0);
+            img->setPositionLeft(0);
+            img->setWidthPercentage(100);
+            img->setHeightPercentage(100);
+            img->setCornerRadius(8.0f);
+            img->setClipsToBounds(true);
+            img->setPosterBackdrop(true);
+            img->setScalingType(brls::ImageScalingType::FIT);
+            slot->addView(img);
+
+            auto* scrim = new brls::Box(brls::Axis::ROW);
+            scrim->setPositionType(brls::PositionType::ABSOLUTE);
+            scrim->setPositionTop(0);
+            scrim->setPositionLeft(0);
+            scrim->setWidthPercentage(100.0f);
+            scrim->setHeightPercentage(100.0f);
+            scrim->setCornerRadius(8.0f);
+            scrim->setBackgroundColor(nvgRGBA(14, 16, 22, 175));
+            scrim->setAlignItems(brls::AlignItems::CENTER);
+            scrim->setJustifyContent(brls::JustifyContent::CENTER);
+            scrim->setVisibility(brls::Visibility::GONE);
+
+            auto* scrimLbl = new brls::Label();
+            scrimLbl->setFontSize(18.0f);
+            scrimLbl->setTextColor(theme::textPrimary());
+            scrimLbl->setSingleLine(true);
+            scrim->addView(scrimLbl);
+            slot->addView(scrim);
+
+            cell->addView(slot);
+            coverStrip_->addView(cell);
+
+            slotCells_[i] = cell;
+            slotImages_[i] = img;
+            slotScrims_[i] = scrim;
+            slotScrimLabels_[i] = scrimLbl;
+            slotStates_[i] = std::make_shared<ImageRequestState>();
+        }
+        addView(coverStrip_);
+
+        auto* titleRow = new brls::Box(brls::Axis::ROW);
+        titleRow->setAlignItems(brls::AlignItems::CENTER);
+        titleRow->setMarginBottom(2.0f);
+
+        titleLabel_ = new brls::Label();
+        titleLabel_->setFontSize(22.0f);
+        titleLabel_->setTextColor(theme::textPrimary());
+        titleLabel_->setSingleLine(true);
+        titleLabel_->setGrow(1.0f);
+        titleLabel_->setShrink(1.0f);
+        titleLabel_->setMinWidth(0.0f);
+        titleLabel_->setMarginRight(10.0f);
+        titleRow->addView(titleLabel_);
+
+        likesLabel_ = new brls::Label();
+        likesLabel_->setFontSize(15.0f);
+        likesLabel_->setShrink(0.0f);
+        likesLabel_->setVisibility(brls::Visibility::GONE);
+        titleRow->addView(likesLabel_);
+
+        badgePill_ = makePill("", theme::panel(), theme::textSecondary(),
+                              &badgeLabel_, 12.5f, 0.0f);
+        badgePill_->setVisibility(brls::Visibility::GONE);
+        titleRow->addView(badgePill_);
+        addView(titleRow);
+
+        descView_ = new ClampedTextView(
+            "", 2, 16.0f, theme::textSecondary(), 1.20f);
+        descView_->setMarginBottom(6.0f);
+        addView(descView_);
+
+        summaryLabel_ = new brls::Label();
+        summaryLabel_->setFontSize(14.0f);
+        summaryLabel_->setTextColor(theme::textSecondary());
+        summaryLabel_->setSingleLine(true);
+        addView(summaryLabel_);
+    }
+
+    void setCard(const CollectionCardData& data,
+                 GameMetadataService* metadata,
+                 std::function<void()> onClick,
+                 std::function<void()> onFocus) {
+        if (getVisibility() != brls::Visibility::VISIBLE)
+            setVisibility(brls::Visibility::VISIBLE);
+        if (!isFocusable())
+            setFocusable(true);
+        setCallbacks(std::move(onClick), std::move(onFocus));
+
+        setTextIfChanged(titleLabel_, data.title);
+        if (!data.likesText.empty()) {
+            setTextIfChanged(likesLabel_, data.likesText);
+            likesLabel_->setTextColor(data.liked ? theme::accent()
+                                                 : theme::textSecondary());
+            setVisibilityIfChanged(likesLabel_, brls::Visibility::VISIBLE);
+        } else {
+            setVisibilityIfChanged(likesLabel_, brls::Visibility::GONE);
+        }
+
+        if (!data.pillText.empty()) {
+            setTextIfChanged(badgeLabel_, data.pillText);
+            badgePill_->setBackgroundColor(
+                data.pillSuccess ? nvgTransRGBA(theme::success(), 28)
+                                 : theme::panel());
+            badgeLabel_->setTextColor(data.pillSuccess ? theme::success()
+                                                       : theme::textSecondary());
+            setVisibilityIfChanged(badgePill_, brls::Visibility::VISIBLE);
+        } else {
+            setVisibilityIfChanged(badgePill_, brls::Visibility::GONE);
+        }
+
+        descView_->setText(data.description);
+        descView_->setTextColor(data.hasDescription ? theme::textSecondary()
+                                                    : theme::textTertiary());
+        setTextIfChanged(summaryLabel_, data.summary);
+
+        if (data.covers.empty() || !metadata) {
+            setVisibilityIfChanged(emptyCover_, brls::Visibility::VISIBLE);
+            setVisibilityIfChanged(coverStrip_, brls::Visibility::GONE);
+            resetImages();
+            return;
+        }
+
+        setVisibilityIfChanged(emptyCover_, brls::Visibility::GONE);
+        setVisibilityIfChanged(coverStrip_, brls::Visibility::VISIBLE);
+        const size_t count = std::min(data.covers.size(), kCoverSlots);
+        for (size_t i = 0; i < kCoverSlots; ++i) {
+            if (i < count) {
+                setVisibilityIfChanged(slotCells_[i], brls::Visibility::VISIBLE);
+                setArtworkUrl(slotImages_[i], metadata, data.covers[i].url,
+                              slotUrls_[i], slotStates_[i],
+                              GameMetadataService::kImageDimGrid,
+                              GameMetadataService::ImagePriority::Visible);
+                const bool showOverflow =
+                    (i + 1 == count) && !data.overflowBadge.empty();
+                if (showOverflow) {
+                    setTextIfChanged(slotScrimLabels_[i], data.overflowBadge);
+                    setVisibilityIfChanged(slotScrims_[i], brls::Visibility::VISIBLE);
+                } else {
+                    setVisibilityIfChanged(slotScrims_[i], brls::Visibility::GONE);
+                }
+            } else {
+                setVisibilityIfChanged(slotCells_[i], brls::Visibility::GONE);
+                setVisibilityIfChanged(slotScrims_[i], brls::Visibility::GONE);
+                resetSlot(i);
+            }
+        }
+    }
+
+    void setEmpty() {
+        if (getVisibility() != brls::Visibility::INVISIBLE)
+            setVisibility(brls::Visibility::INVISIBLE);
+        if (isFocusable())
+            setFocusable(false);
+        setCallbacks({}, {});
+        resetFocusVisual();
+        resetImages();
+    }
+
+    void resetImages() {
+        for (size_t i = 0; i < kCoverSlots; ++i)
+            resetSlot(i);
+    }
+
+private:
+    void resetSlot(size_t i) {
+        slotUrls_[i].clear();
+        if (slotStates_[i]) {
+            slotStates_[i]->generation.fetch_add(1);
+            slotStates_[i]->pending = false;
+        }
+        if (slotImages_[i])
+            slotImages_[i]->resetArtwork();
+    }
+
+    brls::Box* emptyCover_ = nullptr;
+    brls::Box* coverStrip_ = nullptr;
+    brls::Box* slotCells_[kCoverSlots] = {};
+    AsyncRgbaImage* slotImages_[kCoverSlots] = {};
+    brls::Box* slotScrims_[kCoverSlots] = {};
+    brls::Label* slotScrimLabels_[kCoverSlots] = {};
+    std::string slotUrls_[kCoverSlots];
+    std::shared_ptr<ImageRequestState> slotStates_[kCoverSlots];
+    brls::Label* titleLabel_ = nullptr;
+    brls::Label* likesLabel_ = nullptr;
+    brls::Box* badgePill_ = nullptr;
+    brls::Label* badgeLabel_ = nullptr;
+    ClampedTextView* descView_ = nullptr;
+    brls::Label* summaryLabel_ = nullptr;
+};
+
+// One recycled 2-column row of CollectionCardView tiles. Mirrors GridRowCell
+// from catalog_grid.hpp so UP/DOWN preserves the active column seamlessly.
+class CollectionGridRowCell : public brls::RecyclerCell {
+public:
+    static constexpr float kRowHeight = CollectionCardView::kCardHeight + 12.0f;
+
+    explicit CollectionGridRowCell(std::shared_ptr<int> focusColumn)
+        : focusColumn_(std::move(focusColumn)) {
+        setFocusable(false);
+        setAxis(brls::Axis::ROW);
+        setHeight(kRowHeight);
+        setPadding(0.0f, 0.0f, 12.0f, 0.0f);
+        setClipsToBounds(false);
+        setLineBottom(0);
+        setLineColor(brls::TRANSPARENT);
+        registerAction("", brls::BUTTON_A, [](brls::View*) { return false; },
+                       /*hidden=*/true);
+
+        auto* leftCell = new brls::Box(brls::Axis::COLUMN);
+        leftCell->setFocusable(false);
+        leftCell->setClipsToBounds(false);
+        leftCell->setPadding(0.0f, 9.0f, 0.0f, 0.0f);
+        setLockedPercentColumn(leftCell, 50.0f);
+        cards_[0] = new CollectionCardView();
+        leftCell->addView(cards_[0]);
+        addView(leftCell);
+
+        auto* rightCell = new brls::Box(brls::Axis::COLUMN);
+        rightCell->setFocusable(false);
+        rightCell->setClipsToBounds(false);
+        rightCell->setPadding(0.0f, 0.0f, 0.0f, 9.0f);
+        setLockedPercentColumn(rightCell, 50.0f);
+        cards_[1] = new CollectionCardView();
+        rightCell->addView(cards_[1]);
+        addView(rightCell);
+    }
+
+    void setRow(const CollectionCardData* left,
+                const CollectionCardData* right,
+                GameMetadataService* metadata,
+                const std::function<void(const CollectionCardData&)>& onOpen,
+                const std::function<void(const std::string&)>& onFocusKey) {
+        activeCards_ = 0;
+        const CollectionCardData* items[2] = {left, right};
+        for (int i = 0; i < 2; ++i) {
+            if (items[i]) {
+                ++activeCards_;
+                const CollectionCardData item = *items[i];
+                std::shared_ptr<int> column = focusColumn_;
+                cards_[i]->setCard(
+                    item, metadata,
+                    [onOpen, item] {
+                        if (onOpen)
+                            onOpen(item);
+                    },
+                    [column, i, onFocusKey, key = item.key] {
+                        if (column)
+                            *column = i;
+                        if (onFocusKey)
+                            onFocusKey(key);
+                    });
+            } else {
+                cards_[i]->setEmpty();
+            }
+        }
+    }
+
+    void prepareForReuse() override {
+        brls::RecyclerCell::prepareForReuse();
+        cards_[0]->resetFocusVisual();
+        cards_[0]->resetImages();
+        cards_[1]->resetFocusVisual();
+        cards_[1]->resetImages();
+    }
+
+    brls::View* getDefaultFocus() override {
+        if (getVisibility() != brls::Visibility::VISIBLE || activeCards_ <= 0)
+            return brls::Box::getDefaultFocus();
+        const int col = focusColumn_ ? std::clamp(*focusColumn_, 0, activeCards_ - 1) : 0;
+        return cards_[col];
+    }
+
+    CollectionCardView* cardAt(int col) const {
+        return (col >= 0 && col < activeCards_) ? cards_[col] : nullptr;
+    }
+
+private:
+    std::shared_ptr<int> focusColumn_;
+    CollectionCardView* cards_[2] = {};
+    int activeCards_ = 0;
+};
+
 } // namespace collections_detail
 
 // Full-screen collection detail page with a storefront hero header, 2x2 cover
@@ -790,6 +1447,7 @@ public:
         auto* root = new brls::Box(brls::Axis::COLUMN);
         root->setPadding(14, 36, 12, 36);
         root->setGrow(1.0f);
+        root_ = root;
 
         // Storefront Hero Header Card.
         auto* headerCard = new collections_detail::BorderedPanel(
@@ -957,15 +1615,42 @@ public:
         headerCard->addView(heroInfo);
         root->addView(headerCard);
 
-        // Scrollable games list.
-        scroll_ = new StickScrollingFrame();
-        scroll_->setGrow(1.0f);
-        scroll_->setShrink(1.0f);
+        // Recycled games list (prevents Deko3D command-buffer overflow on 15+ game collections).
+        recycler_ = new SmoothRecyclerFrame();
+        recycler_->setGrow(1.0f);
+        recycler_->estimatedRowHeight = 130.0f;
+        recycler_->setPadding(4, 0, 24, 0);
+        const bool communityMode = isCommunity_;
+        recycler_->registerCell("game", [this, communityMode]() {
+            return new collections_detail::CollectionGameRowCell(
+                communityMode,
+                [this](const collections_detail::CollectionGameRowData& row) {
+                    openGameRow(row);
+                },
+                [this](const collections_detail::CollectionGameRowData& row) {
+                    editGameNote(row.tid, row.displayTitle);
+                },
+                [this](const collections_detail::CollectionGameRowData& row) {
+                    removeGameFromCollection(row.tid);
+                });
+        });
+        gamesDataSource_ = new GamesDataSource(this);
+        recycler_->setDataSource(gamesDataSource_, /*deleteDataSource=*/true);
+        recycler_->setDefaultCellFocus(brls::IndexPath(0, 0));
 
-        listBox_ = new brls::Box(brls::Axis::COLUMN);
-        listBox_->setPadding(4, 18, 24, 4);
-        scroll_->setContentView(listBox_);
-        root->addView(scroll_);
+        recyclerHost_ = recyclerHost(recycler_);
+        recyclerHost_->setShrink(1.0f);
+        root->addView(recyclerHost_);
+
+        emptyLabel_ = new brls::Label();
+        emptyLabel_->setText(tr("pipensx/collections/detail_empty_games"));
+        emptyLabel_->setFontSize(theme::kFontSmall);
+        emptyLabel_->setTextColor(theme::textTertiary());
+        emptyLabel_->setSingleLine(false);
+        emptyLabel_->setMarginTop(18);
+        emptyLabel_->setMarginLeft(8);
+        emptyLabel_->setVisibility(brls::Visibility::GONE);
+        root->addView(emptyLabel_);
 
         auto* frame = new brls::AppletFrame(root);
         frame->setTitle(tr("pipensx/collections/detail_title"));
@@ -976,7 +1661,10 @@ public:
     void willAppear(bool resetState) override {
         brls::Activity::willAppear(resetState);
         ensureCollectionsLoadedLazy(ctx_.userCollections, loaded_);
-        refreshView();
+        std::string refocus = std::move(pendingRefocusTid_);
+        pendingRefocusTid_.clear();
+        pendingRefresh_ = false;
+        refreshView(refocus);
     }
 
     void onContentAvailable() override {
@@ -985,6 +1673,37 @@ public:
     }
 
 private:
+    class GamesDataSource : public brls::RecyclerDataSource {
+    public:
+        explicit GamesDataSource(CollectionDetailActivity* owner)
+            : owner_(owner) {}
+
+        int numberOfSections(brls::RecyclerFrame*) override { return 1; }
+
+        int numberOfRows(brls::RecyclerFrame*, int) override {
+            return static_cast<int>(owner_->rows_.size());
+        }
+
+        brls::RecyclerCell* cellForRow(brls::RecyclerFrame* recycler,
+                                       brls::IndexPath index) override {
+            auto* cell = static_cast<collections_detail::CollectionGameRowCell*>(
+                recycler->dequeueReusableCell("game"));
+            const size_t i = static_cast<size_t>(index.row);
+            if (i < owner_->rows_.size())
+                cell->setRow(owner_->rows_[i], owner_->ctx_.metadata);
+            return cell;
+        }
+
+        float heightForRow(brls::RecyclerFrame*, brls::IndexPath index) override {
+            const size_t i = static_cast<size_t>(index.row);
+            if (i < owner_->rows_.size())
+                return collections_detail::estimateCollectionGameRowHeight(owner_->rows_[i]);
+            return 130.0f;
+        }
+
+    private:
+        CollectionDetailActivity* owner_ = nullptr;
+    };
     brls::Button* firstVisibleActionButton() const {
         for (brls::Button* btn : actionButtons_) {
             if (btn && btn->getVisibility() != brls::Visibility::GONE &&
@@ -1040,8 +1759,8 @@ private:
             cachedTitleIds_ == titleIds) {
             return;
         }
-        resolvedEntries_ = collections_detail::buildTitleIdLookup(
-            ctx_.catalog, titleIds);
+        resolvedEntryIndices_ = collections_detail::buildTitleIdIndexLookup(
+            ctx_.catalog, titleIds, cachedCatalogEntries_);
         cachedTitleIds_ = titleIds;
         cacheCatalogGen_ = catGen;
         cacheValid_ = true;
@@ -1095,8 +1814,14 @@ private:
     }
 
     void refreshView(const std::string& refocusTitleId = {}) {
-        if (!ctx_.userCollections || !listBox_)
+        if (!ctx_.userCollections || !recycler_)
             return;
+        if (activityStackHasOverlay(root_)) {
+            pendingRefresh_ = true;
+            if (!refocusTitleId.empty())
+                pendingRefocusTid_ = refocusTitleId;
+            return;
+        }
 
         std::string title;
         std::string description;
@@ -1155,8 +1880,12 @@ private:
                 descLabel_->setText("");
             rebuildHeroMosaic({}, imageGen);
             collections_detail::safeMoveFocusOutOf(
-                listBox_, firstVisibleActionButton());
-            listBox_->clearViews();
+                recyclerHost_, firstVisibleActionButton());
+            rows_.clear();
+            setVisibilityIfChanged(recyclerHost_, brls::Visibility::GONE);
+            setVisibilityIfChanged(emptyLabel_, brls::Visibility::GONE);
+            recycler_->reloadData();
+            wireActionButtonNavigation(false);
             return;
         }
 
@@ -1248,34 +1977,24 @@ private:
             }
         }
 
-        // Rebuild games list safely.
-        collections_detail::safeMoveFocusOutOf(
-            listBox_, firstVisibleActionButton());
-        listBox_->clearViews();
+        const bool hadFocusInList =
+            collections_detail::isFocusInside(recyclerHost_);
+        if (hadFocusInList) {
+            collections_detail::safeMoveFocusOutOf(
+                recyclerHost_, firstVisibleActionButton());
+        }
 
         ensureCatalogCache(titleIds);
 
         // Populate hero 2x2 cover mosaic from resolved catalog entries.
-        const auto heroCovers = collections_detail::collectResolvedCovers(
-            titleIds, resolvedEntries_, ctx_.metadata, 4);
+        const auto heroCovers = collections_detail::collectResolvedCoversFromIndex(
+            titleIds, cachedCatalogEntries_, resolvedEntryIndices_,
+            ctx_.metadata, 4);
         rebuildHeroMosaic(heroCovers, imageGen);
 
-        if (titleIds.empty()) {
-            auto* empty = new brls::Label();
-            empty->setText(tr("pipensx/collections/detail_empty_games"));
-            empty->setFontSize(theme::kFontSmall);
-            empty->setTextColor(theme::textTertiary());
-            empty->setSingleLine(false);
-            empty->setMarginTop(18);
-            empty->setMarginLeft(8);
-            listBox_->addView(empty);
-            wireActionButtonNavigation(nullptr, nullptr);
-            return;
-        }
-
-        std::vector<brls::View*> rows;
-        rows.reserve(titleIds.size());
-        brls::View* refocusTarget = nullptr;
+        rows_.clear();
+        rows_.reserve(titleIds.size());
+        int refocusRowIdx = -1;
         const std::string locale = brls::Application::getLocale();
         const TextPreference pref = catalogTextPreference();
 
@@ -1284,220 +2003,119 @@ private:
                 UserCollectionsService::normalizeTitleId(rawTid);
             if (tid.empty())
                 continue;
-            const std::string note =
-                UserCollectionsService::noteForTitle(notes, tid);
-            const auto it = resolvedEntries_.find(tid);
-            const bool resolved = (it != resolvedEntries_.end());
 
-            collections_detail::StorefrontCard* rowCard = nullptr;
-            if (resolved) {
-                const CatalogEntry entryCopy = it->second;
-                rowCard = new collections_detail::StorefrontCard(
-                    brls::Axis::ROW, 14.0f, theme::surface(),
-                    [this, entryCopy, tid] { openGameDetail(entryCopy, tid); });
-            } else {
-                rowCard = new collections_detail::StorefrontCard(
-                    brls::Axis::ROW, 14.0f, theme::surface(),
-                    [] {
-                        brls::Application::notify(
-                            tr("pipensx/collections/game_not_in_catalog"));
-                    });
-            }
-            rowCard->setAlignItems(brls::AlignItems::CENTER);
-            rowCard->setPadding(12, 16, 12, 16);
-            rowCard->setMarginBottom(10);
+            collections_detail::CollectionGameRowData row;
+            row.tid = tid;
+            row.note = UserCollectionsService::noteForTitle(notes, tid);
 
-            // Large 96x96 cover art frame on the left.
-            auto* coverFrame = new collections_detail::BorderedPanel(
-                brls::Axis::COLUMN, 12.0f, theme::meterTrack(), 40);
-            coverFrame->setWidth(96.0f);
-            coverFrame->setHeight(96.0f);
-            coverFrame->setMarginRight(18.0f);
-            coverFrame->setAlignItems(brls::AlignItems::CENTER);
-            coverFrame->setJustifyContent(brls::JustifyContent::CENTER);
-            coverFrame->setClipsToBounds(true);
-
-            if (resolved && ctx_.metadata) {
-                const GameMetadata* meta = ctx_.metadata->findByInfoHash(
-                    it->second.infoHash, it->second.titleId);
-                const CatalogRowPresentation rowPres =
-                    resolveCatalogRow(it->second, meta);
-                auto* cover = new AsyncRgbaImage();
-                cover->setWidth(96.0f);
-                cover->setHeight(96.0f);
-                cover->setCornerRadius(11.0f);
-                cover->setClipsToBounds(true);
-                cover->setScalingType(rowPres.iconPreserveAspect
-                    ? brls::ImageScalingType::FIT
-                    : brls::ImageScalingType::FILL);
-                loadImageInto(cover, ctx_.metadata, rowPres.iconUrl,
-                              imageState_, imageGen,
-                              GameMetadataService::kImageDimCard,
-                              GameMetadataService::ImagePriority::Visible);
-                coverFrame->addView(cover);
-            } else {
-                auto* star = new brls::Label();
-                star->setText("★");
-                star->setFontSize(26.0f);
-                star->setTextColor(nvgTransRGBA(theme::textTertiary(), 120));
-                coverFrame->addView(star);
-            }
-            rowCard->addView(coverFrame);
-
-            auto* infoCol = new brls::Box(brls::Axis::COLUMN);
-            infoCol->setGrow(1.0f);
-            infoCol->setShrink(1.0f);
-            infoCol->setMinWidth(0.0f);
-            infoCol->setJustifyContent(brls::JustifyContent::CENTER);
-
-            auto* topLine = new brls::Box(brls::Axis::ROW);
-            topLine->setAlignItems(brls::AlignItems::CENTER);
-
-            std::string displayTitle;
-            std::string rightMeta;
-            std::string subMeta;
+            const auto it = resolvedEntryIndices_.find(tid);
+            const bool resolved =
+                (it != resolvedEntryIndices_.end()) &&
+                cachedCatalogEntries_ &&
+                it->second < cachedCatalogEntries_->size();
+            row.resolved = resolved;
 
             if (resolved) {
+                row.catalogIndex = it->second;
+                const CatalogEntry& entry = (*cachedCatalogEntries_)[it->second];
                 const GameMetadata* meta = ctx_.metadata
                     ? ctx_.metadata->findByInfoHash(
-                          it->second.infoHash, it->second.titleId)
+                          entry.infoHash, entry.titleId)
                     : nullptr;
+                const CatalogRowPresentation rowPres =
+                    resolveCatalogRow(entry, meta);
+                row.iconUrl = rowPres.iconUrl;
+                row.iconPreserveAspect = rowPres.iconPreserveAspect;
+
                 const CatalogPresentation pres = resolveCatalogPresentation(
-                    it->second, meta, pref, locale);
+                    entry, meta, pref, locale);
                 const std::string rawTitle =
-                    pres.title.empty() ? it->second.title : pres.title;
-                displayTitle =
+                    pres.title.empty() ? entry.title : pres.title;
+                row.displayTitle =
                     storefront::cleanStorefrontGameTitle(rawTitle);
 
-                if (it->second.size > 0)
-                    rightMeta = formatBytesShort(it->second.size);
+                if (entry.size > 0)
+                    row.rightMeta = formatBytesShort(entry.size);
                 const std::string langTag =
-                    collections_detail::compactLanguageTag(it->second);
+                    collections_detail::compactLanguageTag(entry);
                 if (!langTag.empty()) {
-                    if (!rightMeta.empty())
-                        rightMeta += " · ";
-                    rightMeta += langTag;
+                    if (!row.rightMeta.empty())
+                        row.rightMeta += " · ";
+                    row.rightMeta += langTag;
                 }
 
                 if (!pres.genre.empty())
-                    subMeta = pres.genre;
+                    row.subMeta = pres.genre;
                 if (!pres.releaseDate.empty()) {
-                    if (!subMeta.empty())
-                        subMeta += " · ";
-                    subMeta += pres.releaseDate;
+                    if (!row.subMeta.empty())
+                        row.subMeta += " · ";
+                    row.subMeta += pres.releaseDate;
                 }
-                if (subMeta.empty())
-                    subMeta = collections_detail::upperHex(tid);
+                if (row.subMeta.empty())
+                    row.subMeta = collections_detail::upperHex(tid);
             } else {
-                displayTitle = "Title ID: " + collections_detail::upperHex(tid);
-                subMeta = tr("pipensx/collections/game_not_in_catalog");
+                row.displayTitle = "Title ID: " + collections_detail::upperHex(tid);
+                row.subMeta = tr("pipensx/collections/game_not_in_catalog");
             }
 
-            auto* titleLabel = new brls::Label();
-            titleLabel->setText(displayTitle);
-            titleLabel->setFontSize(22.0f);
-            titleLabel->setTextColor(resolved ? theme::textPrimary()
-                                              : theme::textSecondary());
-            titleLabel->setSingleLine(true);
-            titleLabel->setGrow(1.0f);
-            titleLabel->setShrink(1.0f);
-            titleLabel->setMarginRight(12);
-            topLine->addView(titleLabel);
-
-            if (!rightMeta.empty()) {
-                auto* metaPill = collections_detail::makePill(
-                    rightMeta, theme::panel(), theme::textSecondary(),
-                    nullptr, 13.0f, 0.0f);
-                topLine->addView(metaPill);
-            }
-
-            infoCol->addView(topLine);
-
-            if (!subMeta.empty()) {
-                auto* subLabel = new brls::Label();
-                subLabel->setText(subMeta);
-                subLabel->setFontSize(14.5f);
-                subLabel->setTextColor(theme::textTertiary());
-                subLabel->setSingleLine(true);
-                subLabel->setMarginTop(4);
-                infoCol->addView(subLabel);
-            }
-
-            if (!note.empty()) {
-                auto* noteBox = new brls::Box(brls::Axis::ROW);
-                noteBox->setAlignItems(brls::AlignItems::CENTER);
-                noteBox->setBackgroundColor(nvgTransRGBA(theme::accent(), 30));
-                noteBox->setCornerRadius(8.0f);
-                noteBox->setPadding(5, 12, 5, 8);
-                noteBox->setMarginTop(8);
-
-                auto* bar = new brls::Box();
-                bar->setWidth(3.5f);
-                bar->setMinHeight(20.0f);
-                bar->setCornerRadius(1.75f);
-                bar->setBackgroundColor(theme::accent());
-                bar->setMarginRight(10);
-                bar->setShrink(0.0f);
-                YGNodeStyleSetAlignSelf(bar->getYGNode(), YGAlignStretch);
-                noteBox->addView(bar);
-
-                auto* noteLabel = new brls::Label();
-                noteLabel->setText(std::string("«") + note + "»");
-                noteLabel->setFontSize(16.0f);
-                noteLabel->setTextColor(theme::accent());
-                noteLabel->setSingleLine(false);
-                noteLabel->setGrow(1.0f);
-                noteLabel->setShrink(1.0f);
-                noteBox->addView(noteLabel);
-
-                infoCol->addView(noteBox);
-            }
-
-            rowCard->addView(infoCol);
-
-            if (!isCommunity_) {
-                rowCard->registerAction(
-                    tr("pipensx/collections/note_action"), brls::BUTTON_X,
-                    [this, tid, displayTitle](brls::View*) {
-                        editGameNote(tid, displayTitle);
-                        return true;
-                    });
-                rowCard->registerAction(
-                    tr("pipensx/collections/remove_game_action"), brls::BUTTON_Y,
-                    [this, tid](brls::View*) {
-                        removeGameFromCollection(tid);
-                        return true;
-                    });
-            }
-
-            listBox_->addView(rowCard);
-            rows.push_back(rowCard);
             if (!refocusTitleId.empty() && tid == refocusTitleId)
-                refocusTarget = rowCard;
+                refocusRowIdx = static_cast<int>(rows_.size());
+            rows_.push_back(std::move(row));
         }
 
-        if (!rows.empty()) {
-            wireActionButtonNavigation(rows.front(), rows.back());
-            if (refocusTarget)
-                brls::Application::giveFocus(refocusTarget);
-        } else {
-            wireActionButtonNavigation(nullptr, nullptr);
+        const bool empty = rows_.empty();
+        setVisibilityIfChanged(recyclerHost_, empty ? brls::Visibility::GONE
+                                                    : brls::Visibility::VISIBLE);
+        setVisibilityIfChanged(emptyLabel_, empty ? brls::Visibility::VISIBLE
+                                                  : brls::Visibility::GONE);
+        wireActionButtonNavigation(!empty);
+
+        const int targetRow = refocusRowIdx >= 0 ? refocusRowIdx : 0;
+        recycler_->setDefaultCellFocus(brls::IndexPath(0, targetRow));
+        recycler_->reloadData();
+
+        if (!empty && (refocusRowIdx >= 0 || hadFocusInList)) {
+            auto alive = alive_;
+            brls::sync([this, alive, targetRow] {
+                if (!alive->load() || !recycler_ ||
+                    activityStackHasOverlay(root_) ||
+                    targetRow < 0 ||
+                    static_cast<size_t>(targetRow) >= rows_.size()) {
+                    return;
+                }
+                recycler_->selectRowAt(brls::IndexPath(0, targetRow), false);
+                for (auto* cell :
+                     visibleCells<collections_detail::CollectionGameRowCell>(recycler_)) {
+                    if (cell->getIndexPath().row == targetRow) {
+                        if (brls::View* def = cell->getDefaultFocus())
+                            brls::Application::giveFocus(def);
+                        return;
+                    }
+                }
+            });
         }
     }
 
-    void wireActionButtonNavigation(brls::View* firstRow, brls::View* lastRow) {
-        brls::Button* firstBtn = firstVisibleActionButton();
+    void wireActionButtonNavigation(bool hasRows) {
         for (brls::Button* btn : actionButtons_) {
             if (!btn || !btn->isFocusable())
                 continue;
             btn->setCustomNavigationRoute(
                 brls::FocusDirection::DOWN,
-                firstRow ? firstRow : static_cast<brls::View*>(btn));
+                hasRows ? static_cast<brls::View*>(recycler_)
+                        : static_cast<brls::View*>(btn));
         }
-        if (firstRow && firstBtn)
-            firstRow->setCustomNavigationRoute(brls::FocusDirection::UP, firstBtn);
-        if (lastRow)
-            lastRow->setCustomNavigationRoute(brls::FocusDirection::DOWN, lastRow);
+    }
+
+    void openGameRow(const collections_detail::CollectionGameRowData& row) {
+        if (!row.resolved || !cachedCatalogEntries_ ||
+            row.catalogIndex >= cachedCatalogEntries_->size()) {
+            brls::Application::notify(
+                tr("pipensx/collections/game_not_in_catalog"));
+            return;
+        }
+        CatalogEntry entryCopy = (*cachedCatalogEntries_)[row.catalogIndex];
+        openGameDetail(std::move(entryCopy), row.tid);
     }
 
     void openGameDetail(CatalogEntry entry, const std::string& tid) {
@@ -1505,7 +2123,10 @@ private:
         auto onClose = [this, alive, tid] {
             if (!alive->load())
                 return;
-            refreshView(tid);
+            // Defer the single reload until willAppear() once the child
+            // activity is off the stack (prevents focusStack UAF & double rebuild).
+            pendingRefresh_ = true;
+            pendingRefocusTid_ = tid;
             notifyChanged();
         };
         brls::Application::pushActivity(new GameDetailActivity(
@@ -1555,7 +2176,7 @@ private:
                 }
             }
             collections_detail::safeMoveFocusOutOf(
-                listBox_, firstVisibleActionButton());
+                recyclerHost_, firstVisibleActionButton());
             std::string err;
             if (!ctx_.userCollections->removeTitle(collectionId_, tid, err)) {
                 brls::Application::notify(
@@ -1905,6 +2526,7 @@ private:
     std::shared_ptr<ImageRequestState> imageState_;
 
     brls::AppletFrame* frame_ = nullptr;
+    brls::Box* root_ = nullptr;
     brls::Box* mosaicBox_ = nullptr;
     brls::Box* badgePill_ = nullptr;
     brls::Label* badgeLabel_ = nullptr;
@@ -1928,16 +2550,22 @@ private:
     brls::Button* exportBtn_ = nullptr;
     brls::Button* deleteBtn_ = nullptr;
     std::vector<brls::Button*> actionButtons_;
-    StickScrollingFrame* scroll_ = nullptr;
-    brls::Box* listBox_ = nullptr;
+    SmoothRecyclerFrame* recycler_ = nullptr;
+    brls::Box* recyclerHost_ = nullptr;
+    GamesDataSource* gamesDataSource_ = nullptr;
+    brls::Label* emptyLabel_ = nullptr;
+    std::vector<collections_detail::CollectionGameRowData> rows_;
 
     bool loaded_ = false;
     bool networkBusy_ = false;
+    bool pendingRefresh_ = false;
+    std::string pendingRefocusTid_;
     std::string lastStatus_;
     bool cacheValid_ = false;
     uint64_t cacheCatalogGen_ = 0;
     std::vector<std::string> cachedTitleIds_;
-    std::unordered_map<std::string, CatalogEntry> resolvedEntries_;
+    std::shared_ptr<const std::vector<CatalogEntry>> cachedCatalogEntries_;
+    std::unordered_map<std::string, size_t> resolvedEntryIndices_;
 };
 
 // Thin 3px horizontal progress bar for community catalog refreshes.
@@ -2066,14 +2694,45 @@ public:
         progressBar_->setVisibility(brls::Visibility::GONE);
         addView(progressBar_);
 
-        scroll_ = new StickScrollingFrame();
-        scroll_->setGrow(1.0f);
-        scroll_->setShrink(1.0f);
+        recycler_ = new SmoothRecyclerFrame();
+        recycler_->setGrow(1.0f);
+        recycler_->estimatedRowHeight =
+            collections_detail::CollectionGridRowCell::kRowHeight;
+        recycler_->setPadding(gridTop, gridRight, 18, gridLeft);
+        recycler_->registerCell("gridRow", [this]() {
+            return new collections_detail::CollectionGridRowCell(focusColumn_);
+        });
+        gridDataSource_ = new GridDataSource(this);
+        recycler_->setDataSource(gridDataSource_, /*deleteDataSource=*/true);
+        recycler_->setDefaultCellFocus(brls::IndexPath(0, 0));
 
-        listBox_ = new brls::Box(brls::Axis::COLUMN);
-        listBox_->setPadding(gridTop, gridRight, 18, gridLeft);
-        scroll_->setContentView(listBox_);
-        addView(scroll_);
+        recyclerHost_ = recyclerHost(recycler_);
+        recyclerHost_->setShrink(1.0f);
+        addView(recyclerHost_);
+
+        emptyBox_ = new brls::Box(brls::Axis::COLUMN);
+        emptyBox_->setPadding(gridTop, gridRight, 18, gridLeft + 6.0f);
+        emptyBox_->setGrow(1.0f);
+        emptyBox_->setShrink(1.0f);
+        emptyBox_->setVisibility(brls::Visibility::GONE);
+
+        emptyHintLabel_ = new brls::Label();
+        emptyHintLabel_->setFontSize(theme::kFontSmall);
+        emptyHintLabel_->setTextColor(theme::textTertiary());
+        emptyHintLabel_->setSingleLine(false);
+        emptyHintLabel_->setMarginBottom(12);
+        emptyBox_->addView(emptyHintLabel_);
+
+        auto* emptyCtaRow = new brls::Box(brls::Axis::ROW);
+        emptyCtaBtn_ = collections_detail::makeCompactButton(
+            "", &brls::BUTTONSTYLE_PRIMARY,
+            [this] {
+                if (emptyCtaAction_)
+                    emptyCtaAction_();
+            });
+        emptyCtaRow->addView(emptyCtaBtn_);
+        emptyBox_->addView(emptyCtaRow);
+        addView(emptyBox_);
 
         registerAction(tr("pipensx/common/search"), brls::BUTTON_Y,
                        [this](brls::View*) {
@@ -2103,8 +2762,8 @@ public:
         brls::Box::willAppear(resetState);
         ensureCollectionsLoadedLazy(ctx_.userCollections, loaded_);
         rebuildList();
-        if (resetState && scroll_)
-            scroll_->setContentOffsetY(0.0f, false);
+        if (resetState && recycler_)
+            recycler_->setContentOffsetY(0.0f, false);
         if (!initialAutoRefreshStarted_ && ctx_.userCollections) {
             initialAutoRefreshStarted_ = true;
             const uint64_t lastWall =
@@ -2124,13 +2783,51 @@ public:
         if (!loaded_ || !ctx_.userCollections)
             return;
         const uint64_t catGen = ctx_.catalog ? ctx_.catalog->generation() : 0;
-        if (ctx_.userCollections->generation() != observedGeneration_ ||
+        if (pendingRebuild_ ||
+            ctx_.userCollections->generation() != observedGeneration_ ||
             catGen != cacheCatalogGen_) {
             rebuildList();
         }
     }
 
 private:
+    class GridDataSource : public brls::RecyclerDataSource {
+    public:
+        explicit GridDataSource(CollectionsTabView* owner) : owner_(owner) {}
+
+        int numberOfSections(brls::RecyclerFrame*) override { return 1; }
+
+        int numberOfRows(brls::RecyclerFrame*, int) override {
+            return static_cast<int>((owner_->cards_.size() + 1) / 2);
+        }
+
+        brls::RecyclerCell* cellForRow(brls::RecyclerFrame* recycler,
+                                       brls::IndexPath index) override {
+            auto* cell = static_cast<collections_detail::CollectionGridRowCell*>(
+                recycler->dequeueReusableCell("gridRow"));
+            const size_t base = static_cast<size_t>(index.row) * 2;
+            const collections_detail::CollectionCardData* left =
+                base < owner_->cards_.size() ? &owner_->cards_[base] : nullptr;
+            const collections_detail::CollectionCardData* right =
+                base + 1 < owner_->cards_.size() ? &owner_->cards_[base + 1] : nullptr;
+            cell->setRow(
+                left, right, owner_->ctx_.metadata,
+                [owner = owner_](const collections_detail::CollectionCardData& item) {
+                    owner->openDetail(item.isCommunity, item.id);
+                },
+                [owner = owner_](const std::string& key) {
+                    owner->focusedKey_ = key;
+                });
+            return cell;
+        }
+
+        float heightForRow(brls::RecyclerFrame*, brls::IndexPath) override {
+            return collections_detail::CollectionGridRowCell::kRowHeight;
+        }
+
+    private:
+        CollectionsTabView* owner_ = nullptr;
+    };
     std::string currentProxyUrl() const {
         return ctx_.settings ? ctx_.settings->get().proxyUrl : std::string();
     }
@@ -2212,16 +2909,15 @@ private:
 
     void showSection(bool local) {
         showLocal_ = local;
-        visibleLimit_ = kPageStep;
-        scroll_->setContentOffsetY(0.0f, false);
+        if (recycler_)
+            recycler_->setContentOffsetY(0.0f, false);
         rebuildList();
     }
 
     void toggleSort() {
         sortNewest_ = !sortNewest_;
-        visibleLimit_ = kPageStep;
-        if (scroll_)
-            scroll_->setContentOffsetY(0.0f, false);
+        if (recycler_)
+            recycler_->setContentOffsetY(0.0f, false);
         rebuildList();
     }
 
@@ -2232,9 +2928,8 @@ private:
                     if (!alive->load())
                         return;
                     searchQuery_ = std::move(query);
-                    visibleLimit_ = kPageStep;
-                    if (scroll_)
-                        scroll_->setContentOffsetY(0.0f, false);
+                    if (recycler_)
+                        recycler_->setContentOffsetY(0.0f, false);
                     rebuildList();
                 });
             },
@@ -2265,322 +2960,118 @@ private:
                     exportFavoritesFlow();
                 } else if (hasSearch && index == (canExport ? 3 : 2)) {
                     searchQuery_.clear();
-                    visibleLimit_ = kPageStep;
+                    if (recycler_)
+                        recycler_->setContentOffsetY(0.0f, false);
                     rebuildList();
                 }
             });
         brls::Application::pushActivity(sheet);
     }
 
-    brls::Box* buildCoverStrip(const std::vector<std::string>& titleIds,
-                               uint64_t imageGen) {
-        constexpr size_t columns = 6;
-        constexpr float height = 125.0f;
-        constexpr float gap = 8.0f;
-        const auto covers = collections_detail::collectResolvedCoversFromIndex(
-            titleIds, cachedCatalogEntries_, resolvedEntryIndices_, ctx_.metadata, columns);
-        if (covers.empty()) {
-            auto* empty = collections_detail::makeEmptyArtworkPanel(height, 10.0f, 30.0f);
-            empty->setMarginBottom(8.0f);
-            return empty;
-        }
-
-        auto* strip = new brls::Box(brls::Axis::ROW);
-        strip->setWidthPercentage(100.0f);
-        strip->setHeight(height);
-        strip->setMarginBottom(8.0f);
-        strip->setShrink(0.0f);
-        for (size_t i = 0; i < covers.size(); ++i) {
-            auto* cell = new brls::Box(brls::Axis::COLUMN);
-            cell->setHeight(height);
-            // Equal poster widths with no extra gap at either edge.
-            cell->setPadding(0, gap * (columns - 1 - i) / columns,
-                             0, gap * i / columns);
-            collections_detail::setLockedPercentColumn(cell, 100.0f / columns);
-            std::string overflow;
-            if (i + 1 == covers.size() && titleIds.size() > covers.size())
-                overflow = "+" + std::to_string(titleIds.size() - covers.size());
-            auto* tile = collections_detail::makeCoverTile(
-                &covers[i], ctx_.metadata, imageState_, imageGen, 8.0f,
-                /*forceFill=*/false, overflow);
-            tile->setWidthPercentage(100.0f);
-            tile->setHeight(height);
-            cell->addView(tile);
-            strip->addView(cell);
-        }
-        return strip;
-    }
-
-    static brls::Label* collectionSummary(const std::string& author,
-                                          size_t games, size_t notes) {
-        auto* label = new brls::Label();
+    static std::string collectionSummaryText(const std::string& author,
+                                             size_t games, size_t notes) {
         std::string text = tr("pipensx/collections/games_count", games);
         if (notes)
             text += " · " + tr("pipensx/collections/notes_count", notes);
         if (!author.empty())
             text += " · " + tr("pipensx/collections/by_author", author);
-        label->setText(text);
-        label->setFontSize(14.0f);
-        label->setTextColor(theme::textSecondary());
-        label->setSingleLine(true);
-        return label;
+        return text;
     }
 
-    collections_detail::StorefrontCard* buildCommunityCard(
-        const CommunityCollection& col,
-        bool liked,
-        uint64_t imageGen,
-        const std::string& cardKey) {
-        const std::string id = col.id;
-        auto* card = new collections_detail::StorefrontCard(
-            brls::Axis::COLUMN, 16.0f, theme::surface(),
-            [this, id] { openDetail(true, id); },
-            [this, cardKey] { focusedKey_ = cardKey; });
-        card->setPadding(12, 14, 11, 14);
-        card->setWidthPercentage(100.0f);
-        card->setGrow(0.0f);
-        card->setShrink(0.0f);
+    void fillCoversForCard(const std::vector<std::string>& titleIds,
+                           collections_detail::CollectionCardData& out) {
+        constexpr size_t kColumns = collections_detail::CollectionCardView::kCoverSlots;
+        out.covers = collections_detail::collectResolvedCoversFromIndex(
+            titleIds, cachedCatalogEntries_, resolvedEntryIndices_,
+            ctx_.metadata, kColumns);
+        if (!out.covers.empty() && titleIds.size() > out.covers.size()) {
+            out.overflowBadge =
+                "+" + std::to_string(titleIds.size() - out.covers.size());
+        }
+    }
 
-        card->addView(buildCoverStrip(col.titleIds, imageGen));
-
-        // Row 1: title + likes.
-        auto* titleRow = new brls::Box(brls::Axis::ROW);
-        titleRow->setAlignItems(brls::AlignItems::CENTER);
-        titleRow->setMarginBottom(2.0f);
-
-        auto* titleLabel = new brls::Label();
-        titleLabel->setText(col.title);
-        titleLabel->setFontSize(22.0f);
-        titleLabel->setTextColor(theme::textPrimary());
-        titleLabel->setSingleLine(true);
-        titleLabel->setGrow(1.0f);
-        titleLabel->setShrink(1.0f);
-        titleLabel->setMinWidth(0.0f);
-        titleLabel->setMarginRight(10.0f);
-        titleRow->addView(titleLabel);
-
+    collections_detail::CollectionCardData makeCommunityCardData(
+        const CommunityCollection& col, bool liked) {
+        collections_detail::CollectionCardData data;
+        data.key = "comm:" + col.id;
+        data.isCommunity = true;
+        data.id = col.id;
+        data.title = col.title;
+        data.hasDescription = !col.description.empty();
+        data.description = data.hasDescription
+            ? col.description
+            : tr("pipensx/collections/no_description");
+        data.summary = collectionSummaryText(
+            col.author, col.titleIds.size(), col.notes.size());
         if (col.likes > 0) {
-            auto* likes = new brls::Label();
-            likes->setText("♥ " + std::to_string(col.likes));
-            likes->setTextColor(liked ? theme::accent() : theme::textSecondary());
-            likes->setFontSize(15.0f);
-            likes->setShrink(0.0f);
-            titleRow->addView(likes);
+            data.likesText = "♥ " + std::to_string(col.likes);
+            data.liked = liked;
         }
-
-        card->addView(titleRow);
-
-        // Row 2: clamped 2-line description.
-        auto* desc = new collections_detail::ClampedTextView(
-            col.description.empty()
-                ? tr("pipensx/collections/no_description")
-                : col.description,
-            2, 16.0f,
-            col.description.empty() ? theme::textTertiary() : theme::textSecondary(),
-            1.20f);
-        desc->setMarginBottom(6.0f);
-        card->addView(desc);
-
-        card->addView(collectionSummary(col.author, col.titleIds.size(), col.notes.size()));
-        return card;
+        fillCoversForCard(col.titleIds, data);
+        return data;
     }
 
-    collections_detail::StorefrontCard* buildLocalCard(
-        const UserCollection& col,
-        uint64_t imageGen,
-        const std::string& cardKey) {
-        const std::string id = col.id;
-        auto* card = new collections_detail::StorefrontCard(
-            brls::Axis::COLUMN, 16.0f, theme::surface(),
-            [this, id] { openDetail(false, id); },
-            [this, cardKey] { focusedKey_ = cardKey; });
-        card->setPadding(12, 14, 11, 14);
-        card->setWidthPercentage(100.0f);
-        card->setGrow(0.0f);
-        card->setShrink(0.0f);
-
-        card->addView(buildCoverStrip(col.titleIds, imageGen));
-
-        // Row 1: bold title + likes or local/published pill.
-        auto* titleRow = new brls::Box(brls::Axis::ROW);
-        titleRow->setAlignItems(brls::AlignItems::CENTER);
-        titleRow->setMarginBottom(2.0f);
-
-        auto* titleLabel = new brls::Label();
-        titleLabel->setText(std::string("★ ") + col.title);
-        titleLabel->setFontSize(22.0f);
-        titleLabel->setTextColor(theme::textPrimary());
-        titleLabel->setSingleLine(true);
-        titleLabel->setGrow(1.0f);
-        titleLabel->setShrink(1.0f);
-        titleLabel->setMinWidth(0.0f);
-        titleLabel->setMarginRight(10.0f);
-        titleRow->addView(titleLabel);
-
+    collections_detail::CollectionCardData makeLocalCardData(
+        const UserCollection& col) {
+        collections_detail::CollectionCardData data;
+        data.key = "user:" + col.id;
+        data.isCommunity = false;
+        data.id = col.id;
+        data.title = std::string("★ ") + col.title;
+        data.hasDescription = !col.description.empty();
+        data.description = data.hasDescription
+            ? col.description
+            : tr("pipensx/collections/no_description");
+        data.summary = collectionSummaryText(
+            col.author, col.titleIds.size(), col.notes.size());
         if (col.published && col.remoteLikes > 0) {
-            titleRow->addView(collections_detail::makePill(
-                std::string("♥ ") + std::to_string(col.remoteLikes),
-                theme::panel(), theme::textSecondary(),
-                nullptr, 13.0f, 0.0f));
+            data.pillText = std::string("♥ ") + std::to_string(col.remoteLikes);
+            data.pillSuccess = false;
         } else {
-            titleRow->addView(collections_detail::makePill(
-                tr(col.published ? "pipensx/collections/badge_published"
-                                 : "pipensx/collections/badge_local"),
-                col.published ? nvgTransRGBA(theme::success(), 28) : theme::panel(),
-                col.published ? theme::success() : theme::textSecondary(),
-                nullptr, 12.5f, 0.0f));
+            data.pillText = tr(col.published
+                ? "pipensx/collections/badge_published"
+                : "pipensx/collections/badge_local");
+            data.pillSuccess = col.published;
         }
-
-        card->addView(titleRow);
-
-        // Row 2: clamped 2-line description.
-        auto* desc = new collections_detail::ClampedTextView(
-            col.description.empty()
-                ? tr("pipensx/collections/no_description")
-                : col.description,
-            2, 16.0f,
-            col.description.empty() ? theme::textTertiary() : theme::textSecondary(),
-            1.20f);
-        desc->setMarginBottom(6.0f);
-        card->addView(desc);
-
-        card->addView(collectionSummary(col.author, col.titleIds.size(), col.notes.size()));
-        return card;
+        fillCoversForCard(col.titleIds, data);
+        return data;
     }
 
-    void appendGridSection(
-        const std::vector<std::pair<std::string, collections_detail::StorefrontCard*>>& items,
-        std::vector<std::pair<brls::View*, brls::View*>>& gridRows,
-        std::unordered_map<std::string, brls::View*>& keyToView) {
-        for (size_t i = 0; i < items.size(); i += 2) {
-            auto* row = new brls::Box(brls::Axis::ROW);
-            row->setWidthPercentage(100.0f);
-            row->setMarginBottom(12.0f);
-            row->setShrink(0.0f);
-            row->setClipsToBounds(false);
-
-            auto* leftCell = new brls::Box(brls::Axis::COLUMN);
-            leftCell->setFocusable(false);
-            leftCell->setClipsToBounds(false);
-            leftCell->setPadding(0.0f, 9.0f, 0.0f, 0.0f);
-            collections_detail::setLockedPercentColumn(leftCell, 50.0f);
-
-            auto* left = items[i].second;
-            leftCell->addView(left);
-            row->addView(leftCell);
-            keyToView[items[i].first] = left;
-
-            auto* rightCell = new brls::Box(brls::Axis::COLUMN);
-            rightCell->setFocusable(false);
-            rightCell->setClipsToBounds(false);
-            rightCell->setPadding(0.0f, 0.0f, 0.0f, 9.0f);
-            collections_detail::setLockedPercentColumn(rightCell, 50.0f);
-
-            brls::View* rightView = nullptr;
-            if (i + 1 < items.size()) {
-                auto* right = items[i + 1].second;
-                rightCell->addView(right);
-                keyToView[items[i + 1].first] = right;
-                rightView = right;
-            }
-            row->addView(rightCell);
-
-            listBox_->addView(row);
-            gridRows.emplace_back(left, rightView);
-        }
-    }
-
-    void wireGridNavigation(
-        const std::vector<std::pair<brls::View*, brls::View*>>& gridRows) {
-        std::vector<brls::Button*> visibleTop;
+    void wireTopBarNavigation(brls::View* downTarget) {
+        brls::View* upTarget = showLocal_
+            ? static_cast<brls::View*>(localBtn_)
+            : static_cast<brls::View*>(communityBtn_);
         for (brls::Button* btn : topButtons_) {
-            if (btn && btn->getVisibility() != brls::Visibility::GONE &&
-                btn->isFocusable()) {
-                visibleTop.push_back(btn);
+            if (!btn || btn->getVisibility() == brls::Visibility::GONE ||
+                !btn->isFocusable()) {
+                continue;
             }
-        }
-
-        brls::View* firstLeft = gridRows.empty() ? nullptr : gridRows.front().first;
-        brls::View* firstRight = gridRows.empty() ? nullptr : gridRows.front().second;
-        brls::View* upLeft = visibleTop.empty() ? nullptr : static_cast<brls::View*>(visibleTop.front());
-        brls::View* upRight = visibleTop.size() >= 3
-            ? static_cast<brls::View*>(visibleTop[2])
-            : (visibleTop.size() >= 2 ? static_cast<brls::View*>(visibleTop[1]) : upLeft);
-
-        for (size_t i = 0; i < visibleTop.size(); ++i) {
-            brls::Button* btn = visibleTop[i];
-            brls::View* target = firstLeft;
-            if (firstRight && i >= 2)
-                target = firstRight;
             btn->setCustomNavigationRoute(
                 brls::FocusDirection::DOWN,
-                target ? target : static_cast<brls::View*>(btn));
+                downTarget ? downTarget : static_cast<brls::View*>(btn));
         }
-
-        for (size_t r = 0; r < gridRows.size(); ++r) {
-            brls::View* left = gridRows[r].first;
-            brls::View* right = gridRows[r].second;
-
-            if (right) {
-                left->setCustomNavigationRoute(brls::FocusDirection::RIGHT, right);
-                left->setCustomNavigationRoute(brls::FocusDirection::LEFT, left);
-                right->setCustomNavigationRoute(brls::FocusDirection::LEFT, left);
-                right->setCustomNavigationRoute(brls::FocusDirection::RIGHT, right);
-            } else {
-                left->setCustomNavigationRoute(brls::FocusDirection::LEFT, left);
-                left->setCustomNavigationRoute(brls::FocusDirection::RIGHT, left);
-            }
-
-            if (r == 0) {
-                if (upLeft)
-                    left->setCustomNavigationRoute(brls::FocusDirection::UP, upLeft);
-                if (right && upRight)
-                    right->setCustomNavigationRoute(brls::FocusDirection::UP, upRight);
-            } else {
-                brls::View* prevLeft = gridRows[r - 1].first;
-                brls::View* prevRight = gridRows[r - 1].second
-                    ? gridRows[r - 1].second : prevLeft;
-                left->setCustomNavigationRoute(brls::FocusDirection::UP, prevLeft);
-                if (right)
-                    right->setCustomNavigationRoute(brls::FocusDirection::UP, prevRight);
-            }
-
-            if (r + 1 < gridRows.size()) {
-                brls::View* nextLeft = gridRows[r + 1].first;
-                brls::View* nextRight = gridRows[r + 1].second
-                    ? gridRows[r + 1].second : nextLeft;
-                left->setCustomNavigationRoute(brls::FocusDirection::DOWN, nextLeft);
-                if (right)
-                    right->setCustomNavigationRoute(brls::FocusDirection::DOWN, nextRight);
-            } else {
-                left->setCustomNavigationRoute(brls::FocusDirection::DOWN, left);
-                if (right)
-                    right->setCustomNavigationRoute(brls::FocusDirection::DOWN, right);
-            }
+        if (emptyCtaBtn_) {
+            emptyCtaBtn_->setCustomNavigationRoute(
+                brls::FocusDirection::UP,
+                upTarget ? upTarget : static_cast<brls::View*>(emptyCtaBtn_));
         }
     }
 
-    void addEmptyHint(const std::string& text,
-                      const std::string& ctaLabel = {},
-                      std::function<void()> onCta = {},
-                      std::vector<std::pair<brls::View*, brls::View*>>* gridRows = nullptr) {
-        auto* hint = new brls::Label();
-        hint->setText(text);
-        hint->setFontSize(theme::kFontSmall);
-        hint->setTextColor(theme::textTertiary());
-        hint->setSingleLine(false);
-        hint->setMarginBottom(12);
-        hint->setMarginLeft(6);
-        listBox_->addView(hint);
-        if (!ctaLabel.empty() && onCta) {
-            auto* row = new brls::Box(brls::Axis::ROW);
-            row->setMarginLeft(6);
-            auto* btn = collections_detail::makeCompactButton(
-                ctaLabel, &brls::BUTTONSTYLE_PRIMARY, std::move(onCta));
-            row->addView(btn);
-            listBox_->addView(row);
-            if (gridRows)
-                gridRows->emplace_back(btn, nullptr);
+    void setEmptyState(const std::string& text,
+                       const std::string& ctaLabel,
+                       std::function<void()> onCta) {
+        setTextIfChanged(emptyHintLabel_, text);
+        emptyCtaAction_ = std::move(onCta);
+        const bool hasCta = !ctaLabel.empty() && static_cast<bool>(emptyCtaAction_);
+        if (emptyCtaBtn_) {
+            if (hasCta) {
+                emptyCtaBtn_->setText(ctaLabel);
+                setVisibilityIfChanged(emptyCtaBtn_, brls::Visibility::VISIBLE);
+                emptyCtaBtn_->setFocusable(true);
+            } else {
+                setVisibilityIfChanged(emptyCtaBtn_, brls::Visibility::GONE);
+                emptyCtaBtn_->setFocusable(false);
+            }
         }
     }
 
@@ -2596,18 +3087,28 @@ private:
     }
 
     void rebuildList() {
-        if (!listBox_ || !ctx_.userCollections)
+        if (!recycler_ || !ctx_.userCollections)
             return;
+        if (activityStackHasOverlay(this)) {
+            pendingRebuild_ = true;
+            return;
+        }
+        pendingRebuild_ = false;
 
-        const bool hadFocusInList = collections_detail::isFocusInside(listBox_);
+        const bool hadFocusInList =
+            collections_detail::isFocusInside(recyclerHost_) ||
+            collections_detail::isFocusInside(emptyBox_);
         const std::string prevFocusedKey = focusedKey_;
-        const bool canRestoreFocus = hadFocusInList && !activityStackHasOverlay(this);
 
-        if (hadFocusInList)
-            collections_detail::safeMoveFocusOutOf(listBox_, createBtn_);
+        if (hadFocusInList) {
+            brls::View* fallback = createBtn_
+                ? static_cast<brls::View*>(createBtn_)
+                : static_cast<brls::View*>(showLocal_ ? localBtn_ : communityBtn_);
+            if (fallback)
+                brls::Application::giveFocus(fallback);
+        }
 
-        const uint64_t imageGen = imageState_->generation.fetch_add(1) + 1;
-        listBox_->clearViews();
+        imageState_->generation.fetch_add(1);
         updateStatusLabel();
 
         auto communities = ctx_.userCollections->listCommunity();
@@ -2626,9 +3127,6 @@ private:
             sortBtn_->setFocusable(showSort);
         }
 
-        std::vector<std::pair<brls::View*, brls::View*>> gridRows;
-        std::unordered_map<std::string, brls::View*> keyToView;
-
         communityBtn_->setText(tr("pipensx/collections/community_section") +
                                " (" + std::to_string(communities.size()) + ")");
         localBtn_->setText(tr("pipensx/collections/my_section") +
@@ -2637,7 +3135,7 @@ private:
         localBtn_->setStyle(showLocal_ ? &brls::BUTTONSTYLE_PRIMARY : &brls::BUTTONSTYLE_DEFAULT);
 
         const std::string queryLower = collections_detail::lowerUtf8Basic(searchQuery_);
-        size_t totalMatching = 0;
+        cards_.clear();
 
         constexpr size_t kMaxCoverScanPerCard = 16;
         if (!showLocal_) {
@@ -2657,47 +3155,39 @@ private:
                 if (matchesSearchQuery(queryLower, col.title, col.description, col.author))
                     filtered.push_back(col);
             }
-            totalMatching = filtered.size();
             if (filtered.empty()) {
                 if (!searchQuery_.empty()) {
-                    addEmptyHint(
+                    setEmptyState(
                         tr("pipensx/common/search") + ": «" + searchQuery_ + "» — 0",
                         tr("pipensx/common/clear"),
                         [this] {
                             searchQuery_.clear();
-                            visibleLimit_ = kPageStep;
+                            if (recycler_)
+                                recycler_->setContentOffsetY(0.0f, false);
                             rebuildList();
-                        },
-                        &gridRows);
+                        });
                 } else {
-                    addEmptyHint(
+                    setEmptyState(
                         tr("pipensx/collections/community_empty"),
                         tr("pipensx/collections/refresh_community"),
-                        [this] { refreshCommunityAsync(false); },
-                        &gridRows);
+                        [this] { refreshCommunityAsync(false); });
                 }
             } else {
-                const size_t showCount = std::min(filtered.size(), visibleLimit_);
                 std::vector<std::string> visibleWanted;
-                visibleWanted.reserve(showCount * 8);
-                for (size_t i = 0; i < showCount; ++i) {
-                    const auto& tids = filtered[i].titleIds;
-                    const size_t take = std::min(tids.size(), kMaxCoverScanPerCard);
-                    visibleWanted.insert(visibleWanted.end(), tids.begin(), tids.begin() + take);
+                visibleWanted.reserve(filtered.size() * 8);
+                for (const auto& col : filtered) {
+                    const size_t take = std::min(col.titleIds.size(), kMaxCoverScanPerCard);
+                    visibleWanted.insert(visibleWanted.end(),
+                                         col.titleIds.begin(),
+                                         col.titleIds.begin() + take);
                 }
                 ensureVisibleCatalogCache(visibleWanted);
 
-                std::vector<std::pair<std::string, collections_detail::StorefrontCard*>> items;
-                items.reserve(showCount);
-                for (size_t i = 0; i < showCount; ++i) {
-                    const auto& col = filtered[i];
-                    const std::string key = "comm:" + col.id;
-                    items.emplace_back(
-                        key,
-                        buildCommunityCard(col, ctx_.userCollections->isLiked(col.id),
-                                           imageGen, key));
+                cards_.reserve(filtered.size());
+                for (const auto& col : filtered) {
+                    cards_.push_back(makeCommunityCardData(
+                        col, ctx_.userCollections->isLiked(col.id)));
                 }
-                appendGridSection(items, gridRows, keyToView);
             }
         } else {
             std::vector<UserCollection> filtered;
@@ -2706,77 +3196,93 @@ private:
                 if (matchesSearchQuery(queryLower, col.title, col.description, col.author))
                     filtered.push_back(col);
             }
-            totalMatching = filtered.size();
             if (filtered.empty()) {
                 if (!searchQuery_.empty()) {
-                    addEmptyHint(
+                    setEmptyState(
                         tr("pipensx/common/search") + ": «" + searchQuery_ + "» — 0",
                         tr("pipensx/common/clear"),
                         [this] {
                             searchQuery_.clear();
-                            visibleLimit_ = kPageStep;
+                            if (recycler_)
+                                recycler_->setContentOffsetY(0.0f, false);
                             rebuildList();
-                        },
-                        &gridRows);
+                        });
                 } else {
-                    addEmptyHint(
+                    setEmptyState(
                         tr("pipensx/collections/my_empty"),
                         tr("pipensx/collections/new_short"),
-                        [this] { openCreateCollectionIme(); },
-                        &gridRows);
+                        [this] { openCreateCollectionIme(); });
                 }
             } else {
-                const size_t showCount = std::min(filtered.size(), visibleLimit_);
                 std::vector<std::string> visibleWanted;
-                visibleWanted.reserve(showCount * 8);
-                for (size_t i = 0; i < showCount; ++i) {
-                    const auto& tids = filtered[i].titleIds;
-                    const size_t take = std::min(tids.size(), kMaxCoverScanPerCard);
-                    visibleWanted.insert(visibleWanted.end(), tids.begin(), tids.begin() + take);
+                visibleWanted.reserve(filtered.size() * 8);
+                for (const auto& col : filtered) {
+                    const size_t take = std::min(col.titleIds.size(), kMaxCoverScanPerCard);
+                    visibleWanted.insert(visibleWanted.end(),
+                                         col.titleIds.begin(),
+                                         col.titleIds.begin() + take);
                 }
                 ensureVisibleCatalogCache(visibleWanted);
 
-                std::vector<std::pair<std::string, collections_detail::StorefrontCard*>> items;
-                items.reserve(showCount);
-                for (size_t i = 0; i < showCount; ++i) {
-                    const auto& col = filtered[i];
-                    const std::string key = "user:" + col.id;
-                    items.emplace_back(key, buildLocalCard(col, imageGen, key));
+                cards_.reserve(filtered.size());
+                for (const auto& col : filtered)
+                    cards_.push_back(makeLocalCardData(col));
+            }
+        }
+
+        const bool empty = cards_.empty();
+        setVisibilityIfChanged(recyclerHost_, empty ? brls::Visibility::GONE
+                                                    : brls::Visibility::VISIBLE);
+        setVisibilityIfChanged(emptyBox_, empty ? brls::Visibility::VISIBLE
+                                                : brls::Visibility::GONE);
+
+        if (empty) {
+            wireTopBarNavigation(emptyCtaBtn_ && emptyCtaBtn_->isFocusable()
+                ? static_cast<brls::View*>(emptyCtaBtn_)
+                : nullptr);
+            recycler_->reloadData();
+            if (hadFocusInList && emptyCtaBtn_ && emptyCtaBtn_->isFocusable())
+                brls::Application::giveFocus(emptyCtaBtn_);
+            return;
+        }
+
+        wireTopBarNavigation(recycler_);
+
+        int restoreRow = 0;
+        int restoreCol = 0;
+        if (!prevFocusedKey.empty()) {
+            for (size_t i = 0; i < cards_.size(); ++i) {
+                if (cards_[i].key == prevFocusedKey) {
+                    restoreRow = static_cast<int>(i / 2);
+                    restoreCol = static_cast<int>(i % 2);
+                    break;
                 }
-                appendGridSection(items, gridRows, keyToView);
             }
         }
+        if (focusColumn_)
+            *focusColumn_ = restoreCol;
+        recycler_->setDefaultCellFocus(brls::IndexPath(0, restoreRow));
+        recycler_->reloadData();
 
-        // Pagination button prevents unbounded AsyncRgbaImage allocations at 100+ collections.
-        if (totalMatching > visibleLimit_) {
-            const size_t remaining = totalMatching - visibleLimit_;
-            auto* moreRow = new brls::Box(brls::Axis::ROW);
-            moreRow->setJustifyContent(brls::JustifyContent::CENTER);
-            moreRow->setMarginTop(4.0f);
-            moreRow->setMarginBottom(8.0f);
-            auto* moreBtn = collections_detail::makeCompactButton(
-                tr("pipensx/common/more") + " (+" + std::to_string(remaining) + ")",
-                &brls::BUTTONSTYLE_DEFAULT,
-                [this] {
-                    visibleLimit_ += kPageStep;
-                    rebuildList();
-                });
-            moreRow->addView(moreBtn);
-            listBox_->addView(moreRow);
-            gridRows.emplace_back(moreBtn, nullptr);
-        }
-
-        wireGridNavigation(gridRows);
-
-        if (canRestoreFocus) {
-            auto it = keyToView.find(prevFocusedKey);
-            if (it != keyToView.end()) {
-                brls::Application::giveFocus(it->second);
-            } else if (!gridRows.empty()) {
-                brls::Application::giveFocus(gridRows.front().first);
-            } else if (createBtn_) {
-                brls::Application::giveFocus(createBtn_);
-            }
+        if (hadFocusInList) {
+            auto alive = alive_;
+            brls::sync([this, alive, restoreRow, restoreCol] {
+                if (!alive->load() || !recycler_ ||
+                    activityStackHasOverlay(this) || cards_.empty()) {
+                    return;
+                }
+                recycler_->selectRowAt(brls::IndexPath(0, restoreRow), false);
+                for (auto* cell :
+                     visibleCells<collections_detail::CollectionGridRowCell>(recycler_)) {
+                    if (cell->getIndexPath().row == restoreRow) {
+                        if (brls::View* card = cell->cardAt(restoreCol))
+                            brls::Application::giveFocus(card);
+                        else if (brls::View* def = cell->getDefaultFocus())
+                            brls::Application::giveFocus(def);
+                        return;
+                    }
+                }
+            });
         }
     }
 
@@ -2932,8 +3438,7 @@ private:
     CollectionUiContext ctx_;
     std::shared_ptr<std::atomic<bool>> alive_;
     std::shared_ptr<ImageRequestState> imageState_;
-
-    static constexpr size_t kPageStep = 12;
+    std::shared_ptr<int> focusColumn_ = std::make_shared<int>(0);
 
     brls::Button* createBtn_ = nullptr;
     brls::Button* communityBtn_ = nullptr;
@@ -2941,15 +3446,21 @@ private:
     brls::Button* sortBtn_ = nullptr;
     bool showLocal_ = false;
     bool sortNewest_ = false;
-    size_t visibleLimit_ = kPageStep;
     std::string searchQuery_;
     std::vector<brls::Button*> topButtons_;
     brls::Label* statusLabel_ = nullptr;
     RefreshProgressBar* progressBar_ = nullptr;
-    StickScrollingFrame* scroll_ = nullptr;
-    brls::Box* listBox_ = nullptr;
+    SmoothRecyclerFrame* recycler_ = nullptr;
+    brls::Box* recyclerHost_ = nullptr;
+    GridDataSource* gridDataSource_ = nullptr;
+    brls::Box* emptyBox_ = nullptr;
+    brls::Label* emptyHintLabel_ = nullptr;
+    brls::Button* emptyCtaBtn_ = nullptr;
+    std::function<void()> emptyCtaAction_;
+    std::vector<collections_detail::CollectionCardData> cards_;
 
     bool loaded_ = false;
+    bool pendingRebuild_ = false;
     bool initialAutoRefreshStarted_ = false;
     bool networkBusy_ = false;
     uint64_t observedGeneration_ = 0;
