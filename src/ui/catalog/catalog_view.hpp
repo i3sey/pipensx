@@ -1878,7 +1878,14 @@ private:
         // Bundled dumps do not count. Auto-refresh when this console has never
         // pulled the catalogue, or the last pull was not today. A cached
         // snapshot from today still skips the fetch if the wall stamp is missing.
+        //
+        // eShop LibraryApplet mode only has ~194 MiB total heap: parsing a
+        // second 24 MB RU_catalog.json alongside the live cached snapshot hits
+        // std::bad_alloc and crashes qlaunch (2144-0001). Keep the cached
+        // catalog in eShop mode and let full-mode pipensx refresh it.
         const bool catalogEmpty = !catalog_ || catalog_->entries().empty();
+        if (isEshopAppletMode() && !catalogEmpty)
+            return;
         const uint64_t wallSec =
             settings_ ? settings_->get().lastCatalogRefreshWallSec : 0;
         const int64_t snapshot = catalog_ ? catalog_->snapshotEpochSec() : 0;
@@ -1889,7 +1896,8 @@ private:
             wallSec != 0 && isLocalToday(static_cast<int64_t>(wallSec)),
             snapshot > 0 && isLocalToday(snapshot));
         refreshSources(catalogDue, false, false);
-        refreshCollectionsIfDue();
+        if (!isEshopAppletMode())
+            refreshCollectionsIfDue();
     }
 
     void refreshCollectionsIfDue() {
@@ -2003,17 +2011,30 @@ private:
         AppSettings* settings = settings_;
         auto cancelled = refreshCancellation_;
         uint64_t startedMs = now_ms();
+        const bool parallelFetch = isApplicationMode();
         brls::async([this, alive, catalog, metadata, settings, startedMs,
                      fetchCatalog, fetchMetadata, notify, catalogSourceUrl,
-                     cancelled] {
+                     cancelled, parallelFetch] {
             auto batch = std::make_shared<CatalogRefreshBatch>();
-            std::thread metadataFetch;
-            if (fetchMetadata) {
-                metadataFetch = std::thread([&] {
+            auto runMetadataFetch = [&] {
+                try {
                     batch->metadataOk = metadata->fetchLatest(
                         batch->metadata, batch->metadataError,
                         cancelled.get());
-                });
+                } catch (const std::bad_alloc&) {
+                    batch->metadata = {};
+                    batch->metadataOk = false;
+                    batch->metadataError =
+                        "Not enough memory to refresh artwork metadata.";
+                } catch (const std::exception& e) {
+                    batch->metadata = {};
+                    batch->metadataOk = false;
+                    batch->metadataError = e.what();
+                }
+            };
+            std::thread metadataFetch;
+            if (fetchMetadata && parallelFetch) {
+                metadataFetch = std::thread(runMetadataFetch);
             }
             if (fetchCatalog) {
                 auto lastProgressPct = std::make_shared<int>(-1);
@@ -2040,11 +2061,31 @@ private:
                             : "pipensx/catalog/refresh_downloading"), p);
                     });
                 };
-                batch->catalogOk = catalog->fetchLatest(
-                    batch->catalog, batch->catalogError, catalogSourceUrl,
-                    cancelled.get(), progressCb);
+                try {
+                    batch->catalogOk = catalog->fetchLatest(
+                        batch->catalog, batch->catalogError, catalogSourceUrl,
+                        cancelled.get(), progressCb);
+                } catch (const std::bad_alloc&) {
+                    batch->catalog = {};
+                    batch->catalogOk = false;
+                    batch->catalogError =
+                        "Not enough memory to refresh catalog.";
+                } catch (const std::exception& e) {
+                    batch->catalog = {};
+                    batch->catalogOk = false;
+                    batch->catalogError = e.what();
+                }
             }
-            if (metadataFetch.joinable()) {
+            if (fetchMetadata && !parallelFetch) {
+                if (fetchCatalog) {
+                    brls::sync([this, alive, cancelled] {
+                        if (alive->load() && refreshCancellation_ == cancelled &&
+                            !cancelled->load(std::memory_order_relaxed))
+                            freshnessBadge_->setStage(tr("pipensx/catalog/updating_artwork"));
+                    });
+                }
+                runMetadataFetch();
+            } else if (metadataFetch.joinable()) {
                 if (fetchCatalog) {
                     brls::sync([this, alive, cancelled] {
                         if (alive->load() && refreshCancellation_ == cancelled &&

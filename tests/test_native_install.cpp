@@ -76,6 +76,29 @@ void testHostsMergeAndRemove() {
     const std::string manual =
         "# manual POC\n127.0.0.1 atum.hac.lp1.d4c.nintendo.net\n";
     assert(mergeManagedHostsBlock(manual, tpl) == manual);
+
+    // Atmosphère dns_mitm is LAST-MATCH-WINS: catch-all `0.0.0.0 *nintendo*`
+    // MUST come BEFORE our 127.0.0.1 block.
+    const std::string realTpl = readText("resources/native-install/hosts-emummc.txt");
+    const std::string withBlock = mergeManagedHostsBlock("0.0.0.0 *nintendo*\n", realTpl);
+    assert(withBlock.find("0.0.0.0 *nintendo*") <
+           withBlock.find("127.0.0.1 atum.hac.lp1.d4c.nintendo.net"));
+    assert(hostsContentHasNimRedirect(withBlock));
+    assert(simulateDnsMitmResolvesAllNimDomains(withBlock));
+
+    // Reversed order (catch-all AFTER 127.0.0.1) MUST be detected as broken!
+    const std::string brokenOrder = realTpl + "\n0.0.0.0 *nintendo*\n";
+    assert(!hostsContentHasNimRedirect(brokenOrder));
+    assert(!simulateDnsMitmResolvesAllNimDomains(brokenOrder));
+
+    // Merging over an old prepended managed block upgrades it to appended order.
+    const std::string oldPrepended =
+        std::string(kNativeHostsMarkerStart) + "\n" + realTpl + "\n" +
+        kNativeHostsMarkerEnd + "\n\n0.0.0.0 *nintendo*\n";
+    assert(!hostsContentHasNimRedirect(oldPrepended));
+    const std::string upgraded = mergeManagedHostsBlock(oldPrepended, realTpl);
+    assert(hostsContentHasNimRedirect(upgraded));
+    assert(simulateDnsMitmResolvesAllNimDomains(upgraded));
 }
 
 void testSelectNativePackages() {
@@ -184,6 +207,12 @@ void testInstallLifecycleAndHandoff() {
         return false;
     };
 
+static constexpr const char* kTestValidProdKeys =
+    "# Lockpick_RCM test fixture\n"
+    "header_key = 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\n"
+    "key_area_key_application_00 = fedcba9876543210fedcba9876543210\n";
+
+    writeText(sd / "switch/prod.keys", kTestValidProdKeys);
     NativeInstallService svc(sd.string(), romfs.string(), mockHttp, mockTs);
 
     // Before install
@@ -284,7 +313,11 @@ void testSysmmcHostsDefaultInheritanceAndBackupRestore() {
         "minimum_interval_normal=u32!0x7FFFFFFF\n"
         "\n"
         "[ns.notification]\n"
+        "enable_network_update=u8!0x0\n"
         "enable_download_task_list=u8!0x0\n"
+        "enable_download_ticket=u8!0x0\n"
+        "retry_interval_min=u32!0x7FFFFFFF\n"
+        "retry_interval_max=u32!0x7FFFFFFF\n"
         "\n"
         "[prepo]\n"
         "transmission_interval_min=u32!0x7FFFFFFF\n";
@@ -292,11 +325,16 @@ void testSysmmcHostsDefaultInheritanceAndBackupRestore() {
 
     assert(!systemSettingsHasDnsMitmEnabled(ultraIni));
     assert(!systemSettingsHasHalfAwakeEnabled(ultraIni));
+    assert(!systemSettingsHasNotificationsEnabled(ultraIni));
     const std::string prepared = prepareNativeSystemSettings(ultraIni);
     assert(systemSettingsHasDnsMitmEnabled(prepared));
     assert(systemSettingsHasHalfAwakeEnabled(prepared));
-    assert(prepared.find("[ns.notification]\nenable_download_task_list=u8!0x0\n") !=
-           std::string::npos);
+    assert(systemSettingsHasNotificationsEnabled(prepared));
+    assert(prepared.find("enable_network_update=u8!0x0\n") != std::string::npos);
+    assert(prepared.find("enable_download_task_list=u8!0x1\n") != std::string::npos);
+    assert(prepared.find("enable_download_ticket=u8!0x1\n") != std::string::npos);
+    assert(prepared.find("retry_interval_min=u32!0x3c\n") != std::string::npos);
+    assert(prepared.find("retry_interval_max=u32!0xe10\n") != std::string::npos);
     assert(prepared.find("[prepo]\ntransmission_interval_min=u32!0x7FFFFFFF\n") !=
            std::string::npos);
     assert(prepareNativeSystemSettings(prepared) == prepared);
@@ -310,6 +348,9 @@ void testSysmmcHostsDefaultInheritanceAndBackupRestore() {
         return false;
     };
 
+    writeText(sd / "switch/prod.keys",
+              "header_key = 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\n"
+              "key_area_key_application_00 = fedcba9876543210fedcba9876543210\n");
     NativeInstallService svc(sd.string(), romfs.string(), offlineHttp, {},
                              SwitchMmcTarget::SysMmc);
 
@@ -317,6 +358,7 @@ void testSysmmcHostsDefaultInheritanceAndBackupRestore() {
     assert(stBefore.activeMmcIsSysmmc);
     assert(!stBefore.hostsConfigured);
     assert(!stBefore.sleepDownloadsEnabled);
+    assert(!stBefore.notificationsEnabled);
     assert(!stBefore.dnsMitmEnabled);
     assert(!stBefore.systemSettingsBackupPresent);
 
@@ -325,20 +367,21 @@ void testSysmmcHostsDefaultInheritanceAndBackupRestore() {
     assert(svc.installSysmodule("http://torrserver.home", needsReboot, err));
     assert(needsReboot);
 
-    // Must write sysmmc.txt (NOT emummc.txt), preserve default.txt rules BELOW
-    // our 127.0.0.1 nim block so first-match-wins routes nim to 127.0.0.1.
+    // Must write sysmmc.txt (NOT emummc.txt), preserve default.txt rules ABOVE
+    // our 127.0.0.1 nim block because Atmosphère dns_mitm is LAST-MATCH-WINS.
     assert(!fs::exists(sd / "atmosphere/hosts/emummc.txt"));
     const std::string sysHosts = readText(sd / "atmosphere/hosts/sysmmc.txt");
     const size_t nimPos = sysHosts.find("127.0.0.1 atum.hac.lp1.d4c.nintendo.net");
     const size_t blockPos = sysHosts.find("0.0.0.0 *nintendo*");
     assert(nimPos != std::string::npos);
     assert(blockPos != std::string::npos);
-    assert(nimPos < blockPos);
+    assert(blockPos < nimPos);
 
     // system_settings.ini patched automatically + one-time .bak saved!
     const auto stInstalled = svc.inspectInstallStatus();
     assert(stInstalled.fullyInstalled());
     assert(stInstalled.sleepDownloadsEnabled);
+    assert(stInstalled.notificationsEnabled);
     assert(stInstalled.dnsMitmEnabled);
     assert(stInstalled.systemSettingsBackupPresent);
     assert(!stInstalled.updateAvailable);
@@ -368,13 +411,128 @@ void testSysmmcHostsDefaultInheritanceAndBackupRestore() {
     assert(svc.inspectInstallStatus().dnsMitmEnabled);
     assert(svc.inspectInstallStatus().systemSettingsBackupPresent);
 
-    // Uninstall removes seeded sysmmc.txt (so default.txt takes over again) AND
-    // restores system_settings.ini from backup automatically.
+    // Uninstall removes seeded sysmmc.txt (so default.txt takes over again),
+    // removes manifest-tracked IPS + cfg + cache, AND restores system_settings.ini.
     assert(svc.uninstallSysmodule(err));
     assert(!fs::exists(sd / "atmosphere/hosts/sysmmc.txt"));
+    assert(!fs::exists(sd / "switch/torrserver-sys.cfg"));
+    assert(!fs::exists(sd / "switch/pipensx/native_install_manifest.json"));
+    assert(!fs::exists(sd / "atmosphere/exefs_patches/ignore_blank_client_pki/TESTPKI2.ips"));
     assert(readText(sd / "atmosphere/hosts/default.txt") == userDefaultHosts);
     assert(readText(sd / "atmosphere/config/system_settings.ini") == ultraIni);
     assert(!fs::exists(sd / "atmosphere/config/system_settings.ini.bak"));
+
+    fs::remove_all(tmp, ec);
+}
+
+void testSslBuildIdAndOnDeviceGenerationManifestUninstall() {
+    const fs::path tmp =
+        fs::temp_directory_path() / "pipensx_test_native_ssl_dynamic";
+    std::error_code ec;
+    fs::remove_all(tmp, ec);
+
+    const fs::path sd = tmp / "sd";
+    const fs::path romfs = tmp / "romfs";
+
+    writeText(romfs / "native-install/exefs.nsp", "FAKE_EXEFS_V1");
+    writeText(romfs / "native-install/hosts-emummc.txt",
+              readText("resources/native-install/hosts-emummc.txt"));
+    // Unrelated user IPS patch on SD that MUST survive uninstall!
+    writeText(sd / "atmosphere/exefs_patches/disable_ca_verification/USEROTHER.ips",
+              "KEEPME");
+
+    // Build an uncompressed NSO0 with a brand-new Build ID not bundled in RomFS.
+    const std::string fakeBid = "11223344556677889900AABBCCDDEEFF00112233";
+    const uint8_t bidBytes[32] = {
+        0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88,
+        0x99, 0x00, 0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0xFF,
+        0x00, 0x11, 0x22, 0x33,
+    };
+    std::vector<uint8_t> text(0x2000, 0);
+    auto putW = [&](size_t off, uint32_t w) {
+        text[off + 0] = static_cast<uint8_t>(w & 0xFFu);
+        text[off + 1] = static_cast<uint8_t>((w >> 8) & 0xFFu);
+        text[off + 2] = static_cast<uint8_t>((w >> 16) & 0xFFu);
+        text[off + 3] = static_cast<uint8_t>((w >> 24) & 0xFFu);
+    };
+    for (size_t off = 0; off < text.size(); off += 4)
+        putW(off, 0xD503201Fu);
+    // CA#1 at 0x200
+    putW(0x1F0, 0x12800008u); putW(0x1F4, 0x91051289u);
+    putW(0x1F8, 0xF9001E9Fu); putW(0x1FC, 0xB9004288u);
+    putW(0x200, 0xD2800068u); putW(0x204, 0x91066280u);
+    putW(0x208, 0xF2C00028u); putW(0x20C, 0x2A1F03E1u);
+    putW(0x210, 0xF900CA9Fu); putW(0x214, 0xF9000128u);
+    // CA#2 at 0x400, CA#3 at 0x454
+    putW(0x3F8, 0x12000688u); putW(0x3FC, 0x71000D1Fu); putW(0x400, 0x540000A0u);
+    putW(0x414, 0x362001D4u); putW(0x418, 0x528002A8u);
+    putW(0x41C, 0x0A080288u); putW(0x420, 0x7100551Fu);
+    putW(0x44C, 0x12001688u); putW(0x450, 0xAA1303E0u); putW(0x454, 0xB9014668u);
+    // PKI at 0x800
+    putW(0x7EC, 0xB4000320u); putW(0x7F0, 0xAA0003E2u);
+    putW(0x7F4, 0x910102A0u); putW(0x7F8, 0x910063A1u);
+    putW(0x7FC, 0x94000100u); putW(0x800, 0x34000400u);
+    putW(0x880, 0xF9400FA8u); putW(0x884, 0xAA1F03E0u); putW(0x888, 0xF9000268u);
+
+    std::vector<uint8_t> nso(0x100 + text.size(), 0);
+    std::memcpy(nso.data(), "NSO0", 4);
+    auto putNsoW = [&](size_t off, uint32_t w) {
+        nso[off + 0] = static_cast<uint8_t>(w & 0xFFu);
+        nso[off + 1] = static_cast<uint8_t>((w >> 8) & 0xFFu);
+        nso[off + 2] = static_cast<uint8_t>((w >> 16) & 0xFFu);
+        nso[off + 3] = static_cast<uint8_t>((w >> 24) & 0xFFu);
+    };
+    putNsoW(0x10, 0x100u);
+    putNsoW(0x18, static_cast<uint32_t>(text.size()));
+    std::memcpy(nso.data() + 0x40, bidBytes, 32);
+    putNsoW(0x60, static_cast<uint32_t>(text.size()));
+    std::memcpy(nso.data() + 0x100, text.data(), text.size());
+
+    NativeHttpTransport offlineHttp = [](const NativeHttpRequest&,
+                                         NativeHttpResponse&,
+                                         std::string& err) -> bool {
+        err = "offline";
+        return false;
+    };
+    SslBuildIdProvider bidProv = [&](std::string& out, std::string&) -> bool {
+        out = fakeBid;
+        return true;
+    };
+    SslNsoProvider nsoProv = [&](std::vector<uint8_t>& out, std::string&) -> bool {
+        out = nso;
+        return true;
+    };
+
+    writeText(sd / "switch/prod.keys",
+              "header_key = 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\n"
+              "key_area_key_application_00 = fedcba9876543210fedcba9876543210\n");
+    NativeInstallService svc(sd.string(), romfs.string(), offlineHttp, {},
+                             SwitchMmcTarget::EmuMmc, bidProv, nsoProv);
+
+    // Before install: USEROTHER.ips on SD must NOT trick exact Build ID check!
+    const auto st0 = svc.inspectInstallStatus();
+    assert(st0.sslPatch.detectedBuildId == fakeBid);
+    assert(!st0.sslPatchesInstalled);
+    assert(!st0.sslPatch.bothBundled());
+    assert(st0.sslPatch.canGenerateOnDevice);
+
+    bool needsReboot = false;
+    std::string err;
+    assert(svc.installSysmodule("http://torrserver.home", needsReboot, err));
+    assert(needsReboot);
+
+    const auto st1 = svc.inspectInstallStatus();
+    assert(st1.fullyInstalled());
+    assert(st1.sslPatchesInstalled);
+    assert(st1.sslPatch.generatedOnDevice);
+    assert(fs::exists(sd / "atmosphere/exefs_patches/disable_ca_verification" / (fakeBid + ".ips")));
+    assert(fs::exists(sd / "atmosphere/exefs_patches/ignore_blank_client_pki" / (fakeBid + ".ips")));
+
+    // Uninstall removes generated patches, keeps USEROTHER.ips intact!
+    assert(svc.uninstallSysmodule(err));
+    assert(!fs::exists(sd / "atmosphere/exefs_patches/disable_ca_verification" / (fakeBid + ".ips")));
+    assert(!fs::exists(sd / "atmosphere/exefs_patches/ignore_blank_client_pki" / (fakeBid + ".ips")));
+    assert(fs::exists(sd / "atmosphere/exefs_patches/disable_ca_verification/USEROTHER.ips"));
 
     fs::remove_all(tmp, ec);
 }
@@ -497,6 +655,9 @@ void testUltraNxHandoff() {
         return true;
     };
 
+    writeText(tmp / "switch/prod.keys",
+              "header_key = 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\n"
+              "key_area_key_application_00 = fedcba9876543210fedcba9876543210\n");
     NativeInstallService svc(tmp.string(), (tmp / "romfs").string(), mockNative);
     NativeUltraNxHandoffRequest req;
     req.creds.accessToken = "jwt-token";
@@ -615,6 +776,7 @@ int main() {
     testSelectNativePackages();
     testInstallLifecycleAndHandoff();
     testSysmmcHostsDefaultInheritanceAndBackupRestore();
+    testSslBuildIdAndOnDeviceGenerationManifestUninstall();
     testSleepDownloadsSystemSettings();
     // System RAM safety guard tests:
     {
@@ -692,6 +854,65 @@ int main() {
         assert(readText(tmp / "exosphere.ini") == origExo);
         assert(!fs::exists(tmp / "exosphere.ini.bak"));
         assert(!svc.inspectInstallStatus().exosphereBackupPresent);
+
+        fs::remove_all(tmp, ec);
+    }
+    // Test mandatory prod.keys validation (Lockpick_RCM requirement).
+    {
+        assert(!prodKeysContentHasRequiredKeys(""));
+        assert(!prodKeysContentHasRequiredKeys(
+            "header_key = 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\n"));
+        assert(!prodKeysContentHasRequiredKeys(
+            "key_area_key_application_00 = fedcba9876543210fedcba9876543210\n"));
+        assert(!prodKeysContentHasRequiredKeys(
+            "header_key = too_short\n"
+            "key_area_key_application_00 = fedcba9876543210fedcba9876543210\n"));
+        assert(prodKeysContentHasRequiredKeys(
+            "# comment\n"
+            "HEADER_KEY = 0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF # inline\n"
+            "key_area_key_application_0a = fedcba9876543210fedcba9876543210\n"));
+
+        const fs::path tmp =
+            fs::temp_directory_path() / "pipensx_test_native_prod_keys";
+        std::error_code ec;
+        fs::remove_all(tmp, ec);
+        const fs::path sd = tmp / "sd";
+        const fs::path romfs = tmp / "romfs";
+        writeText(romfs / "native-install/exefs.nsp", "FAKE_EXEFS");
+        writeText(romfs / "native-install/hosts-emummc.txt",
+                  "127.0.0.1 atum.hac.lp1.d4c.nintendo.net\n");
+
+        NativeInstallService svc(sd.string(), romfs.string());
+        const auto stMissing = svc.inspectInstallStatus();
+        assert(!stMissing.prodKeysPresent);
+        assert(!stMissing.fullyInstalled());
+
+        bool needsReboot = false;
+        std::string err;
+        assert(!svc.installSysmodule("http://torrserver.home", needsReboot, err));
+        assert(err.find("Lockpick_RCM") != std::string::npos);
+
+        std::atomic<bool> cancelled{false};
+        NativeHandoffRequest tsReq;
+        tsReq.torrserverUrl = "http://torrserver.home";
+        tsReq.baseTitleId = "01009b90006dc000";
+        auto tsRes = svc.handoff(tsReq, cancelled);
+        assert(!tsRes.ok && tsRes.error.find("Lockpick_RCM") != std::string::npos);
+
+        NativeUltraNxHandoffRequest unxReq;
+        unxReq.creds.accessToken = "tok";
+        unxReq.baseTitleId = "01009b90006dc000";
+        unxReq.game.hasBase = true;
+        auto unxRes = svc.handoffUltraNx(unxReq, cancelled);
+        assert(!unxRes.ok && unxRes.error.find("Lockpick_RCM") != std::string::npos);
+
+        // Alternate fallback path sdmc:/prod.keys is also accepted.
+        writeText(sd / "prod.keys",
+                  "header_key = 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\n"
+                  "key_area_key_application_00 = fedcba9876543210fedcba9876543210\n");
+        const auto stPresent = svc.inspectInstallStatus();
+        assert(stPresent.prodKeysPresent);
+        assert(!stPresent.prodKeysPath.empty());
 
         fs::remove_all(tmp, ec);
     }

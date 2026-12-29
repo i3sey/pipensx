@@ -1564,8 +1564,16 @@ private:
                     }
                 });
             };
-            NativeHandoffResult res =
-                svc.handoffUltraNx(req, *cancelled, onStage);
+            NativeHandoffResult res;
+            try {
+                res = svc.handoffUltraNx(req, *cancelled, onStage);
+            } catch (const std::bad_alloc&) {
+                res.ok = false;
+                res.error = "Not enough memory in eShop mode. Try full pipensx.";
+            } catch (const std::exception& e) {
+                res.ok = false;
+                res.error = e.what();
+            }
             brls::sync([this, alive, res = std::move(res)]() mutable {
                 if (!alive->load())
                     return;
@@ -1700,7 +1708,16 @@ private:
                     }
                 });
             };
-            NativeHandoffResult res = svc.handoff(req, *cancelled, onStage);
+            NativeHandoffResult res;
+            try {
+                res = svc.handoff(req, *cancelled, onStage);
+            } catch (const std::bad_alloc&) {
+                res.ok = false;
+                res.error = "Not enough memory in eShop mode. Try full pipensx.";
+            } catch (const std::exception& e) {
+                res.ok = false;
+                res.error = e.what();
+            }
             brls::sync([this, alive, res = std::move(res)]() mutable {
                 if (!alive->load())
                     return;

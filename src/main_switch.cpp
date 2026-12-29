@@ -1026,9 +1026,13 @@ int main(int argc, char** argv) {
                 pipensx::detectStreamRamMemorySnapshot();
             const uint64_t available = memory.heapDetected
                 ? memory.heapAvailableBytes : 0;
-            const size_t budget =
+            size_t budget =
                 GameMetadataService::recommendedImageCacheBudget(
                     applicationMode, installActive, available);
+            if (eshopMode) {
+                constexpr size_t kEshopImageCacheCap = 8 * 1024 * 1024;
+                budget = std::min(budget, kEshopImageCacheCap);
+            }
             metadata.setImageCacheBudget(budget);
             log_msg("[metadata] image_cache_budget=%zu available=%llu "
                     "application=%d installing=%d\n",

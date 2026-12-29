@@ -1700,7 +1700,10 @@
     "ram_unknown_body": "No se puede leer la System RAM disponible en este momento.\n\nMínimo requerido: {}\n\nLa instalación y el inicio automático quedan bloqueados hasta confirmar la System RAM.",
     "btn_enable_mem_mode": "Activar enable_mem_mode=1",
     "mem_mode_enabled_restart_body": "Se guardó enable_mem_mode=1 en exosphere.ini (copia en exosphere.ini.bak; blank_prodinfo sin cambios).\n\nReinicia la Switch e intenta instalar de nuevo el sysmodule.",
-    "mem_mode_enable_failed": "No se pudo actualizar exosphere.ini."
+    "mem_mode_enable_failed": "No se pudo actualizar exosphere.ini.",
+    "prod_keys_required_body": "Se requieren las claves de la consola (sdmc:/switch/prod.keys) para la instalación nativa en segundo plano.\n\nCómo volcar prod.keys:\n1. Reinicia en Hekate y abre Payloads → Lockpick_RCM\n2. Elige Dump from SysNAND (o emuMMC) — esto crea sdmc:/switch/prod.keys\n3. Vuelve al CFW, abre pipensx e inténtalo de nuevo.",
+    "prod_keys_missing_short": "Requiere prod.keys",
+    "status_prod_keys_missing": "Falta /switch/prod.keys — vuélcalo con Lockpick_RCM"
   },
   "sysmods": {
     "title": "Sysmods",
@@ -1997,7 +2000,24 @@
     "native_tradeoff_reboot_title": "Requiere reiniciar",
     "native_tradeoff_reboot_desc": "Deberás reiniciar la Switch tras configurarlo. También puedes activarlo luego en Sysmodules.",
     "post_source_native_confirm": "Configurar",
-    "nw_btn_reboot_confirm": "Reiniciar"
+    "nw_btn_reboot_confirm": "Reiniciar",
+    "nw_check_hos_ok": "Firmware HOS {} — compatible",
+    "nw_check_hos_old": "Firmware HOS {} — se requiere HOS 23.0.0+",
+    "nw_check_ram_ok": "System RAM: {} libre (necesita {})",
+    "nw_check_ram_low": "Poca System RAM: {} libre (necesita {} — desactiva módulos sin uso)",
+    "nw_check_ram_unknown": "La System RAM se comprobará antes de instalar",
+    "nw_check_ssl_installed": "Parches SSL instalados para tu firmware",
+    "nw_check_ssl_ready": "Parches SSL listos para tu firmware",
+    "nw_check_ssl_generate": "Los parches SSL se generarán automáticamente en la consola",
+    "nw_check_ssl_unavailable": "Parches SSL no disponibles para este firmware",
+    "nw_check_cfg_ready": "Hosts y ajustes de Atmosphère ya configurados",
+    "nw_check_cfg_auto": "Hosts y ajustes de Atmosphère se configurarán automáticamente (copia .bak)",
+    "nw_reboot_manual_body": "No se pudo reiniciar automáticamente ({}).\n\nMantén pulsado el botón POWER 3 segundos, elige Opciones de encendido -> Reiniciar y vuelve a entrar en CFW.",
+    "nw_check_prod_keys_ok": "Claves de consola encontradas (prod.keys)",
+    "nw_check_prod_keys_missing": "Falta /switch/prod.keys — vuélcalo con Lockpick_RCM",
+    "nw_sysmod_prod_keys_missing": "Primero vuelca /switch/prod.keys con Lockpick_RCM",
+    "nw_btn_how_to_dump_keys": "Cómo volcar prod.keys",
+    "nw_btn_recheck_prod_keys": "Comprobar prod.keys de nuevo"
   },
   "network": {
     "sync_clock_ntp": "Sincronizar reloj (NTP)",

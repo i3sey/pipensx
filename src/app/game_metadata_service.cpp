@@ -1372,7 +1372,7 @@ RetiredMetadataSnapshot GameMetadataService::adopt(MetadataSnapshot snapshot) {
 
 bool GameMetadataService::fetchLatest(MetadataSnapshot& snapshot,
                                       std::string& error,
-                                      const std::atomic<bool>* cancelled) const {
+                                      const std::atomic<bool>* cancelled) const try {
     snapshot = {};
     auto useCachedAfterFailure = [&](const std::string& refreshError) {
         if (failIfRefreshCancelled(cancelled, error))
@@ -1511,6 +1511,16 @@ bool GameMetadataService::fetchLatest(MetadataSnapshot& snapshot,
             snapshot.items.size(), snapshot.manifest.generatedAt.c_str());
     error.clear();
     return true;
+} catch (const std::bad_alloc&) {
+    snapshot = {};
+    error = "Not enough memory to refresh metadata.";
+    log_msg("[metadata] fetchLatest aborted: std::bad_alloc\n");
+    return false;
+} catch (const std::exception& e) {
+    snapshot = {};
+    error = e.what();
+    log_msg("[metadata] fetchLatest exception: %s\n", e.what());
+    return false;
 }
 
 const GameMetadata*

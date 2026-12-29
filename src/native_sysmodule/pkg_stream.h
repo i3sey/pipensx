@@ -33,6 +33,9 @@ typedef struct {
     char cnmt_cid[33];
     char cnmt_sha256[65];
 
+    char control_cid[33];
+    char control_sha256[65];
+
     uint8_t *tik_buf;
     size_t tik_size;
     char tik_rights_id[33];

@@ -1565,6 +1565,7 @@ private:
                     tr("pipensx/settings/checking"));
             } else {
                 const bool ok = nativeInstallStatus_.sleepDownloadsEnabled &&
+                                nativeInstallStatus_.notificationsEnabled &&
                                 nativeInstallStatus_.dnsMitmEnabled;
                 nativeSleepDownloadsCell_->setDetailText(
                     ok ? tr("pipensx/native_install/sleep_enabled")
@@ -1610,17 +1611,34 @@ private:
         if (!installed) {
             nativeSysInstallCell_->setText(
                 tr("pipensx/native_install/install_cell"));
-            nativeSysInstallCell_->setDetailText(
-                nativeInstallStatus_.bundledAvailable
-                    ? tr("pipensx/native_install/not_installed")
-                    : tr("pipensx/native_install/bundle_missing"));
-            nativeSysStatusValue_->setText(
-                tr("pipensx/native_install/status_not_installed"));
-            nativeSysStatusValue_->setTextColor(theme::textSecondary());
+            if (!nativeInstallStatus_.bundledAvailable) {
+                nativeSysInstallCell_->setDetailText(
+                    tr("pipensx/native_install/bundle_missing"));
+                nativeSysStatusValue_->setText(
+                    tr("pipensx/native_install/status_not_installed"));
+                nativeSysStatusValue_->setTextColor(theme::textSecondary());
+            } else if (!nativeInstallStatus_.prodKeysPresent) {
+                nativeSysInstallCell_->setDetailText(
+                    tr("pipensx/native_install/prod_keys_missing_short"));
+                nativeSysStatusValue_->setText(
+                    tr("pipensx/native_install/status_prod_keys_missing"));
+                nativeSysStatusValue_->setTextColor(theme::error());
+            } else {
+                nativeSysInstallCell_->setDetailText(
+                    tr("pipensx/native_install/not_installed"));
+                nativeSysStatusValue_->setText(
+                    tr("pipensx/native_install/status_not_installed"));
+                nativeSysStatusValue_->setTextColor(theme::textSecondary());
+            }
             return;
         }
 
-        if (nativeInstallStatus_.updateAvailable) {
+        if (!nativeInstallStatus_.prodKeysPresent) {
+            nativeSysInstallCell_->setText(
+                tr("pipensx/native_install/repair_cell"));
+            nativeSysInstallCell_->setDetailText(
+                tr("pipensx/native_install/prod_keys_missing_short"));
+        } else if (nativeInstallStatus_.updateAvailable) {
             nativeSysInstallCell_->setText(
                 tr("pipensx/native_install/update_cell"));
             nativeSysInstallCell_->setDetailText(
@@ -1642,7 +1660,11 @@ private:
                     : tr("pipensx/native_install/restart_required_short"));
         }
 
-        if (nativeLiveStatus_.reachable) {
+        if (!nativeInstallStatus_.prodKeysPresent) {
+            nativeSysStatusValue_->setText(
+                tr("pipensx/native_install/status_prod_keys_missing"));
+            nativeSysStatusValue_->setTextColor(theme::error());
+        } else if (nativeLiveStatus_.reachable) {
             std::string status = nativeInstallStatus_.updateAvailable
                 ? tr("pipensx/sysmods/native_status_update")
                 : tr(nativeLiveStatus_.torrserverOk
@@ -1709,6 +1731,20 @@ private:
             std::string preErr;
             const bool liveReachable =
                 svc.probeLiveStatus(preLive, preErr) && preLive.reachable;
+            if (!preSt.prodKeysPresent) {
+                brls::sync([this, alive, st = std::move(preSt),
+                            preLive = std::move(preLive)]() mutable {
+                    if (!alive->load())
+                        return;
+                    nativeBusy_ = false;
+                    nativeStatusLoaded_ = true;
+                    nativeInstallStatus_ = std::move(st);
+                    nativeLiveStatus_ = std::move(preLive);
+                    refreshDetail();
+                    showNativeProdKeysRequiredDialog();
+                });
+                return;
+            }
             const bool sameRunning =
                 isSameNativeBinaryRunning(preSt, preLive);
             if (!liveReachable || sameRunning) {
@@ -1729,11 +1765,6 @@ private:
                         showNativeRamBlockedDialog(
                             formatBytes(ram.freeBytes),
                             formatBytes(ram.requiredBytes),
-                            nativeInstallStatus_.exosphereMemModeEnabled,
-                            [this, alive] {
-                                if (alive->load())
-                                    onEnableExosphereMemMode();
-                            },
                             ram.checked);
                     });
                     return;
@@ -1844,7 +1875,7 @@ private:
             if (!before.exefsInstalled)
                 return;
             if (before.hostsConfigured && before.sleepDownloadsEnabled &&
-                before.dnsMitmEnabled)
+                before.notificationsEnabled && before.dnsMitmEnabled)
                 return;
             bool needsReboot = false;
             std::string error;
@@ -1873,6 +1904,7 @@ private:
         if (nativeBusy_)
             return;
         if (nativeStatusLoaded_ && nativeInstallStatus_.sleepDownloadsEnabled &&
+            nativeInstallStatus_.notificationsEnabled &&
             nativeInstallStatus_.dnsMitmEnabled) {
             brls::Application::notify(
                 tr("pipensx/native_install/sleep_already_enabled"));
@@ -1923,41 +1955,6 @@ private:
             });
         });
         dlg->open();
-    }
-
-    void onEnableExosphereMemMode() {
-        if (nativeBusy_)
-            return;
-        nativeBusy_ = true;
-        refreshNativeCells();
-        auto alive = alive_;
-        brls::async([this, alive] {
-            NativeInstallService svc;
-            bool needsReboot = false;
-            std::string error;
-            const bool ok = svc.enableExosphereMemMode(needsReboot, error);
-            NativeSysmoduleInstallStatus st = svc.inspectInstallStatus();
-            brls::sync([this, alive, ok, needsReboot, error = std::move(error),
-                        st = std::move(st)]() mutable {
-                if (!alive->load())
-                    return;
-                nativeBusy_ = false;
-                nativeStatusLoaded_ = true;
-                nativeInstallStatus_ = std::move(st);
-                refreshDetail();
-                if (ok) {
-                    auto* info = new brls::Dialog(tr(
-                        "pipensx/native_install/mem_mode_enabled_restart_body"));
-                    info->addButton(tr("pipensx/common/ok"), [] {});
-                    info->open();
-                } else {
-                    brls::Application::notify(
-                        error.empty()
-                            ? tr("pipensx/native_install/mem_mode_enable_failed")
-                            : error);
-                }
-            });
-        });
     }
 
     void onRestoreSystemSettingsBackup() {

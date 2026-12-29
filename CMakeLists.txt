@@ -220,6 +220,7 @@ set(APP_SERVICE_SOURCES
     src/app/torbox_provider.cpp
     src/app/pending_debrid.cpp
     src/app/torrserver_provider.cpp
+    src/app/ssl_patcher.cpp
     src/app/native_install_service.cpp
     src/app/eshop_override_service.cpp
     src/app/sysmodule_manager.cpp

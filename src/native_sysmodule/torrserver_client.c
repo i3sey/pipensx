@@ -41,8 +41,23 @@ static bool g_tasks_loaded = false;
 static time_t g_tasks_mtime = 0;
 static off_t g_tasks_size = -1;
 
-static char g_dns_cached_host[128] = {0};
-static char g_dns_cached_ip[64] = {0};
+#define DNS_CACHE_SLOTS 8
+typedef struct {
+    char host[128];
+    char ip[64];
+} DnsCacheEntry;
+static DnsCacheEntry g_dns_cache[DNS_CACHE_SLOTS];
+static int g_dns_cache_next = 0;
+
+#define REDIR_CACHE_SLOTS 4
+#define REDIR_CACHE_TTL_NS (120ULL * 1000000000ULL)
+typedef struct {
+    char orig[TS_DIRECT_URL_MAX];
+    char target[TS_DIRECT_URL_MAX];
+    uint64_t tick;
+} RedirCacheEntry;
+static RedirCacheEntry g_redir_cache[REDIR_CACHE_SLOTS];
+static int g_redir_cache_next = 0;
 
 static bool g_last_echo_ok = false;
 static char g_last_echo_ver[64] = {0};
@@ -79,8 +94,10 @@ void ts_set_ncz_streaming(bool active) {
 
 void ts_dns_clear_cache(void) {
     mutexLock(&g_ts_mutex);
-    g_dns_cached_host[0] = '\0';
-    g_dns_cached_ip[0] = '\0';
+    memset(g_dns_cache, 0, sizeof(g_dns_cache));
+    g_dns_cache_next = 0;
+    memset(g_redir_cache, 0, sizeof(g_redir_cache));
+    g_redir_cache_next = 0;
     mutexUnlock(&g_ts_mutex);
 }
 
@@ -120,10 +137,14 @@ static bool dns_resolve_ipv4_lan(const char *host, char *ip_out, size_t ip_sz) {
     }
 
     mutexLock(&g_ts_mutex);
-    if (g_dns_cached_host[0] && strcasecmp(g_dns_cached_host, host) == 0 && g_dns_cached_ip[0]) {
-        snprintf(ip_out, ip_sz, "%s", g_dns_cached_ip);
-        mutexUnlock(&g_ts_mutex);
-        return true;
+    for (int i = 0; i < DNS_CACHE_SLOTS; i++) {
+        if (g_dns_cache[i].host[0] &&
+            strcasecmp(g_dns_cache[i].host, host) == 0 &&
+            g_dns_cache[i].ip[0]) {
+            snprintf(ip_out, ip_sz, "%s", g_dns_cache[i].ip);
+            mutexUnlock(&g_ts_mutex);
+            return true;
+        }
     }
     mutexUnlock(&g_ts_mutex);
 
@@ -213,8 +234,20 @@ static bool dns_resolve_ipv4_lan(const char *host, char *ip_out, size_t ip_sz) {
                             srv_a.s_addr = servers[s];
                             sys_log("[dns] %s -> %s (via %s)\n", host, ip_out, inet_ntoa(srv_a));
                             mutexLock(&g_ts_mutex);
-                            snprintf(g_dns_cached_host, sizeof(g_dns_cached_host), "%s", host);
-                            snprintf(g_dns_cached_ip, sizeof(g_dns_cached_ip), "%s", ip_out);
+                            int slot = -1;
+                            for (int i = 0; i < DNS_CACHE_SLOTS; i++) {
+                                if (g_dns_cache[i].host[0] &&
+                                    strcasecmp(g_dns_cache[i].host, host) == 0) {
+                                    slot = i;
+                                    break;
+                                }
+                            }
+                            if (slot < 0) {
+                                slot = g_dns_cache_next;
+                                g_dns_cache_next = (g_dns_cache_next + 1) % DNS_CACHE_SLOTS;
+                            }
+                            snprintf(g_dns_cache[slot].host, sizeof(g_dns_cache[slot].host), "%s", host);
+                            snprintf(g_dns_cache[slot].ip, sizeof(g_dns_cache[slot].ip), "%s", ip_out);
                             mutexUnlock(&g_ts_mutex);
                             return true;
                         }
@@ -618,6 +651,56 @@ static ssize_t url_io_recv(bool is_https, int fd, mbedtls_ssl_context *ssl,
     }
 }
 
+static bool redir_cache_lookup(const char *orig, char *target_out, size_t target_sz) {
+    uint64_t now = armGetSystemTick();
+    bool found = false;
+    mutexLock(&g_ts_mutex);
+    for (int i = 0; i < REDIR_CACHE_SLOTS; i++) {
+        if (g_redir_cache[i].orig[0] &&
+            strcmp(g_redir_cache[i].orig, orig) == 0 &&
+            g_redir_cache[i].target[0] &&
+            armTicksToNs(now - g_redir_cache[i].tick) < REDIR_CACHE_TTL_NS) {
+            snprintf(target_out, target_sz, "%s", g_redir_cache[i].target);
+            found = true;
+            break;
+        }
+    }
+    mutexUnlock(&g_ts_mutex);
+    return found;
+}
+
+static void redir_cache_store(const char *orig, const char *target) {
+    if (!orig || !target || strcmp(orig, target) == 0) return;
+    uint64_t now = armGetSystemTick();
+    mutexLock(&g_ts_mutex);
+    int slot = -1;
+    for (int i = 0; i < REDIR_CACHE_SLOTS; i++) {
+        if (g_redir_cache[i].orig[0] && strcmp(g_redir_cache[i].orig, orig) == 0) {
+            slot = i;
+            break;
+        }
+    }
+    if (slot < 0) {
+        slot = g_redir_cache_next;
+        g_redir_cache_next = (g_redir_cache_next + 1) % REDIR_CACHE_SLOTS;
+    }
+    snprintf(g_redir_cache[slot].orig, sizeof(g_redir_cache[slot].orig), "%s", orig);
+    snprintf(g_redir_cache[slot].target, sizeof(g_redir_cache[slot].target), "%s", target);
+    g_redir_cache[slot].tick = now;
+    mutexUnlock(&g_ts_mutex);
+}
+
+static void redir_cache_evict(const char *orig) {
+    mutexLock(&g_ts_mutex);
+    for (int i = 0; i < REDIR_CACHE_SLOTS; i++) {
+        if (g_redir_cache[i].orig[0] && strcmp(g_redir_cache[i].orig, orig) == 0) {
+            g_redir_cache[i].orig[0] = '\0';
+            g_redir_cache[i].target[0] = '\0';
+        }
+    }
+    mutexUnlock(&g_ts_mutex);
+}
+
 static bool ts_http_perform_url(const TsConfig *cfg, const char *initial_url,
                                 const char *range_hdr,
                                 TsStreamChunkCb stream_cb, void *stream_ctx,
@@ -631,7 +714,11 @@ static bool ts_http_perform_url(const TsConfig *cfg, const char *initial_url,
         free(location);
         return false;
     }
-    snprintf(cur_url, TS_DIRECT_URL_MAX, "%s", initial_url);
+    bool used_cached_redir = redir_cache_lookup(initial_url, cur_url, TS_DIRECT_URL_MAX);
+    if (!used_cached_redir) {
+        snprintf(cur_url, TS_DIRECT_URL_MAX, "%s", initial_url);
+    }
+    bool redirected = false;
 
     for (int hop = 0; hop < 4; hop++) {
         bool is_https = false;
@@ -685,6 +772,13 @@ static bool ts_http_perform_url(const TsConfig *cfg, const char *initial_url,
         if (connect(fd, (struct sockaddr *)&sa, sizeof(sa)) != 0) {
             sys_log("[url-http] connect %s:%u (%s) fail errno=%d\n", host, port, ip, errno);
             close(fd);
+            if (used_cached_redir) {
+                redir_cache_evict(initial_url);
+                used_cached_redir = false;
+                redirected = false;
+                snprintf(cur_url, TS_DIRECT_URL_MAX, "%s", initial_url);
+                continue;
+            }
             free(cur_url);
             free(req_path);
             free(location);
@@ -734,6 +828,13 @@ static bool ts_http_perform_url(const TsConfig *cfg, const char *initial_url,
                 mbedtls_ssl_free(&ssl);
                 mbedtls_ssl_config_free(&conf);
                 close(fd);
+                if (used_cached_redir) {
+                    redir_cache_evict(initial_url);
+                    used_cached_redir = false;
+                    redirected = false;
+                    snprintf(cur_url, TS_DIRECT_URL_MAX, "%s", initial_url);
+                    continue;
+                }
                 free(cur_url);
                 free(req_path);
                 free(location);
@@ -800,6 +901,13 @@ static bool ts_http_perform_url(const TsConfig *cfg, const char *initial_url,
             free(hbuf);
             if (tls_init) { mbedtls_ssl_free(&ssl); mbedtls_ssl_config_free(&conf); }
             close(fd);
+            if (used_cached_redir) {
+                redir_cache_evict(initial_url);
+                used_cached_redir = false;
+                redirected = false;
+                snprintf(cur_url, TS_DIRECT_URL_MAX, "%s", initial_url);
+                continue;
+            }
             free(cur_url);
             free(req_path);
             free(location);
@@ -834,7 +942,23 @@ static bool ts_http_perform_url(const TsConfig *cfg, const char *initial_url,
             if (tls_init) { mbedtls_ssl_free(&ssl); mbedtls_ssl_config_free(&conf); }
             close(fd);
             snprintf(cur_url, TS_DIRECT_URL_MAX, "%s", location);
+            redirected = true;
             continue;
+        }
+        if (used_cached_redir && status != 200 && status != 206) {
+            sys_log("[url-http] cached redir %s HTTP %ld, retrying initial URL\n",
+                    host, status);
+            redir_cache_evict(initial_url);
+            used_cached_redir = false;
+            redirected = false;
+            free(hbuf);
+            if (tls_init) { mbedtls_ssl_free(&ssl); mbedtls_ssl_config_free(&conf); }
+            close(fd);
+            snprintf(cur_url, TS_DIRECT_URL_MAX, "%s", initial_url);
+            continue;
+        }
+        if (redirected && (status == 200 || status == 206)) {
+            redir_cache_store(initial_url, cur_url);
         }
         if (status != 200 && status != 206) {
             sys_log("[url-http] %s HTTP %ld (clen=%lld)\n",

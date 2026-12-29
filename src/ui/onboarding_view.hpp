@@ -2507,9 +2507,14 @@ private:
         stage_->addView(split);
     }
 
-    void triggerNativeSysmoduleInspect() {
-        if (nativeStatusLoaded_ || nativeInspectInFlight_)
+    void triggerNativeSysmoduleInspect(bool force = false) {
+        if (nativeInspectInFlight_)
             return;
+        if (force) {
+            nativeStatusLoaded_ = false;
+        } else if (nativeStatusLoaded_) {
+            return;
+        }
         nativeInspectInFlight_ = true;
         const uint64_t gen = ++inspectGen_;
         auto alive = alive_;
@@ -2560,6 +2565,21 @@ private:
         brls::async([this, alive, tsUrl] {
             NativeInstallService svc;
             NativeSysmoduleInstallStatus preSt = svc.inspectInstallStatus();
+            if (!preSt.prodKeysPresent) {
+                brls::sync([this, alive, st = std::move(preSt)]() mutable {
+                    if (!*alive)
+                        return;
+                    nativeBusy_ = false;
+                    nativeStatus_ = std::move(st);
+                    nativeStatusLoaded_ = true;
+                    nativeState_.sysmoduleInstalled =
+                        nativeStatus_.fullyInstalled();
+                    if (page_ == kPageNativeSysmodule)
+                        showPage(kPageNativeSysmodule, 0, /*animate=*/false);
+                    showNativeProdKeysRequiredDialog();
+                });
+                return;
+            }
             NativeSysmoduleLiveStatus preLive{};
             std::string preErr;
             const bool liveReachable =
@@ -2585,11 +2605,6 @@ private:
                         showNativeRamBlockedDialog(
                             formatBytes(ram.freeBytes),
                             formatBytes(ram.requiredBytes),
-                            nativeStatus_.exosphereMemModeEnabled,
-                            [this, alive] {
-                                if (*alive)
-                                    runEnableExosphereMemMode();
-                            },
                             ram.checked);
                     });
                     return;
@@ -2622,44 +2637,6 @@ private:
                 }
                 if (page_ == kPageNativeSysmodule)
                     showPage(kPageNativeSysmodule, 0, /*animate=*/false);
-            });
-        });
-    }
-
-    void runEnableExosphereMemMode() {
-        if (nativeBusy_)
-            return;
-        nativeBusy_ = true;
-        showPage(kPageNativeSysmodule, 0, /*animate=*/false);
-        auto alive = alive_;
-        brls::async([this, alive] {
-            NativeInstallService svc;
-            bool needsReboot = false;
-            std::string err;
-            const bool ok = svc.enableExosphereMemMode(needsReboot, err);
-            NativeSysmoduleInstallStatus st = svc.inspectInstallStatus();
-            brls::sync([this, alive, ok, needsReboot, err = std::move(err),
-                        st = std::move(st)]() mutable {
-                if (!*alive)
-                    return;
-                nativeBusy_ = false;
-                nativeStatus_ = std::move(st);
-                nativeStatusLoaded_ = true;
-                if (ok && needsReboot)
-                    nativeState_.rebootRequired = true;
-                if (page_ == kPageNativeSysmodule)
-                    showPage(kPageNativeSysmodule, 0, /*animate=*/false);
-                if (ok) {
-                    auto* info = new brls::Dialog(tr(
-                        "pipensx/native_install/mem_mode_enabled_restart_body"));
-                    info->addButton(tr("pipensx/common/ok"), [] {});
-                    info->open();
-                } else {
-                    brls::Application::notify(
-                        err.empty()
-                            ? tr("pipensx/native_install/mem_mode_enable_failed")
-                            : err);
-                }
             });
         });
     }
@@ -2698,6 +2675,107 @@ private:
                     showPage(kPageNativeSysmodule, 0, /*animate=*/false);
             });
         });
+    }
+
+    brls::Box* makeNativeReadinessCard() {
+        auto* card = new brls::Box(brls::Axis::COLUMN);
+        card->setFocusable(false);
+        card->setPadding(12, 16, 12, 16);
+        card->setCornerRadius(12.0f);
+        card->setBackgroundColor(
+            onboarding_detail::withAlpha(theme::panel(), 0.85f));
+        card->setBorderColor(theme::track());
+        card->setBorderThickness(1.0f);
+
+        auto addRow = [&](const std::string& dotText, NVGcolor col,
+                          const std::string& labelText, bool last) {
+            auto* row = new brls::Box(brls::Axis::ROW);
+            row->setFocusable(false);
+            row->setAlignItems(brls::AlignItems::CENTER);
+            if (!last)
+                row->setMarginBottom(6);
+            auto* dot = new brls::Label();
+            dot->setText(dotText);
+            dot->setFontSize(14.0f);
+            dot->setTextColor(col);
+            dot->setMarginRight(8);
+            row->addView(dot);
+            auto* lbl = new brls::Label();
+            lbl->setText(labelText);
+            lbl->setFontSize(14.0f);
+            lbl->setTextColor(theme::textSecondary());
+            lbl->setSingleLine(false);
+            lbl->setGrow(1);
+            row->addView(lbl);
+            card->addView(row);
+        };
+
+        // 1. HOS version
+        unsigned maj = 0, min = 0, mic = 0;
+        queryConsoleHosVersion(maj, min, mic);
+        char hosBuf[32];
+        std::snprintf(hosBuf, sizeof(hosBuf), "%u.%u.%u", maj, min, mic);
+        const bool hosOk = supportsNativeBackground(maj);
+        addRow(hosOk ? "✓" : "✕", hosOk ? theme::success() : theme::error(),
+               tr(hosOk ? "pipensx/onboarding/nw_check_hos_ok"
+                        : "pipensx/onboarding/nw_check_hos_old",
+                  std::string(hosBuf)),
+               false);
+
+        // 2. System RAM
+        if (nativeState_.systemRamChecked) {
+            const bool ramOk = !nativeState_.lowSystemRamWarning();
+            addRow(ramOk ? "✓" : "!",
+                   ramOk ? theme::success() : theme::error(),
+                   tr(ramOk ? "pipensx/onboarding/nw_check_ram_ok"
+                            : "pipensx/onboarding/nw_check_ram_low",
+                      formatBytes(nativeState_.freeSystemRamBytes),
+                      formatBytes(kNativeSysmoduleMinFreeRamBytes)),
+                   false);
+        } else {
+            addRow("•", theme::textSecondary(),
+                   tr("pipensx/onboarding/nw_check_ram_unknown"), false);
+        }
+
+        // 3. SSL patches
+        const auto& ssl = nativeStatus_.sslPatch;
+        if (!nativeStatusLoaded_) {
+            addRow("•", theme::textSecondary(),
+                   tr("pipensx/onboarding/nw_checking"), false);
+        } else if (nativeStatus_.sslPatchesInstalled) {
+            addRow("✓", theme::success(),
+                   tr("pipensx/onboarding/nw_check_ssl_installed"), false);
+        } else if (ssl.bothBundled()) {
+            addRow("✓", theme::success(),
+                   tr("pipensx/onboarding/nw_check_ssl_ready"), false);
+        } else if (ssl.canGenerateOnDevice) {
+            addRow("•", theme::accent(),
+                   tr("pipensx/onboarding/nw_check_ssl_generate"), false);
+        } else {
+            addRow("!", theme::warning(),
+                   tr("pipensx/onboarding/nw_check_ssl_unavailable"), false);
+        }
+
+        // 4. Atmosphère configs + backup
+        const bool cfgReady = nativeStatus_.hostsConfigured &&
+                              nativeStatus_.dnsMitmEnabled &&
+                              nativeStatus_.sleepDownloadsEnabled &&
+                              nativeStatus_.notificationsEnabled;
+        addRow(cfgReady ? "✓" : "•",
+               cfgReady ? theme::success() : theme::accent(),
+               tr(cfgReady ? "pipensx/onboarding/nw_check_cfg_ready"
+                           : "pipensx/onboarding/nw_check_cfg_auto"),
+               false);
+
+        // 5. Console keys (sdmc:/switch/prod.keys via Lockpick_RCM)
+        const bool keysOk = nativeStatus_.prodKeysPresent;
+        addRow(keysOk ? "✓" : "✕",
+               keysOk ? theme::success() : theme::error(),
+               tr(keysOk ? "pipensx/onboarding/nw_check_prod_keys_ok"
+                         : "pipensx/onboarding/nw_check_prod_keys_missing"),
+               true);
+
+        return card;
     }
 
     void buildNativeSysmoduleStep() {
@@ -2763,23 +2841,23 @@ private:
         } else if (!nativeStatus_.bundledAvailable) {
             statusText = tr("pipensx/native_install/bundle_missing");
             statusCol = theme::error();
+        } else if (!nativeStatus_.prodKeysPresent) {
+            statusText = tr("pipensx/onboarding/nw_sysmod_prod_keys_missing");
+            statusCol = theme::error();
         } else {
             statusText = tr("pipensx/onboarding/nw_sysmod_not_installed");
             statusCol = theme::warning();
         }
         auto* statusBox = makeStatusBanner(statusText, statusCol);
-        statusBox->setMarginBottom(nativeState_.lowSystemRamWarning() ? 10 : 18);
+        statusBox->setMarginBottom(nativeStatusLoaded_ ? 10 : 18);
         left->addView(statusBox);
         registerAnim(statusBox, 0.20f, 0.84f, 0.0f, 14.0f);
 
-        if (nativeState_.lowSystemRamWarning()) {
-            auto* ramWarn = makeStatusBanner(
-                tr("pipensx/onboarding/nw_ram_warning",
-                   formatBytes(nativeState_.freeSystemRamBytes)),
-                theme::error());
-            ramWarn->setMarginBottom(14);
-            left->addView(ramWarn);
-            registerAnim(ramWarn, 0.24f, 0.88f, 0.0f, 14.0f);
+        if (nativeStatusLoaded_) {
+            auto* readinessCard = makeNativeReadinessCard();
+            readinessCard->setMarginBottom(14);
+            left->addView(readinessCard);
+            registerAnim(readinessCard, 0.24f, 0.88f, 0.0f, 14.0f);
         }
 
         auto* actions = new brls::Box(brls::Axis::COLUMN);
@@ -2803,6 +2881,7 @@ private:
             defaultFocus_ = nextBtn;
 
             if (!nativeStatus_.sleepDownloadsEnabled ||
+                !nativeStatus_.notificationsEnabled ||
                 !nativeStatus_.dnsMitmEnabled) {
                 auto* sleepBtn = new onboarding_detail::OnboardingPillButton(
                     tr("pipensx/onboarding/nw_btn_enable_sleep"),
@@ -2816,6 +2895,38 @@ private:
                 tr("pipensx/onboarding/back"), /*primary=*/false,
                 [this] { handleBack(); });
             actions->addView(backBtn);
+        } else if (!nativeStatus_.prodKeysPresent) {
+            auto* howBtn = new onboarding_detail::OnboardingPillButton(
+                tr("pipensx/onboarding/nw_btn_how_to_dump_keys"),
+                /*primary=*/true,
+                [] { showNativeProdKeysRequiredDialog(); });
+            howBtn->setMarginBottom(8);
+            actions->addView(howBtn);
+            defaultFocus_ = howBtn;
+
+            auto* recheckBtn = new onboarding_detail::OnboardingPillButton(
+                tr("pipensx/onboarding/nw_btn_recheck_prod_keys"),
+                /*primary=*/false,
+                [this] {
+                    triggerNativeSysmoduleInspect(/*force=*/true);
+                    showPage(kPageNativeSysmodule, 0, /*animate=*/false);
+                });
+            recheckBtn->setMarginBottom(8);
+            actions->addView(recheckBtn);
+
+            auto* row = new brls::Box(brls::Axis::ROW);
+            auto* skipBtn = new onboarding_detail::OnboardingPillButton(
+                tr("pipensx/onboarding/nw_skip_step"), /*primary=*/false,
+                [this] { showPage(kPageNativeEshop, 1, true); });
+            skipBtn->setGrow(1);
+            row->addView(skipBtn);
+
+            auto* backBtn = new onboarding_detail::OnboardingPillButton(
+                tr("pipensx/onboarding/back"), /*primary=*/false,
+                [this] { handleBack(); });
+            backBtn->setMarginLeft(10);
+            row->addView(backBtn);
+            actions->addView(row);
         } else {
             if (nativeStatus_.bundledAvailable) {
                 auto* installBtn = new onboarding_detail::OnboardingPillButton(
@@ -3069,20 +3180,46 @@ private:
     void rebootConsole() {
         if (!enableNativeBackgroundSetting())
             return;
-        stopAllTimersAndAnimations();
         markOnboardingSeen();
 #ifdef __SWITCH__
+        fsdevCommitDevice("sdmc");
+        // Tier 1: spsm (standard Horizon OS reboot; may return 0x615
+        // sm::OutOfSessions if another sysmodule holds the single spsm slot).
         Result rc = spsmInitialize();
         if (R_SUCCEEDED(rc)) {
+            stopAllTimersAndAnimations();
             rc = spsmShutdown(/*reboot=*/true);
             spsmExit();
         }
+        // Tier 2: bpc hardware reboot fallback.
         if (R_FAILED(rc)) {
-            char buf[96];
+            Result bpcRc = bpcInitialize();
+            if (R_SUCCEEDED(bpcRc)) {
+                stopAllTimersAndAnimations();
+                bpcRc = bpcRebootSystem();
+                bpcExit();
+            }
+            if (R_SUCCEEDED(bpcRc))
+                return;
+            rc = bpcRc;
+        }
+        // Tier 3: applet reboot request (available in title-override mode).
+        if (R_FAILED(rc) && isApplicationMode()) {
+            stopAllTimersAndAnimations();
+            Result appRc = appletRequestToReboot();
+            if (R_SUCCEEDED(appRc))
+                return;
+            rc = appRc;
+        }
+        if (R_FAILED(rc)) {
+            char buf[32];
             std::snprintf(buf, sizeof(buf), "0x%08x",
                           static_cast<unsigned>(rc));
-            brls::Application::notify(
-                tr("pipensx/onboarding/nw_reboot_failed", std::string(buf)));
+            auto* dlg = new brls::Dialog(
+                tr("pipensx/onboarding/nw_reboot_manual_body",
+                   std::string(buf)));
+            dlg->addButton(tr("pipensx/common/ok"), [] {});
+            dlg->open();
         }
 #else
         brls::Application::notify(tr("pipensx/onboarding/nw_reboot_pc_stub"));

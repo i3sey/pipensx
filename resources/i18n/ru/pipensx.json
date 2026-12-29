@@ -1700,7 +1700,10 @@
     "ram_unknown_body": "Не удалось определить объём свободной System RAM.\n\nНужно минимум: {}\n\nУстановка и автозапуск заблокированы, пока нельзя подтвердить запас System RAM.",
     "btn_enable_mem_mode": "Включить enable_mem_mode=1",
     "mem_mode_enabled_restart_body": "Параметр enable_mem_mode=1 записан в exosphere.ini (бэкап сохранён в exosphere.ini.bak; blank_prodinfo не тронут).\n\nПерезагрузите Switch и повторите установку сис-модуля — если ваша Atmosphère поддерживает enable_mem_mode, свободной System RAM станет на ~33 МБ больше.",
-    "mem_mode_enable_failed": "Не удалось обновить exosphere.ini."
+    "mem_mode_enable_failed": "Не удалось обновить exosphere.ini.",
+    "prod_keys_required_body": "Для нативной фоновой установки обязателен файл ключей sdmc:/switch/prod.keys.\n\nКак сдампить prod.keys:\n1. Перезагрузитесь в Hekate → Payloads → Lockpick_RCM\n2. Выберите Dump from SysNAND (или emuMMC) — файл сохранится в sdmc:/switch/prod.keys\n3. Вернитесь в прошивку, откройте pipensx и повторите попытку.",
+    "prod_keys_missing_short": "Нужен prod.keys",
+    "status_prod_keys_missing": "Нет /switch/prod.keys — сдампите через Lockpick_RCM"
   },
   "sysmods": {
     "title": "Сис-модули",
@@ -1997,7 +2000,24 @@
     "native_tradeoff_reboot_title": "Требуется перезагрузка",
     "native_tradeoff_reboot_desc": "После установки модуля нужно перезагрузить Switch. Настроить можно и позже во вкладке «Сис-модули».",
     "post_source_native_confirm": "Настроить",
-    "nw_btn_reboot_confirm": "Перезагрузить"
+    "nw_btn_reboot_confirm": "Перезагрузить",
+    "nw_check_hos_ok": "Прошивка HOS {} — поддерживается",
+    "nw_check_hos_old": "Прошивка HOS {} — требуется HOS 23.0.0+",
+    "nw_check_ram_ok": "System RAM: свободно {} (нужно {})",
+    "nw_check_ram_low": "Мало System RAM: свободно {} (нужно {} — отключите лишние сис-модули)",
+    "nw_check_ram_unknown": "Свободная System RAM будет проверена перед установкой",
+    "nw_check_ssl_installed": "SSL-патчи установлены для вашей прошивки",
+    "nw_check_ssl_ready": "SSL-патчи готовы для вашей прошивки",
+    "nw_check_ssl_generate": "SSL-патчи будут сгенерированы автоматически на консоли",
+    "nw_check_ssl_unavailable": "SSL-патчи недоступны для этой прошивки",
+    "nw_check_cfg_ready": "Файлы hosts и настройки Atmosphère уже настроены",
+    "nw_check_cfg_auto": "Файлы hosts и настройки Atmosphère настроятся автоматически (с .bak)",
+    "nw_reboot_manual_body": "Не удалось автоматически перезагрузить консоль ({}).\n\nУдерживайте кнопку POWER 3 секунды, выберите «Параметры питания» -> «Перезагрузить» и снова загрузитесь в CFW.",
+    "nw_check_prod_keys_ok": "Ключи консоли найдены (prod.keys)",
+    "nw_check_prod_keys_missing": "Нет /switch/prod.keys — сдампите через Lockpick_RCM",
+    "nw_sysmod_prod_keys_missing": "Сначала сдампите /switch/prod.keys через Lockpick_RCM",
+    "nw_btn_how_to_dump_keys": "Как сдампить prod.keys",
+    "nw_btn_recheck_prod_keys": "Проверить prod.keys снова"
   },
   "network": {
     "sync_clock_ntp": "Синхронизировать часы (NTP)",

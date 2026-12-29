@@ -1700,7 +1700,10 @@
     "ram_unknown_body": "현재 사용 가능한 System RAM을 확인할 수 없습니다.\n\n최소 필요: {}\n\nSystem RAM을 확인할 수 있을 때까지 설치와 자동 시작이 차단됩니다.",
     "btn_enable_mem_mode": "enable_mem_mode=1 켜기",
     "mem_mode_enabled_restart_body": "exosphere.ini에 enable_mem_mode=1을 저장했습니다 (백업: exosphere.ini.bak, blank_prodinfo 유지).\n\nSwitch를 재시작한 뒤 시스모듈 설치를 다시 시도하세요.",
-    "mem_mode_enable_failed": "exosphere.ini를 업데이트할 수 없습니다."
+    "mem_mode_enable_failed": "exosphere.ini를 업데이트할 수 없습니다.",
+    "prod_keys_required_body": "네이티브 백그라운드 설치에는 콘솔 키 파일(sdmc:/switch/prod.keys)이 필요합니다.\n\nprod.keys 덤프 방법:\n1. Hekate로 재부팅 후 Payloads → Lockpick_RCM 실행\n2. Dump from SysNAND(또는 emuMMC) 선택 — sdmc:/switch/prod.keys 생성\n3. CFW로 다시 부팅해 pipensx를 열고 다시 시도하세요.",
+    "prod_keys_missing_short": "prod.keys 필요",
+    "status_prod_keys_missing": "/switch/prod.keys 없음 — Lockpick_RCM으로 덤프하세요"
   },
   "sysmods": {
     "title": "시스모듈",
@@ -1997,7 +2000,24 @@
     "native_tradeoff_reboot_title": "재부팅 필요",
     "native_tradeoff_reboot_desc": "설치 후 Switch를 재부팅해야 합니다. 나중에 시스모듈 탭에서도 설정할 수 있습니다.",
     "post_source_native_confirm": "설정하기",
-    "nw_btn_reboot_confirm": "재부팅"
+    "nw_btn_reboot_confirm": "재부팅",
+    "nw_check_hos_ok": "펌웨어 HOS {} — 지원됨",
+    "nw_check_hos_old": "펌웨어 HOS {} — HOS 23.0.0+ 필요",
+    "nw_check_ram_ok": "System RAM: {} 여유 ({} 필요)",
+    "nw_check_ram_low": "System RAM 부족: {} 여유 ({} 필요 — 사용하지 않는 시스모듈 비활성화)",
+    "nw_check_ram_unknown": "설치 전에 System RAM을 확인합니다",
+    "nw_check_ssl_installed": "현재 펌웨어용 SSL 패치 설치됨",
+    "nw_check_ssl_ready": "현재 펌웨어용 SSL 패치 준비됨",
+    "nw_check_ssl_generate": "SSL 패치가 콘솔에서 자동 생성됩니다",
+    "nw_check_ssl_unavailable": "이 펌웨어에서는 SSL 패치를 사용할 수 없습니다",
+    "nw_check_cfg_ready": "Atmosphère hosts 및 설정이 이미 구성됨",
+    "nw_check_cfg_auto": "Atmosphère hosts 및 설정이 자동 구성됩니다 (.bak 백업 저장)",
+    "nw_reboot_manual_body": "자동 재부팅을 실행할 수 없습니다 ({}).\n\nPOWER 버튼을 3초간 누른 뒤 전원 옵션 -> 재시작을 선택하고 CFW로 다시 부팅하세요.",
+    "nw_check_prod_keys_ok": "콘솔 키 확인됨 (prod.keys)",
+    "nw_check_prod_keys_missing": "/switch/prod.keys 없음 — Lockpick_RCM으로 덤프하세요",
+    "nw_sysmod_prod_keys_missing": "먼저 Lockpick_RCM으로 /switch/prod.keys를 덤프하세요",
+    "nw_btn_how_to_dump_keys": "prod.keys 덤프 방법",
+    "nw_btn_recheck_prod_keys": "prod.keys 다시 확인"
   },
   "network": {
     "sync_clock_ntp": "시계 동기화 (NTP)",

@@ -790,45 +790,20 @@ private:
         });
     }
 
-    void enableExosphereMemModeAsync() {
-        if (busy_)
-            return;
-        busy_ = true;
-        progressLabel_->setText(tr("pipensx/native_install/working"));
-        progressLabel_->setVisibility(brls::Visibility::VISIBLE);
-        refreshControls();
-        auto job = job_;
-        brls::async([this, job] {
-            NativeInstallService svc;
-            bool needsReboot = false;
-            std::string err;
-            const bool ok = svc.enableExosphereMemMode(needsReboot, err);
-            brls::sync([this, job, ok, err = std::move(err)]() mutable {
-                if (!job->alive.load())
-                    return;
-                busy_ = false;
-                progressLabel_->setVisibility(brls::Visibility::GONE);
-                if (ok) {
-                    auto* info = new brls::Dialog(tr(
-                        "pipensx/native_install/mem_mode_enabled_restart_body"));
-                    info->addButton(tr("pipensx/common/ok"), [] {});
-                    info->open();
-                } else {
-                    brls::Application::notify(
-                        err.empty()
-                            ? tr("pipensx/native_install/mem_mode_enable_failed")
-                            : err);
-                }
-                reloadSingle();
-            });
-        });
-    }
-
     void onInstallClicked() {
         if (info_.bundledNative && !nativeHosAvailable(true)) return;
         if (busy_)
             return;
         if (info_.bundledNative) {
+            NativeInstallService svc;
+            const NativeSysmoduleInstallStatus latestSt =
+                svc.inspectInstallStatus();
+            info_.nativeInstall = latestSt;
+            if (!latestSt.prodKeysPresent) {
+                refreshControls();
+                showNativeProdKeysRequiredDialog();
+                return;
+            }
             const bool sameRunning = isSameNativeBinaryRunning(
                 info_.nativeInstall, info_.nativeLive);
             if (info_.running && !sameRunning) {
@@ -843,15 +818,9 @@ private:
             if (!ram.sufficient) {
                 memory_ = mem;
                 refreshControls();
-                auto job = job_;
                 showNativeRamBlockedDialog(
                     formatRamShort(ram.freeBytes),
                     formatRamShort(ram.requiredBytes),
-                    info_.nativeInstall.exosphereMemModeEnabled,
-                    [this, job] {
-                        if (job->alive.load())
-                            enableExosphereMemModeAsync();
-                    },
                     ram.checked);
                 return;
             }
@@ -896,6 +865,20 @@ private:
                 NativeInstallService svc;
                 const NativeSysmoduleInstallStatus st =
                     svc.inspectInstallStatus();
+                if (!st.prodKeysPresent) {
+                    brls::sync([this, job, st] {
+                        if (!job->alive.load())
+                            return;
+                        busy_ = false;
+                        info_.nativeInstall = st;
+                        progressLabel_->setVisibility(brls::Visibility::GONE);
+                        refreshControls();
+                        if (brls::View* fb = firstVisibleControl())
+                            brls::Application::giveFocus(fb);
+                        showNativeProdKeysRequiredDialog();
+                    });
+                    return;
+                }
                 NativeSysmoduleLiveStatus preLive{};
                 std::string preErr;
                 const bool liveReachable =
@@ -921,11 +904,6 @@ private:
                             showNativeRamBlockedDialog(
                                 formatRamShort(ram.freeBytes),
                                 formatRamShort(ram.requiredBytes),
-                                st.exosphereMemModeEnabled,
-                                [this, job] {
-                                    if (job->alive.load())
-                                        enableExosphereMemModeAsync();
-                                },
                                 ram.checked);
                         });
                         return;
@@ -1037,6 +1015,15 @@ private:
         const bool next = !info_.bootEnabled;
         if (next && info_.bundledNative) {
             if (!nativeHosAvailable(true)) return;
+            NativeInstallService svc;
+            const NativeSysmoduleInstallStatus latestSt =
+                svc.inspectInstallStatus();
+            info_.nativeInstall = latestSt;
+            if (!latestSt.prodKeysPresent) {
+                refreshControls();
+                showNativeProdKeysRequiredDialog();
+                return;
+            }
             const bool sameRunning = isSameNativeBinaryRunning(
                 info_.nativeInstall, info_.nativeLive);
             const SystemMemorySnapshot mem = manager_->queryMemory();
@@ -1046,15 +1033,9 @@ private:
             if (!ram.sufficient) {
                 memory_ = mem;
                 refreshControls();
-                auto job = job_;
                 showNativeRamBlockedDialog(
                     formatRamShort(ram.freeBytes),
                     formatRamShort(ram.requiredBytes),
-                    info_.nativeInstall.exosphereMemModeEnabled,
-                    [this, job] {
-                        if (job->alive.load())
-                            enableExosphereMemModeAsync();
-                    },
                     ram.checked);
                 return;
             }
@@ -1097,7 +1078,7 @@ private:
                 NativeInstallService svc;
                 const auto before = svc.inspectInstallStatus();
                 if (before.hostsConfigured && before.sleepDownloadsEnabled &&
-                    before.dnsMitmEnabled)
+                    before.notificationsEnabled && before.dnsMitmEnabled)
                     return;
                 bool needsReboot = false;
                 std::string cfgErr;

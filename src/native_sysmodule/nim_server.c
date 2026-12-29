@@ -74,6 +74,7 @@ typedef struct {
     uint32_t win_slow_calls;
     uint32_t consec_slow;
     bool in_stream;
+    bool log_errors;
     bool startup_grace;
     bool stalled;
     int slow_log_left;
@@ -83,6 +84,8 @@ typedef struct {
     mbedtls_ssl_context *ssl;
     NetBioCtx *nb;
     const TsConfig *cfg;
+    int32_t yield_override;
+    bool track_active;
     uint8_t stage[16384];
     size_t stage_len;
 } SslWriteCtx;
@@ -112,7 +115,7 @@ static int timed_net_send(void *ctx, const unsigned char *buf, size_t len) {
                 (unsigned long long)nb->send_calls,
                 (unsigned long long)nb->stream_bytes);
         return MBEDTLS_ERR_NET_SEND_FAILED;
-    } else if (nb->in_stream && r <= 0) {
+    } else if ((nb->in_stream || nb->log_errors) && r <= 0) {
         sys_log("[net-send-err] len=%zu r=%d errno=%d bytes=%llu calls=%llu\n",
                 len, r, saved_errno,
                 (unsigned long long)nb->stream_bytes,
@@ -131,11 +134,14 @@ static int timed_net_send(void *ctx, const unsigned char *buf, size_t len) {
                     (unsigned long long)nb->send_calls, nb->consec_slow);
         }
         if (nb->in_stream && !nb->stalled) {
-            // Only trip on a genuine >=4.5s freeze at start (nim SD flushes can pause ~2s).
-            if (dt_ms >= 4500 && nb->stream_bytes < 512 * 1024) {
+            // Do not reset on a single slow send that succeeded (r > 0): raw NCA
+            // streams on HOS lo0 routinely hit one ~4.9s TCPTV_PERSMIN wake-up
+            // when SO_SNDBUF first fills, then stream at full speed (>2 MB/s).
+            // Resetting on consec_slow == 1 causes a 44 KB/s Range-retry loop.
+            if (dt_ms >= 4500 && nb->consec_slow >= 3) {
                 nb->stalled = true;
-                sys_log("[lo-watchdog] initial persist stall (dt=%llums bytes=%llu calls=%llu), resetting socket\n",
-                        (unsigned long long)dt_ms,
+                sys_log("[lo-watchdog] repeated persist stall (dt=%llums consec=%u bytes=%llu calls=%llu), resetting socket\n",
+                        (unsigned long long)dt_ms, nb->consec_slow,
                         (unsigned long long)nb->stream_bytes,
                         (unsigned long long)nb->send_calls);
             } else if (dt_ms >= 250 && nb->consec_slow >= 16) {
@@ -206,17 +212,18 @@ static bool nca_ssl_write_cb(const uint8_t *data, size_t len, void *ctx) {
     if (wc->nb && wc->nb->stalled) return false;
     uint32_t chunk_sz = wc->cfg->tls_chunk;
     if (chunk_sz < 512 || chunk_sz > sizeof(wc->stage)) chunk_sz = 4096;
+    int32_t yld = wc->yield_override ? wc->yield_override : wc->cfg->yield_us;
 
     // Coalesce unaligned incoming slices so every TLS record is exact tls_chunk bytes.
     size_t pos = 0;
     while (pos < len) {
         if (wc->nb && wc->nb->stalled) return false;
         if (wc->stage_len == 0 && (len - pos) >= chunk_sz) {
-            if (!ssl_write_chunked(wc->ssl, wc->nb, data + pos, chunk_sz, chunk_sz,
-                                   wc->cfg->yield_us)) {
+            if (!ssl_write_chunked(wc->ssl, wc->nb, data + pos, chunk_sz, chunk_sz, yld)) {
                 return false;
             }
-            atomic_fetch_add_explicit(&g_active_bytes, chunk_sz, memory_order_relaxed);
+            if (wc->track_active)
+                atomic_fetch_add_explicit(&g_active_bytes, chunk_sz, memory_order_relaxed);
             pos += chunk_sz;
         } else {
             size_t need = chunk_sz - wc->stage_len;
@@ -225,11 +232,11 @@ static bool nca_ssl_write_cb(const uint8_t *data, size_t len, void *ctx) {
             wc->stage_len += take;
             pos += take;
             if (wc->stage_len == chunk_sz) {
-                if (!ssl_write_chunked(wc->ssl, wc->nb, wc->stage, chunk_sz, chunk_sz,
-                                       wc->cfg->yield_us)) {
+                if (!ssl_write_chunked(wc->ssl, wc->nb, wc->stage, chunk_sz, chunk_sz, yld)) {
                     return false;
                 }
-                atomic_fetch_add_explicit(&g_active_bytes, chunk_sz, memory_order_relaxed);
+                if (wc->track_active)
+                    atomic_fetch_add_explicit(&g_active_bytes, chunk_sz, memory_order_relaxed);
                 wc->stage_len = 0;
             }
         }
@@ -240,10 +247,12 @@ static bool nca_ssl_write_cb(const uint8_t *data, size_t len, void *ctx) {
 static bool nca_ssl_flush(SslWriteCtx *wc) {
     if (wc->stage_len == 0) return true;
     if (wc->nb && wc->nb->stalled) return false;
+    int32_t yld = wc->yield_override ? wc->yield_override : wc->cfg->yield_us;
     bool ok = ssl_write_chunked(wc->ssl, wc->nb, wc->stage, wc->stage_len,
-                                wc->cfg->tls_chunk, wc->cfg->yield_us);
+                                wc->cfg->tls_chunk, yld);
     if (ok) {
-        atomic_fetch_add_explicit(&g_active_bytes, wc->stage_len, memory_order_relaxed);
+        if (wc->track_active)
+            atomic_fetch_add_explicit(&g_active_bytes, wc->stage_len, memory_order_relaxed);
         wc->stage_len = 0;
     }
     return ok;
@@ -850,6 +859,169 @@ static void cnmt_response_cid(const TsConfig *cfg, const PkgSession *s, char cid
     }
 }
 
+static void serve_nca_stream(mbedtls_ssl_context *ssl, NetBioCtx *nb,
+                             const TsConfig *cfg, SessionSlot *slot,
+                             const char *tid, const char *cid,
+                             const char *sha256_opt, const char *range_hdr,
+                             bool is_head, bool is_control) {
+    const PkgPfsEntry *ent = pkg_find_cid(&slot->sess, cid);
+    PkgNcaMeta meta;
+    if (!ent) {
+        sys_log("[nim] CID %s missing from package tid=%s (entries=%u)\n",
+                cid, tid, slot->sess.entry_count);
+        send_http_resp(ssl, 404, "Not Found", "text/plain", NULL, NULL, 0, is_head);
+        return;
+    }
+    if (!pkg_prepare_nca(&slot->sess, cfg, ent, &meta)) {
+        sys_log("[nim] CID %s prepare failed in tid=%s\n", cid, tid);
+        send_http_resp(ssl, 404, "Not Found", "text/plain", NULL, NULL, 0, is_head);
+        return;
+    }
+
+    uint64_t ra = 0, rb = meta.total_size - 1;
+    bool is_range = false;
+    if (range_hdr[0]) {
+        if (!parse_range_hdr(range_hdr, meta.total_size, &ra, &rb)) {
+            char cr[96];
+            snprintf(cr, sizeof(cr), "Content-Range: bytes */%llu\r\n",
+                     (unsigned long long)meta.total_size);
+            pkg_free_nca_meta(&meta);
+            send_http_resp(ssl, 416, "Range Not Satisfiable", "text/plain",
+                           cr, NULL, 0, is_head);
+            return;
+        }
+        is_range = true;
+    }
+
+    uint64_t send_len = rb - ra + 1;
+    char extra[512];
+    size_t epos = 0;
+    if (is_range) {
+        epos += (size_t)snprintf(
+            extra + epos, sizeof(extra) - epos,
+            "Accept-Ranges: bytes\r\n"
+            "Content-Range: bytes %llu-%llu/%llu\r\n"
+            "ETag: \"%s\"\r\n"
+            "X-Nintendo-Content-ID: %s\r\n",
+            (unsigned long long)ra, (unsigned long long)rb,
+            (unsigned long long)meta.total_size, cid, cid);
+    } else {
+        epos += (size_t)snprintf(
+            extra + epos, sizeof(extra) - epos,
+            "Accept-Ranges: bytes\r\n"
+            "ETag: \"%s\"\r\n"
+            "X-Nintendo-Content-ID: %s\r\n",
+            cid, cid);
+    }
+    if (sha256_opt && sha256_opt[0] && epos + 100 < sizeof(extra)) {
+        epos += (size_t)snprintf(extra + epos, sizeof(extra) - epos,
+                 "X-Nintendo-Content-Hash: %s\r\n", sha256_opt);
+    }
+    if (is_control && epos + 48 < sizeof(extra)) {
+        epos += (size_t)snprintf(extra + epos, sizeof(extra) - epos,
+                 "X-Nintendo-Title-Version: %u\r\n", slot->sess.title.version);
+    }
+
+    if (is_range) {
+        send_http_resp(ssl, 206, "Partial Content", "application/octet-stream",
+                       extra, NULL, (size_t)send_len, true);
+    } else {
+        send_http_resp(ssl, 200, "OK", "application/octet-stream",
+                       extra, NULL, (size_t)send_len, true);
+    }
+
+    if (!is_head) {
+        // Control NCA downloads (/c1/a/d/) are small (~1 MiB) and read by ns
+        // with a smaller receive window: disable lo-watchdog (which would reset
+        // the socket at ~256 KiB), keep 15s SO_SNDTIMEO, reduce SO_SNDBUF, and
+        // yield per chunk so ns drains concurrently without hitting TCP persist.
+        if (is_control) {
+            int ctrl_sb = 65536;
+            setsockopt(nb->net->fd, SOL_SOCKET, SO_SNDBUF, &ctrl_sb, sizeof(ctrl_sb));
+        } else {
+            // Keep SO_SNDTIMEO above FreeBSD/HOS TCPTV_PERSMIN (~5s) so a single
+            // initial persist probe recovers instead of aborting the stream.
+            struct timeval tv_stream_tx = { .tv_sec = 8, .tv_usec = 0 };
+            setsockopt(nb->net->fd, SOL_SOCKET, SO_SNDTIMEO, &tv_stream_tx, sizeof(tv_stream_tx));
+        }
+
+        nb->send_ticks = 0;
+        nb->send_calls = 0;
+        nb->send_slow = 0;
+        nb->stream_bytes = 0;
+        nb->win_start_tick = armGetSystemTick();
+        nb->win_start_bytes = 0;
+        nb->win_slow_calls = 0;
+        nb->consec_slow = 0;
+        nb->in_stream = !is_control;
+        nb->log_errors = true;
+        nb->startup_grace = false;
+        nb->stalled = false;
+        nb->slow_log_left = 12;
+        sys_log("[nim] streaming%s tid=%s cid=%s (%llu..%llu / %llu, %s) tls_chunk=%u sndbuf=%d yield=%d prio=%d\n",
+                is_control ? "-ctrl" : "",
+                tid, cid, (unsigned long long)ra, (unsigned long long)rb,
+                (unsigned long long)meta.total_size,
+                meta.is_ncz ? "NCZ" : "NCA",
+                cfg->tls_chunk, is_control ? 65536 : cfg->sndbuf,
+                is_control ? -1 : cfg->yield_us, cfg->worker_prio);
+        SslWriteCtx *wctx = (SslWriteCtx *)calloc(1, sizeof(SslWriteCtx));
+        bool ok = false;
+        if (wctx) {
+            wctx->ssl = ssl;
+            wctx->nb = nb;
+            wctx->cfg = cfg;
+            wctx->yield_override = is_control ? -1 : 0;
+            wctx->track_active = !is_control;
+            if (!is_control) {
+                mutexLock(&g_stat_mutex);
+                g_active_streams++;
+                snprintf(g_active_tid, sizeof(g_active_tid), "%s", tid);
+                atomic_store_explicit(&g_active_bytes, ra, memory_order_relaxed);
+                g_active_total = meta.total_size;
+                mutexUnlock(&g_stat_mutex);
+                sys_log_set_streaming(true);
+            }
+            if (meta.is_ncz) {
+                mutexLock(&g_ncz_mutex);
+                ts_set_ncz_streaming(true);
+            }
+            ok = pkg_stream_nca(&slot->sess, cfg, &meta, ra, rb, nca_ssl_write_cb, wctx);
+            if (ok) ok = nca_ssl_flush(wctx);
+            if (meta.is_ncz) {
+                ts_set_ncz_streaming(false);
+                mutexUnlock(&g_ncz_mutex);
+            }
+            if (!is_control) {
+                sys_log_set_streaming(false);
+                mutexLock(&g_stat_mutex);
+                if (g_active_streams > 0) g_active_streams--;
+                if (g_active_streams == 0) {
+                    g_active_tid[0] = '\0';
+                    atomic_store_explicit(&g_active_bytes, 0, memory_order_relaxed);
+                    g_active_total = 0;
+                }
+                mutexUnlock(&g_stat_mutex);
+            }
+            free(wctx);
+        }
+        nb->in_stream = false;
+        nb->log_errors = false;
+        nb->startup_grace = false;
+        if (!is_control) {
+            struct timeval tv_def_tx = { .tv_sec = 15, .tv_usec = 0 };
+            setsockopt(nb->net->fd, SOL_SOCKET, SO_SNDTIMEO, &tv_def_tx, sizeof(tv_def_tx));
+        }
+        sys_log("[nim] stream%s %s done=%d net_send=%llums calls=%llu slow=%llu\n",
+                is_control ? "-ctrl" : "", cid, (int)ok,
+                (unsigned long long)(armTicksToNs(nb->send_ticks) / 1000000ULL),
+                (unsigned long long)nb->send_calls,
+                (unsigned long long)nb->send_slow);
+    }
+
+    pkg_free_nca_meta(&meta);
+}
+
 static void handle_request(mbedtls_ssl_context *ssl, NetBioCtx *nb, const TsConfig *cfg,
                            const char *method, const char *raw_path,
                            const char *range_hdr, const char *body) {
@@ -904,7 +1076,6 @@ static void handle_request(mbedtls_ssl_context *ssl, NetBioCtx *nb, const TsConf
         return;
     }
     if (strcmp(path, "/pipensx/reload") == 0) {
-        ts_dns_clear_cache();
         ts_reload_tasks_file(true);
         TsConfig fresh;
         ts_config_load(&fresh);
@@ -1051,6 +1222,49 @@ static void handle_request(mbedtls_ssl_context *ssl, NetBioCtx *nb, const TsConf
         return;
     }
 
+    // 5b. pegasus (HOS 20.0.0+ / 23.0.0+): /v1/apps/<tid>/recommend-versions,
+    // /v1/versionlist, /v1/ratinglist
+    if (strncmp(path, "/v1/apps/", 9) == 0 && is_hex16(path + 9) &&
+        strcmp(path + 25, "/recommend-versions") == 0) {
+        char tid[17] = {0};
+        memcpy(tid, path + 9, 16);
+        TsTitleEntry app, patch;
+        bool has_app = false, has_patch = false;
+        char out[512];
+        size_t pos = (size_t)snprintf(out, sizeof(out), "{\"recommendVersions\":[");
+        if (ts_find_family(cfg, tid, &app, &has_app, &patch, &has_patch)) {
+            if (has_app) {
+                pos += (size_t)snprintf(
+                    out + pos, sizeof(out) - pos,
+                    "{\"cnmtId\":\"%s\",\"cnmtType\":\"Application\",\"recommendVersion\":%u}",
+                    app.title_id, app.version);
+            }
+            if (has_patch) {
+                if (has_app) pos += (size_t)snprintf(out + pos, sizeof(out) - pos, ",");
+                pos += (size_t)snprintf(
+                    out + pos, sizeof(out) - pos,
+                    "{\"cnmtId\":\"%s\",\"cnmtType\":\"Patch\",\"recommendVersion\":%u}",
+                    patch.title_id, patch.version);
+            }
+        }
+        snprintf(out + pos, sizeof(out) - pos, "]}");
+        sys_log("[pegasus] %s -> %s\n", tid, out);
+        send_json(ssl, 200, out, is_head);
+        return;
+    }
+    if (strcmp(path, "/v1/versionlist") == 0) {
+        send_json(ssl, 200,
+                  "{\"lastModified\":1700000000,\"cnmts\":[],\"formatVersion\":2}",
+                  is_head);
+        return;
+    }
+    if (strcmp(path, "/v1/ratinglist") == 0) {
+        send_json(ssl, 200,
+                  "{\"fv\":1,\"lm\":1700000000,\"apps\":[]}",
+                  is_head);
+        return;
+    }
+
     // 6. atum: /c[12]/t/a/<tid>/<ver> (Base Application OR Patch)
     if ((strncmp(path, "/c1/t/a/", 8) == 0 || strncmp(path, "/c2/t/a/", 8) == 0) &&
         is_hex16(path + 8) && path[24] == '/') {
@@ -1114,6 +1328,48 @@ static void handle_request(mbedtls_ssl_context *ssl, NetBioCtx *nb, const TsConf
         return;
     }
 
+    // 7b. atum: /c[12]/a/d/<tid> or /c[12]/a/d/<tid>/<ver> (Control NCA: icon + name)
+    if ((strncmp(path, "/c1/a/d/", 8) == 0 || strncmp(path, "/c2/a/d/", 8) == 0) &&
+        is_hex16(path + 8) && (path[24] == '\0' || path[24] == '/')) {
+        char tid[17] = {0};
+        memcpy(tid, path + 8, 16);
+        uint32_t req_ver = (path[24] == '/') ? (uint32_t)strtoul(path + 25, NULL, 10) : 0;
+
+        SessionSlot *slot = NULL;
+        if (req_ver > 0) {
+            uint64_t tid_val = strtoull(tid, NULL, 16);
+            if ((tid_val & 0xFFFULL) == 0) {
+                char patch_tid[17];
+                snprintf(patch_tid, sizeof(patch_tid), "%016llx",
+                         (unsigned long long)(tid_val | 0x800ULL));
+                SessionSlot *pslot = acquire_session(cfg, patch_tid);
+                if (pslot) {
+                    if (pslot->sess.control_cid[0]) {
+                        slot = pslot;
+                    } else {
+                        release_session(pslot);
+                    }
+                }
+            }
+        }
+        if (!slot) slot = acquire_session(cfg, tid);
+        if (!slot || !slot->sess.control_cid[0]) {
+            sys_log("[atum-ctrl] %s tid=%s ver=%u: no control NCA\n",
+                    method, tid, req_ver);
+            if (slot) release_session(slot);
+            send_http_resp(ssl, 404, "Not Found", "text/plain", NULL, NULL, 0, is_head);
+            return;
+        }
+        sys_log("[atum-ctrl] %s tid=%s req_ver=%u title_ver=%u -> cid=%s sha=%.16s..\n",
+                method, tid, req_ver, slot->sess.title.version,
+                slot->sess.control_cid, slot->sess.control_sha256);
+        serve_nca_stream(ssl, nb, cfg, slot, slot->sess.title.title_id,
+                         slot->sess.control_cid, slot->sess.control_sha256,
+                         range_hdr, is_head, true);
+        release_session(slot);
+        return;
+    }
+
     // 8. atum: /c[12]/<tid>/c/c/<cid>/d -> 404 (forces SHA-256 verification from CNMT)
     if ((strncmp(path, "/c1/", 4) == 0 || strncmp(path, "/c2/", 4) == 0) &&
         is_hex16(path + 4) && strncmp(path + 20, "/c/c/", 5) == 0 &&
@@ -1135,129 +1391,12 @@ static void handle_request(mbedtls_ssl_context *ssl, NetBioCtx *nb, const TsConf
             send_http_resp(ssl, 404, "Not Found", "text/plain", NULL, NULL, 0, is_head);
             return;
         }
-        const PkgPfsEntry *ent = pkg_find_cid(&slot->sess, cid);
-        PkgNcaMeta meta;
-        if (!ent) {
-            sys_log("[nim] CID %s missing from package tid=%s (entries=%u)\n",
-                    cid, tid, slot->sess.entry_count);
-            release_session(slot);
-            send_http_resp(ssl, 404, "Not Found", "text/plain", NULL, NULL, 0, is_head);
-            return;
-        }
-        if (!pkg_prepare_nca(&slot->sess, cfg, ent, &meta)) {
-            sys_log("[nim] CID %s prepare failed in tid=%s\n", cid, tid);
-            release_session(slot);
-            send_http_resp(ssl, 404, "Not Found", "text/plain", NULL, NULL, 0, is_head);
-            return;
-        }
-
-        uint64_t ra = 0, rb = meta.total_size - 1;
-        bool is_range = false;
-        if (range_hdr[0]) {
-            if (!parse_range_hdr(range_hdr, meta.total_size, &ra, &rb)) {
-                char cr[96];
-                snprintf(cr, sizeof(cr), "Content-Range: bytes */%llu\r\n",
-                         (unsigned long long)meta.total_size);
-                pkg_free_nca_meta(&meta);
-                release_session(slot);
-                send_http_resp(ssl, 416, "Range Not Satisfiable", "text/plain",
-                               cr, NULL, 0, is_head);
-                return;
-            }
-            is_range = true;
-        }
-
-        uint64_t send_len = rb - ra + 1;
-        char extra[384];
-        if (is_range) {
-            snprintf(extra, sizeof(extra),
-                     "Accept-Ranges: bytes\r\n"
-                     "Content-Range: bytes %llu-%llu/%llu\r\n"
-                     "X-Nintendo-Content-ID: %s\r\n",
-                     (unsigned long long)ra, (unsigned long long)rb,
-                     (unsigned long long)meta.total_size, cid);
-            send_http_resp(ssl, 206, "Partial Content", "application/octet-stream",
-                           extra, NULL, (size_t)send_len, true);
-        } else {
-            snprintf(extra, sizeof(extra),
-                     "Accept-Ranges: bytes\r\n"
-                     "X-Nintendo-Content-ID: %s\r\n",
-                     cid);
-            send_http_resp(ssl, 200, "OK", "application/octet-stream",
-                           extra, NULL, (size_t)send_len, true);
-        }
-
-        if (!is_head) {
-            struct timeval tv_stream_tx = { .tv_sec = 5, .tv_usec = 0 };
-            setsockopt(nb->net->fd, SOL_SOCKET, SO_SNDTIMEO, &tv_stream_tx, sizeof(tv_stream_tx));
-
-            nb->send_ticks = 0;
-            nb->send_calls = 0;
-            nb->send_slow = 0;
-            nb->stream_bytes = 0;
-            nb->win_start_tick = armGetSystemTick();
-            nb->win_start_bytes = 0;
-            nb->win_slow_calls = 0;
-            nb->consec_slow = 0;
-            nb->in_stream = true;
-            nb->startup_grace = false;
-            nb->stalled = false;
-            nb->slow_log_left = 12;
-            sys_log("[nim] streaming tid=%s cid=%s (%llu..%llu / %llu, %s) tls_chunk=%u sndbuf=%d yield=%d prio=%d\n",
-                    tid, cid, (unsigned long long)ra, (unsigned long long)rb,
-                    (unsigned long long)meta.total_size,
-                    meta.is_ncz ? "NCZ" : "NCA",
-                    cfg->tls_chunk, cfg->sndbuf, cfg->yield_us, cfg->worker_prio);
-            SslWriteCtx *wctx = (SslWriteCtx *)calloc(1, sizeof(SslWriteCtx));
-            bool ok = false;
-            if (wctx) {
-                wctx->ssl = ssl;
-                wctx->nb = nb;
-                wctx->cfg = cfg;
-                mutexLock(&g_stat_mutex);
-                g_active_streams++;
-                snprintf(g_active_tid, sizeof(g_active_tid), "%s", tid);
-                atomic_store_explicit(&g_active_bytes, ra, memory_order_relaxed);
-                g_active_total = meta.total_size;
-                mutexUnlock(&g_stat_mutex);
-                sys_log_set_streaming(true);
-                if (meta.is_ncz) {
-                    mutexLock(&g_ncz_mutex);
-                    ts_set_ncz_streaming(true);
-                }
-                ok = pkg_stream_nca(&slot->sess, cfg, &meta, ra, rb, nca_ssl_write_cb, wctx);
-                if (ok) ok = nca_ssl_flush(wctx);
-                if (meta.is_ncz) {
-                    ts_set_ncz_streaming(false);
-                    mutexUnlock(&g_ncz_mutex);
-                }
-                sys_log_set_streaming(false);
-                mutexLock(&g_stat_mutex);
-                if (g_active_streams > 0) g_active_streams--;
-                if (g_active_streams == 0) {
-                    g_active_tid[0] = '\0';
-                    atomic_store_explicit(&g_active_bytes, 0, memory_order_relaxed);
-                    g_active_total = 0;
-                }
-                mutexUnlock(&g_stat_mutex);
-                free(wctx);
-            }
-            nb->in_stream = false;
-            nb->startup_grace = false;
-            struct timeval tv_def_tx = { .tv_sec = 15, .tv_usec = 0 };
-            setsockopt(nb->net->fd, SOL_SOCKET, SO_SNDTIMEO, &tv_def_tx, sizeof(tv_def_tx));
-            sys_log("[nim] stream %s done=%d net_send=%llums calls=%llu slow=%llu\n",
-                    cid, (int)ok,
-                    (unsigned long long)(armTicksToNs(nb->send_ticks) / 1000000ULL),
-                    (unsigned long long)nb->send_calls,
-                    (unsigned long long)nb->send_slow);
-        }
-
-        pkg_free_nca_meta(&meta);
+        serve_nca_stream(ssl, nb, cfg, slot, tid, cid, NULL, range_hdr, is_head, false);
         release_session(slot);
         return;
     }
 
+    sys_log("[nim] 404 unhandled: %s %s\n", method, path);
     send_http_resp(ssl, 404, "Not Found", "text/plain", NULL, NULL, 0, is_head);
 }
 
@@ -1359,6 +1498,11 @@ static void serve_client(mbedtls_net_context *client_fd, mbedtls_ssl_config *con
         if (!logged_c2_req && strstr(req_buf, "GET /c2/")) {
             logged_c2_req = true;
             sys_log("[nim-req-c2] %.400s\n", req_buf);
+        }
+        static bool logged_ctrl_req = false;
+        if (!logged_ctrl_req && (strstr(req_buf, "GET /c1/a/d/") || strstr(req_buf, "GET /c2/a/d/"))) {
+            logged_ctrl_req = true;
+            sys_log("[nim-req-ctrl] %.400s\n", req_buf);
         }
 
         size_t hdr_len = (size_t)(hdr_end - req_buf) + 4;

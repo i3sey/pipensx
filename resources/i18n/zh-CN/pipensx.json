@@ -1700,7 +1700,10 @@
     "ram_unknown_body": "当前无法读取可用的 System RAM。\n\n最低需要：{}\n\n在确认可用 System RAM 之前，安装和自动启动已被阻止。",
     "btn_enable_mem_mode": "开启 enable_mem_mode=1",
     "mem_mode_enabled_restart_body": "已将 enable_mem_mode=1 写入 exosphere.ini（备份位于 exosphere.ini.bak，blank_prodinfo 保持不变）。\n\n请重启 Switch 后再次尝试安装系统模块。",
-    "mem_mode_enable_failed": "无法更新 exosphere.ini。"
+    "mem_mode_enable_failed": "无法更新 exosphere.ini。",
+    "prod_keys_required_body": "原生后台安装需要主机密钥文件（sdmc:/switch/prod.keys）。\n\n如何导出 prod.keys：\n1. 重启进入 Hekate，打开 Payloads → Lockpick_RCM\n2. 选择 Dump from SysNAND（或 emuMMC），生成 sdmc:/switch/prod.keys\n3. 返回系统，重新打开 pipensx 后重试。",
+    "prod_keys_missing_short": "需要 prod.keys",
+    "status_prod_keys_missing": "缺少 /switch/prod.keys — 请使用 Lockpick_RCM 导出"
   },
   "sysmods": {
     "title": "系统模块",
@@ -1997,7 +2000,24 @@
     "native_tradeoff_reboot_title": "需要重启主机",
     "native_tradeoff_reboot_desc": "安装模块后需重启 Switch 才能生效，也可以稍后在“系统模块”中开启。",
     "post_source_native_confirm": "立即配置",
-    "nw_btn_reboot_confirm": "立即重启"
+    "nw_btn_reboot_confirm": "立即重启",
+    "nw_check_hos_ok": "系统版本 HOS {} — 已支持",
+    "nw_check_hos_old": "系统版本 HOS {} — 需要 HOS 23.0.0+",
+    "nw_check_ram_ok": "系统内存：可用 {}（需要 {}）",
+    "nw_check_ram_low": "系统内存不足：可用 {}（需要 {} — 请关闭未使用的系统模块）",
+    "nw_check_ram_unknown": "安装前将自动检查可用系统内存",
+    "nw_check_ssl_installed": "已为当前系统安装 SSL 补丁",
+    "nw_check_ssl_ready": "已为当前系统准备好 SSL 补丁",
+    "nw_check_ssl_generate": "将在主机上自动生成 SSL 补丁",
+    "nw_check_ssl_unavailable": "当前系统暂无可用的 SSL 补丁",
+    "nw_check_cfg_ready": "Atmosphère hosts 与系统设置已配置完成",
+    "nw_check_cfg_auto": "将自动配置 Atmosphère hosts 与设置（保留 .bak 备份）",
+    "nw_reboot_manual_body": "无法自动触发重启（{}）。\n\n请长按电源键 3 秒，选择「电源选项」->「重新启动」，然后重新进入 CFW。",
+    "nw_check_prod_keys_ok": "已找到主机密钥（prod.keys）",
+    "nw_check_prod_keys_missing": "缺少 /switch/prod.keys — 请使用 Lockpick_RCM 导出",
+    "nw_sysmod_prod_keys_missing": "请先通过 Lockpick_RCM 导出 /switch/prod.keys",
+    "nw_btn_how_to_dump_keys": "如何导出 prod.keys",
+    "nw_btn_recheck_prod_keys": "重新检查 prod.keys"
   },
   "network": {
     "sync_clock_ntp": "同步时钟 (NTP)",

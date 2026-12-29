@@ -2257,7 +2257,7 @@ bool CatalogService::fetchLatest(CatalogSnapshot& snapshot,
                                  std::string& error,
                                  const std::string& sourceUrl,
                                  const std::atomic<bool>* cancelled,
-                                 ProgressCallback progress) {
+                                 ProgressCallback progress) try {
     snapshot = {};
     if (!fetchLatest(snapshot.entries, error, sourceUrl, cancelled, progress))
         return false;
@@ -2272,6 +2272,16 @@ bool CatalogService::fetchLatest(CatalogSnapshot& snapshot,
         return false;
     }
     return true;
+} catch (const std::bad_alloc&) {
+    snapshot = {};
+    error = "Not enough memory to refresh catalog (open full pipensx from HOME).";
+    log_msg("[catalog] fetchLatest aborted: std::bad_alloc\n");
+    return false;
+} catch (const std::exception& e) {
+    snapshot = {};
+    error = e.what();
+    log_msg("[catalog] fetchLatest exception: %s\n", e.what());
+    return false;
 }
 
 bool CatalogService::snapshotFromCache() const {

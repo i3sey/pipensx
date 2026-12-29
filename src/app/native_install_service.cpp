@@ -270,7 +270,10 @@ bool ipsDirectoryNeedsUpdate(const std::string& srcDir,
 }
 
 bool copyIpsDirectory(const std::string& srcDir, const std::string& dstDir,
-                      bool& anyChanged, std::string& error) {
+                      const std::string& dstRelPrefix,
+                      bool& anyChanged,
+                      std::vector<std::string>& installedRelPaths,
+                      std::string& error) {
     DIR* dir = opendir(srcDir.c_str());
     if (!dir)
         return true; // Optional on PC / custom builds.
@@ -292,12 +295,159 @@ bool copyIpsDirectory(const std::string& srcDir, const std::string& dstDir,
             closedir(dir);
             return false;
         }
+        installedRelPaths.push_back(dstRelPrefix + "/" + name);
         if (changed)
             anyChanged = true;
     }
     closedir(dir);
     return true;
 }
+
+std::string findIpsFileForBuildId(const std::string& dirPath,
+                                  const std::string& buildId,
+                                  std::string* matchedFilenameOut = nullptr) {
+    if (buildId.empty())
+        return {};
+    const std::string directName = buildId + ".ips";
+    const std::string directPath = dirPath + "/" + directName;
+    if (fileExists(directPath)) {
+        if (matchedFilenameOut)
+            *matchedFilenameOut = directName;
+        return directPath;
+    }
+    const std::string padded = padSslBuildId64(buildId);
+    if (padded != buildId) {
+        const std::string paddedName = padded + ".ips";
+        const std::string paddedPath = dirPath + "/" + paddedName;
+        if (fileExists(paddedPath)) {
+            if (matchedFilenameOut)
+                *matchedFilenameOut = paddedName;
+            return paddedPath;
+        }
+    }
+    return {};
+}
+
+bool writeBytesIfChanged(const std::string& dst,
+                         const std::vector<uint8_t>& bytes,
+                         bool& changed,
+                         std::string& error) {
+    changed = false;
+    std::string existing;
+    if (readFileAll(dst, existing) &&
+        existing.size() == bytes.size() &&
+        std::memcmp(existing.data(), bytes.data(), bytes.size()) == 0) {
+        return true;
+    }
+    if (!writeFileAtomic(dst, bytes.data(), bytes.size(), error))
+        return false;
+    changed = true;
+    return true;
+}
+
+void removeDirectoryFiles(const std::string& dirPath) {
+    DIR* dir = opendir(dirPath.c_str());
+    if (!dir)
+        return;
+    std::vector<std::string> entries;
+    while (dirent* ent = readdir(dir)) {
+        const std::string name = ent->d_name;
+        if (name == "." || name == "..")
+            continue;
+        entries.push_back(dirPath + "/" + name);
+    }
+    closedir(dir);
+    for (const auto& path : entries)
+        unlink(path.c_str());
+    rmdir(dirPath.c_str());
+}
+
+bool dnsMitmPatternMatches(const std::string& pattern, const std::string& host) {
+    // Atmosphère dns_mitm wildcard matcher:
+    // '*' matches 0+ chars (including '.'); '%' matches 1+ non-'.' chars.
+    const size_t plen = pattern.size();
+    const size_t hlen = host.size();
+    std::vector<uint8_t> dp((plen + 1) * (hlen + 1), 0);
+    auto at = [&](size_t i, size_t j) -> uint8_t& {
+        return dp[i * (hlen + 1) + j];
+    };
+    at(0, 0) = 1;
+    for (size_t i = 1; i <= plen; ++i) {
+        if (pattern[i - 1] == '*')
+            at(i, 0) = at(i - 1, 0);
+    }
+    for (size_t i = 1; i <= plen; ++i) {
+        const char pc = static_cast<char>(
+            std::tolower(static_cast<unsigned char>(pattern[i - 1])));
+        for (size_t j = 1; j <= hlen; ++j) {
+            const char hc = static_cast<char>(
+                std::tolower(static_cast<unsigned char>(host[j - 1])));
+            if (pc == '*') {
+                at(i, j) = (at(i - 1, j) || at(i, j - 1)) ? 1 : 0;
+            } else if (pc == '%') {
+                if (hc != '.') {
+                    at(i, j) = (at(i - 1, j - 1) || at(i, j - 1)) ? 1 : 0;
+                }
+            } else if (pc == hc) {
+                at(i, j) = at(i - 1, j - 1);
+            }
+        }
+    }
+    return at(plen, hlen) != 0;
+}
+
+std::string simulateDnsMitmResolve(const std::string& hostsContent,
+                                   const std::string& queryHost) {
+    // Atmosphère dns_mitm prepends parsed entries via emplace(begin), so the
+    // LAST matching entry in the hosts file wins.
+    std::string resolved;
+    std::istringstream in(hostsContent);
+    std::string line;
+    while (std::getline(in, line)) {
+        const size_t hash = line.find('#');
+        if (hash != std::string::npos)
+            line.erase(hash);
+        const std::string trimmed = trimAscii(line);
+        if (trimmed.empty())
+            continue;
+        std::istringstream ls(trimmed);
+        std::string ip;
+        std::string pattern;
+        if (!(ls >> ip >> pattern))
+            continue;
+        if (dnsMitmPatternMatches(pattern, queryHost))
+            resolved = ip;
+    }
+    return resolved;
+}
+
+constexpr const char* kRequiredNimProbeHosts[] = {
+    "receive-lp1.dg.srv.nintendo.net",
+    "receive-lp1.er.srv.nintendo.net",
+    "realtime-receive-lp1.dg.srv.nintendo.net",
+    "atum.hac.lp1.d4c.nintendo.net",
+    "atum-4ff.hac.lp1.d4c.nintendo.net",
+    "atum-eda.hac.lp1.d4c.nintendo.net",
+    "atum-5a8.hac.lp1.d4c.nintendo.net",
+    "atum-f03.hac.lp1.d4c.nintendo.net",
+    "atumn.hac.lp1.d4c.nintendo.net",
+    "aqua.hac.lp1.d4c.nintendo.net",
+    "veer.hac.lp1.d4c.nintendo.net",
+    "superfly.hac.lp1.d4c.nintendo.net",
+    "sun.hac.lp1.d4c.nintendo.net",
+    "tagaya.hac.lp1.eshop.nintendo.net",
+    "pushmo.hac.lp1.eshop.nintendo.net",
+    "pegasus.hac.lp1.pegasus.srv.nintendo.net",
+    "dragons.hac.lp1.dragons.nintendo.net",
+    "dragonst.hac.lp1.dragons.nintendo.net",
+    "tigers.hac.lp1.dragons.nintendo.net",
+    "dauth-lp1.ndas.srv.nintendo.net",
+    "dcert-lp1.ndas.srv.nintendo.net",
+    "aauth-lp1.ndas.srv.nintendo.net",
+    "bvc-hac-lp1.cdn.nintendo.net",
+    "ctest.cdn.nintendo.net",
+    "api.hac.lp1.ctest.srv.nintendo.net",
+};
 
 size_t writeBody(char* data, size_t size, size_t count, void* user) {
     auto* body = static_cast<std::string*>(user);
@@ -493,17 +643,16 @@ std::string mergeTorrserverConfig(const std::string& existingContent,
 }
 
 bool hostsContentHasNimRedirect(const std::string& content) {
-    std::istringstream in(content);
-    std::string line;
-    while (std::getline(in, line)) {
-        const std::string trimmed = trimAscii(line);
-        if (trimmed.empty() || trimmed[0] == '#')
-            continue;
-        if (trimmed.find("127.0.0.1") != std::string::npos &&
-            trimmed.find("atum.hac.lp1.d4c.nintendo.net") != std::string::npos)
-            return true;
+    return simulateDnsMitmResolve(content, "atum.hac.lp1.d4c.nintendo.net") ==
+           "127.0.0.1";
+}
+
+bool simulateDnsMitmResolvesAllNimDomains(const std::string& hostsContent) {
+    for (const char* host : kRequiredNimProbeHosts) {
+        if (simulateDnsMitmResolve(hostsContent, host) != "127.0.0.1")
+            return false;
     }
-    return false;
+    return true;
 }
 
 namespace {
@@ -534,6 +683,13 @@ constexpr BgtcSetting kFactoryBgtcSettings[] = {
     {"minimum_interval_save", "u32!0x15180"},
     {"battery_threshold_save", "u32!0x14"},
     {"battery_threshold_stop", "u32!0x14"},
+};
+
+constexpr BgtcSetting kFactoryNsNotificationSettings[] = {
+    {"enable_download_task_list", "u8!0x1"},
+    {"enable_download_ticket", "u8!0x1"},
+    {"retry_interval_min", "u32!0x3c"},
+    {"retry_interval_max", "u32!0xe10"},
 };
 
 } // namespace
@@ -687,14 +843,147 @@ bool systemSettingsHasDnsMitmEnabled(const std::string& iniContent) {
     return true;
 }
 
+bool systemSettingsHasNotificationsEnabled(const std::string& iniContent) {
+    // Missing file or absent [ns.notification] keys means Horizon OS uses
+    // factory defaults (enabled). UltraNX/Kefir disable download task list /
+    // tickets and set retry intervals to 0x7FFFFFFF, which blocks nim.
+    bool inNsNotif = false;
+    bool hasTaskList = false;
+    bool hasTicket = false;
+    uint32_t taskListVal = 1;
+    uint32_t ticketVal = 1;
+    uint32_t retryMin = 0x3c;
+    uint32_t retryMax = 0xe10;
+
+    std::istringstream in(iniContent);
+    std::string line;
+    while (std::getline(in, line)) {
+        const std::string trimmed = trimAscii(line);
+        if (trimmed.empty() || trimmed[0] == ';' || trimmed[0] == '#')
+            continue;
+        if (trimmed.front() == '[' && trimmed.back() == ']') {
+            const std::string sec =
+                lowerAscii(trimAscii(trimmed.substr(1, trimmed.size() - 2)));
+            inNsNotif = (sec == "ns.notification");
+            continue;
+        }
+        if (!inNsNotif)
+            continue;
+        const size_t eq = trimmed.find('=');
+        if (eq == std::string::npos)
+            continue;
+        const std::string key = lowerAscii(trimAscii(trimmed.substr(0, eq)));
+        uint32_t parsed = 0;
+        if (!parseIniU32Value(trimmed.substr(eq + 1), parsed))
+            continue;
+        if (key == "enable_download_task_list") {
+            hasTaskList = true;
+            taskListVal = parsed;
+        } else if (key == "enable_download_ticket") {
+            hasTicket = true;
+            ticketVal = parsed;
+        } else if (key == "retry_interval_min") {
+            retryMin = parsed;
+        } else if (key == "retry_interval_max") {
+            retryMax = parsed;
+        }
+    }
+    if (hasTaskList && taskListVal == 0)
+        return false;
+    if (hasTicket && ticketVal == 0)
+        return false;
+    if (retryMin >= 0x7FFFFFFFu || retryMax >= 0x7FFFFFFFu)
+        return false;
+    return true;
+}
+
+std::string enableNotificationsInSystemSettings(const std::string& iniContent) {
+    constexpr size_t kNumKeys =
+        sizeof(kFactoryNsNotificationSettings) /
+        sizeof(kFactoryNsNotificationSettings[0]);
+    bool seenKey[kNumKeys] = {};
+    bool foundSection = false;
+    bool inSection = false;
+
+    std::istringstream in(iniContent);
+    std::ostringstream out;
+    std::string line;
+    auto flushMissingKeys = [&] {
+        for (size_t i = 0; i < kNumKeys; ++i) {
+            if (!seenKey[i]) {
+                out << kFactoryNsNotificationSettings[i].key << "="
+                    << kFactoryNsNotificationSettings[i].value << "\n";
+                seenKey[i] = true;
+            }
+        }
+    };
+
+    while (std::getline(in, line)) {
+        if (!line.empty() && line.back() == '\r')
+            line.pop_back();
+        const std::string trimmed = trimAscii(line);
+        if (!trimmed.empty() && trimmed.front() == '[' && trimmed.back() == ']') {
+            if (inSection)
+                flushMissingKeys();
+            const std::string sec =
+                lowerAscii(trimAscii(trimmed.substr(1, trimmed.size() - 2)));
+            inSection = (sec == "ns.notification");
+            if (inSection)
+                foundSection = true;
+            out << line << "\n";
+            continue;
+        }
+        if (inSection && !trimmed.empty() && trimmed[0] != ';' &&
+            trimmed[0] != '#') {
+            const size_t eq = trimmed.find('=');
+            if (eq != std::string::npos) {
+                const std::string key =
+                    lowerAscii(trimAscii(trimmed.substr(0, eq)));
+                bool replaced = false;
+                for (size_t i = 0; i < kNumKeys; ++i) {
+                    if (key == kFactoryNsNotificationSettings[i].key) {
+                        if (!seenKey[i]) {
+                            out << kFactoryNsNotificationSettings[i].key << "="
+                                << kFactoryNsNotificationSettings[i].value
+                                << "\n";
+                            seenKey[i] = true;
+                        }
+                        replaced = true;
+                        break;
+                    }
+                }
+                if (replaced)
+                    continue;
+            }
+        }
+        out << line << "\n";
+    }
+    if (inSection) {
+        flushMissingKeys();
+    } else if (!foundSection) {
+        const std::string cur = out.str();
+        if (!trimAscii(cur).empty()) {
+            if (cur.back() != '\n')
+                out << "\n";
+            out << "\n";
+        }
+        out << "[ns.notification]\n";
+        flushMissingKeys();
+    }
+    return out.str();
+}
+
 std::string prepareNativeSystemSettings(const std::string& iniContent) {
     const bool halfAwakeOk = systemSettingsHasHalfAwakeEnabled(iniContent);
+    const bool notifOk = systemSettingsHasNotificationsEnabled(iniContent);
     const bool dnsMitmOk = systemSettingsHasDnsMitmEnabled(iniContent);
-    if (halfAwakeOk && dnsMitmOk)
+    if (halfAwakeOk && notifOk && dnsMitmOk)
         return iniContent;
 
     std::string result =
         halfAwakeOk ? iniContent : enableHalfAwakeInSystemSettings(iniContent);
+    if (!notifOk)
+        result = enableNotificationsInSystemSettings(result);
     if (dnsMitmOk)
         return result;
 
@@ -817,6 +1106,36 @@ std::string setExosphereMemModeEnabled(const std::string& iniContent) {
     return out.str();
 }
 
+bool prodKeysContentHasRequiredKeys(const std::string& content) {
+    bool hasHeaderKey = false;
+    bool hasAppKaek = false;
+    std::istringstream in(content);
+    std::string line;
+    while (std::getline(in, line)) {
+        const size_t hashPos = line.find('#');
+        if (hashPos != std::string::npos)
+            line.erase(hashPos);
+        const size_t eqPos = line.find('=');
+        if (eqPos == std::string::npos)
+            continue;
+        const std::string key = lowerAscii(trimAscii(line.substr(0, eqPos)));
+        const std::string val = trimAscii(line.substr(eqPos + 1));
+        static constexpr char kKaekPrefix[] = "key_area_key_application_";
+        static constexpr size_t kKaekPrefixLen = sizeof(kKaekPrefix) - 1;
+        if (key == "header_key" && isHexString(val, 64)) {
+            hasHeaderKey = true;
+        } else if (key.size() == kKaekPrefixLen + 2 &&
+                   key.rfind(kKaekPrefix, 0) == 0 &&
+                   isHexString(key.substr(kKaekPrefixLen, 2), 2) &&
+                   isHexString(val, 32)) {
+            hasAppKaek = true;
+        }
+        if (hasHeaderKey && hasAppKaek)
+            return true;
+    }
+    return false;
+}
+
 std::string removeManagedHostsBlock(const std::string& existingContent) {
     std::istringstream in(existingContent);
     std::ostringstream out;
@@ -857,17 +1176,24 @@ std::string removeManagedHostsBlock(const std::string& existingContent) {
 std::string mergeManagedHostsBlock(const std::string& existingContent,
                                    const std::string& managedBlockContent) {
     const std::string stripped = removeManagedHostsBlock(existingContent);
-    // If the user already configured custom 127.0.0.1 nim hosts outside our
-    // managed markers (e.g. from manual setup), leave their file untouched so
-    // we do not create duplicate entries.
+    // If the user already configured working manual 127.0.0.1 nim hosts outside
+    // our managed markers (winning under last-match-wins), leave their file
+    // untouched so we do not create duplicate entries.
     if (stripped == existingContent && hostsContentHasNimRedirect(stripped))
         return existingContent;
 
-    // Place our managed 127.0.0.1 nim block BEFORE existing user rules because
-    // Atmosphère dns_mitm uses first-match-wins: if a user has a catch-all
-    // `0.0.0.0 *nintendo*` rule below, our nim hosts still route to 127.0.0.1
-    // while every other Nintendo domain stays blocked by their rule.
+    // Place our managed 127.0.0.1 nim block AFTER existing user rules because
+    // Atmosphère dns_mitm uses LAST-MATCH-WINS (entries are emplaced at the
+    // front of the rule list): a catch-all `0.0.0.0 *nintendo*` rule above
+    // stays in effect for every other Nintendo domain while our 25 nim hosts
+    // below override it to 127.0.0.1.
     std::ostringstream out;
+    if (!trimAscii(stripped).empty()) {
+        out << stripped;
+        if (stripped.back() != '\n')
+            out << "\n";
+        out << "\n";
+    }
     out << kNativeHostsMarkerStart << "\n";
     std::istringstream blockIn(managedBlockContent);
     std::string line;
@@ -877,11 +1203,6 @@ std::string mergeManagedHostsBlock(const std::string& existingContent,
         out << line << "\n";
     }
     out << kNativeHostsMarkerEnd << "\n";
-    if (!trimAscii(stripped).empty()) {
-        out << "\n" << stripped;
-        if (stripped.back() != '\n')
-            out << "\n";
-    }
     return out.str();
 }
 
@@ -1102,12 +1423,23 @@ NativeInstallService::NativeInstallService(std::string sdRoot,
                                            std::string romfsRoot,
                                            NativeHttpTransport httpTransport,
                                            TsTransport torrserverTransport,
-                                           SwitchMmcTarget mmcTarget)
+                                           SwitchMmcTarget mmcTarget,
+                                           SslBuildIdProvider sslBuildIdProvider,
+                                           SslNsoProvider sslNsoProvider)
     : sdRoot_(std::move(sdRoot)),
       romfsRoot_(std::move(romfsRoot)),
       http_(httpTransport ? std::move(httpTransport) : defaultCurlTransport),
       tsTransport_(std::move(torrserverTransport)),
-      mmcTarget_(mmcTarget) {}
+      mmcTarget_(mmcTarget),
+      sslBuildIdProvider_(std::move(sslBuildIdProvider)),
+      sslNsoProvider_(std::move(sslNsoProvider)) {
+#ifdef __SWITCH__
+    if (!sslBuildIdProvider_)
+        sslBuildIdProvider_ = detectConsoleSslBuildId;
+    if (!sslNsoProvider_)
+        sslNsoProvider_ = readConsoleSslMainNso;
+#endif
+}
 
 std::string NativeInstallService::sdPath(const std::string& rel) const {
     if (sdRoot_.empty())
@@ -1146,8 +1478,30 @@ bool NativeInstallService::isSysmmcActive() const {
 }
 
 std::string NativeInstallService::activeHostsRelPath() const {
-    return isSysmmcActive() ? "atmosphere/hosts/sysmmc.txt"
-                            : "atmosphere/hosts/emummc.txt";
+    if (isSysmmcActive())
+        return "atmosphere/hosts/sysmmc.txt";
+
+    // Atmosphère dns_mitm checks emummc_%04x.txt before emummc.txt when an
+    // emuMMC-ID-specific file exists. Reuse it if present so we don't write
+    // into an ignored emummc.txt.
+    const std::string hostsDir = sdPath("atmosphere/hosts");
+    if (DIR* dir = opendir(hostsDir.c_str())) {
+        std::string specific;
+        while (dirent* ent = readdir(dir)) {
+            const std::string name = ent->d_name;
+            const std::string lower = lowerAscii(name);
+            if (lower.size() == 15 && lower.rfind("emummc_", 0) == 0 &&
+                lower.substr(11) == ".txt" &&
+                isHexString(lower.substr(7, 4), 4)) {
+                specific = "atmosphere/hosts/" + name;
+                break;
+            }
+        }
+        closedir(dir);
+        if (!specific.empty())
+            return specific;
+    }
+    return "atmosphere/hosts/emummc.txt";
 }
 
 std::string NativeInstallService::findSystemSettingsBackupPath() const {
@@ -1241,6 +1595,146 @@ bool NativeInstallService::commitSd() const {
     return true;
 }
 
+bool NativeInstallService::syncSslPatches(
+    bool& changed,
+    std::vector<std::string>& installedRelPaths,
+    std::string& error) const {
+    changed = false;
+    installedRelPaths.clear();
+    error.clear();
+
+    const std::string caSrc =
+        romfsPath("native-install/patches/disable_ca_verification");
+    const std::string pkiSrc =
+        romfsPath("native-install/patches/ignore_blank_client_pki");
+    const std::string caRelDir =
+        "atmosphere/exefs_patches/disable_ca_verification";
+    const std::string pkiRelDir =
+        "atmosphere/exefs_patches/ignore_blank_client_pki";
+    const std::string caDst = sdPath(caRelDir);
+    const std::string pkiDst = sdPath(pkiRelDir);
+
+    std::string detectedBuildId;
+    std::string detectErr;
+    if (sslBuildIdProvider_)
+        sslBuildIdProvider_(detectedBuildId, detectErr);
+
+    if (detectedBuildId.empty()) {
+        // Fallback for PC tests or environments where ssl Build ID cannot be
+        // queried: copy the bundled RomFS patch sets.
+        if (!copyIpsDirectory(caSrc, caDst, caRelDir, changed,
+                              installedRelPaths, error))
+            return false;
+        if (!copyIpsDirectory(pkiSrc, pkiDst, pkiRelDir, changed,
+                              installedRelPaths, error))
+            return false;
+        return true;
+    }
+
+    std::string caFileName;
+    std::string pkiFileName;
+    const std::string bundledCa =
+        findIpsFileForBuildId(caSrc, detectedBuildId, &caFileName);
+    const std::string bundledPki =
+        findIpsFileForBuildId(pkiSrc, detectedBuildId, &pkiFileName);
+
+    if (!bundledCa.empty() && !bundledPki.empty()) {
+        if (!ensureDirRecursive(caDst) || !ensureDirRecursive(pkiDst)) {
+            error = "Unable to create SSL patch directories.";
+            return false;
+        }
+        bool caChanged = false;
+        bool pkiChanged = false;
+        if (!copyFileIfChanged(bundledCa, caDst + "/" + caFileName, caChanged,
+                               error))
+            return false;
+        if (!copyFileIfChanged(bundledPki, pkiDst + "/" + pkiFileName,
+                               pkiChanged, error))
+            return false;
+        installedRelPaths.push_back(caRelDir + "/" + caFileName);
+        installedRelPaths.push_back(pkiRelDir + "/" + pkiFileName);
+        changed = caChanged || pkiChanged;
+        log_msg("[native_install] installed bundled SSL patches for %s (changed=%d)\n",
+                detectedBuildId.c_str(), changed ? 1 : 0);
+        return true;
+    }
+
+    // Dynamic on-device generation for an unbundled HOS ssl Build ID.
+    if (!sslNsoProvider_) {
+        error = "SSL patches are not bundled for Build ID " + detectedBuildId +
+                " and on-device generation is unavailable.";
+        return false;
+    }
+    std::vector<uint8_t> nsoBytes;
+    if (!sslNsoProvider_(nsoBytes, error)) {
+        error = "Unable to read console ssl binary for " + detectedBuildId +
+                ": " + error;
+        return false;
+    }
+    GeneratedSslPatches gen;
+    if (!generateSslPatchesFromNso(nsoBytes, gen, error)) {
+        error = "Unable to generate SSL patches for " + detectedBuildId +
+                ": " + error;
+        return false;
+    }
+    if (gen.buildId != detectedBuildId) {
+        error = "Console ssl Build ID mismatch (running=" + detectedBuildId +
+                ", NSO=" + gen.buildId + ").";
+        return false;
+    }
+    if (!ensureDirRecursive(caDst) || !ensureDirRecursive(pkiDst)) {
+        error = "Unable to create SSL patch directories.";
+        return false;
+    }
+    const std::string outName = gen.buildId + ".ips";
+    bool caChanged = false;
+    bool pkiChanged = false;
+    if (!writeBytesIfChanged(caDst + "/" + outName, gen.disableCaIps,
+                             caChanged, error))
+        return false;
+    if (!writeBytesIfChanged(pkiDst + "/" + outName, gen.ignorePkiIps,
+                             pkiChanged, error))
+        return false;
+    installedRelPaths.push_back(caRelDir + "/" + outName);
+    installedRelPaths.push_back(pkiRelDir + "/" + outName);
+    changed = caChanged || pkiChanged;
+    log_msg("[native_install] generated on-device SSL patches for %s "
+            "(ca=0x%x/0x%x/0x%x pki=0x%x changed=%d)\n",
+            gen.buildId.c_str(), gen.caOffset1, gen.caOffset2, gen.caOffset3,
+            gen.pkiOffset, changed ? 1 : 0);
+    return true;
+}
+
+bool NativeInstallService::recordInstallManifest(
+    const std::string& hostsRelPath,
+    const std::vector<std::string>& ipsRelPaths,
+    std::string& error) const {
+    const std::string manifestPath =
+        sdPath("switch/pipensx/native_install_manifest.json");
+    std::vector<std::string> mergedIps = ipsRelPaths;
+    std::string existingText;
+    if (readFileAll(manifestPath, existingText)) {
+        Json prev = Json::parse(existingText, nullptr, false);
+        if (prev.is_object() && prev.contains("ips_files") &&
+            prev["ips_files"].is_array()) {
+            for (const auto& item : prev["ips_files"]) {
+                if (item.is_string())
+                    mergedIps.push_back(item.get<std::string>());
+            }
+        }
+    }
+    std::sort(mergedIps.begin(), mergedIps.end());
+    mergedIps.erase(std::unique(mergedIps.begin(), mergedIps.end()),
+                    mergedIps.end());
+
+    Json root;
+    root["version"] = 1;
+    root["hosts_file"] = hostsRelPath;
+    root["ips_files"] = mergedIps;
+    const std::string dumped = root.dump(2) + "\n";
+    return writeFileAtomic(manifestPath, dumped.data(), dumped.size(), error);
+}
+
 NativeSysmoduleInstallStatus NativeInstallService::inspectInstallStatus() const {
     NativeSysmoduleInstallStatus st;
     const std::string bundledExefs = romfsPath("native-install/exefs.nsp");
@@ -1265,13 +1759,55 @@ NativeSysmoduleInstallStatus NativeInstallService::inspectInstallStatus() const 
 
     st.bundledAvailable = fileExists(bundledExefs);
     st.exefsInstalled = fileExists(installedExefs);
-    if (st.bundledAvailable && st.exefsInstalled) {
-        st.updateAvailable =
-            !filesHaveSameContent(bundledExefs, installedExefs) ||
+    st.bootFlagEnabled = fileExists(bootFlag);
+
+    // Inspect SSL patches against the console's exact ssl Build ID when
+    // available (always on Switch, optional in PC tests).
+    std::string detectErr;
+    if (sslBuildIdProvider_)
+        sslBuildIdProvider_(st.sslPatch.detectedBuildId, detectErr);
+    st.sslPatch.canGenerateOnDevice = static_cast<bool>(sslNsoProvider_);
+
+    bool sslNeedsUpdate = false;
+    if (!st.sslPatch.detectedBuildId.empty()) {
+        const std::string& bid = st.sslPatch.detectedBuildId;
+        const std::string bundledCa = findIpsFileForBuildId(caSrc, bid);
+        const std::string bundledPki = findIpsFileForBuildId(pkiSrc, bid);
+        const std::string installedCa = findIpsFileForBuildId(caDir, bid);
+        const std::string installedPki = findIpsFileForBuildId(pkiDir, bid);
+
+        st.sslPatch.caBundledInRomfs = !bundledCa.empty();
+        st.sslPatch.pkiBundledInRomfs = !bundledPki.empty();
+        st.sslPatch.caPatchInstalled = !installedCa.empty();
+        st.sslPatch.pkiPatchInstalled = !installedPki.empty();
+        st.sslPatch.generatedOnDevice =
+            st.sslPatch.bothInstalled() && !st.sslPatch.bothBundled();
+        st.sslPatchesInstalled = st.sslPatch.bothInstalled();
+
+        if (!st.sslPatchesInstalled) {
+            sslNeedsUpdate = true;
+        } else {
+            if (!bundledCa.empty() && !filesHaveSameContent(bundledCa, installedCa))
+                sslNeedsUpdate = true;
+            if (!bundledPki.empty() && !filesHaveSameContent(bundledPki, installedPki))
+                sslNeedsUpdate = true;
+        }
+    } else {
+        st.sslPatch.caPatchInstalled = directoryHasIpsFiles(caDir);
+        st.sslPatch.pkiPatchInstalled = directoryHasIpsFiles(pkiDir);
+        st.sslPatch.caBundledInRomfs = directoryHasIpsFiles(caSrc);
+        st.sslPatch.pkiBundledInRomfs = directoryHasIpsFiles(pkiSrc);
+        st.sslPatchesInstalled = st.sslPatch.bothInstalled();
+        sslNeedsUpdate =
             ipsDirectoryNeedsUpdate(caSrc, caDir) ||
             ipsDirectoryNeedsUpdate(pkiSrc, pkiDir);
     }
-    st.bootFlagEnabled = fileExists(bootFlag);
+
+    if (st.bundledAvailable && st.exefsInstalled) {
+        st.updateAvailable =
+            !filesHaveSameContent(bundledExefs, installedExefs) ||
+            sslNeedsUpdate;
+    }
 
     // Match Atmosphère dns_mitm lookup order: active MMC file takes priority;
     // default.txt is only read when the MMC-specific file does not exist.
@@ -1282,17 +1818,17 @@ NativeSysmoduleInstallStatus NativeInstallService::inspectInstallStatus() const 
         st.hostsConfigured = hostsContentHasNimRedirect(hostsText);
     }
 
-    st.sslPatchesInstalled =
-        directoryHasIpsFiles(caDir) && directoryHasIpsFiles(pkiDir);
-
     std::string sysSettingsText;
     if (readFileAll(sdPath("atmosphere/config/system_settings.ini"),
                     sysSettingsText)) {
         st.sleepDownloadsEnabled =
             systemSettingsHasHalfAwakeEnabled(sysSettingsText);
+        st.notificationsEnabled =
+            systemSettingsHasNotificationsEnabled(sysSettingsText);
         st.dnsMitmEnabled = systemSettingsHasDnsMitmEnabled(sysSettingsText);
     } else {
         st.sleepDownloadsEnabled = true;
+        st.notificationsEnabled = true;
         st.dnsMitmEnabled = true;
     }
     st.systemSettingsBackupPresent = !findSystemSettingsBackupPath().empty();
@@ -1303,11 +1839,43 @@ NativeSysmoduleInstallStatus NativeInstallService::inspectInstallStatus() const 
     }
     st.exosphereBackupPresent = !findExosphereBackupPath().empty();
 
+    std::string foundKeysPath;
+    st.prodKeysPresent = findValidProdKeys(&foundKeysPath);
+    st.prodKeysPath = std::move(foundKeysPath);
+
     std::string cfgText;
     if (readFileAll(cfgPath, cfgText)) {
         st.configUrl = parseTorrserverConfigUrl(cfgText);
     }
     return st;
+}
+
+bool NativeInstallService::findValidProdKeys(std::string* pathOut) const {
+    static const char* const kRelPaths[] = {
+        "switch/prod.keys",
+        "prod.keys",
+        "switch/pipensx/prod.keys",
+    };
+    for (const char* rel : kRelPaths) {
+        const std::string full = sdPath(rel);
+        std::string text;
+        if (readFileAll(full, text) && prodKeysContentHasRequiredKeys(text)) {
+            if (pathOut)
+                *pathOut = full;
+            return true;
+        }
+    }
+    if (pathOut)
+        pathOut->clear();
+    return false;
+}
+
+bool NativeInstallService::checkProdKeys(std::string& error) const {
+    if (findValidProdKeys(nullptr))
+        return true;
+    error = "prod.keys not found or incomplete. Dump keys with Lockpick_RCM "
+            "to sdmc:/switch/prod.keys and try again.";
+    return false;
 }
 
 bool checkNativeHos(std::string& error) {
@@ -1344,6 +1912,7 @@ bool NativeInstallService::installSysmodule(const std::string& torrserverUrl,
     const std::string toolboxDst = contentBase + "/toolbox.json";
 
     if (!checkNativeHos(error)) return false;
+    if (!checkProdKeys(error)) return false;
 #ifdef __SWITCH__
     uint64_t footprint = 0;
     if (!parseExefsRamFootprint(bundledExefs, footprint) || footprint > kNativeFootprintBytes) {
@@ -1391,23 +1960,18 @@ bool NativeInstallService::installSysmodule(const std::string& torrserverUrl,
     if (hostsChanged)
         needsReboot = true;
 
-    // Install SSL patches required for local HTTPS mirror + blank PRODINFO.
+    // Install SSL patches required for local HTTPS mirror + blank PRODINFO
+    // (bundled <BUILD_ID>.ips first, else dynamic on-device AArch64 patcher).
     bool patchesChanged = false;
-    if (!copyIpsDirectory(
-            romfsPath("native-install/patches/disable_ca_verification"),
-            sdPath("atmosphere/exefs_patches/disable_ca_verification"),
-            patchesChanged, error))
-        return false;
-    if (!copyIpsDirectory(
-            romfsPath("native-install/patches/ignore_blank_client_pki"),
-            sdPath("atmosphere/exefs_patches/ignore_blank_client_pki"),
-            patchesChanged, error))
+    std::vector<std::string> installedIpsRelPaths;
+    if (!syncSslPatches(patchesChanged, installedIpsRelPaths, error))
         return false;
     if (patchesChanged)
         needsReboot = true;
 
-    // Automatically ensure [bgtc] half-awake and enable_dns_mitm in
-    // system_settings.ini (saving a one-time .bak backup; telemetry untouched).
+    // Automatically ensure [bgtc] half-awake, [ns.notification] download task
+    // list + ticket + retries, and enable_dns_mitm in system_settings.ini
+    // (saving a one-time .bak backup; telemetry & network_update untouched).
     bool sysSettingsChanged = false;
     if (!syncSystemSettingsFile(sysSettingsChanged, error))
         return false;
@@ -1424,6 +1988,9 @@ bool NativeInstallService::installSysmodule(const std::string& torrserverUrl,
         if (!writeFileAtomic(cfgPath, mergedCfg.data(), mergedCfg.size(), error))
             return false;
     }
+
+    if (!recordInstallManifest(activeHostsRelPath(), installedIpsRelPaths, error))
+        return false;
 
     commitSd();
 
@@ -1446,6 +2013,29 @@ bool NativeInstallService::installSysmodule(const std::string& torrserverUrl,
 
 bool NativeInstallService::uninstallSysmodule(std::string& error) const {
     error.clear();
+
+#ifdef __SWITCH__
+    // Stop the running sysmodule cleanly before deleting its files on SD.
+    uint64_t sysTid = 0;
+    if (parseHexU64(kNativeSysmoduleTitleId, sysTid)) {
+        if (R_SUCCEEDED(pmshellInitialize())) {
+            const Result termRc = pmshellTerminateProgram(sysTid);
+            pmshellExit();
+            log_msg("[native_install] pmshellTerminateProgram(%016llx) rc=0x%08x\n",
+                    static_cast<unsigned long long>(sysTid), termRc);
+        }
+        if (R_SUCCEEDED(pmdmntInitialize())) {
+            for (int i = 0; i < 15; ++i) {
+                u64 pid = 0;
+                if (R_FAILED(pmdmntGetProcessId(&pid, sysTid)) || pid == 0)
+                    break;
+                std::this_thread::sleep_for(std::chrono::milliseconds(100));
+            }
+            pmdmntExit();
+        }
+    }
+#endif
+
     const std::string contentBase =
         sdPath(std::string("atmosphere/contents/") + kNativeSysmoduleTitleId);
     unlink((contentBase + "/exefs.nsp").c_str());
@@ -1454,19 +2044,67 @@ bool NativeInstallService::uninstallSysmodule(std::string& error) const {
     rmdir((contentBase + "/flags").c_str());
     rmdir(contentBase.c_str());
 
-    unlink(sdPath("switch/torrserver-cache/tasks.txt").c_str());
+    // Remove runtime config, log, and cache directory created by the sysmodule.
+    unlink(sdPath("switch/torrserver-sys.cfg").c_str());
+    unlink(sdPath("switch/torrserver-sys.log").c_str());
+    removeDirectoryFiles(sdPath("switch/torrserver-cache"));
 
-    // Remove only our managed block from emummc.txt and sysmmc.txt. If removing
+    // Remove only manifest-tracked IPS patches written by pipensx (never
+    // touch unrelated user patches in exefs_patches).
+    std::vector<std::string> hostRelPaths = {
+        "atmosphere/hosts/emummc.txt",
+        "atmosphere/hosts/sysmmc.txt",
+    };
+    const std::string manifestPath =
+        sdPath("switch/pipensx/native_install_manifest.json");
+    std::string manifestText;
+    if (readFileAll(manifestPath, manifestText)) {
+        Json root = Json::parse(manifestText, nullptr, false);
+        if (root.is_object()) {
+            if (root.contains("ips_files") && root["ips_files"].is_array()) {
+                for (const auto& item : root["ips_files"]) {
+                    if (!item.is_string())
+                        continue;
+                    const std::string rel = item.get<std::string>();
+                    if (!rel.empty())
+                        unlink(sdPath(rel).c_str());
+                }
+            }
+            if (root.contains("hosts_file") && root["hosts_file"].is_string()) {
+                const std::string hf = root["hosts_file"].get<std::string>();
+                if (!hf.empty())
+                    hostRelPaths.push_back(hf);
+            }
+        }
+        unlink(manifestPath.c_str());
+    }
+    rmdir(sdPath("atmosphere/exefs_patches/disable_ca_verification").c_str());
+    rmdir(sdPath("atmosphere/exefs_patches/ignore_blank_client_pki").c_str());
+
+    // Also include any emummc_XXXX.txt present in atmosphere/hosts/.
+    const std::string hostsDir = sdPath("atmosphere/hosts");
+    if (DIR* dir = opendir(hostsDir.c_str())) {
+        while (dirent* ent = readdir(dir)) {
+            const std::string name = ent->d_name;
+            const std::string lower = lowerAscii(name);
+            if (lower.size() == 15 && lower.rfind("emummc_", 0) == 0 &&
+                lower.substr(11) == ".txt") {
+                hostRelPaths.push_back("atmosphere/hosts/" + name);
+            }
+        }
+        closedir(dir);
+    }
+    std::sort(hostRelPaths.begin(), hostRelPaths.end());
+    hostRelPaths.erase(std::unique(hostRelPaths.begin(), hostRelPaths.end()),
+                       hostRelPaths.end());
+
+    // Remove only our managed block from active MMC host files. If removing
     // it leaves the file empty or identical to default.txt (seeded during
     // install), remove the MMC-specific file so Atmosphère reads default.txt.
     std::string defaultHosts;
     const bool hasDefault =
         readFileAll(sdPath("atmosphere/hosts/default.txt"), defaultHosts);
-    const char* const hostFiles[] = {
-        "atmosphere/hosts/emummc.txt",
-        "atmosphere/hosts/sysmmc.txt",
-    };
-    for (const char* rel : hostFiles) {
+    for (const std::string& rel : hostRelPaths) {
         const std::string hostsDst = sdPath(rel);
         std::string existingHosts;
         if (!readFileAll(hostsDst, existingHosts))
@@ -1483,8 +2121,8 @@ bool NativeInstallService::uninstallSysmodule(std::string& error) const {
         }
     }
 
-    // Restore original system_settings.ini and exosphere.ini from our backups
-    // if either was saved.
+    // Restore original system_settings.ini and legacy exosphere.ini from our
+    // backups if either was saved.
     if (!findSystemSettingsBackupPath().empty() ||
         !findExosphereBackupPath().empty()) {
         bool ignoredReboot = false;
@@ -2217,6 +2855,12 @@ bool NativeInstallService::triggerSystemDownload(
             log_msg("[native_install] nsGetApplicationManagerInterface rc=0x%08x\n",
                     rc);
         }
+
+        // Do not call nsRequestDownloadApplicationControlData() synchronously
+        // here: cmd82 DownloadApplication already triggers ns/nim's own
+        // ApplicationControlTask (/c1/a/d/<tid>) as soon as nifmRequestClose()
+        // runs, populating the HOME tile icon and title from 0% without adding
+        // a 4-6s blocking stall to the preparation spinner.
     }
 
     if (nifmOpen)
@@ -2252,6 +2896,7 @@ NativeHandoffResult NativeInstallService::handoff(
     NativeHandoffResult res;
     res.updateOnly = req.updateOnly;
     if (!checkNativeHos(res.error)) return res;
+    if (!checkProdKeys(res.error)) return res;
 
     if (req.torrserverUrl.empty()) {
         res.error = "TorrServer address is not configured.";
@@ -2413,6 +3058,7 @@ NativeHandoffResult NativeInstallService::handoffUltraNx(
     NativeHandoffResult res;
     res.updateOnly = req.updateOnly;
     if (!checkNativeHos(res.error)) return res;
+    if (!checkProdKeys(res.error)) return res;
 
     if (!req.creds.hasAuth()) {
         res.error = "notUltraNX account is not signed in.";

@@ -768,8 +768,6 @@ inline void offerForegroundInstall(std::function<void()> install) {
 inline void showNativeRamBlockedDialog(
     const std::string& freeText,
     const std::string& requiredText,
-    bool memModeAlreadyEnabled,
-    std::function<void()> onEnableMemMode = nullptr,
     bool ramChecked = true) {
     if (!ramChecked) {
         auto* dlg = new brls::Dialog(tr(
@@ -778,18 +776,15 @@ inline void showNativeRamBlockedDialog(
         dlg->open();
         return;
     }
-    if (!memModeAlreadyEnabled && onEnableMemMode) {
-        auto* dlg = new brls::Dialog(tr(
-            "pipensx/native_install/ram_blocked_mem_mode_body",
-            freeText, requiredText));
-        dlg->addButton(tr("pipensx/common/cancel"), [] {});
-        dlg->addButton(tr("pipensx/native_install/btn_enable_mem_mode"),
-                       [cb = std::move(onEnableMemMode)] { cb(); });
-        dlg->open();
-        return;
-    }
     auto* dlg = new brls::Dialog(tr(
         "pipensx/native_install/ram_blocked_body", freeText, requiredText));
+    dlg->addButton(tr("pipensx/common/ok"), [] {});
+    dlg->open();
+}
+
+inline void showNativeProdKeysRequiredDialog() {
+    auto* dlg = new brls::Dialog(
+        tr("pipensx/native_install/prod_keys_required_body"));
     dlg->addButton(tr("pipensx/common/ok"), [] {});
     dlg->open();
 }

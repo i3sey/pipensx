@@ -166,12 +166,23 @@ $(BUILD_DIR)/src/app/torrserver_provider.o: src/app/torrserver_provider.cpp
 	@mkdir -p $(dir $@)
 	$(CXX) $(CXXFLAGS) -c -o $@ $<
 
-$(BUILD_DIR)/src/app/native_install_service.o: src/app/native_install_service.cpp src/app/native_install_service.hpp
+$(BUILD_DIR)/src/app/ssl_patcher.o: src/app/ssl_patcher.cpp src/app/ssl_patcher.hpp
+	@mkdir -p $(dir $@)
+	$(CXX) $(CXXFLAGS) -Isrc -c -o $@ $<
+
+$(BUILD_DIR)/tests/test_ssl_patcher: tests/test_ssl_patcher.cpp \
+		$(BUILD_DIR)/src/app/ssl_patcher.o \
+		$(BUILD_DIR)/src/core/util.o
+	@mkdir -p $(dir $@)
+	$(CXX) $(CXXFLAGS) -Isrc -o $@ $^
+
+$(BUILD_DIR)/src/app/native_install_service.o: src/app/native_install_service.cpp src/app/native_install_service.hpp src/app/ssl_patcher.hpp
 	@mkdir -p $(dir $@)
 	$(CXX) $(CXXFLAGS) -Isrc -c -o $@ $<
 
 $(BUILD_DIR)/tests/test_native_install: tests/test_native_install.cpp \
 		$(BUILD_DIR)/src/app/native_install_service.o \
+		$(BUILD_DIR)/src/app/ssl_patcher.o \
 		src/app/game_update_install.cpp \
 		$(BUILD_DIR)/src/app/torrserver_provider.o \
 		$(BUILD_DIR)/src/app/ultranx_client.o \
@@ -196,6 +207,7 @@ $(BUILD_DIR)/src/app/sysmodule_manager.o: src/app/sysmodule_manager.cpp src/app/
 $(BUILD_DIR)/tests/test_sysmodule_manager: tests/test_sysmodule_manager.cpp tests/zip_fixture.hpp \
 		$(BUILD_DIR)/src/app/sysmodule_manager.o \
 		$(BUILD_DIR)/src/app/native_install_service.o \
+		$(BUILD_DIR)/src/app/ssl_patcher.o \
 		src/app/game_update_install.cpp \
 		$(BUILD_DIR)/src/app/torrserver_provider.o \
 		$(BUILD_DIR)/src/app/ultranx_client.o \

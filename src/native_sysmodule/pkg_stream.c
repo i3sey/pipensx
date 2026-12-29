@@ -12,7 +12,7 @@
 #include <unistd.h>
 
 #define CACHE_DIR "sdmc:/switch/torrserver-cache"
-#define PFS_CACHE_MAGIC 0x50465345U // "PFSE" (v2: includes required_system_version & key_generation)
+#define PFS_CACHE_MAGIC 0x50465347U // "PFSG" (v4: direct_url size-keyed + fixed CNMT PFS0 meta)
 
 // Static SPSC pipeline buffers (net -64 KiB BSS after shrinking MAX_WORKERS 6->4
 // and stack 0x18000->0xC000 in nim_server.c).
@@ -72,6 +72,8 @@ typedef struct {
     uint32_t cert_size;
     char cnmt_cid[33];
     char cnmt_sha256[65];
+    char control_cid[33];
+    char control_sha256[65];
     char tik_rights_id[33];
     uint32_t required_system_version;
     uint8_t key_generation;
@@ -139,13 +141,41 @@ static bool is_valid_nca_magic(const uint8_t *m) {
            (m[3] == '3' || m[3] == '2' || m[3] == '0');
 }
 
-static uint32_t parse_cnmt_required_sys_ver(const uint8_t *cnmt, size_t len) {
-    if (!cnmt || len < 0x20 + 12) return 0;
+static void parse_cnmt_meta(const uint8_t *cnmt, size_t len,
+                            uint32_t *rsv_out,
+                            char control_cid_out[33],
+                            char control_sha_out[65]) {
+    if (rsv_out) *rsv_out = 0;
+    if (control_cid_out) control_cid_out[0] = '\0';
+    if (control_sha_out) control_sha_out[0] = '\0';
+    if (!cnmt || len < 0x20) return;
+
     uint8_t meta_type = cnmt[0x0C];
     uint16_t ext_hdr_sz = rd_u16(cnmt + 0x0E);
-    if ((meta_type == 0x80 || meta_type == 0x81) && ext_hdr_sz >= 12)
-        return rd_u32(cnmt + 0x20 + 8);
-    return 0;
+    uint16_t content_cnt = rd_u16(cnmt + 0x10);
+    if (rsv_out && (meta_type == 0x80 || meta_type == 0x81) &&
+        ext_hdr_sz >= 12 && 0x20u + ext_hdr_sz <= len) {
+        *rsv_out = rd_u32(cnmt + 0x20 + 8);
+    }
+
+    size_t off = 0x20u + (size_t)ext_hdr_sz;
+    for (uint16_t i = 0; i < content_cnt && off + 0x38u <= len; i++, off += 0x38u) {
+        const uint8_t *ci = cnmt + off;
+        uint8_t ctype = ci[0x36];
+        if (ctype == NcmContentType_Control) {
+            if (control_cid_out) {
+                for (int b = 0; b < 16; b++)
+                    snprintf(control_cid_out + b * 2, 3, "%02x", ci[0x20 + b]);
+                control_cid_out[32] = '\0';
+            }
+            if (control_sha_out) {
+                for (int b = 0; b < 32; b++)
+                    snprintf(control_sha_out + b * 2, 3, "%02x", ci[b]);
+                control_sha_out[64] = '\0';
+            }
+            break;
+        }
+    }
 }
 
 static bool decrypt_nca_sectors(const uint8_t *enc, uint8_t *dec,
@@ -160,19 +190,19 @@ static bool decrypt_nca_sectors(const uint8_t *enc, uint8_t *dec,
     return true;
 }
 
-static uint32_t probe_cnmt_via_hos_fs(const PkgSession *s) {
-    if (!s->cnmt_buf || s->cnmt_size < 0x400) return 0;
+static bool probe_cnmt_via_hos_fs(PkgSession *s) {
+    if (!s->cnmt_buf || s->cnmt_size < 0x400) return false;
     mkdir(CACHE_DIR, 0777);
     char sd_path[160];
     snprintf(sd_path, sizeof(sd_path), "%s/cnmt_probe_%s.nca",
              CACHE_DIR, s->title.title_id);
     FILE *f = fopen(sd_path, "wb");
-    if (!f) return 0;
+    if (!f) return false;
     bool wrote = fwrite(s->cnmt_buf, 1, s->cnmt_size, f) == s->cnmt_size;
     fclose(f);
     if (!wrote) {
         unlink(sd_path);
-        return 0;
+        return false;
     }
 
     char fsp_path[FS_MAX_PATH];
@@ -181,7 +211,7 @@ static uint32_t probe_cnmt_via_hos_fs(const PkgSession *s) {
              "@Sdcard://switch/torrserver-cache/cnmt_probe_%s.nca",
              s->title.title_id);
 
-    uint32_t rsv = 0;
+    bool parsed = false;
     FsFileSystem fs;
     Result rc = fsOpenFileSystemWithId(&fs, 0, FsFileSystemType_ContentMeta,
                                        fsp_path, FsContentAttributes_All);
@@ -201,12 +231,16 @@ static uint32_t probe_cnmt_via_hos_fs(const PkgSession *s) {
             if (cnmt_rel[0]) {
                 FsFile cf;
                 if (R_SUCCEEDED(fsFsOpenFile(&fs, cnmt_rel, FsOpenMode_Read, &cf))) {
-                    uint8_t buf[0x40];
+                    uint8_t *buf = (uint8_t *)malloc(4096);
                     u64 got = 0;
-                    if (R_SUCCEEDED(fsFileRead(&cf, 0, buf, sizeof(buf),
-                                               FsReadOption_None, &got))) {
-                        rsv = parse_cnmt_required_sys_ver(buf, (size_t)got);
+                    if (buf && R_SUCCEEDED(fsFileRead(&cf, 0, buf, 4096,
+                                                      FsReadOption_None, &got))) {
+                        parse_cnmt_meta(buf, (size_t)got,
+                                        &s->required_system_version,
+                                        s->control_cid, s->control_sha256);
+                        parsed = true;
                     }
+                    free(buf);
                     fsFileClose(&cf);
                 }
             }
@@ -217,16 +251,20 @@ static uint32_t probe_cnmt_via_hos_fs(const PkgSession *s) {
                 s->title.title_id, rc);
     }
     unlink(sd_path);
-    return rsv;
+    return parsed;
 }
 
 static void pkg_extract_hos_meta(PkgSession *s, const TsConfig *cfg) {
     s->required_system_version = 0;
     s->key_generation = 0;
+    s->control_cid[0] = '\0';
+    s->control_sha256[0] = '\0';
     if (!s->cnmt_buf || s->cnmt_size < 0x600) return;
 
+    bool cnmt_parsed = false;
     uint8_t header_key[32];
-    if (load_prod_key("header_key", header_key, sizeof(header_key))) {
+    bool has_header_key = load_prod_key("header_key", header_key, sizeof(header_key));
+    if (has_header_key) {
         uint8_t dec[0x600];
         decrypt_nca_sectors(s->cnmt_buf, dec, header_key, 3);
         if (is_valid_nca_magic(dec + 0x200)) {
@@ -266,7 +304,7 @@ static void pkg_extract_hos_meta(PkgSession *s, const TsConfig *cfg) {
             uint64_t sec_start = (uint64_t)rd_u32(dec + 0x240) * 0x200ULL;
             uint64_t sec_end = (uint64_t)rd_u32(dec + 0x244) * 0x200ULL;
             const uint8_t *fsh = dec + 0x400;
-            uint8_t fs_type = fsh[0x03];
+            uint8_t fs_type = fsh[0x02];
             uint8_t crypt_type = fsh[0x04];
             if (sec_end > sec_start && sec_end <= s->cnmt_size &&
                 fs_type == 1 && (crypt_type == 1 || crypt_type == 3)) {
@@ -332,9 +370,11 @@ static void pkg_extract_hos_meta(PkgSession *s, const TsConfig *cfg) {
                                 if (st_off + noff < d_off &&
                                     d_off + foff + fsz <= pfs_sz &&
                                     ends_with_ci((const char *)(pfs + st_off + noff), ".cnmt")) {
-                                    s->required_system_version =
-                                        parse_cnmt_required_sys_ver(
-                                            pfs + d_off + foff, (size_t)fsz);
+                                    parse_cnmt_meta(
+                                        pfs + d_off + foff, (size_t)fsz,
+                                        &s->required_system_version,
+                                        s->control_cid, s->control_sha256);
+                                    cnmt_parsed = true;
                                     break;
                                 }
                             }
@@ -348,21 +388,48 @@ static void pkg_extract_hos_meta(PkgSession *s, const TsConfig *cfg) {
 
     // Fallback when prod.keys is absent or lacks KAEK: let Horizon OS decrypt
     // the cached .cnmt.nca via fsOpenFileSystemWithId.
-    if (s->required_system_version == 0)
-        s->required_system_version = probe_cnmt_via_hos_fs(s);
+    if (!cnmt_parsed)
+        probe_cnmt_via_hos_fs(s);
 
-    sys_log("[pkg] HOS meta tid=%s rsv=0x%08x (%u.%u.%u) keygen=%u\n",
+    // Secondary fallback for control_cid: inspect small NCA headers via header_key
+    // (NCA header ContentType 2 == Control).
+    if (!s->control_cid[0] && has_header_key) {
+        for (uint32_t i = 0; i < s->entry_count; i++) {
+            const PkgPfsEntry *e = &s->entries[i];
+            if (e->is_cnmt || !e->cid[0] || e->size < 0x400 ||
+                e->size > 32ULL * 1024ULL * 1024ULL) {
+                continue;
+            }
+            uint8_t enc_hdr[0x400];
+            size_t rd = 0;
+            if (!ts_http_range_fetch(cfg, s->play_path, e->abs_offset,
+                                     sizeof(enc_hdr), enc_hdr, &rd) ||
+                rd != sizeof(enc_hdr)) {
+                continue;
+            }
+            uint8_t dec_hdr[0x400];
+            decrypt_nca_sectors(enc_hdr, dec_hdr, header_key, 2);
+            if (is_valid_nca_magic(dec_hdr + 0x200) && dec_hdr[0x205] == 2) {
+                snprintf(s->control_cid, sizeof(s->control_cid), "%s", e->cid);
+                break;
+            }
+        }
+    }
+
+    sys_log("[pkg] HOS meta tid=%s rsv=0x%08x (%u.%u.%u) keygen=%u ctrl=%s\n",
             s->title.title_id, s->required_system_version,
             (unsigned)((s->required_system_version >> 26) & 0x3Fu),
             (unsigned)((s->required_system_version >> 20) & 0x3Fu),
             (unsigned)((s->required_system_version >> 16) & 0x0Fu),
-            (unsigned)s->key_generation);
+            (unsigned)s->key_generation,
+            s->control_cid[0] ? s->control_cid : "none");
 }
 
 static void pfs_cache_path(const TsTitleEntry *entry, char *out, size_t out_sz) {
     if (entry->direct_url[0]) {
-        snprintf(out, out_sz, "%s/url_%s_%u.pfs", CACHE_DIR,
-                 entry->title_id, entry->version);
+        snprintf(out, out_sz, "%s/url_%s_%u_%llu.pfs", CACHE_DIR,
+                 entry->title_id, entry->version,
+                 (unsigned long long)entry->file_size);
     } else {
         snprintf(out, out_sz, "%s/%.16s_%u.pfs", CACHE_DIR,
                  entry->hash, entry->file_id);
@@ -400,6 +467,8 @@ static bool pfs_cache_load(PkgSession *s, const TsTitleEntry *entry) {
     s->cnmt_size = hdr.cnmt_size;
     snprintf(s->cnmt_cid, sizeof(s->cnmt_cid), "%s", hdr.cnmt_cid);
     snprintf(s->cnmt_sha256, sizeof(s->cnmt_sha256), "%s", hdr.cnmt_sha256);
+    snprintf(s->control_cid, sizeof(s->control_cid), "%s", hdr.control_cid);
+    snprintf(s->control_sha256, sizeof(s->control_sha256), "%s", hdr.control_sha256);
     snprintf(s->tik_rights_id, sizeof(s->tik_rights_id), "%s", hdr.tik_rights_id);
     s->required_system_version = hdr.required_system_version;
     s->key_generation = hdr.key_generation;
@@ -440,6 +509,8 @@ static void pfs_cache_save(const PkgSession *s) {
     hdr.cert_size = (uint32_t)s->cert_size;
     snprintf(hdr.cnmt_cid, sizeof(hdr.cnmt_cid), "%s", s->cnmt_cid);
     snprintf(hdr.cnmt_sha256, sizeof(hdr.cnmt_sha256), "%s", s->cnmt_sha256);
+    snprintf(hdr.control_cid, sizeof(hdr.control_cid), "%s", s->control_cid);
+    snprintf(hdr.control_sha256, sizeof(hdr.control_sha256), "%s", s->control_sha256);
     snprintf(hdr.tik_rights_id, sizeof(hdr.tik_rights_id), "%s", s->tik_rights_id);
     hdr.required_system_version = s->required_system_version;
     hdr.key_generation = s->key_generation;
@@ -474,7 +545,7 @@ bool pkg_session_open(PkgSession *s, const TsConfig *cfg, const TsTitleEntry *en
         ts_wake_torrent(cfg, entry->hash);
     }
 
-    if (!entry->direct_url[0] && pfs_cache_load(s, entry)) {
+    if (pfs_cache_load(s, entry)) {
         return true;
     }
 
@@ -595,7 +666,7 @@ bool pkg_session_open(PkgSession *s, const TsConfig *cfg, const TsTitleEntry *en
     }
 
     pkg_extract_hos_meta(s, cfg);
-    if (!entry->direct_url[0]) pfs_cache_save(s);
+    pfs_cache_save(s);
     sys_log("[pkg] opened %s %s v%u: entries=%u cnmt=%s sha=%.16s.. (%zu B) tik=%zu(%s) cert=%zu\n",
             s->title.is_patch ? "Patch" : "App",
             s->title.title_id, s->title.version, s->entry_count,
@@ -1104,8 +1175,11 @@ bool pkg_stream_nca(const PkgSession *s, const TsConfig *cfg,
 
     if (!meta->is_ncz) {
         uint64_t t0 = armGetSystemTick();
-        pkg_prog_reset();
-        atomic_store_explicit(&g_prog_phase, PKG_PHASE_STREAMING, memory_order_relaxed);
+        bool track_prog = (meta->total_size > 16ULL * 1024ULL * 1024ULL);
+        if (track_prog) {
+            pkg_prog_reset();
+            atomic_store_explicit(&g_prog_phase, PKG_PHASE_STREAMING, memory_order_relaxed);
+        }
         RawStreamCtx rc = {
             .write_fn = write_fn,
             .write_ctx = write_ctx,
@@ -1120,7 +1194,7 @@ bool pkg_stream_nca(const PkgSession *s, const TsConfig *cfg,
                                        meta->entry->abs_offset + range_start,
                                        meta->entry->abs_offset + range_end,
                                        raw_stream_cb, &rc);
-        pkg_prog_reset();
+        if (track_prog) pkg_prog_reset();
         uint64_t dt_ms = armTicksToNs(armGetSystemTick() - rc.t_start) / 1000000ULL;
         uint64_t kbps = dt_ms ? (rc.sent_bytes * 1000ULL / dt_ms / 1024ULL) : 0;
         sys_log("[prof-out] DONE raw sent=%llu B dt=%llums rate=%lluKB/s write=%llums ok=%d\n",

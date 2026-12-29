@@ -1700,7 +1700,10 @@
     "ram_unknown_body": "Cannot read available System RAM right now.\n\nMinimum required: {}\n\nInstallation and auto-start are blocked until System RAM can be verified.",
     "btn_enable_mem_mode": "Enable enable_mem_mode=1",
     "mem_mode_enabled_restart_body": "Saved enable_mem_mode=1 in exosphere.ini (backup saved to exosphere.ini.bak; blank_prodinfo was kept untouched).\n\nRestart your Switch and try installing the sysmodule again — if your Atmosphère supports enable_mem_mode, free System RAM will increase by ~33 MiB.",
-    "mem_mode_enable_failed": "Unable to update exosphere.ini."
+    "mem_mode_enable_failed": "Unable to update exosphere.ini.",
+    "prod_keys_required_body": "Console keys (sdmc:/switch/prod.keys) are required for native background installation.\n\nHow to dump prod.keys:\n1. Reboot to Hekate and open Payloads → Lockpick_RCM\n2. Choose Dump from SysNAND (or emuMMC) — this creates sdmc:/switch/prod.keys\n3. Boot back into CFW, open pipensx, and try again.",
+    "prod_keys_missing_short": "prod.keys required",
+    "status_prod_keys_missing": "Missing /switch/prod.keys — dump via Lockpick_RCM"
   },
   "sysmods": {
     "title": "Sysmods",
@@ -1997,7 +2000,24 @@
     "native_tradeoff_reboot_title": "Reboot required",
     "native_tradeoff_reboot_desc": "You need to reboot Switch after setup. You can also enable it later in Sysmodules.",
     "post_source_native_confirm": "Set up",
-    "nw_btn_reboot_confirm": "Reboot"
+    "nw_btn_reboot_confirm": "Reboot",
+    "nw_check_hos_ok": "Firmware HOS {} — supported",
+    "nw_check_hos_old": "Firmware HOS {} — HOS 23.0.0+ required",
+    "nw_check_ram_ok": "System RAM: {} free (needs {})",
+    "nw_check_ram_low": "System RAM low: {} free (needs {} — disable unused sysmodules)",
+    "nw_check_ram_unknown": "System RAM will be verified before installation",
+    "nw_check_ssl_installed": "SSL patches installed for your firmware",
+    "nw_check_ssl_ready": "SSL patches ready for your firmware",
+    "nw_check_ssl_generate": "SSL patches will be generated automatically on device",
+    "nw_check_ssl_unavailable": "SSL patches unavailable for this firmware",
+    "nw_check_cfg_ready": "Atmosphère hosts & settings already configured",
+    "nw_check_cfg_auto": "Atmosphère hosts & settings configured automatically (.bak saved)",
+    "nw_reboot_manual_body": "Could not trigger an automatic reboot ({}).\n\nHold the POWER button for 3 seconds, choose Power Options -> Restart, and boot back into CFW.",
+    "nw_check_prod_keys_ok": "Console keys found (prod.keys)",
+    "nw_check_prod_keys_missing": "Missing /switch/prod.keys — dump via Lockpick_RCM",
+    "nw_sysmod_prod_keys_missing": "Dump /switch/prod.keys via Lockpick_RCM first",
+    "nw_btn_how_to_dump_keys": "How to dump prod.keys",
+    "nw_btn_recheck_prod_keys": "Check prod.keys again"
   },
   "network": {
     "sync_clock_ntp": "Sync clock (NTP)",
