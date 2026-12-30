@@ -275,6 +275,7 @@ int main(int argc, char *argv[]) {
             cfg.is_https ? "https" : "http", cfg.host, cfg.port, cfg.base_path,
             cfg.auth_b64[0] != '\0' ? 1 : 0,
             cfg.tls_chunk, cfg.tcp_maxseg, cfg.sndbuf, cfg.worker_prio);
+    sys_log_flush();
 
     Thread warmup_th;
     bool has_warmup = R_SUCCEEDED(threadCreate(&warmup_th, warmup_thread_fn, NULL,

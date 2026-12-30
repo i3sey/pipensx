@@ -51,10 +51,84 @@ static Mutex g_sess_mutex;
 static Mutex g_drbg_mutex;
 static Mutex g_stat_mutex;
 static Mutex g_ncz_mutex;
+static Mutex g_cfg_mutex;
+static Mutex g_404_mutex;
+static TsConfig g_cached_cfg;
+static bool g_cfg_loaded = false;
+static uint64_t g_404_last_log_tick = 0;
+static uint32_t g_404_suppressed = 0;
 static int g_active_streams = 0;
 static char g_active_tid[17] = {0};
 static _Atomic uint64_t g_active_bytes = 0;
 static uint64_t g_active_total = 0;
+
+static void reload_cached_config(TsConfig *out) {
+    TsConfig fresh;
+    ts_config_load(&fresh);
+    gcm_arm64_set_enabled(fresh.gcm_ce);
+    mutexLock(&g_cfg_mutex);
+    g_cached_cfg = fresh;
+    g_cfg_loaded = true;
+    mutexUnlock(&g_cfg_mutex);
+    if (out) *out = fresh;
+}
+
+static void get_cached_config(TsConfig *out) {
+    mutexLock(&g_cfg_mutex);
+    if (g_cfg_loaded) {
+        *out = g_cached_cfg;
+        mutexUnlock(&g_cfg_mutex);
+        return;
+    }
+    mutexUnlock(&g_cfg_mutex);
+    reload_cached_config(out);
+}
+
+static bool is_noisy_hos_path(const char *path) {
+    if (!path) return false;
+    return strstr(path, "nx_news") != NULL ||
+           strstr(path, "penne_id") != NULL ||
+           strstr(path, "elicense") != NULL ||
+           strstr(path, "/v1/topics") != NULL ||
+           strstr(path, "/v2/topics") != NULL ||
+           strstr(path, "/v1/messages") != NULL ||
+           strstr(path, "/v1/announcements") != NULL ||
+           strstr(path, "/v1/reports") != NULL ||
+           strstr(path, "/v1/events") != NULL ||
+           strstr(path, "/v1/notifications") != NULL ||
+           strstr(path, "/v1/users/") != NULL ||
+           strstr(path, "/v2/users/") != NULL ||
+           strstr(path, "/v3/users/") != NULL;
+}
+
+static void log_unhandled_404(const char *method, const char *path) {
+    const bool noisy = is_noisy_hos_path(path);
+    const uint64_t interval_ns = noisy ? 30000000000ULL : 10000000000ULL;
+    uint64_t now = armGetSystemTick();
+    bool should_log = false;
+    uint32_t suppressed = 0;
+
+    mutexLock(&g_404_mutex);
+    if (g_404_last_log_tick == 0 ||
+        armTicksToNs(now - g_404_last_log_tick) >= interval_ns) {
+        should_log = true;
+        suppressed = g_404_suppressed;
+        g_404_suppressed = 0;
+        g_404_last_log_tick = now;
+    } else {
+        g_404_suppressed++;
+    }
+    mutexUnlock(&g_404_mutex);
+
+    if (should_log) {
+        if (suppressed > 0) {
+            sys_log("[nim] 404 unhandled: %s %s (+%u suppressed)\n",
+                    method, path, suppressed);
+        } else {
+            sys_log("[nim] 404 unhandled: %s %s\n", method, path);
+        }
+    }
+}
 
 static int safe_drbg_random(void *p_rng, unsigned char *output, size_t output_len) {
     mutexLock(&g_drbg_mutex);
@@ -258,10 +332,49 @@ static bool nca_ssl_flush(SslWriteCtx *wc) {
     return ok;
 }
 
-static void send_http_resp(mbedtls_ssl_context *ssl, int status,
-                           const char *status_text, const char *ctype,
-                           const char *extra_hdrs, const uint8_t *body,
-                           size_t body_len, bool is_head) {
+typedef struct {
+    mbedtls_ssl_context *ssl; // non-NULL for TLS (:443)
+    int fd;                   // >= 0 for plaintext loopback (:4155)
+} HttpConn;
+
+static bool plain_write_all(int fd, const uint8_t *buf, size_t len) {
+    size_t sent = 0;
+    while (sent < len) {
+        ssize_t r = send(fd, buf + sent, len - sent, 0);
+        if (r < 0) {
+            if (errno == EINTR) continue;
+            return false;
+        }
+        if (r == 0) return false;
+        sent += (size_t)r;
+    }
+    return true;
+}
+
+static bool conn_write(const HttpConn *conn, const uint8_t *buf, size_t len) {
+    if (conn->ssl) {
+        return ssl_write_chunked(conn->ssl, NULL, buf, len, 4096, 0);
+    }
+    return plain_write_all(conn->fd, buf, len);
+}
+
+static int conn_read(const HttpConn *conn, unsigned char *buf, size_t len) {
+    if (conn->ssl) {
+        return mbedtls_ssl_read(conn->ssl, buf, len);
+    }
+    ssize_t r = recv(conn->fd, buf, len, 0);
+    if (r < 0) {
+        if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK)
+            return MBEDTLS_ERR_SSL_WANT_READ;
+        return -1;
+    }
+    return (int)r;
+}
+
+static void conn_send_http_resp(const HttpConn *conn, int status,
+                                const char *status_text, const char *ctype,
+                                const char *extra_hdrs, const uint8_t *body,
+                                size_t body_len, bool is_head) {
     char hdr[1024];
     int n = snprintf(hdr, sizeof(hdr),
                      "HTTP/1.1 %d %s\r\n"
@@ -272,16 +385,31 @@ static void send_http_resp(mbedtls_ssl_context *ssl, int status,
                      "\r\n",
                      status, status_text, ctype ? ctype : "application/octet-stream",
                      body_len, extra_hdrs ? extra_hdrs : "");
-    if (n > 0) ssl_write_chunked(ssl, NULL, (const uint8_t *)hdr, (size_t)n, 4096, 0);
+    if (n > 0) conn_write(conn, (const uint8_t *)hdr, (size_t)n);
     if (!is_head && body && body_len > 0) {
-        ssl_write_chunked(ssl, NULL, body, body_len, 4096, 0);
+        conn_write(conn, body, body_len);
     }
 }
 
+static void conn_send_json(const HttpConn *conn, int status,
+                           const char *json, bool is_head) {
+    conn_send_http_resp(conn, status, status == 200 ? "OK" : "Error",
+                        "application/json", "ETag: \"v1\"\r\n",
+                        (const uint8_t *)json, strlen(json), is_head);
+}
+
+static void send_http_resp(mbedtls_ssl_context *ssl, int status,
+                           const char *status_text, const char *ctype,
+                           const char *extra_hdrs, const uint8_t *body,
+                           size_t body_len, bool is_head) {
+    HttpConn conn = { .ssl = ssl, .fd = -1 };
+    conn_send_http_resp(&conn, status, status_text, ctype,
+                        extra_hdrs, body, body_len, is_head);
+}
+
 static void send_json(mbedtls_ssl_context *ssl, int status, const char *json, bool is_head) {
-    send_http_resp(ssl, status, status == 200 ? "OK" : "Error",
-                   "application/json", "ETag: \"v1\"\r\n",
-                   (const uint8_t *)json, strlen(json), is_head);
+    HttpConn conn = { .ssl = ssl, .fd = -1 };
+    conn_send_json(&conn, status, json, is_head);
 }
 
 static bool is_hex16(const char *s) {
@@ -469,7 +597,7 @@ static bool json_get_bool(const char *body, const char *key, bool def_val) {
     return def_val;
 }
 
-static void send_pipensx_status(mbedtls_ssl_context *ssl, const TsConfig *cfg, bool is_head) {
+static void send_pipensx_status(const HttpConn *conn, const TsConfig *cfg, bool is_head) {
     bool ts_ok = false;
     char ts_ver[64] = {0};
     ts_get_last_echo(&ts_ok, ts_ver, sizeof(ts_ver));
@@ -523,14 +651,14 @@ static void send_pipensx_status(mbedtls_ssl_context *ssl, const TsConfig *cfg, b
              phase_str, (unsigned long long)prog.speed_bps,
              (unsigned long long)prog.ff_done, (unsigned long long)prog.ff_target,
              prog.retry_count);
-    send_json(ssl, 200, out, is_head);
+    conn_send_json(conn, 200, out, is_head);
 }
 
-static void handle_pipensx_task(mbedtls_ssl_context *ssl, const TsConfig *cfg,
+static void handle_pipensx_task(const HttpConn *conn, const TsConfig *cfg,
                                 const char *body, bool is_head) {
     TsTitleEntry *entry = (TsTitleEntry *)calloc(1, sizeof(TsTitleEntry));
     if (!entry) {
-        send_json(ssl, 500, "{\"ok\":false,\"error\":\"out of memory\"}", is_head);
+        conn_send_json(conn, 500, "{\"ok\":false,\"error\":\"out of memory\"}", is_head);
         return;
     }
     char btid[32] = {0}, tid[32] = {0}, hash[64] = {0};
@@ -557,7 +685,7 @@ static void handle_pipensx_task(mbedtls_ssl_context *ssl, const TsConfig *cfg,
         strlen(tid) != 16 || !is_hex16(tid) ||
         (!is_direct_url && !is_torrserver)) {
         free(entry);
-        send_json(ssl, 400, "{\"ok\":false,\"error\":\"invalid task parameters\"}", is_head);
+        conn_send_json(conn, 400, "{\"ok\":false,\"error\":\"invalid task parameters\"}", is_head);
         return;
     }
 
@@ -591,9 +719,9 @@ static void handle_pipensx_task(mbedtls_ssl_context *ssl, const TsConfig *cfg,
         if (session) pkg_session_close(session);
         free(session);
         if (result == NCZ_TOO_LARGE)
-            send_json(ssl, 422, "{\"ok\":false,\"error\":\"ncz_window_too_large\"}", is_head);
+            conn_send_json(conn, 422, "{\"ok\":false,\"error\":\"ncz_window_too_large\"}", is_head);
         else
-            send_json(ssl, 502, "{\"ok\":false,\"error\":\"Invalid or incomplete package metadata\"}", is_head);
+            conn_send_json(conn, 502, "{\"ok\":false,\"error\":\"Invalid or incomplete package metadata\"}", is_head);
         return;
     }
     sys_log("[nim] task/check tid=%s ok cnmt=%zu tik=%d\n",
@@ -611,7 +739,78 @@ static void handle_pipensx_task(mbedtls_ssl_context *ssl, const TsConfig *cfg,
              "\"required_system_version\":%u,\"key_generation\":%u}",
              prepared ? "true" : "false", cnmt_sz, has_tik ? "true" : "false",
              req_sys_ver, (unsigned)key_gen);
-    send_json(ssl, 200, out, is_head);
+    conn_send_json(conn, 200, out, is_head);
+}
+
+static bool handle_pipensx_request(const HttpConn *conn, const TsConfig *cfg,
+                                   const char *method, const char *path,
+                                   const char *body) {
+    bool is_head = (strcmp(method, "HEAD") == 0);
+    if (strcmp(path, "/pipensx/status") == 0) {
+        ts_reload_tasks_file(false);
+        send_pipensx_status(conn, cfg, is_head);
+        return true;
+    }
+    if (strcmp(path, "/pipensx/reload") == 0) {
+        ts_reload_tasks_file(true);
+        TsConfig fresh;
+        reload_cached_config(&fresh);
+        char ver[64] = {0};
+        ts_echo(&fresh, ver, sizeof(ver));
+        sys_log_flush();
+        send_pipensx_status(conn, &fresh, is_head);
+        return true;
+    }
+    if (strcmp(path, "/pipensx/task/check") == 0) {
+        handle_pipensx_task(conn, cfg, body, is_head);
+        return true;
+    }
+    if (strcmp(path, "/pipensx/task/delete") == 0) {
+        char btid[32] = {0};
+        if (!json_get_string(body, "base_tid", btid, sizeof(btid)) ||
+            strlen(btid) != 16 || !is_hex16(btid)) {
+            conn_send_json(conn, 400, "{\"ok\":false,\"error\":\"invalid base_tid\"}", is_head);
+            return true;
+        }
+        for (int i = 0; i < 16; i++) {
+            btid[i] = (char)tolower((unsigned char)btid[i]);
+        }
+        bool cleared = ts_clear_pinned_family(btid);
+        invalidate_sessions(btid, true);
+        conn_send_json(conn, 200, cleared ? "{\"ok\":true,\"removed\":true}"
+                                          : "{\"ok\":true,\"removed\":false}", is_head);
+        return true;
+    }
+    if (strcmp(path, "/pipensx/tasks") == 0) {
+        TsTitleEntry *list = (TsTitleEntry *)calloc(16, sizeof(TsTitleEntry));
+        char *out = (char *)malloc(8192);
+        if (!list || !out) {
+            free(list);
+            free(out);
+            conn_send_json(conn, 500, "{\"tasks\":[]}", is_head);
+            return true;
+        }
+        size_t n = ts_copy_pinned_tasks(list, 16);
+        size_t pos = (size_t)snprintf(out, 8192, "{\"tasks\":[");
+        for (size_t i = 0; i < n && pos + 512 < 8192; i++) {
+            if (i > 0) pos += (size_t)snprintf(out + pos, 8192 - pos, ",");
+            pos += (size_t)snprintf(
+                out + pos, 8192 - pos,
+                "{\"base_tid\":\"%s\",\"title_id\":\"%s\",\"is_patch\":%s,"
+                "\"version\":%u,\"hash\":\"%s\",\"file_id\":%u,\"file_size\":%llu,"
+                "\"is_nsz\":%s,\"direct\":%s}",
+                list[i].base_tid, list[i].title_id, list[i].is_patch ? "true" : "false",
+                list[i].version, list[i].hash, list[i].file_id,
+                (unsigned long long)list[i].file_size, list[i].is_nsz ? "true" : "false",
+                list[i].direct_url[0] ? "true" : "false");
+        }
+        snprintf(out + pos, 8192 - pos, "]}");
+        conn_send_json(conn, 200, out, is_head);
+        free(list);
+        free(out);
+        return true;
+    }
+    return false;
 }
 
 static void handle_dauth_batch(mbedtls_ssl_context *ssl, const char *path,
@@ -939,6 +1138,10 @@ static void serve_nca_stream(mbedtls_ssl_context *ssl, NetBioCtx *nb,
             int ctrl_sb = 65536;
             setsockopt(nb->net->fd, SOL_SOCKET, SO_SNDBUF, &ctrl_sb, sizeof(ctrl_sb));
         } else {
+            if (cfg->sndbuf > 0) {
+                int sb = cfg->sndbuf;
+                setsockopt(nb->net->fd, SOL_SOCKET, SO_SNDBUF, &sb, sizeof(sb));
+            }
             // Keep SO_SNDTIMEO above FreeBSD/HOS TCPTV_PERSMIN (~5s) so a single
             // initial persist probe recovers instead of aborting the stream.
             struct timeval tv_stream_tx = { .tv_sec = 8, .tv_usec = 0 };
@@ -1031,10 +1234,12 @@ static void handle_request(mbedtls_ssl_context *ssl, NetBioCtx *nb, const TsConf
     char *q = strchr(path, '?');
     if (q) *q = '\0';
 
-    sys_log("[nim] %s %s %s%s\n", method, path,
-            range_hdr[0] ? "Range=" : "", range_hdr);
-    if (body && body[0] && !strstr(path, "/etickets/publish")) {
-        sys_log("[nim] body=%.120s\n", body);
+    if (!is_noisy_hos_path(path)) {
+        sys_log("[nim] %s %s %s%s\n", method, path,
+                range_hdr[0] ? "Range=" : "", range_hdr);
+        if (body && body[0] && !strstr(path, "/etickets/publish")) {
+            sys_log("[nim] body=%.120s\n", body);
+        }
     }
 
     // 0. ctest
@@ -1070,68 +1275,10 @@ static void handle_request(mbedtls_ssl_context *ssl, NetBioCtx *nb, const TsConf
     }
 
     // 0c. pipensx local control endpoints (never collide with Nintendo CDN paths)
-    if (strcmp(path, "/pipensx/status") == 0) {
-        ts_reload_tasks_file(false);
-        send_pipensx_status(ssl, cfg, is_head);
-        return;
-    }
-    if (strcmp(path, "/pipensx/reload") == 0) {
-        ts_reload_tasks_file(true);
-        TsConfig fresh;
-        ts_config_load(&fresh);
-        char ver[64] = {0};
-        ts_echo(&fresh, ver, sizeof(ver));
-        send_pipensx_status(ssl, &fresh, is_head);
-        return;
-    }
-    if (strcmp(path, "/pipensx/task/check") == 0) {
-        handle_pipensx_task(ssl, cfg, body, is_head);
-        return;
-    }
-    if (strcmp(path, "/pipensx/task/delete") == 0) {
-        char btid[32] = {0};
-        if (!json_get_string(body, "base_tid", btid, sizeof(btid)) ||
-            strlen(btid) != 16 || !is_hex16(btid)) {
-            send_json(ssl, 400, "{\"ok\":false,\"error\":\"invalid base_tid\"}", is_head);
+    {
+        HttpConn conn = { .ssl = ssl, .fd = -1 };
+        if (handle_pipensx_request(&conn, cfg, method, path, body))
             return;
-        }
-        for (int i = 0; i < 16; i++) {
-            btid[i] = (char)tolower((unsigned char)btid[i]);
-        }
-        bool cleared = ts_clear_pinned_family(btid);
-        invalidate_sessions(btid, true);
-        send_json(ssl, 200, cleared ? "{\"ok\":true,\"removed\":true}"
-                                    : "{\"ok\":true,\"removed\":false}", is_head);
-        return;
-    }
-    if (strcmp(path, "/pipensx/tasks") == 0) {
-        TsTitleEntry *list = (TsTitleEntry *)calloc(16, sizeof(TsTitleEntry));
-        char *out = (char *)malloc(8192);
-        if (!list || !out) {
-            free(list);
-            free(out);
-            send_json(ssl, 500, "{\"tasks\":[]}", is_head);
-            return;
-        }
-        size_t n = ts_copy_pinned_tasks(list, 16);
-        size_t pos = (size_t)snprintf(out, 8192, "{\"tasks\":[");
-        for (size_t i = 0; i < n && pos + 512 < 8192; i++) {
-            if (i > 0) pos += (size_t)snprintf(out + pos, 8192 - pos, ",");
-            pos += (size_t)snprintf(
-                out + pos, 8192 - pos,
-                "{\"base_tid\":\"%s\",\"title_id\":\"%s\",\"is_patch\":%s,"
-                "\"version\":%u,\"hash\":\"%s\",\"file_id\":%u,\"file_size\":%llu,"
-                "\"is_nsz\":%s,\"direct\":%s}",
-                list[i].base_tid, list[i].title_id, list[i].is_patch ? "true" : "false",
-                list[i].version, list[i].hash, list[i].file_id,
-                (unsigned long long)list[i].file_size, list[i].is_nsz ? "true" : "false",
-                list[i].direct_url[0] ? "true" : "false");
-        }
-        snprintf(out + pos, 8192 - pos, "]}");
-        send_json(ssl, 200, out, is_head);
-        free(list);
-        free(out);
-        return;
     }
 
     // 1. aqua / sun
@@ -1396,28 +1543,24 @@ static void handle_request(mbedtls_ssl_context *ssl, NetBioCtx *nb, const TsConf
         return;
     }
 
-    sys_log("[nim] 404 unhandled: %s %s\n", method, path);
+    log_unhandled_404(method, path);
     send_http_resp(ssl, 404, "Not Found", "text/plain", NULL, NULL, 0, is_head);
 }
 
 static void serve_client(mbedtls_net_context *client_fd, mbedtls_ssl_config *conf) {
-    // Reload live-tunable parameters per connection so we can tune lo0 without reboot!
     TsConfig cfg;
-    ts_config_load(&cfg);
-    gcm_arm64_set_enabled(cfg.gcm_ce);
+    get_cached_config(&cfg);
 
-    // Ensure stalled/idle clients never wedge a worker slot indefinitely.
-    struct timeval tv_io = { .tv_sec = 15, .tv_usec = 0 };
-    setsockopt(client_fd->fd, SOL_SOCKET, SO_RCVTIMEO, &tv_io, sizeof(tv_io));
-    setsockopt(client_fd->fd, SOL_SOCKET, SO_SNDTIMEO, &tv_io, sizeof(tv_io));
+    // Lower initial header/handshake recv timeout (5s) so stalled/idle HOS
+    // clients cannot pin a :443 worker slot.
+    struct timeval tv_rx = { .tv_sec = 5, .tv_usec = 0 };
+    struct timeval tv_tx = { .tv_sec = 15, .tv_usec = 0 };
+    setsockopt(client_fd->fd, SOL_SOCKET, SO_RCVTIMEO, &tv_rx, sizeof(tv_rx));
+    setsockopt(client_fd->fd, SOL_SOCKET, SO_SNDTIMEO, &tv_tx, sizeof(tv_tx));
 
     if (cfg.tcp_nodelay >= 0) {
         int nd = cfg.tcp_nodelay;
         setsockopt(client_fd->fd, IPPROTO_TCP, TCP_NODELAY, &nd, sizeof(nd));
-    }
-    if (cfg.sndbuf > 0) {
-        int sb = cfg.sndbuf;
-        setsockopt(client_fd->fd, SOL_SOCKET, SO_SNDBUF, &sb, sizeof(sb));
     }
     if (cfg.rcvbuf > 0) {
         int rb = cfg.rcvbuf;
@@ -1431,17 +1574,14 @@ static void serve_client(mbedtls_net_context *client_fd, mbedtls_ssl_config *con
     }
     socklen_t mss_len = sizeof(cur_mss);
     getsockopt(client_fd->fd, IPPROTO_TCP, TCP_MAXSEG, &cur_mss, &mss_len);
-    int cur_sb = 0;
-    socklen_t sb_len = sizeof(cur_sb);
-    getsockopt(client_fd->fd, SOL_SOCKET, SO_SNDBUF, &cur_sb, &sb_len);
     static int last_logged_mss = -1, last_logged_sb = -1;
     static uint32_t last_logged_chunk = 0;
-    if (cur_mss != last_logged_mss || cur_sb != last_logged_sb || cfg.tls_chunk != last_logged_chunk) {
+    if (cur_mss != last_logged_mss || cfg.sndbuf != last_logged_sb || cfg.tls_chunk != last_logged_chunk) {
         last_logged_mss = cur_mss;
-        last_logged_sb = cur_sb;
+        last_logged_sb = cfg.sndbuf;
         last_logged_chunk = cfg.tls_chunk;
-        sys_log("[lo-diag] mss_rc=%d mss=%d sndbuf=%d tls_chunk=%u nodelay=%d yield=%d prio=%d cnmt_hash_cid=%d\n",
-                mss_rc, cur_mss, cur_sb, cfg.tls_chunk, cfg.tcp_nodelay, cfg.yield_us, cfg.worker_prio,
+        sys_log("[lo-diag] mss_rc=%d mss=%d stream_sndbuf=%d tls_chunk=%u nodelay=%d yield=%d prio=%d cnmt_hash_cid=%d\n",
+                mss_rc, cur_mss, cfg.sndbuf, cfg.tls_chunk, cfg.tcp_nodelay, cfg.yield_us, cfg.worker_prio,
                 (int)cfg.cnmt_cid_from_hash);
     }
 #endif
@@ -1459,10 +1599,17 @@ static void serve_client(mbedtls_net_context *client_fd, mbedtls_ssl_config *con
     nb.slow_log_left = 12;
     mbedtls_ssl_set_bio(&ssl, &nb, timed_net_send, net_bio_recv, NULL);
 
+    uint64_t hs_t0 = armGetSystemTick();
     int hrc;
     while ((hrc = mbedtls_ssl_handshake(&ssl)) != 0) {
         if (hrc != MBEDTLS_ERR_SSL_WANT_READ && hrc != MBEDTLS_ERR_SSL_WANT_WRITE) {
             sys_log("[tls] handshake err -0x%04x\n", -hrc);
+            mbedtls_net_free(client_fd);
+            mbedtls_ssl_free(&ssl);
+            return;
+        }
+        if (armTicksToNs(armGetSystemTick() - hs_t0) >= 5000000000ULL) {
+            sys_log("[tls] handshake timeout\n");
             mbedtls_net_free(client_fd);
             mbedtls_ssl_free(&ssl);
             return;
@@ -1483,7 +1630,7 @@ static void serve_client(mbedtls_net_context *client_fd, mbedtls_ssl_config *con
         while (pos < 16383) {
             int r = mbedtls_ssl_read(&ssl, (unsigned char *)req_buf + pos, 16383 - pos);
             if (r == MBEDTLS_ERR_SSL_WANT_READ || r == MBEDTLS_ERR_SSL_WANT_WRITE) {
-                if (armTicksToNs(armGetSystemTick() - hdr_t0) >= 15000000000ULL) break;
+                if (armTicksToNs(armGetSystemTick() - hdr_t0) >= 5000000000ULL) break;
                 continue;
             }
             if (r <= 0) break;
@@ -1538,7 +1685,7 @@ static void serve_client(mbedtls_net_context *client_fd, mbedtls_ssl_config *con
                 while (copy < content_len) {
                     int r = mbedtls_ssl_read(&ssl, (unsigned char *)body + copy, content_len - copy);
                     if (r == MBEDTLS_ERR_SSL_WANT_READ || r == MBEDTLS_ERR_SSL_WANT_WRITE) {
-                        if (armTicksToNs(armGetSystemTick() - body_t0) >= 15000000000ULL) break;
+                        if (armTicksToNs(armGetSystemTick() - body_t0) >= 5000000000ULL) break;
                         continue;
                     }
                     if (r <= 0) break;
@@ -1558,6 +1705,222 @@ static void serve_client(mbedtls_net_context *client_fd, mbedtls_ssl_config *con
         mbedtls_ssl_close_notify(&ssl);
     mbedtls_net_free(client_fd);
     mbedtls_ssl_free(&ssl);
+}
+
+#define PIPENSX_CTRL_PORT 4155
+#define MAX_CTRL_WORKERS 2
+
+typedef struct {
+    int client_fd;
+    volatile bool active;
+    bool used;
+    Thread th;
+    u8 stack[0xC000] __attribute__((aligned(0x1000)));
+} CtrlWorkerSlot;
+
+static CtrlWorkerSlot g_ctrl_workers[MAX_CTRL_WORKERS];
+static u8 g_ctrl_listener_stack[0x4000] __attribute__((aligned(0x1000)));
+
+static void serve_ctrl_client(int fd) {
+    struct timeval tv_rx = { .tv_sec = 5, .tv_usec = 0 };
+    struct timeval tv_tx = { .tv_sec = 10, .tv_usec = 0 };
+    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv_rx, sizeof(tv_rx));
+    setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv_tx, sizeof(tv_tx));
+    int nd = 1;
+    setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &nd, sizeof(nd));
+
+    HttpConn conn = { .ssl = NULL, .fd = fd };
+    char *req_buf = (char *)malloc(8192);
+    if (!req_buf) {
+        close(fd);
+        return;
+    }
+
+    size_t pos = 0;
+    char *hdr_end = NULL;
+    uint64_t hdr_t0 = armGetSystemTick();
+    while (pos < 8191) {
+        int r = conn_read(&conn, (unsigned char *)req_buf + pos, 8191 - pos);
+        if (r == MBEDTLS_ERR_SSL_WANT_READ || r == MBEDTLS_ERR_SSL_WANT_WRITE) {
+            if (armTicksToNs(armGetSystemTick() - hdr_t0) >= 5000000000ULL) break;
+            continue;
+        }
+        if (r <= 0) break;
+        pos += (size_t)r;
+        req_buf[pos] = '\0';
+        hdr_end = strstr(req_buf, "\r\n\r\n");
+        if (hdr_end) break;
+    }
+
+    if (hdr_end) {
+        size_t hdr_len = (size_t)(hdr_end - req_buf) + 4;
+        *hdr_end = '\0';
+
+        char method[16] = {0}, raw_path[512] = {0};
+        sscanf(req_buf, "%15s %511s", method, raw_path);
+
+        char path[512];
+        snprintf(path, sizeof(path), "%s", raw_path);
+        char *q = strchr(path, '?');
+        if (q) *q = '\0';
+
+        size_t content_len = 0;
+        char *line = strstr(req_buf, "\r\n");
+        while (line) {
+            line += 2;
+            char *next = strstr(line, "\r\n");
+            if (next) *next = '\0';
+            if (strncasecmp(line, "Content-Length:", 15) == 0) {
+                content_len = (size_t)strtoul(line + 15, NULL, 10);
+            }
+            line = next;
+        }
+
+        char *body = NULL;
+        if (content_len > 0 && content_len <= 65536) {
+            body = (char *)malloc(content_len + 1);
+            if (body) {
+                size_t already = pos - hdr_len;
+                size_t copy = (already < content_len) ? already : content_len;
+                if (copy > 0) memcpy(body, req_buf + hdr_len, copy);
+                uint64_t body_t0 = armGetSystemTick();
+                while (copy < content_len) {
+                    int r = conn_read(&conn, (unsigned char *)body + copy, content_len - copy);
+                    if (r == MBEDTLS_ERR_SSL_WANT_READ || r == MBEDTLS_ERR_SSL_WANT_WRITE) {
+                        if (armTicksToNs(armGetSystemTick() - body_t0) >= 5000000000ULL) break;
+                        continue;
+                    }
+                    if (r <= 0) break;
+                    copy += (size_t)r;
+                }
+                body[copy] = '\0';
+            }
+        }
+
+        sys_log("[ctrl] %s %s\n", method, path);
+        TsConfig cfg;
+        get_cached_config(&cfg);
+        if (!handle_pipensx_request(&conn, &cfg, method, path, body)) {
+            conn_send_json(&conn, 404, "{\"ok\":false,\"error\":\"not found\"}",
+                           strcmp(method, "HEAD") == 0);
+        }
+        free(body);
+    }
+
+    free(req_buf);
+    close(fd);
+}
+
+static void ctrl_worker_thread_fn(void *arg) {
+    CtrlWorkerSlot *w = (CtrlWorkerSlot *)arg;
+    serve_ctrl_client(w->client_fd);
+    w->client_fd = -1;
+    w->active = false;
+}
+
+static int open_listen_ctrl(volatile bool *running) {
+    int lfd = socket(AF_INET, SOCK_STREAM, 0);
+    if (lfd < 0) {
+        sys_log("[ctrl] socket() fail errno=%d\n", errno);
+        return -1;
+    }
+    int yes = 1;
+    setsockopt(lfd, SOL_SOCKET, SO_REUSEADDR, &yes, sizeof(yes));
+
+    struct sockaddr_in addr;
+    memset(&addr, 0, sizeof(addr));
+    addr.sin_family = AF_INET;
+    addr.sin_port = htons(PIPENSX_CTRL_PORT);
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+
+    bool logged_bind_err = false;
+    while (*running) {
+        if (bind(lfd, (struct sockaddr *)&addr, sizeof(addr)) == 0) break;
+        if (!logged_bind_err) {
+            sys_log("[ctrl] bind 127.0.0.1:%d failed errno=%d\n", PIPENSX_CTRL_PORT, errno);
+            logged_bind_err = true;
+        }
+        svcSleepThread(2000000000ULL);
+    }
+    if (!*running) { close(lfd); return -1; }
+    if (listen(lfd, 8) != 0) {
+        sys_log("[ctrl] listen() fail errno=%d\n", errno);
+        close(lfd);
+        return -1;
+    }
+    return lfd;
+}
+
+static void ctrl_listener_thread_fn(void *arg) {
+    volatile bool *running = (volatile bool *)arg;
+    int lfd = open_listen_ctrl(running);
+    if (lfd < 0) return;
+
+    sys_log("[ctrl] listening on 127.0.0.1:%d (plaintext HTTP/1.1)\n", PIPENSX_CTRL_PORT);
+    sys_log_flush();
+
+    while (*running) {
+        struct pollfd pfd = { .fd = lfd, .events = POLLIN, .revents = 0 };
+        int pr = poll(&pfd, 1, 500);
+        bool sock_bad = (pr < 0 && errno != EINTR) ||
+                        (pfd.revents & (POLLERR | POLLHUP | POLLNVAL));
+        if (sock_bad) {
+            close(lfd);
+            lfd = -1;
+            while (*running && (lfd = open_listen_ctrl(running)) < 0) {
+                svcSleepThread(2000000000ULL);
+            }
+            if (lfd < 0) break;
+            continue;
+        }
+        if (pr <= 0 || !(pfd.revents & POLLIN)) {
+            continue;
+        }
+
+        int cfd = accept(lfd, NULL, NULL);
+        if (cfd < 0) {
+            svcSleepThread(50000000ULL);
+            continue;
+        }
+
+        CtrlWorkerSlot *slot = NULL;
+        while (*running && !slot) {
+            for (int i = 0; i < MAX_CTRL_WORKERS; i++) {
+                if (!g_ctrl_workers[i].active) {
+                    if (g_ctrl_workers[i].used) {
+                        threadWaitForExit(&g_ctrl_workers[i].th);
+                        threadClose(&g_ctrl_workers[i].th);
+                        g_ctrl_workers[i].used = false;
+                    }
+                    slot = &g_ctrl_workers[i];
+                    break;
+                }
+            }
+            if (!slot) svcSleepThread(10000000ULL);
+        }
+        if (!slot) { close(cfd); continue; }
+
+        slot->client_fd = cfd;
+        slot->active = true;
+        if (R_SUCCEEDED(threadCreate(&slot->th, ctrl_worker_thread_fn, slot,
+                                     slot->stack, sizeof(slot->stack), 52, -2))) {
+            slot->used = true;
+            threadStart(&slot->th);
+        } else {
+            slot->active = false;
+            slot->client_fd = -1;
+            close(cfd);
+        }
+    }
+
+    for (int i = 0; i < MAX_CTRL_WORKERS; i++) {
+        if (g_ctrl_workers[i].used) {
+            threadWaitForExit(&g_ctrl_workers[i].th);
+            threadClose(&g_ctrl_workers[i].th);
+            g_ctrl_workers[i].used = false;
+        }
+    }
+    if (lfd >= 0) close(lfd);
 }
 
 #define MAX_WORKERS 4
@@ -1604,7 +1967,7 @@ static int open_listen_443(volatile bool *running) {
         svcSleepThread(2000000000ULL);
     }
     if (!*running) { close(lfd); return -1; }
-    if (listen(lfd, 8) != 0) {
+    if (listen(lfd, 32) != 0) {
         sys_log("[srv] listen() fail errno=%d\n", errno);
         close(lfd);
         return -1;
@@ -1622,7 +1985,11 @@ bool nim_server_run(volatile bool *running) {
     mutexInit(&g_drbg_mutex);
     mutexInit(&g_stat_mutex);
     mutexInit(&g_ncz_mutex);
+    mutexInit(&g_cfg_mutex);
+    mutexInit(&g_404_mutex);
     memset(g_sessions, 0, sizeof(g_sessions));
+    memset(g_ctrl_workers, 0, sizeof(g_ctrl_workers));
+    reload_cached_config(NULL);
 
     mbedtls_net_context listen_fd;
     mbedtls_entropy_context entropy;
@@ -1673,6 +2040,14 @@ bool nim_server_run(volatile bool *running) {
     if (lfd < 0) return false;
     listen_fd.fd = lfd;
 
+    Thread ctrl_th;
+    bool has_ctrl = R_SUCCEEDED(threadCreate(&ctrl_th, ctrl_listener_thread_fn,
+                                             (void *)running,
+                                             g_ctrl_listener_stack,
+                                             sizeof(g_ctrl_listener_stack),
+                                             50, -2));
+    if (has_ctrl) threadStart(&ctrl_th);
+
     bool bgtc_valid = false;
     bool last_half_awake = sys_bgtc_is_half_awake(&bgtc_valid);
     uint64_t last_loop_tick = armGetSystemTick();
@@ -1680,6 +2055,7 @@ bool nim_server_run(volatile bool *running) {
 
     sys_log("[srv] listening on 0.0.0.0:443 (torrserver-sysmodule v3 optimized, bgtc=%d)\n",
             (int)bgtc_valid);
+    sys_log_flush();
     while (*running) {
         struct pollfd pfd = { .fd = listen_fd.fd, .events = POLLIN, .revents = 0 };
         int pr = poll(&pfd, 1, 1000);
@@ -1698,14 +2074,8 @@ bool nim_server_run(volatile bool *running) {
         bool has_client = (pr > 0) && (pfd.revents & POLLIN) && !sock_bad;
         bool tick_jump = (gap_ns > 5000000000ULL);
         bool wake_cd_ok = (last_wake_tick == 0 || armTicksToNs(now_tick - last_wake_tick) > 5000000000ULL);
-        if (has_client && (wake_edge || tick_jump) && wake_cd_ok) {
-            // Listening socket is alive and already has an incoming connection;
-            // clear DNS cache without closing listen_fd and resetting the client.
-            last_wake_tick = now_tick;
-            refresh_network_after_wake(wake_edge ? "wake-dns-only" : "tick-jump-dns-only");
-        } else if (sock_bad || ((wake_edge || tick_jump) && wake_cd_ok)) {
+        if (sock_bad || (wake_edge && !has_client && wake_cd_ok)) {
             const char *reason = wake_edge ? (cur_half_awake ? "half-awake-enter" : "half-awake-exit")
-                               : tick_jump ? "tick-jump>5s"
                                            : "listen-sock-error";
             last_wake_tick = now_tick;
             mbedtls_net_free(&listen_fd);
@@ -1718,8 +2088,14 @@ bool nim_server_run(volatile bool *running) {
             listen_fd.fd = nlfd;
             last_loop_tick = armGetSystemTick();
             continue;
+        } else if ((wake_edge || tick_jump) && wake_cd_ok) {
+            // Do not close/reopen listen_fd on tick_jump (or wake_edge with a
+            // pending client) unless sock_bad is true; only refresh DNS cache.
+            last_wake_tick = now_tick;
+            refresh_network_after_wake(wake_edge ? "wake-dns-only" : "tick-jump-dns-only");
         }
         if (pr <= 0 || !(pfd.revents & POLLIN)) {
+            sys_log_maybe_flush();
             continue;
         }
 
@@ -1749,7 +2125,7 @@ bool nim_server_run(volatile bool *running) {
         if (!slot) { mbedtls_net_free(&client_fd); continue; }
 
         TsConfig cfg;
-        ts_config_load(&cfg);
+        get_cached_config(&cfg);
         int prio = cfg.worker_prio;
         if (prio < 24 || prio > 63) prio = 56;
 
@@ -1765,6 +2141,11 @@ bool nim_server_run(volatile bool *running) {
             mbedtls_net_free(&slot->client_fd);
         }
         last_loop_tick = armGetSystemTick();
+    }
+
+    if (has_ctrl) {
+        threadWaitForExit(&ctrl_th);
+        threadClose(&ctrl_th);
     }
 
     for (int i = 0; i < MAX_WORKERS; i++) {

@@ -455,16 +455,20 @@ size_t writeBody(char* data, size_t size, size_t count, void* user) {
     return size * count;
 }
 
-bool defaultCurlTransport(const NativeHttpRequest& req,
-                          NativeHttpResponse& resp,
-                          std::string& error) {
+bool performSingleCurl(const std::string& url,
+                       bool useTls,
+                       const NativeHttpRequest& req,
+                       NativeHttpResponse& resp,
+                       CURLcode& rcOut,
+                       char errbuf[CURL_ERROR_SIZE]) {
+    resp = NativeHttpResponse{};
+    errbuf[0] = '\0';
     CURL* curl = curl_easy_init();
     if (!curl) {
-        error = "Unable to initialize HTTP client.";
+        rcOut = CURLE_FAILED_INIT;
+        std::snprintf(errbuf, CURL_ERROR_SIZE, "Unable to initialize HTTP client.");
         return false;
     }
-    char errbuf[CURL_ERROR_SIZE] = {};
-    const std::string url = "https://127.0.0.1" + req.path;
     curl_slist* headers = nullptr;
     if (req.method == "POST") {
         headers = curl_slist_append(headers, "Content-Type: application/json");
@@ -477,9 +481,11 @@ bool defaultCurlTransport(const NativeHttpRequest& req,
     if (headers)
         curl_easy_setopt(curl, CURLOPT_HTTPHEADER, headers);
     curl_easy_setopt(curl, CURLOPT_USERAGENT, PIPENSX_USER_AGENT);
-    // Self-signed localhost cert on 127.0.0.1:443 served by our own sysmodule.
-    curl_easy_setopt(curl, CURLOPT_SSL_VERIFYPEER, 0L);
-    curl_easy_setopt(curl, CURLOPT_SSL_VERIFYHOST, 0L);
+    if (useTls) {
+        // Self-signed localhost cert on 127.0.0.1:443 served by our own sysmodule.
+        curl_easy_setopt(curl, CURLOPT_SSL_VERIFYPEER, 0L);
+        curl_easy_setopt(curl, CURLOPT_SSL_VERIFYHOST, 0L);
+    }
     curl_easy_setopt(curl, CURLOPT_NOPROXY, "*");
     curl_easy_setopt(curl, CURLOPT_NOSIGNAL, 1L);
     curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT, 5L);
@@ -491,20 +497,77 @@ bool defaultCurlTransport(const NativeHttpRequest& req,
     curl_easy_setopt(curl, CURLOPT_WRITEDATA, &resp.body);
     curl_easy_setopt(curl, CURLOPT_ERRORBUFFER, errbuf);
 
-    const CURLcode rc = curl_easy_perform(curl);
+    rcOut = curl_easy_perform(curl);
     curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &resp.status);
     if (headers)
         curl_slist_free_all(headers);
     curl_easy_cleanup(curl);
-    if (rc != CURLE_OK) {
-        log_msg("[native_install] http %s %s failed rc=%d (%s) detail='%s' status=%ld body=%zu\n",
-                req.method.c_str(), req.path.c_str(), static_cast<int>(rc),
-                curl_easy_strerror(rc), errbuf, resp.status, resp.body.size());
-        error = std::string("Local sysmodule unreachable: ") +
-                (errbuf[0] ? errbuf : curl_easy_strerror(rc));
+    return rcOut == CURLE_OK;
+}
+
+bool defaultCurlTransport(const NativeHttpRequest& req,
+                          NativeHttpResponse& resp,
+                          std::string& error) {
+    char errbuf[CURL_ERROR_SIZE] = {};
+    CURLcode rc = CURLE_OK;
+
+    // Prefer dedicated plaintext loopback control port (127.0.0.1:4155).
+    const std::string ctrlUrl = "http://127.0.0.1:4155" + req.path;
+    if (performSingleCurl(ctrlUrl, /*useTls=*/false, req, resp, rc, errbuf))
+        return true;
+
+    // Transparently fall back to legacy HTTPS on 127.0.0.1:443 so consoles that
+    // have not rebooted into the updated sysmodule yet keep working.
+    if (rc == CURLE_COULDNT_CONNECT) {
+        const std::string legacyUrl = "https://127.0.0.1" + req.path;
+        if (performSingleCurl(legacyUrl, /*useTls=*/true, req, resp, rc, errbuf))
+            return true;
+    }
+
+    log_msg("[native_install] http %s %s failed rc=%d (%s) detail='%s' status=%ld body=%zu\n",
+            req.method.c_str(), req.path.c_str(), static_cast<int>(rc),
+            curl_easy_strerror(rc), errbuf, resp.status, resp.body.size());
+    error = "Local sysmodule unreachable (" + req.method + " " + req.path +
+            ", curl rc=" + std::to_string(static_cast<int>(rc)) + "): " +
+            (errbuf[0] ? errbuf : curl_easy_strerror(rc));
+    return false;
+}
+
+bool isTransientTransportError(const std::string& error) {
+    // defaultCurlTransport embeds "curl rc=<N>": retry only transient connect
+    // (CURLE_COULDNT_CONNECT=7) or timeout (CURLE_OPERATION_TIMEDOUT=28).
+    if (error.find("curl rc=") != std::string::npos) {
+        return error.find("curl rc=7)") != std::string::npos ||
+               error.find("curl rc=28)") != std::string::npos;
+    }
+    const std::string low = lowerAscii(error);
+    return low.find("connect") != std::string::npos ||
+           low.find("timeout") != std::string::npos ||
+           low.find("timed out") != std::string::npos ||
+           low.find("refused") != std::string::npos ||
+           low.find("unreachable") != std::string::npos;
+}
+
+bool performHttpWithRetry(const NativeHttpTransport& http,
+                          const NativeHttpRequest& req,
+                          NativeHttpResponse& resp,
+                          std::string& error) {
+    static constexpr int kBackoffMs[] = {250, 500, 1000, 1500};
+    constexpr int kMaxAttempts =
+        1 + static_cast<int>(sizeof(kBackoffMs) / sizeof(kBackoffMs[0]));
+    for (int attempt = 0; attempt < kMaxAttempts; ++attempt) {
+        resp = NativeHttpResponse{};
+        error.clear();
+        if (http(req, resp, error))
+            return true;
+        if (attempt + 1 < kMaxAttempts && isTransientTransportError(error)) {
+            std::this_thread::sleep_for(
+                std::chrono::milliseconds(kBackoffMs[attempt]));
+            continue;
+        }
         return false;
     }
-    return true;
+    return false;
 }
 
 bool endsWithCi(const std::string& s, const char* suffix) {
@@ -2285,15 +2348,7 @@ bool NativeInstallService::probeLiveStatus(NativeSysmoduleLiveStatus& out,
     req.path = "/pipensx/status";
     req.timeoutSeconds = 6;
     NativeHttpResponse resp;
-    for (int attempt = 0; attempt < 3; ++attempt) {
-        resp = NativeHttpResponse{};
-        error.clear();
-        if (http_(req, resp, error))
-            break;
-        if (attempt < 2)
-            std::this_thread::sleep_for(std::chrono::milliseconds(300));
-    }
-    if (!error.empty())
+    if (!performHttpWithRetry(http_, req, resp, error))
         return false;
     if (resp.status != 200) {
         error = "Sysmodule returned HTTP " + std::to_string(resp.status) + ".";
@@ -2318,15 +2373,7 @@ bool NativeInstallService::reloadSysmodule(NativeSysmoduleLiveStatus& out,
     req.body = "{}";
     req.timeoutSeconds = 8;
     NativeHttpResponse resp;
-    for (int attempt = 0; attempt < 2; ++attempt) {
-        resp = NativeHttpResponse{};
-        error.clear();
-        if (http_(req, resp, error))
-            break;
-        if (attempt == 0)
-            std::this_thread::sleep_for(std::chrono::milliseconds(150));
-    }
-    if (!error.empty())
+    if (!performHttpWithRetry(http_, req, resp, error))
         return false;
     if (resp.status != 200) {
         error = "Sysmodule reload returned HTTP " +
@@ -2350,7 +2397,7 @@ bool NativeInstallService::fetchPinnedTasks(
     req.path = "/pipensx/tasks";
     req.timeoutSeconds = 6;
     NativeHttpResponse resp;
-    if (!http_(req, resp, error))
+    if (!performHttpWithRetry(http_, req, resp, error))
         return false;
     if (resp.status != 200) {
         error = "Sysmodule returned HTTP " + std::to_string(resp.status) + ".";
@@ -2427,7 +2474,7 @@ bool NativeInstallService::removePinnedTask(
     req.timeoutSeconds = 6;
     NativeHttpResponse resp;
     std::string httpErr;
-    if (!http_(req, resp, httpErr)) {
+    if (!performHttpWithRetry(http_, req, resp, httpErr)) {
         error = httpErr;
         return false;
     }
@@ -2567,15 +2614,7 @@ bool NativeInstallService::checkPackages(NativeHandoffResult& result) const {
         req.timeoutSeconds = 60;
 
         NativeHttpResponse resp;
-        for (int attempt = 0; attempt < 3; ++attempt) {
-            resp = NativeHttpResponse{};
-            error.clear();
-            if (http_(req, resp, error))
-                break;
-            if (attempt < 2)
-                std::this_thread::sleep_for(std::chrono::milliseconds(300 * (attempt + 1)));
-        }
-        if (!error.empty())
+        if (!performHttpWithRetry(http_, req, resp, error))
             return false;
         if (resp.status != 200) {
             Json errJson = Json::parse(resp.body, nullptr, false);

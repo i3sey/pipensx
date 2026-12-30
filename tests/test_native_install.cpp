@@ -965,6 +965,45 @@ int main() {
     }
     testUltraNxHandoff();
     testLiveStatusProgressAndPinnedTasks();
+    {
+        // Verify transient connect/timeout retries vs immediate failure on non-transient curl rc.
+        int transientCalls = 0;
+        NativeHttpTransport flakyHttp = [&](const NativeHttpRequest& req,
+                                            NativeHttpResponse& resp,
+                                            std::string& err) -> bool {
+            ++transientCalls;
+            if (transientCalls < 3) {
+                err = "Local sysmodule unreachable (" + req.method + " " +
+                      req.path + ", curl rc=7): Couldn't connect to server";
+                return false;
+            }
+            resp.status = 200;
+            resp.body = "{\"tasks\":[]}";
+            return true;
+        };
+        NativeInstallService flakySvc("/tmp/pipensx_unused_sd",
+                                      "/tmp/pipensx_unused_romfs", flakyHttp);
+        std::vector<NativePinnedTask> tasks;
+        std::string err;
+        assert(flakySvc.fetchPinnedTasks(tasks, err));
+        assert(transientCalls == 3);
+
+        int fatalCalls = 0;
+        NativeHttpTransport fatalHttp = [&](const NativeHttpRequest& req,
+                                            NativeHttpResponse&,
+                                            std::string& errOut) -> bool {
+            ++fatalCalls;
+            errOut = "Local sysmodule unreachable (" + req.method + " " +
+                     req.path + ", curl rc=3): URL using bad/illegal format";
+            return false;
+        };
+        NativeInstallService fatalSvc("/tmp/pipensx_unused_sd",
+                                      "/tmp/pipensx_unused_romfs", fatalHttp);
+        assert(!fatalSvc.fetchPinnedTasks(tasks, err));
+        assert(fatalCalls == 1);
+        assert(err.find("GET /pipensx/tasks") != std::string::npos);
+        assert(err.find("curl rc=3") != std::string::npos);
+    }
     std::cout << "test_native_install: OK\n";
     return 0;
 }
