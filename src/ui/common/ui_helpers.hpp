@@ -351,8 +351,10 @@ inline bool activityStackHasOverlay(brls::View* view) {
     if (stack.empty())
         return false;
     if (view) {
-        if (brls::Activity* parent = view->getParentActivity())
-            return stack.back() != parent;
+        if (brls::Activity* parent = view->getParentActivity()) {
+            auto it = std::find(stack.begin(), stack.end(), parent);
+            return it != stack.end() && stack.back() != parent;
+        }
         return false;
     }
     return stack.size() > 1;

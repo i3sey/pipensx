@@ -3183,7 +3183,19 @@ private:
         markOnboardingSeen();
 #ifdef __SWITCH__
         fsdevCommitDevice("sdmc");
-        // Tier 1: spsm (standard Horizon OS reboot; may return 0x615
+        // Tier 1: applet reboot request in application mode (goes through am
+        // for a clean Horizon OS shutdown/audio-mute sequence, and does not
+        // compete for the single spsm session slot).
+        Result appRc = 0;
+        const bool triedApp = isApplicationMode();
+        if (triedApp) {
+            appRc = appletRequestToReboot();
+            if (R_SUCCEEDED(appRc)) {
+                stopAllTimersAndAnimations();
+                return;
+            }
+        }
+        // Tier 2: spsm (standard Horizon OS reboot; may return 0x615
         // sm::OutOfSessions if another sysmodule holds the single spsm slot).
         Result rc = spsmInitialize();
         if (R_SUCCEEDED(rc)) {
@@ -3191,36 +3203,32 @@ private:
             rc = spsmShutdown(/*reboot=*/true);
             spsmExit();
         }
-        // Tier 2: bpc hardware reboot fallback.
-        if (R_FAILED(rc)) {
-            Result bpcRc = bpcInitialize();
-            if (R_SUCCEEDED(bpcRc)) {
-                stopAllTimersAndAnimations();
-                bpcRc = bpcRebootSystem();
-                bpcExit();
-            }
-            if (R_SUCCEEDED(bpcRc))
-                return;
-            rc = bpcRc;
-        }
-        // Tier 3: applet reboot request (available in title-override mode).
-        if (R_FAILED(rc) && isApplicationMode()) {
+        if (R_SUCCEEDED(rc))
+            return;
+        // Tier 3: bpc hardware reboot fallback (last resort; bypasses graceful
+        // audio teardown and can cause an audible speaker pop).
+        Result bpcRc = bpcInitialize();
+        if (R_SUCCEEDED(bpcRc)) {
             stopAllTimersAndAnimations();
-            Result appRc = appletRequestToReboot();
-            if (R_SUCCEEDED(appRc))
-                return;
-            rc = appRc;
+            bpcRc = bpcRebootSystem();
+            bpcExit();
         }
-        if (R_FAILED(rc)) {
-            char buf[32];
-            std::snprintf(buf, sizeof(buf), "0x%08x",
-                          static_cast<unsigned>(rc));
-            auto* dlg = new brls::Dialog(
-                tr("pipensx/onboarding/nw_reboot_manual_body",
-                   std::string(buf)));
-            dlg->addButton(tr("pipensx/common/ok"), [] {});
-            dlg->open();
-        }
+        if (R_SUCCEEDED(bpcRc))
+            return;
+        diagnostic_error(
+            "onboarding", "reboot",
+            "all tiers failed app_mode=%d app=0x%08x spsm=0x%08x bpc=0x%08x",
+            triedApp ? 1 : 0, static_cast<unsigned>(appRc),
+            static_cast<unsigned>(rc), static_cast<unsigned>(bpcRc));
+        rc = bpcRc;
+        char buf[32];
+        std::snprintf(buf, sizeof(buf), "0x%08x",
+                      static_cast<unsigned>(rc));
+        auto* dlg = new brls::Dialog(
+            tr("pipensx/onboarding/nw_reboot_manual_body",
+               std::string(buf)));
+        dlg->addButton(tr("pipensx/common/ok"), [] {});
+        dlg->open();
 #else
         brls::Application::notify(tr("pipensx/onboarding/nw_reboot_pc_stub"));
 #endif

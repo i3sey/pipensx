@@ -77,12 +77,20 @@ public:
         subtitle->setMarginBottom(14);
         addView(subtitle);
 
+        // Middle content area: swaps between scrollable task list and centered
+        // empty state while keeping the bottom action row anchored.
+        contentArea_ = new brls::Box(brls::Axis::COLUMN);
+        contentArea_->setGrow(1.0f);
+        contentArea_->setShrink(1.0f);
+        contentArea_->setMinHeight(0.0f);
+        contentArea_->setMarginBottom(14);
+        contentArea_->setFocusable(false);
+
         // Scrollable task list (CENTERED scrolling + right-stick support)
         scrollFrame_ = new StickScrollingFrame();
         scrollFrame_->setGrow(1.0f);
         scrollFrame_->setShrink(1.0f);
         scrollFrame_->setMinHeight(0.0f);
-        scrollFrame_->setMarginBottom(14);
 
         listContainer_ = new brls::Box(brls::Axis::COLUMN);
         listContainer_->setWidthPercentage(100);
@@ -91,10 +99,12 @@ public:
         listContainer_->setPadding(4, 24, 4, 4);
         listContainer_->setFocusable(false);
         scrollFrame_->setContentView(listContainer_);
-        addView(scrollFrame_);
+        contentArea_->addView(scrollFrame_);
+        addView(contentArea_);
 
         // Bottom actions
         actionsBox_ = new brls::Box(brls::Axis::ROW);
+        actionsBox_->setJustifyContent(brls::JustifyContent::CENTER);
         actionsBox_->setAlignItems(brls::AlignItems::CENTER);
         actionsBox_->setShrink(0.0f);
         actionsBox_->setFocusable(false);
@@ -102,8 +112,9 @@ public:
         refreshBtn_ = new theme::Button();
         refreshBtn_->setStyle(&brls::BUTTONSTYLE_DEFAULT);
         refreshBtn_->setText(tr("pipensx/common/refresh"));
-        refreshBtn_->setHeight(44);
-        refreshBtn_->setMarginRight(14);
+        refreshBtn_->setWidth(180);
+        refreshBtn_->setHeight(48);
+        refreshBtn_->setMarginRight(16);
         refreshBtn_->setShrink(0.0f);
         refreshBtn_->registerClickAction([this](brls::View*) {
             refreshAsync();
@@ -114,7 +125,8 @@ public:
         homeBtn_ = new theme::Button();
         homeBtn_->setStyle(&brls::BUTTONSTYLE_DEFAULT);
         homeBtn_->setText(tr("pipensx/eshop/go_home"));
-        homeBtn_->setHeight(44);
+        homeBtn_->setWidth(180);
+        homeBtn_->setHeight(48);
         homeBtn_->setShrink(0.0f);
         homeBtn_->registerClickAction([](brls::View*) {
             requestReturnToHome();
@@ -756,23 +768,103 @@ private:
         }
     }
 
+    class EmptyDownloadIcon : public brls::View {
+    public:
+        explicit EmptyDownloadIcon(float size = 60.0f) {
+            setWidth(size);
+            setHeight(size);
+            setAlignSelf(brls::AlignSelf::CENTER);
+            setShrink(0.0f);
+            setFocusable(false);
+        }
+
+        void draw(NVGcontext* vg, float x, float y, float width, float height,
+                  brls::Style, brls::FrameContext*) override {
+            constexpr float kGlyph = 24.0f;
+            const float side = std::min(width, height);
+            const float scale = side / kGlyph;
+
+            NVGcolor color = theme::accent();
+            color.a *= 0.55f;
+
+            nvgSave(vg);
+            nvgTranslate(vg, x + (width - side) / 2.0f,
+                         y + (height - side) / 2.0f);
+            nvgScale(vg, scale, scale);
+            nvgLineCap(vg, NVG_ROUND);
+            nvgLineJoin(vg, NVG_ROUND);
+            nvgStrokeColor(vg, color);
+            nvgStrokeWidth(vg, 1.8f);
+
+            const float cx = kGlyph / 2.0f;
+            nvgBeginPath(vg);
+            nvgMoveTo(vg, cx, 3.0f);
+            nvgLineTo(vg, cx, 14.0f);
+            nvgStroke(vg);
+
+            nvgBeginPath(vg);
+            nvgMoveTo(vg, cx - 4.5f, 9.5f);
+            nvgLineTo(vg, cx, 14.5f);
+            nvgLineTo(vg, cx + 4.5f, 9.5f);
+            nvgStroke(vg);
+
+            nvgBeginPath(vg);
+            nvgMoveTo(vg, 3.5f, 15.5f);
+            nvgLineTo(vg, 3.5f, 20.5f);
+            nvgLineTo(vg, kGlyph - 3.5f, 20.5f);
+            nvgLineTo(vg, kGlyph - 3.5f, 15.5f);
+            nvgStroke(vg);
+
+            nvgRestore(vg);
+        }
+    };
+
     void showEmptyState() {
-        if (emptyLabel_)
-            return;
-        emptyLabel_ = new brls::Label();
-        emptyLabel_->setText(tr("pipensx/eshop/downloads_empty"));
-        emptyLabel_->setFontSize(theme::kFontBody);
-        emptyLabel_->setTextColor(theme::textSecondary());
-        emptyLabel_->setHorizontalAlign(brls::HorizontalAlign::CENTER);
-        emptyLabel_->setMarginTop(48);
-        listContainer_->addView(emptyLabel_);
+        if (scrollFrame_)
+            scrollFrame_->setVisibility(brls::Visibility::GONE);
+        if (!emptyStateBox_) {
+            emptyStateBox_ = new brls::Box(brls::Axis::COLUMN);
+            emptyStateBox_->setGrow(1.0f);
+            emptyStateBox_->setShrink(1.0f);
+            emptyStateBox_->setMinHeight(0.0f);
+            emptyStateBox_->setPadding(0, 48, 0, 48);
+            emptyStateBox_->setJustifyContent(brls::JustifyContent::CENTER);
+            emptyStateBox_->setAlignItems(brls::AlignItems::CENTER);
+            emptyStateBox_->setFocusable(false);
+
+            auto* icon = new EmptyDownloadIcon(60.0f);
+            icon->setMarginBottom(16);
+            emptyStateBox_->addView(icon);
+
+            auto* emptyTitle = new brls::Label();
+            emptyTitle->setText(tr("pipensx/eshop/downloads_empty"));
+            emptyTitle->setFontSize(theme::kFontHeading);
+            emptyTitle->setTextColor(theme::textPrimary());
+            emptyTitle->setSingleLine(false);
+            emptyTitle->setHorizontalAlign(brls::HorizontalAlign::CENTER);
+            emptyTitle->setMarginBottom(8);
+            emptyTitle->setFocusable(false);
+            emptyStateBox_->addView(emptyTitle);
+
+            auto* emptyHint = new brls::Label();
+            emptyHint->setText(tr("pipensx/eshop/downloads_empty_hint"));
+            emptyHint->setFontSize(theme::kFontSmall);
+            emptyHint->setTextColor(theme::textSecondary());
+            emptyHint->setSingleLine(false);
+            emptyHint->setHorizontalAlign(brls::HorizontalAlign::CENTER);
+            emptyHint->setFocusable(false);
+            emptyStateBox_->addView(emptyHint);
+
+            contentArea_->addView(emptyStateBox_);
+        }
+        emptyStateBox_->setVisibility(brls::Visibility::VISIBLE);
     }
 
     void clearEmptyState() {
-        if (!emptyLabel_)
-            return;
-        listContainer_->removeView(emptyLabel_);
-        emptyLabel_ = nullptr;
+        if (emptyStateBox_)
+            emptyStateBox_->setVisibility(brls::Visibility::GONE);
+        if (scrollFrame_)
+            scrollFrame_->setVisibility(brls::Visibility::VISIBLE);
     }
 
     void applyState(const std::string& configuredUrl,
@@ -828,7 +920,9 @@ private:
 
         // Check if card list membership changed; rebuild only when needed so
         // focus & cover textures stay rock-steady across 2.5s polls!
-        bool structureChanged = (desiredOrder != cardOrder_);
+        bool structureChanged =
+            !hasRenderedOnce_ || (desiredOrder != cardOrder_) ||
+            (desiredOrder.empty() && !emptyStateBox_);
         if (!structureChanged) {
             for (const auto& base : desiredOrder) {
                 auto it = cards_.find(base);
@@ -846,6 +940,7 @@ private:
             // focused card on focusStack).
             if (activityStackHasOverlay(this))
                 return;
+            hasRenderedOnce_ = true;
 
             // Protect focus before removing any focused card, remembering
             // which task/index was focused so we restore it cleanly.
@@ -869,13 +964,13 @@ private:
                 brls::Application::giveFocus(refreshBtn_);
             }
             listContainer_->clearViews();
-            emptyLabel_ = nullptr;
             cards_.clear();
             cardOrder_.clear();
 
             if (desiredOrder.empty()) {
                 showEmptyState();
             } else {
+                clearEmptyState();
                 for (const auto& base : desiredOrder) {
                     TaskCardWidgets w = createTaskCard(grouped[base]);
                     listContainer_->addView(w.card);
@@ -922,16 +1017,18 @@ private:
     GameMetadataService* metadata_ = nullptr;
     std::shared_ptr<std::atomic<bool>> alive_;
     bool probeInFlight_ = false;
+    bool hasRenderedOnce_ = false;
     bool initialFocusClaimed_ = false;
     brls::RepeatingTimer timer_;
 
     StatusPill sysPill_;
     StatusPill tsPill_;
     StatusPill unxPill_;
+    brls::Box* contentArea_ = nullptr;
     StickScrollingFrame* scrollFrame_ = nullptr;
     brls::Box* listContainer_ = nullptr;
+    brls::Box* emptyStateBox_ = nullptr;
     brls::Box* actionsBox_ = nullptr;
-    brls::Label* emptyLabel_ = nullptr;
     std::vector<std::string> cardOrder_;
     std::map<std::string, TaskCardWidgets> cards_;
     theme::Button* refreshBtn_ = nullptr;

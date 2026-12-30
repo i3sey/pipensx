@@ -865,7 +865,12 @@ public:
           onRemove_(std::move(onRemove)) {
         setFocusable(false);
         setAxis(brls::Axis::COLUMN);
+        // Override RecyclerCell's default fixed height (listItemHeight ~60px)
+        // so Yoga measures the full card + optional note height instead of
+        // letting card_ overflow onto the next recycled row.
+        setHeight(brls::View::AUTO);
         setPadding(0.0f, 18.0f, 10.0f, 4.0f);
+        setClipsToBounds(false);
         setLineBottom(0);
         setLineColor(brls::TRANSPARENT);
         registerAction("", brls::BUTTON_A, [](brls::View*) { return false; },
@@ -879,7 +884,7 @@ public:
         card_->setAlignItems(brls::AlignItems::CENTER);
         card_->setPadding(12, 16, 12, 16);
         card_->setWidthPercentage(100.0f);
-        card_->setGrow(1.0f);
+        card_->setGrow(0.0f);
 
         if (!isCommunity) {
             card_->registerAction(
@@ -1478,6 +1483,7 @@ public:
 
         badgePill_ = collections_detail::makePill(
             "", theme::surface(), theme::textSecondary(), &badgeLabel_, 13.0f, 8.0f);
+        badgePill_->setVisibility(brls::Visibility::GONE);
         metaRow->addView(badgePill_);
 
         authorLabel_ = new brls::Label();
@@ -1489,15 +1495,18 @@ public:
 
         countPill_ = collections_detail::makePill(
             "", theme::surface(), theme::textSecondary(), &countLabel_, 13.0f, 6.0f);
+        countPill_->setVisibility(brls::Visibility::GONE);
         metaRow->addView(countPill_);
 
         notesPill_ = collections_detail::makePill(
             "", nvgTransRGBA(theme::accent(), 30), theme::accent(),
             &notesLabel_, 13.0f, 6.0f);
+        notesPill_->setVisibility(brls::Visibility::GONE);
         metaRow->addView(notesPill_);
 
         likesPill_ = collections_detail::makePill(
             "", theme::surface(), theme::textSecondary(), &likesLabel_, 13.0f, 6.0f);
+        likesPill_->setVisibility(brls::Visibility::GONE);
         metaRow->addView(likesPill_);
 
         auto* metaSpacer = new brls::Box();
@@ -1864,8 +1873,10 @@ private:
         const uint64_t imageGen = imageState_->generation.fetch_add(1) + 1;
 
         if (!found) {
-            if (badgeLabel_)
+            if (badgeLabel_ && badgePill_) {
                 badgeLabel_->setText(tr("pipensx/collections/badge_missing"));
+                badgePill_->setVisibility(brls::Visibility::VISIBLE);
+            }
             if (authorLabel_)
                 authorLabel_->setText("");
             if (countPill_)
@@ -1904,6 +1915,7 @@ private:
                 badgeLabel_->setTextColor(theme::textSecondary());
                 badgePill_->setBackgroundColor(theme::surface());
             }
+            badgePill_->setVisibility(brls::Visibility::VISIBLE);
         }
         if (authorLabel_) {
             authorLabel_->setText(author.empty()
