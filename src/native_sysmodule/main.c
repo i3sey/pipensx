@@ -205,7 +205,7 @@ void __appExit(void) {
     }
 }
 
-static u8 g_warmup_stack[0x10000] __attribute__((aligned(0x1000)));
+static u8 g_warmup_stack[0xC000] __attribute__((aligned(0x1000)));
 
 static void warmup_thread_fn(void *arg) {
     (void)arg;

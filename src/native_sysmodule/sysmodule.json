@@ -3,7 +3,7 @@
 	"title_id":	"0x4200000000004155",
 	"title_id_range_min":	"0x4200000000004155",
 	"title_id_range_max":	"0x4200000000004155",
-	"main_thread_stack_size":	"0x00020000",
+	"main_thread_stack_size":	"0x00010000",
 	"main_thread_priority":	44,
 	"default_cpu_id":	3,
 	"process_category":	0,

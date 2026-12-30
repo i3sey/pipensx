@@ -641,6 +641,10 @@ add_custom_target(sync_native_sysmodule ALL
         "${NATIVE_SYSMODULE_EXEFS_DIR}/main.npdm"
     COMMAND ${NX_BUILD_PFS0_EXE} "${NATIVE_SYSMODULE_EXEFS_DIR}"
         "${ROMFS_DIR}/native-install/exefs.nsp"
+    COMMAND ${Python3_EXECUTABLE}
+        "${CMAKE_CURRENT_SOURCE_DIR}/scripts/check_native_footprint.py"
+        "${ROMFS_DIR}/native-install/exefs.nsp"
+        "${CMAKE_CURRENT_SOURCE_DIR}/src/app/native_memory.hpp"
     COMMAND ${CMAKE_COMMAND} -E copy_if_different
         "${CMAKE_CURRENT_SOURCE_DIR}/src/native_sysmodule/toolbox.json"
         "${ROMFS_DIR}/native-install/toolbox.json"
@@ -651,6 +655,8 @@ add_custom_target(sync_native_sysmodule ALL
         pipensx_native_sysmodule
         "${CMAKE_CURRENT_SOURCE_DIR}/src/native_sysmodule/sysmodule.json"
         "${CMAKE_CURRENT_SOURCE_DIR}/src/native_sysmodule/toolbox.json"
+        "${CMAKE_CURRENT_SOURCE_DIR}/src/app/native_memory.hpp"
+        "${CMAKE_CURRENT_SOURCE_DIR}/scripts/check_native_footprint.py"
     BYPRODUCTS
         "${ROMFS_DIR}/native-install/exefs.nsp"
         "${ROMFS_DIR}/native-install/toolbox.json"

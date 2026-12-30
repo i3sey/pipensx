@@ -1978,7 +1978,13 @@ bool NativeInstallService::installSysmodule(const std::string& torrserverUrl,
     if (!checkProdKeys(error)) return false;
 #ifdef __SWITCH__
     uint64_t footprint = 0;
-    if (!parseExefsRamFootprint(bundledExefs, footprint) || footprint > kNativeFootprintBytes) {
+    const bool parsedFootprint = parseExefsRamFootprint(bundledExefs, footprint);
+    if (!parsedFootprint || footprint > kNativeFootprintBytes) {
+        log_msg("[native_install] bundled exefs.nsp footprint check failed "
+                "parsed=%d footprint=%llu limit=%llu\n",
+                parsedFootprint ? 1 : 0,
+                static_cast<unsigned long long>(footprint),
+                static_cast<unsigned long long>(kNativeFootprintBytes));
         error = "Unverified background module size.";
         return false;
     }

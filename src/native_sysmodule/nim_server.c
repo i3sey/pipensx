@@ -1709,16 +1709,17 @@ static void serve_client(mbedtls_net_context *client_fd, mbedtls_ssl_config *con
 
 #define PIPENSX_CTRL_PORT 4155
 #define MAX_CTRL_WORKERS 2
+#define WORKER_STACK_SIZE 0xC000
 
 typedef struct {
     int client_fd;
     volatile bool active;
     bool used;
     Thread th;
-    u8 stack[0xC000] __attribute__((aligned(0x1000)));
 } CtrlWorkerSlot;
 
 static CtrlWorkerSlot g_ctrl_workers[MAX_CTRL_WORKERS];
+static u8 g_ctrl_worker_stacks[MAX_CTRL_WORKERS][WORKER_STACK_SIZE] __attribute__((aligned(0x1000)));
 static u8 g_ctrl_listener_stack[0x4000] __attribute__((aligned(0x1000)));
 
 static void serve_ctrl_client(int fd) {
@@ -1883,8 +1884,8 @@ static void ctrl_listener_thread_fn(void *arg) {
             continue;
         }
 
-        CtrlWorkerSlot *slot = NULL;
-        while (*running && !slot) {
+        int slot_idx = -1;
+        while (*running && slot_idx < 0) {
             for (int i = 0; i < MAX_CTRL_WORKERS; i++) {
                 if (!g_ctrl_workers[i].active) {
                     if (g_ctrl_workers[i].used) {
@@ -1892,18 +1893,20 @@ static void ctrl_listener_thread_fn(void *arg) {
                         threadClose(&g_ctrl_workers[i].th);
                         g_ctrl_workers[i].used = false;
                     }
-                    slot = &g_ctrl_workers[i];
+                    slot_idx = i;
                     break;
                 }
             }
-            if (!slot) svcSleepThread(10000000ULL);
+            if (slot_idx < 0) svcSleepThread(10000000ULL);
         }
-        if (!slot) { close(cfd); continue; }
+        if (slot_idx < 0) { close(cfd); continue; }
 
+        CtrlWorkerSlot *slot = &g_ctrl_workers[slot_idx];
         slot->client_fd = cfd;
         slot->active = true;
         if (R_SUCCEEDED(threadCreate(&slot->th, ctrl_worker_thread_fn, slot,
-                                     slot->stack, sizeof(slot->stack), 52, -2))) {
+                                     g_ctrl_worker_stacks[slot_idx],
+                                     sizeof(g_ctrl_worker_stacks[slot_idx]), 52, -2))) {
             slot->used = true;
             threadStart(&slot->th);
         } else {
@@ -1931,10 +1934,10 @@ typedef struct {
     volatile bool active;
     bool used;
     Thread th;
-    u8 stack[0xC000] __attribute__((aligned(0x1000)));
 } WorkerSlot;
 
 static WorkerSlot g_workers[MAX_WORKERS];
+static u8 g_worker_stacks[MAX_WORKERS][WORKER_STACK_SIZE] __attribute__((aligned(0x1000)));
 
 static void client_thread_fn(void *arg) {
     WorkerSlot *w = (WorkerSlot *)arg;
@@ -2107,8 +2110,8 @@ bool nim_server_run(volatile bool *running) {
             svcSleepThread(200000000ULL);
             continue;
         }
-        WorkerSlot *slot = NULL;
-        while (*running && !slot) {
+        int slot_idx = -1;
+        while (*running && slot_idx < 0) {
             for (int i = 0; i < MAX_WORKERS; i++) {
                 if (!g_workers[i].active) {
                     if (g_workers[i].used) {
@@ -2116,24 +2119,26 @@ bool nim_server_run(volatile bool *running) {
                         threadClose(&g_workers[i].th);
                         g_workers[i].used = false;
                     }
-                    slot = &g_workers[i];
+                    slot_idx = i;
                     break;
                 }
             }
-            if (!slot) svcSleepThread(10000000ULL);
+            if (slot_idx < 0) svcSleepThread(10000000ULL);
         }
-        if (!slot) { mbedtls_net_free(&client_fd); continue; }
+        if (slot_idx < 0) { mbedtls_net_free(&client_fd); continue; }
 
         TsConfig cfg;
         get_cached_config(&cfg);
         int prio = cfg.worker_prio;
         if (prio < 24 || prio > 63) prio = 56;
 
+        WorkerSlot *slot = &g_workers[slot_idx];
         slot->client_fd = client_fd;
         slot->conf = &conf;
         slot->active = true;
         if (R_SUCCEEDED(threadCreate(&slot->th, client_thread_fn, slot,
-                                     slot->stack, sizeof(slot->stack), prio, -2))) {
+                                     g_worker_stacks[slot_idx],
+                                     sizeof(g_worker_stacks[slot_idx]), prio, -2))) {
             slot->used = true;
             threadStart(&slot->th);
         } else {
