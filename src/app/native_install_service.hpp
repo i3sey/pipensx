@@ -281,7 +281,8 @@ public:
                          std::string& error) const;
 
     bool reloadSysmodule(NativeSysmoduleLiveStatus& out,
-                         std::string& error) const;
+                         std::string& error,
+                         bool tasksOnly = false) const;
 
     // Query currently pinned tasks from the running sysmodule (/pipensx/tasks).
     bool fetchPinnedTasks(std::vector<NativePinnedTask>& out,

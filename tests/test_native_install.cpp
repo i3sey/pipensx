@@ -119,14 +119,25 @@ void testHostsMergeAndRemove() {
     assert(cleaned.find(kNativeHostsMarkerStart) == std::string::npos);
     assert(!hostsContentHasNimRedirect(cleaned));
 
-    // Pre-existing manual hosts setup (without markers) is preserved verbatim.
+    // Complete manual hosts setup (without markers) is preserved verbatim.
     const std::string manual =
-        "# manual POC\n127.0.0.1 atum.hac.lp1.d4c.nintendo.net\n";
+        "# manual POC\n127.0.0.1 *nintendo*\n";
     assert(mergeManagedHostsBlock(manual, tpl) == manual);
+
+    // Partial manual hosts setup (missing domains like pegasus/dragonst/tigers)
+    // MUST receive the managed 25-host block.
+    const std::string realTpl = readText("resources/native-install/hosts-emummc.txt");
+    const std::string partialManual =
+        "0.0.0.0 *nintendo*\n"
+        "127.0.0.1 atum.hac.lp1.d4c.nintendo.net\n";
+    assert(hostsContentHasNimRedirect(partialManual));
+    assert(!simulateDnsMitmResolvesAllNimDomains(partialManual));
+    const std::string repairedPartial = mergeManagedHostsBlock(partialManual, realTpl);
+    assert(repairedPartial.find(kNativeHostsMarkerStart) != std::string::npos);
+    assert(simulateDnsMitmResolvesAllNimDomains(repairedPartial));
 
     // Atmosphère dns_mitm is LAST-MATCH-WINS: catch-all `0.0.0.0 *nintendo*`
     // MUST come BEFORE our 127.0.0.1 block.
-    const std::string realTpl = readText("resources/native-install/hosts-emummc.txt");
     const std::string withBlock = mergeManagedHostsBlock("0.0.0.0 *nintendo*\n", realTpl);
     assert(withBlock.find("0.0.0.0 *nintendo*") <
            withBlock.find("127.0.0.1 atum.hac.lp1.d4c.nintendo.net"));
@@ -197,7 +208,7 @@ void testInstallLifecycleAndHandoff() {
     writeText(romfs / "native-install/exefs.nsp", "FAKE_EXEFS_V1");
     writeText(romfs / "native-install/toolbox.json", "{\"name\":\"pipensx\"}\n");
     writeText(romfs / "native-install/hosts-emummc.txt",
-              "127.0.0.1 atum.hac.lp1.d4c.nintendo.net\n");
+              readText("resources/native-install/hosts-emummc.txt"));
     writeText(romfs / "native-install/patches/disable_ca_verification/TESTCA.ips",
               "PATCHEOF");
     writeText(romfs / "native-install/patches/ignore_blank_client_pki/TESTPKI.ips",
@@ -338,7 +349,7 @@ void testSysmmcHostsDefaultInheritanceAndBackupRestore() {
     writeText(romfs / "native-install/exefs.nsp", "FAKE_EXEFS_V1");
     writeText(romfs / "native-install/toolbox.json", "{\"name\":\"pipensx\"}\n");
     writeText(romfs / "native-install/hosts-emummc.txt",
-              "127.0.0.1 atum.hac.lp1.d4c.nintendo.net\n");
+              readText("resources/native-install/hosts-emummc.txt"));
     writeText(romfs / "native-install/patches/disable_ca_verification/TESTCA.ips",
               "PATCHEOF");
     writeText(romfs / "native-install/patches/ignore_blank_client_pki/TESTPKI1.ips",
@@ -928,7 +939,7 @@ int main() {
         const fs::path romfs = tmp / "romfs";
         writeText(romfs / "native-install/exefs.nsp", "FAKE_EXEFS");
         writeText(romfs / "native-install/hosts-emummc.txt",
-                  "127.0.0.1 atum.hac.lp1.d4c.nintendo.net\n");
+                  readText("resources/native-install/hosts-emummc.txt"));
 
         NativeInstallService svc(sd.string(), romfs.string());
         const auto stMissing = svc.inspectInstallStatus();
@@ -1004,6 +1015,98 @@ int main() {
         assert(fatalCalls == 1);
         assert(err.find("GET /pipensx/tasks") != std::string::npos);
         assert(err.find("curl rc=3") != std::string::npos);
+    }
+    // Verify reloadSysmodule(..., tasksOnly=true) sends {"tasks_only":true}
+    // and checkPackages adopts cnmt_version into tasks.txt.
+    {
+        const fs::path tmp = fs::temp_directory_path() / "pipensx_native_reload_cnmt_test";
+        std::error_code ec;
+        fs::remove_all(tmp, ec);
+        const fs::path sd = tmp / "sd";
+        const fs::path romfs = tmp / "romfs";
+        writeText(sd / "switch/prod.keys",
+                  "header_key = " + std::string(64, 'a') + "\n"
+                  "key_area_key_application_00 = " + std::string(32, 'b') + "\n");
+        writeText(sd / "atmosphere/hosts/emummc.txt",
+                  "0.0.0.0 *nintendo*\n127.0.0.1 atum.hac.lp1.d4c.nintendo.net\n");
+
+        std::string lastReloadBody;
+        NativeHttpTransport mockHttp = [&](const NativeHttpRequest& req,
+                                           NativeHttpResponse& resp,
+                                           std::string&) -> bool {
+            if (req.path == "/pipensx/status") {
+                resp.status = 200;
+                resp.body = "{\"ok\":true,\"protocol\":2,\"torrserver\":\"http://torrserver.home:80\"}";
+                return true;
+            }
+            if (req.path == "/pipensx/reload") {
+                lastReloadBody = req.body;
+                resp.status = 200;
+                resp.body = "{\"ok\":true,\"protocol\":2,\"torrserver\":\"http://torrserver.home:80\"}";
+                return true;
+            }
+            if (req.path == "/pipensx/task/check") {
+                resp.status = 200;
+                if (req.body.find("\"is_patch\":true") != std::string::npos) {
+                    resp.body = "{\"ok\":true,\"prepared\":true,\"cnmt_size\":4096,"
+                                "\"has_tik\":false,\"cnmt_version\":196608,"
+                                "\"required_system_version\":0,\"key_generation\":1}";
+                } else {
+                    resp.body = "{\"ok\":true,\"prepared\":true,\"cnmt_size\":4096,"
+                                "\"has_tik\":false,\"cnmt_version\":65536,"
+                                "\"required_system_version\":0,\"key_generation\":1}";
+                }
+                return true;
+            }
+            resp.status = 404;
+            return true;
+        };
+
+        TsTransport tsMock = [](const TsHttpRequest& req,
+                                TsHttpResponse& resp,
+                                std::string&) -> bool {
+            if (req.url.find("/torrents") != std::string::npos) {
+                resp.status = 200;
+                resp.body =
+                    "{\"hash\":\"4a6716fbc6c2f9d7c9323dcbdfef4eb5d1a5af31\","
+                    "\"file_stats\":["
+                    "{\"id\":1,\"path\":\"Game [0100ABCD00000000][v0].nsp\",\"length\":1000},"
+                    "{\"id\":2,\"path\":\"Game [0100ABCD00000800][v65536].nsp\",\"length\":500}"
+                    "]}";
+                return true;
+            }
+            resp.status = 404;
+            return false;
+        };
+
+        NativeInstallService svc(sd.string(), romfs.string(), mockHttp, tsMock);
+        const auto partialStatus = svc.inspectInstallStatus();
+        assert(!partialStatus.hostsConfigured);
+
+        NativeSysmoduleLiveStatus live;
+        std::string err;
+        assert(svc.reloadSysmodule(live, err, true));
+        assert(lastReloadBody == "{\"tasks_only\":true}");
+        assert(svc.reloadSysmodule(live, err, false));
+        assert(lastReloadBody == "{}");
+
+        NativeHandoffRequest hreq;
+        hreq.torrserverUrl = "http://torrserver.home";
+        hreq.infoHash = "4a6716fbc6c2f9d7c9323dcbdfef4eb5d1a5af31";
+        hreq.baseTitleId = "0100ABCD00000000";
+        hreq.updateOnly = false;
+        std::atomic<bool> cancelled{false};
+        lastReloadBody.clear();
+        const auto hres = svc.handoff(hreq, cancelled);
+        assert(hres.ok);
+        assert(lastReloadBody == "{\"tasks_only\":true}");
+        assert(hres.tasks.size() == 2);
+        assert(!hres.tasks[0].isPatch && hres.tasks[0].version == 65536);
+        assert(hres.tasks[1].isPatch && hres.tasks[1].version == 196608);
+        const std::string tasksText = readText(sd / "switch/torrserver-cache/tasks.txt");
+        assert(tasksText.find("0 0100abcd00000000 0100abcd00000000 65536 ") != std::string::npos);
+        assert(tasksText.find("1 0100abcd00000000 0100abcd00000800 196608 ") != std::string::npos);
+        fs::remove_all(tmp, ec);
     }
     std::cout << "test_native_install: OK\n";
     return 0;

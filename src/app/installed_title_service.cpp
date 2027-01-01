@@ -194,6 +194,15 @@ bool InstalledTitleService::isArchived(const std::string& titleId) const {
     return !titleId.empty() && archivedTitleIds_.count(upperAscii(titleId)) != 0;
 }
 
+bool InstalledTitleService::hasInstalledBase(const std::string& titleId) const {
+    uint64_t parsed = 0;
+    if (!parseTitleId(titleId, parsed))
+        return false;
+    const std::string base = formatTitleId(nxBaseApplicationId(parsed));
+    std::lock_guard<std::mutex> lock(mutex_);
+    return installedBaseIds_.count(base) != 0;
+}
+
 bool InstalledTitleService::containsInstalledOrArchived(
     const std::string& titleId) const {
     std::lock_guard<std::mutex> lock(mutex_);
@@ -290,16 +299,22 @@ void InstalledTitleService::injectTitles(std::vector<InstalledTitle> titles) {
     std::lock_guard<std::mutex> lock(mutex_);
     std::unordered_set<std::string> ids;
     std::unordered_set<std::string> archivedIds;
+    std::unordered_set<std::string> baseIds;
     ids.reserve(titles.size());
     for (const InstalledTitle& title : titles) {
-        if (title.isArchived)
-            archivedIds.insert(upperAscii(title.titleId));
-        else
-            ids.insert(upperAscii(title.titleId));
+        const std::string upper = upperAscii(title.titleId);
+        if (title.isArchived) {
+            archivedIds.insert(upper);
+        } else {
+            ids.insert(upper);
+            if (title.hasBaseApplication)
+                baseIds.insert(upper);
+        }
     }
     titles_ = std::move(titles);
     titleIds_ = std::move(ids);
     archivedTitleIds_ = std::move(archivedIds);
+    installedBaseIds_ = std::move(baseIds);
     dlcTitleIds_.clear();
     ++generation_;
 }
@@ -401,8 +416,10 @@ bool InstalledTitleService::refresh(std::string& error) {
     // Any open/list failure makes the map incomplete — leave version empty
     // (CheckError) rather than inventing "0" and offering a false update.
     std::unordered_map<uint64_t, uint32_t> patchVersions;
+    std::unordered_set<uint64_t> baseAppIds;
     std::unordered_set<std::string> dlcIds;
     bool patchMetaComplete = true;
+    bool baseMetaComplete = true;
     {
         constexpr s32 MaxPatches = 8192;
         constexpr s32 MaxDlc = 32768;
@@ -420,8 +437,46 @@ bool InstalledTitleService::refresh(std::string& error) {
                                  "result=0x%08x", openRc);
 #endif
                 patchMetaComplete = false;
+                baseMetaComplete = false;
                 continue;
             }
+#ifdef __SWITCH__
+            {
+                s32 baseTotal = 0;
+                s32 baseWritten = 0;
+                Result baseRc = ncmContentMetaDatabaseList(
+                    &database, &baseTotal, &baseWritten, nullptr, 0,
+                    NcmContentMetaType_Application, 0, 0,
+                    0xFFFFFFFFFFFFFFFFULL, NcmContentInstallType_Unknown);
+                if (R_FAILED(baseRc)) {
+                    diagnostic_error("installed", "ncm_app_list",
+                                     "result=0x%08x", baseRc);
+                    baseMetaComplete = false;
+                } else if (baseTotal > 0) {
+                    if (baseTotal > MaxPatches) {
+                        diagnostic_error("installed", "ncm_app_truncate",
+                                         "count=%d", baseTotal);
+                        baseTotal = MaxPatches;
+                    }
+                    std::vector<NcmContentMetaKey> baseKeys(
+                        static_cast<size_t>(baseTotal));
+                    baseRc = ncmContentMetaDatabaseList(
+                        &database, &baseTotal, &baseWritten, baseKeys.data(),
+                        static_cast<s32>(baseKeys.size()),
+                        NcmContentMetaType_Application, 0, 0,
+                        0xFFFFFFFFFFFFFFFFULL, NcmContentInstallType_Unknown);
+                    if (R_SUCCEEDED(baseRc)) {
+                        for (s32 index = 0; index < baseWritten; ++index)
+                            baseAppIds.insert(
+                                baseKeys[static_cast<size_t>(index)].id);
+                    } else {
+                        diagnostic_error("installed", "ncm_app_list",
+                                         "result=0x%08x", baseRc);
+                        baseMetaComplete = false;
+                    }
+                }
+            }
+#endif
             s32 total = 0;
             s32 written = 0;
             Result rc = ncmContentMetaDatabaseList(
@@ -536,6 +591,12 @@ bool InstalledTitleService::refresh(std::string& error) {
 
         title.version = installedPatchVersionString(
             record.application_id, patchVersions, patchMetaComplete);
+#ifdef __SWITCH__
+        title.hasBaseApplication =
+            !baseMetaComplete || baseAppIds.count(record.application_id) != 0;
+#else
+        title.hasBaseApplication = true;
+#endif
 
         std::memset(control.get(), 0, sizeof(*control));
         u64 actualSize = 0;
@@ -597,12 +658,16 @@ bool InstalledTitleService::refresh(std::string& error) {
                      });
     std::unordered_set<std::string> ids;
     std::unordered_set<std::string> archivedIds;
+    std::unordered_set<std::string> baseIds;
     ids.reserve(next.size());
     for (const InstalledTitle& title : next) {
-        if (title.isArchived)
+        if (title.isArchived) {
             archivedIds.insert(title.titleId);
-        else
+        } else {
             ids.insert(title.titleId);
+            if (title.hasBaseApplication)
+                baseIds.insert(title.titleId);
+        }
     }
     const size_t count = next.size();
     {
@@ -610,6 +675,7 @@ bool InstalledTitleService::refresh(std::string& error) {
         titles_ = std::move(next);
         titleIds_ = std::move(ids);
         archivedTitleIds_ = std::move(archivedIds);
+        installedBaseIds_ = std::move(baseIds);
         dlcTitleIds_ = std::move(dlcIds);
         ++generation_;
     }

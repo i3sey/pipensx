@@ -326,10 +326,47 @@ void testArchiveInspectArchiveAndRestore(const std::string& root) {
     manager.shutdown();
 }
 
+void testHasInstalledBase() {
+    InstalledTitleService installed("/tmp/pipensx_unused_installed");
+    InstalledTitle normal;
+    normal.applicationId = 0x0100000000010000ULL;
+    normal.titleId = "0100000000010000";
+    normal.name = "Normal";
+    normal.version = "0";
+    normal.hasBaseApplication = true;
+
+    InstalledTitle archived;
+    archived.applicationId = 0x0100000000020000ULL;
+    archived.titleId = "0100000000020000";
+    archived.name = "Archived";
+    archived.version = "0";
+    archived.isArchived = true;
+    archived.hasBaseApplication = true;
+
+    InstalledTitle patchOnly;
+    patchOnly.applicationId = 0x0100000000030000ULL;
+    patchOnly.titleId = "0100000000030000";
+    patchOnly.name = "PatchOnly";
+    patchOnly.version = "65536";
+    patchOnly.isArchived = false;
+    patchOnly.hasBaseApplication = false;
+
+    installed.injectTitles({normal, archived, patchOnly});
+    assert(installed.contains("0100000000010000"));
+    assert(installed.hasInstalledBase("0100000000010000"));
+    assert(installed.hasInstalledBase("0100000000010800"));
+    assert(!installed.contains("0100000000020000"));
+    assert(!installed.hasInstalledBase("0100000000020000"));
+    assert(installed.contains("0100000000030000"));
+    assert(!installed.hasInstalledBase("0100000000030000"));
+    assert(!installed.hasInstalledBase("invalid"));
+}
+
 } // namespace
 
 int main() {
     testIconBadging();
+    testHasInstalledBase();
     const std::string root = "/tmp/pipensx-test-archive-" + std::to_string(getpid());
     mkdir(root.c_str(), 0755);
     testRecipePersistence(root + "/recipe");

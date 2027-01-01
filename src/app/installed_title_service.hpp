@@ -34,6 +34,10 @@ struct InstalledTitle {
     // True when installed content is an archive restore stub built with the
     // "pnxarch" NACP category. Archived stubs are omitted from titleIds()/contains().
     bool isArchived = false;
+    // True when NcmContentMetaType_Application exists in NCM (or when NCM
+    // metadata was unavailable); false for natively-archived, gamecard-only,
+    // or patch-only records so native installs do not pass updateOnly (cmd85).
+    bool hasBaseApplication = true;
 };
 
 class InstalledTitleService {
@@ -52,6 +56,7 @@ public:
                    std::string& refreshError);
     bool contains(const std::string& titleId) const;
     bool isArchived(const std::string& titleId) const;
+    bool hasInstalledBase(const std::string& titleId) const;
     bool containsInstalledOrArchived(const std::string& titleId) const;
     bool containsDlc(const std::string& titleId) const;
     void invalidateCachedIcon(const std::string& titleId);
@@ -120,6 +125,7 @@ private:
     std::vector<InstalledTitle> titles_;
     std::unordered_set<std::string> titleIds_;
     std::unordered_set<std::string> archivedTitleIds_;
+    std::unordered_set<std::string> installedBaseIds_;
     std::unordered_set<std::string> dlcTitleIds_;
     uint64_t generation_ = 0;
 };

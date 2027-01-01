@@ -1495,7 +1495,7 @@ private:
         if (!found)
             return;
         ensureInstalledCache();
-        const bool updateOnly = cachedTitleInstalled_ && !cachedTitleArchived_;
+        const bool updateOnly = cachedTitleHasBase_ && !cachedTitleArchived_;
         const AppSettingsData values = settings_->get();
         NativeUltraNxHandoffRequest req;
         req.creds.deviceToken = values.ultraNxDeviceToken;
@@ -1657,7 +1657,7 @@ private:
         if (busy_ || !settings_)
             return;
         ensureInstalledCache();
-        const bool updateOnly = cachedTitleInstalled_ && !cachedTitleArchived_;
+        const bool updateOnly = cachedTitleHasBase_ && !cachedTitleArchived_;
         const AppSettingsData values = settings_->get();
         NativeHandoffRequest req;
         req.torrserverUrl = values.torrserverUrl;
@@ -2702,6 +2702,7 @@ private:
             cachedInstalledGeneration_ = 0;
             cachedTitleInstalled_ = false;
             cachedTitleArchived_ = false;
+            cachedTitleHasBase_ = false;
             cachedInstalledVersion_.clear();
             return;
         }
@@ -2711,6 +2712,7 @@ private:
         cachedInstalledGeneration_ = gen;
         cachedTitleInstalled_ = !titleId_.empty() && installed_->contains(titleId_);
         cachedTitleArchived_ = !titleId_.empty() && installed_->isArchived(titleId_);
+        cachedTitleHasBase_ = !titleId_.empty() && installed_->hasInstalledBase(titleId_);
         cachedInstalledVersion_.clear();
         if (cachedTitleInstalled_) {
             const std::string lowerId = catalogLower(titleId_);
@@ -3144,6 +3146,7 @@ private:
     mutable uint64_t cachedInstalledGeneration_ = UINT64_MAX;
     mutable bool cachedTitleInstalled_ = false;
     mutable bool cachedTitleArchived_ = false;
+    mutable bool cachedTitleHasBase_ = false;
     mutable std::string cachedInstalledVersion_;
     mutable bool receiptCacheValid_ = false;
     mutable bool cachedReceiptExists_ = false;

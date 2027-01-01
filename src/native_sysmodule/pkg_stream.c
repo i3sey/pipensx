@@ -12,7 +12,7 @@
 #include <unistd.h>
 
 #define CACHE_DIR "sdmc:/switch/torrserver-cache"
-#define PFS_CACHE_MAGIC 0x50465347U // "PFSG" (v4: direct_url size-keyed + fixed CNMT PFS0 meta)
+#define PFS_CACHE_MAGIC 0x50465348U // "PFSH" (v5: adds cnmt_version)
 
 // Static SPSC pipeline buffers (net -64 KiB BSS after shrinking MAX_WORKERS 6->4
 // and stack 0x18000->0xC000 in nim_server.c).
@@ -75,6 +75,7 @@ typedef struct {
     char control_cid[33];
     char control_sha256[65];
     char tik_rights_id[33];
+    uint32_t cnmt_version;
     uint32_t required_system_version;
     uint8_t key_generation;
     uint8_t _hos_pad[3];
@@ -142,14 +143,17 @@ static bool is_valid_nca_magic(const uint8_t *m) {
 }
 
 static void parse_cnmt_meta(const uint8_t *cnmt, size_t len,
+                            uint32_t *ver_out,
                             uint32_t *rsv_out,
                             char control_cid_out[33],
                             char control_sha_out[65]) {
+    if (ver_out) *ver_out = 0;
     if (rsv_out) *rsv_out = 0;
     if (control_cid_out) control_cid_out[0] = '\0';
     if (control_sha_out) control_sha_out[0] = '\0';
     if (!cnmt || len < 0x20) return;
 
+    if (ver_out) *ver_out = rd_u32(cnmt + 0x08);
     uint8_t meta_type = cnmt[0x0C];
     uint16_t ext_hdr_sz = rd_u16(cnmt + 0x0E);
     uint16_t content_cnt = rd_u16(cnmt + 0x10);
@@ -236,6 +240,7 @@ static bool probe_cnmt_via_hos_fs(PkgSession *s) {
                     if (buf && R_SUCCEEDED(fsFileRead(&cf, 0, buf, 4096,
                                                       FsReadOption_None, &got))) {
                         parse_cnmt_meta(buf, (size_t)got,
+                                        &s->cnmt_version,
                                         &s->required_system_version,
                                         s->control_cid, s->control_sha256);
                         parsed = true;
@@ -372,6 +377,7 @@ static void pkg_extract_hos_meta(PkgSession *s, const TsConfig *cfg) {
                                     ends_with_ci((const char *)(pfs + st_off + noff), ".cnmt")) {
                                     parse_cnmt_meta(
                                         pfs + d_off + foff, (size_t)fsz,
+                                        &s->cnmt_version,
                                         &s->required_system_version,
                                         s->control_cid, s->control_sha256);
                                     cnmt_parsed = true;
@@ -470,6 +476,7 @@ static bool pfs_cache_load(PkgSession *s, const TsTitleEntry *entry) {
     snprintf(s->control_cid, sizeof(s->control_cid), "%s", hdr.control_cid);
     snprintf(s->control_sha256, sizeof(s->control_sha256), "%s", hdr.control_sha256);
     snprintf(s->tik_rights_id, sizeof(s->tik_rights_id), "%s", hdr.tik_rights_id);
+    s->cnmt_version = hdr.cnmt_version;
     s->required_system_version = hdr.required_system_version;
     s->key_generation = hdr.key_generation;
 
@@ -512,6 +519,7 @@ static void pfs_cache_save(const PkgSession *s) {
     snprintf(hdr.control_cid, sizeof(hdr.control_cid), "%s", s->control_cid);
     snprintf(hdr.control_sha256, sizeof(hdr.control_sha256), "%s", s->control_sha256);
     snprintf(hdr.tik_rights_id, sizeof(hdr.tik_rights_id), "%s", s->tik_rights_id);
+    hdr.cnmt_version = s->cnmt_version;
     hdr.required_system_version = s->required_system_version;
     hdr.key_generation = s->key_generation;
 

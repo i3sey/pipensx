@@ -728,17 +728,18 @@ static void handle_pipensx_task(const HttpConn *conn, const TsConfig *cfg,
             tid, session->cnmt_size, (int)(session->tik_buf && session->tik_size));
     size_t cnmt_sz = session->cnmt_size;
     bool has_tik = session->tik_buf && session->tik_size;
+    uint32_t cnmt_ver = session->cnmt_version;
     uint32_t req_sys_ver = session->required_system_version;
     uint8_t key_gen = session->key_generation;
     pkg_session_close(session);
     free(session);
 
-    char out[320];
+    char out[352];
     snprintf(out, sizeof(out),
              "{\"ok\":true,\"prepared\":%s,\"cnmt_size\":%zu,\"has_tik\":%s,"
-             "\"required_system_version\":%u,\"key_generation\":%u}",
+             "\"cnmt_version\":%u,\"required_system_version\":%u,\"key_generation\":%u}",
              prepared ? "true" : "false", cnmt_sz, has_tik ? "true" : "false",
-             req_sys_ver, (unsigned)key_gen);
+             cnmt_ver, req_sys_ver, (unsigned)key_gen);
     conn_send_json(conn, 200, out, is_head);
 }
 
@@ -752,11 +753,14 @@ static bool handle_pipensx_request(const HttpConn *conn, const TsConfig *cfg,
         return true;
     }
     if (strcmp(path, "/pipensx/reload") == 0) {
+        bool tasks_only = json_get_bool(body, "tasks_only", false);
         ts_reload_tasks_file(true);
         TsConfig fresh;
         reload_cached_config(&fresh);
-        char ver[64] = {0};
-        ts_echo(&fresh, ver, sizeof(ver));
+        if (!tasks_only && fresh.host[0] != '\0') {
+            char ver[64] = {0};
+            ts_echo(&fresh, ver, sizeof(ver));
+        }
         sys_log_flush();
         send_pipensx_status(conn, &fresh, is_head);
         return true;

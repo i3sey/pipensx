@@ -631,9 +631,12 @@ cleanup:
 }
 
 bool ts_echo(const TsConfig *cfg, char *ver_out, size_t ver_sz) {
+    TsConfig echo_cfg = *cfg;
+    if (echo_cfg.timeout_sec <= 0 || echo_cfg.timeout_sec > 3)
+        echo_cfg.timeout_sec = 3;
     HttpResp resp;
     memset(&resp, 0, sizeof(resp));
-    if (!ts_http_perform(cfg, "GET", "/echo", NULL, NULL, NULL, NULL, &resp)) {
+    if (!ts_http_perform(&echo_cfg, "GET", "/echo", NULL, NULL, NULL, NULL, &resp)) {
         free(resp.body.data);
         mutexLock(&g_ts_mutex);
         g_last_echo_ok = false;

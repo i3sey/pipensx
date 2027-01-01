@@ -1242,7 +1242,8 @@ std::string mergeManagedHostsBlock(const std::string& existingContent,
     // If the user already configured working manual 127.0.0.1 nim hosts outside
     // our managed markers (winning under last-match-wins), leave their file
     // untouched so we do not create duplicate entries.
-    if (stripped == existingContent && hostsContentHasNimRedirect(stripped))
+    if (stripped == existingContent &&
+        simulateDnsMitmResolvesAllNimDomains(stripped))
         return existingContent;
 
     // Place our managed 127.0.0.1 nim block AFTER existing user rules because
@@ -1876,9 +1877,9 @@ NativeSysmoduleInstallStatus NativeInstallService::inspectInstallStatus() const 
     // default.txt is only read when the MMC-specific file does not exist.
     std::string hostsText;
     if (readFileAll(hostsActive, hostsText)) {
-        st.hostsConfigured = hostsContentHasNimRedirect(hostsText);
+        st.hostsConfigured = simulateDnsMitmResolvesAllNimDomains(hostsText);
     } else if (readFileAll(hostsDefault, hostsText)) {
-        st.hostsConfigured = hostsContentHasNimRedirect(hostsText);
+        st.hostsConfigured = simulateDnsMitmResolvesAllNimDomains(hostsText);
     }
 
     std::string sysSettingsText;
@@ -2370,13 +2371,14 @@ bool NativeInstallService::probeLiveStatus(NativeSysmoduleLiveStatus& out,
 }
 
 bool NativeInstallService::reloadSysmodule(NativeSysmoduleLiveStatus& out,
-                                           std::string& error) const {
+                                           std::string& error,
+                                           bool tasksOnly) const {
     out = NativeSysmoduleLiveStatus{};
     error.clear();
     NativeHttpRequest req;
     req.method = "POST";
     req.path = "/pipensx/reload";
-    req.body = "{}";
+    req.body = tasksOnly ? "{\"tasks_only\":true}" : "{}";
     req.timeoutSeconds = 8;
     NativeHttpResponse resp;
     if (!performHttpWithRetry(http_, req, resp, error))
@@ -2590,10 +2592,10 @@ bool NativeInstallService::upsertTasksFile(
 }
 
 bool NativeInstallService::checkPackages(NativeHandoffResult& result) const {
-    const auto& tasks = result.tasks;
+    auto& tasks = result.tasks;
     auto& error = result.error;
     for (size_t i = 0; i < tasks.size(); ++i) {
-        const NativeInstallTaskSpec& t = tasks[i];
+        NativeInstallTaskSpec& t = tasks[i];
         if (t.directUrl.size() >= 2048 || t.directUrl.find_first_of(" \t\r\n") != std::string::npos) {
             error = "Invalid direct download URL.";
             return false;
@@ -2646,6 +2648,14 @@ bool NativeInstallService::checkPackages(NativeHandoffResult& result) const {
         if (data["key_generation"].is_number_unsigned() && data["key_generation"] <= 255)
             result.requiredKeyGeneration = std::max(result.requiredKeyGeneration,
                 data["key_generation"].get<uint8_t>());
+        if (data.contains("cnmt_version") && data["cnmt_version"].is_number_unsigned()) {
+            const uint32_t cnmtVer = data["cnmt_version"].get<uint32_t>();
+            if (cnmtVer > 0 && (t.isPatch || t.version == 0) && t.version != cnmtVer) {
+                log_msg("[native_install] adopting cnmt_version=%u (was %u) for %s\n",
+                        cnmtVer, t.version, t.titleId.c_str());
+                t.version = cnmtVer;
+            }
+        }
     }
     return true;
 }
@@ -2661,7 +2671,7 @@ bool NativeInstallService::startCheckedDownload(const std::string& baseTitleId, 
     }
     if (!upsertTasksFile(result.tasks, true, result.error)) return false;
     NativeSysmoduleLiveStatus live;
-    if (reloadSysmodule(live, result.error) && live.protocol == 2 &&
+    if (reloadSysmodule(live, result.error, true) && live.protocol == 2 &&
         triggerSystemDownload(baseTitleId, updateOnly, location, result.error))
         return true;
 
@@ -2672,7 +2682,7 @@ bool NativeInstallService::startCheckedDownload(const std::string& baseTitleId, 
         : unlink(path.c_str()) == 0 || errno == ENOENT;
     if (restored) {
         commitSd();
-        reloadSysmodule(live, ignored);
+        reloadSysmodule(live, ignored, true);
     } else {
         result.error += " Could not restore the previous task list.";
     }
@@ -2680,6 +2690,30 @@ bool NativeInstallService::startCheckedDownload(const std::string& baseTitleId, 
 }
 
 #ifdef __SWITCH__
+bool hasInstalledBaseApplicationInNcm(u64 baseTid) {
+    baseTid &= ~0xFFFULL;
+    const NcmStorageId storages[] = {NcmStorageId_SdCard,
+                                     NcmStorageId_BuiltInUser};
+    bool openedAny = false;
+    for (NcmStorageId sid : storages) {
+        NcmContentMetaDatabase db{};
+        if (R_FAILED(ncmOpenContentMetaDatabase(&db, sid)))
+            continue;
+        openedAny = true;
+        s32 total = 0;
+        s32 written = 0;
+        const Result rc = ncmContentMetaDatabaseList(
+            &db, &total, &written, nullptr, 0,
+            NcmContentMetaType_Application, baseTid, baseTid, baseTid,
+            NcmContentInstallType_Unknown);
+        ncmContentMetaDatabaseClose(&db);
+        if (R_SUCCEEDED(rc) && total > 0)
+            return true;
+    }
+    // Fail open if neither NCM database could be opened.
+    return !openedAny;
+}
+
 struct BackedUpPatchMeta {
     NcmStorageId storage = NcmStorageId_SdCard;
     NcmContentMetaKey key{};
@@ -2878,6 +2912,11 @@ bool NativeInstallService::triggerSystemDownload(
             }
             asyncResultClose(&ar);
         }
+        if (rc == 0x00000410) {
+            log_msg("[native_install] cmd85 0x00000410 tid=%016llx has_base_in_ncm=%d\n",
+                    static_cast<unsigned long long>(tid),
+                    hasInstalledBaseApplicationInNcm(tid) ? 1 : 0);
+        }
     } else {
         Service am{};
         rc = nsGetApplicationManagerInterface(&am);
@@ -3025,18 +3064,31 @@ NativeHandoffResult NativeInstallService::handoff(
     }
 
     // 3. Pick Base and/or Patch NSP/NSZ package(s) for this Title ID.
-    const bool wantBase = !req.updateOnly;
+    bool effectiveUpdateOnly = req.updateOnly;
+#ifdef __SWITCH__
+    if (effectiveUpdateOnly) {
+        uint64_t baseTidVal = 0;
+        if (parseHexU64(lowerAscii(trimAscii(req.baseTitleId)), baseTidVal) &&
+            !hasInstalledBaseApplicationInNcm(baseTidVal)) {
+            log_msg("[native_install] updateOnly requested for %016llx but no base Application in NCM -> full install (cmd82)\n",
+                    static_cast<unsigned long long>(baseTidVal & ~0xFFFULL));
+            effectiveUpdateOnly = false;
+            res.updateOnly = false;
+        }
+    }
+#endif
+    const bool wantBase = !effectiveUpdateOnly;
     const bool wantPatch = true;
     res.tasks = selectNativePackages(info.files, hash, req.baseTitleId,
                                      wantBase, wantPatch,
                                      req.targetPatchVersion);
     if (res.tasks.empty()) {
-        res.error = req.updateOnly
+        res.error = effectiveUpdateOnly
                         ? "No matching update NSP/NSZ found in this torrent."
                         : "No matching game NSP/NSZ found in this torrent.";
         return res;
     }
-    if (!req.updateOnly) {
+    if (!effectiveUpdateOnly) {
         bool hasBase = false;
         for (const auto& t : res.tasks) {
             if (!t.isPatch)
@@ -3088,7 +3140,7 @@ NativeHandoffResult NativeInstallService::handoff(
     // 5. Hand off to Horizon OS nim.
     if (progress)
         progress(NativeHandoffStage::StartingSystemDownload);
-    if (!startCheckedDownload(req.baseTitleId, req.updateOnly, req.installLocation, res)) {
+    if (!startCheckedDownload(req.baseTitleId, effectiveUpdateOnly, req.installLocation, res)) {
         return res;
     }
 
@@ -3115,12 +3167,30 @@ NativeHandoffResult NativeInstallService::handoffUltraNx(
         return res;
     }
 
-    const bool wantBase = !req.updateOnly;
+    bool effectiveUpdateOnly = req.updateOnly;
+#ifdef __SWITCH__
+    if (effectiveUpdateOnly) {
+        uint64_t baseTidVal = 0;
+        if (parseHexU64(baseTid, baseTidVal) &&
+            !hasInstalledBaseApplicationInNcm(baseTidVal)) {
+            if (req.game.hasBase) {
+                log_msg("[native_install] updateOnly requested for %016llx (notUltraNX) but no base Application in NCM -> full install (cmd82)\n",
+                        static_cast<unsigned long long>(baseTidVal & ~0xFFFULL));
+                effectiveUpdateOnly = false;
+                res.updateOnly = false;
+            } else {
+                res.error = "Base game is not installed on console storage; install the full game instead of update only.";
+                return res;
+            }
+        }
+    }
+#endif
+    const bool wantBase = !effectiveUpdateOnly;
     if (wantBase && !req.game.hasBase) {
         res.error = "Base game package is not available on notUltraNX.";
         return res;
     }
-    if (req.updateOnly && !req.game.hasUpdate) {
+    if (effectiveUpdateOnly && !req.game.hasUpdate) {
         res.error = "Update package is not available on notUltraNX.";
         return res;
     }
@@ -3201,14 +3271,14 @@ NativeHandoffResult NativeInstallService::handoffUltraNx(
             spec.directUrl = std::move(url);
             spec.displayPath = "notUltraNX update";
             res.tasks.push_back(std::move(spec));
-        } else if (req.updateOnly) {
+        } else if (effectiveUpdateOnly) {
             res.error = updErr;
             return res;
         }
     }
 
     if (res.tasks.empty()) {
-        res.error = req.updateOnly
+        res.error = effectiveUpdateOnly
                         ? "No matching update found on notUltraNX."
                         : "No matching game package found on notUltraNX.";
         return res;
@@ -3254,7 +3324,7 @@ NativeHandoffResult NativeInstallService::handoffUltraNx(
     // 4. Hand off to Horizon OS nim.
     if (progress)
         progress(NativeHandoffStage::StartingSystemDownload);
-    if (!startCheckedDownload(baseTid, req.updateOnly, req.installLocation, res)) {
+    if (!startCheckedDownload(baseTid, effectiveUpdateOnly, req.installLocation, res)) {
         return res;
     }
 
