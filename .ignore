@@ -1,18 +1,21 @@
 # Keep default rg searches focused on maintained project files.
 # For dependency/history work: rg --no-ignore PATTERN <explicit-path>
-/vendor/
-/resources/catalog/
-/docs/archive/
-/docs/plans/
-/docs/mockups/
-/docs/product-roadmap.md
-/docs/seeding-ram-research.md
-/research/
+vendor/
+resources/catalog/
+docs/archive/
+docs/plans/
+docs/mockups/
+product-roadmap.md
+seeding-ram-research.md
+research/
+build-*/
+build_switch/
+*.log
 
 # Generated agent indexes and local harness state
-/.cache/
-/.codegraph/
-/.codewhale/
-/.opencode/
-/.tmp/
-/tickets/
+.cache/
+.codegraph/
+.codewhale/
+.opencode/
+.tmp/
+tickets/

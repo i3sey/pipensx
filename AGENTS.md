@@ -33,12 +33,15 @@ installation. C11 core, C++ app services, Borealis UI.
 - Switch uses C++20; shared core/app code must also compile as C11/C++17 on PC.
   Source lists live in `CMakeLists.txt` and `Makefile.pc`; native tests are discovered as
   `tests/test_*.c` and `tests/test_*.cpp`, with link rules in `Makefile.pc`. Objects and binaries belong in `build-pc/`.
-- Shared/core/app/install changes: `make -f Makefile.pc test`.
-  Switch changes: also `make switch-docker` (or `make switch` when host devkitPro is installed).
-  CLI changes: also `make pc`.
-  Source-list changes (`CMakeLists.txt` / `Makefile.pc`): run `python3 scripts/check_source_lists.py`.
+- Prefer `python3 scripts/verify.py` (add `--switch` to include Docker Switch build,
+  `--quick` to skip full PC suite; suppresses verbose build logs on pass and prints
+  diagnostics on failure — pass `-v` only when debugging raw output).
+  Direct commands when targeting a single check:
+  Shared/core/app/install changes: `make -s -f Makefile.pc test`.
+  Switch changes: `python3 scripts/verify.py --switch` (or `make switch-docker` filtered to warnings/errors).
+  CLI changes: `make -s pc`.
+  Source-list changes (`CMakeLists.txt` / `Makefile.pc`): `python3 scripts/check_source_lists.py`.
   Documentation-only changes: check links and `git diff --check`.
-  Quick pre-flight runner for changed files: `python3 scripts/verify.py` (add `--switch` to include Docker Switch build, `--quick` to skip full PC suite).
 - On this workstation, devkitPro is installed in the local Docker image
   `devkitpro/devkita64:zstd`, at `/opt/devkitpro` inside the container; it is
   not installed on the host. Build from the repository root with `make switch-docker`

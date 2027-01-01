@@ -175,6 +175,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--staged", action="store_true", help="Inspect only staged files")
     parser.add_argument("--quick", action="store_true", help="Skip full `make -f Makefile.pc test`")
     parser.add_argument("--switch", action="store_true", help="Also run `make switch-docker` when Switch files changed")
+    parser.add_argument("-v", "--verbose", action="store_true", help="Stream full command output even on passing checks")
     parser.add_argument("--dry-run", action="store_true", help="Print planned checks without running them")
     args = parser.parse_args(argv)
 
@@ -199,14 +200,47 @@ def main(argv: list[str] | None = None) -> int:
     results: list[tuple[str, str, float]] = []
     failed = False
     for chk in checks:
-        print(f"\n==> [{chk.name}] {' '.join(chk.cmd)}", flush=True)
         t0 = time.monotonic()
-        proc = subprocess.run(chk.cmd, cwd=REPO_ROOT, check=False)
+        if args.verbose:
+            print(f"\n==> [{chk.name}] {' '.join(chk.cmd)}", flush=True)
+            proc = subprocess.run(chk.cmd, cwd=REPO_ROOT, check=False)
+            out_text = ""
+        else:
+            proc = subprocess.run(
+                chk.cmd,
+                cwd=REPO_ROOT,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                text=True,
+                errors="replace",
+                check=False,
+            )
+            out_text = proc.stdout or ""
         elapsed = time.monotonic() - t0
-        status = "PASS" if proc.returncode == 0 else f"FAIL (rc={proc.returncode})"
-        results.append((chk.name, status, elapsed))
-        if proc.returncode != 0:
+        if proc.returncode == 0:
+            lines_cnt = len(out_text.splitlines())
+            suffix = f" ({lines_cnt} log lines suppressed)" if not args.verbose and lines_cnt else ""
+            print(f"==> [{chk.name}] PASS in {elapsed:.2f}s{suffix}", flush=True)
+            status = "PASS"
+        else:
+            status = f"FAIL (rc={proc.returncode})"
+            print(f"\n==> [{chk.name}] {status} in {elapsed:.2f}s: {' '.join(chk.cmd)}", flush=True)
+            if not args.verbose and out_text:
+                lines = out_text.splitlines()
+                if len(lines) > 120:
+                    err_lines = [
+                        ln for ln in lines[:-120]
+                        if any(k in ln.lower() for k in ("error:", "undefined reference", "fail", "assertion"))
+                    ][:40]
+                    if err_lines:
+                        print("--- earlier diagnostics ---")
+                        print("\n".join(err_lines))
+                    print(f"--- last 120 of {len(lines)} lines ---")
+                    print("\n".join(lines[-120:]))
+                else:
+                    print(out_text, end="" if out_text.endswith("\n") else "\n")
             failed = True
+        results.append((chk.name, status, elapsed))
 
     print("\n=== Verification Summary ===")
     for name, status, elapsed in results:
