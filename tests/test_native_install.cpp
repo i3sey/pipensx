@@ -707,7 +707,8 @@ void testUltraNxHandoff() {
               "key_area_key_application_00 = fedcba9876543210fedcba9876543210\n");
     NativeInstallService svc(tmp.string(), (tmp / "romfs").string(), mockNative);
     NativeUltraNxHandoffRequest req;
-    req.creds.accessToken = "jwt-token";
+    req.creds.deviceToken = "device-token";
+    req.creds.deviceSn = "APP-TEST0001";
     req.baseTitleId = "01009B90006DC000";
     req.game.titleId = "01009B90006DC000";
     req.game.hasBase = true;
@@ -947,7 +948,7 @@ int main() {
         assert(!tsRes.ok && tsRes.error.find("Lockpick_RCM") != std::string::npos);
 
         NativeUltraNxHandoffRequest unxReq;
-        unxReq.creds.accessToken = "tok";
+        unxReq.creds.deviceToken = "tok";
         unxReq.baseTitleId = "01009b90006dc000";
         unxReq.game.hasBase = true;
         auto unxRes = svc.handoffUltraNx(unxReq, cancelled);

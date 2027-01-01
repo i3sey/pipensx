@@ -61,11 +61,7 @@ struct NativeWizardState {
     }
 
     void syncFromSettings(const AppSettingsData& v) {
-        hasUltraNxSource =
-            v.ultraNxEnabled &&
-            (hasNonWhitespace(v.ultraNxAccessToken) ||
-             (hasNonWhitespace(v.ultraNxUsername) &&
-              hasNonWhitespace(v.ultraNxPassword)));
+        hasUltraNxSource = v.ultraNxEnabled && v.hasUltraNxAuth();
         hasTorrServerSource = hasNonWhitespace(v.torrserverUrl);
     }
 

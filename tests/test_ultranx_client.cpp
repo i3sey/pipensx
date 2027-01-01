@@ -23,18 +23,47 @@ void testHelpersAndParsers() {
     assert(UltraNxClient::parseUpdateVersionDecimal("vNext").empty());
     assert(UltraNxClient::urlEncodeForm("a+b&c=d e") == "a%2Bb%26c%3Dd%20e");
 
-    UltraNxCredentials creds{"alice", "s3cr3t", "tok123"};
+    UltraNxCredentials creds{"tok123", "APP-7K4M9X2P8Q1R"};
     const std::string encoded = encodeUltraNxCredential(creds);
     UltraNxCredentials decoded;
     assert(decodeUltraNxCredential(encoded, decoded));
-    assert(decoded.username == "alice");
-    assert(decoded.password == "s3cr3t");
-    assert(decoded.accessToken == "tok123");
+    assert(decoded.deviceToken == "tok123");
+    assert(decoded.deviceSn == "APP-7K4M9X2P8Q1R");
+    assert(decoded.authorizationHeader() == "DeviceID tok123");
 
-    std::string token, err;
-    assert(UltraNxClient::parseLoginResponse(
-        R"({"access_token":"jwt.abc.xyz","token_type":"bearer"})", token, err));
-    assert(token == "jwt.abc.xyz");
+    UltraNxPairResult pair;
+    std::string err;
+    assert(UltraNxClient::parsePairResponse(
+        R"({"sn":"APP-1234567890AB","device_id":"A1B2","device_token":"dGVzdA==","authorization":"DeviceID dGVzdA==","app_name":"pipensx"})",
+        pair, err));
+    assert(pair.sn == "APP-1234567890AB");
+    assert(pair.deviceToken == "dGVzdA==");
+    assert(pair.authorization == "DeviceID dGVzdA==");
+    assert(pair.appName == "pipensx");
+
+    // Fallback: extract device_token from authorization header if omitted.
+    assert(UltraNxClient::parsePairResponse(
+        R"({"sn":"APP-FALLBACK","authorization":"DeviceID ZmFsbGJhY2s="})",
+        pair, err));
+    assert(pair.deviceToken == "ZmFsbGJhY2s=");
+
+    // Error mappings per guide §4.
+    assert(UltraNxClient::parsePairError(
+               R"({"detail":"Invalid or expired DBI pairing code"})", 400)
+               .find("Invalid, expired") != std::string::npos);
+    assert(UltraNxClient::parsePairError(
+               R"({"error":"You have exceeded the maximum number of connected consoles!"})",
+               400)
+               .find("slots are full") != std::string::npos);
+    assert(UltraNxClient::parsePairError(
+               R"({"detail":"Invalid or revoked client_id"})", 401)
+               .find("client ID") != std::string::npos);
+    assert(UltraNxClient::parsePairError(
+               R"({"detail":"Too many DBI pairing requests"})", 429)
+               .find("429") != std::string::npos);
+    assert(UltraNxClient::parsePairError(
+               R"({"detail":"DBI pairing is unavailable"})", 503)
+               .find("unavailable") != std::string::npos);
 
     uint64_t amount = 0;
     assert(UltraNxClient::parseAmountResponse(R"({"amount":2111})", amount, err));
@@ -97,32 +126,45 @@ void testHelpersAndParsers() {
     assert(dlcActions.size() == 1 && dlcActions[0] == 2);
 }
 
-void testSilentReloginAndResolve() {
+void testPairAndAuthInvalidClear() {
+    int pairCalls = 0;
     int downloadCalls = 0;
-    int loginCalls = 0;
-    std::string refreshedToken;
+    int authInvalidCalls = 0;
 
     UltraNxTransport transport = [&](const UltraNxHttpRequest& req,
                                      UltraNxHttpResponse& resp,
                                      std::string& /*err*/) {
-        if (req.url.find("/auth/login") != std::string::npos) {
-            ++loginCalls;
+        if (req.url.find("/auth/apps/pair") != std::string::npos) {
+            ++pairCalls;
+            assert(req.method == "POST");
+            assert(req.contentType == "application/json");
+            assert(req.body.find(UltraNxClient::kClientId) != std::string::npos);
+            assert(req.body.find("\"code\":\"7K4M9X2P\"") != std::string::npos);
             resp.status = 200;
-            resp.body = R"({"access_token":"fresh_jwt","token_type":"bearer"})";
+            resp.body = R"({
+                "sn": "APP-7K4M9X2P8Q1R",
+                "device_id": "A1B2C3D4",
+                "device_token": "valid_dev_token",
+                "authorization": "DeviceID valid_dev_token",
+                "app_name": "pipensx"
+            })";
             return true;
         }
         if (req.url.find("/games/download/0100BA4026E94000/base") !=
             std::string::npos) {
             ++downloadCalls;
             assert(!req.followRedirects);
-            if (req.bearerToken == "stale_jwt") {
-                resp.status = 401;
-                resp.body = R"({"detail":"Token expired"})";
+            if (req.authorization == "DeviceID valid_dev_token") {
+                resp.status = 302;
+                resp.location = "https://cdn.ultranx.ru/tmp/file.nsz?sig=ok";
                 return true;
             }
-            assert(req.bearerToken == "fresh_jwt");
-            resp.status = 302;
-            resp.location = "https://cdn.ultranx.ru/tmp/file.nsz?sig=ok";
+            if (req.authorization == "DeviceID revoked_token") {
+                resp.status = 401;
+                resp.body = R"({"detail":"Device unlinked"})";
+                return true;
+            }
+            resp.status = 401;
             return true;
         }
         if (req.url.find("/games/download/0100BA4026E94000/plain") !=
@@ -133,6 +175,7 @@ void testSilentReloginAndResolve() {
         }
         if (req.url.find("/games/by_title_id/0100BA4026E94000") !=
             std::string::npos) {
+            assert(req.authorization == "DeviceID valid_dev_token");
             resp.status = 200;
             resp.body = R"({
                 "title_id": "0100BA4026E94000",
@@ -151,13 +194,16 @@ void testSilentReloginAndResolve() {
         return true;
     };
 
-    UltraNxCredentials creds{"user", "pass", "stale_jwt"};
-    UltraNxProvider provider(
-        creds, transport,
-        [&](const std::string& tok) { refreshedToken = tok; });
-
-    DebridInfo info;
+    UltraNxClient pairClient({}, transport);
+    UltraNxPairResult pairRes;
     std::string err;
+    assert(pairClient.pair("  7K4M9X2P  ", pairRes, err));
+    assert(pairCalls == 1);
+    assert(pairRes.deviceToken == "valid_dev_token");
+    assert(pairClient.credentials().deviceSn == "APP-7K4M9X2P8Q1R");
+
+    UltraNxProvider provider(pairClient.credentials(), transport);
+    DebridInfo info;
     assert(provider.fetchInfo("0100BA4026E94000", info, err));
     assert(info.phase == DebridInfo::Phase::Ready);
     assert(info.files.size() == 1);
@@ -167,15 +213,23 @@ void testSilentReloginAndResolve() {
     assert(provider.resolveDownloadUrl("0100BA4026E94000", info, 0,
                                        info.files[0], url, err));
     assert(url == "https://cdn.ultranx.ru/tmp/file.nsz?sig=ok");
-    assert(loginCalls == 1);
-    assert(downloadCalls == 2);
-    assert(refreshedToken == "fresh_jwt");
+    assert(downloadCalls == 1);
 
     // Non-HTTPS Location must be rejected.
     DebridFile plainFile;
     plainFile.id = "plain";
     assert(!provider.resolveDownloadUrl("0100BA4026E94000", info, 0,
                                         plainFile, url, err));
+
+    // HTTP 401 must clear token and invoke onAuthInvalid callback without retry.
+    UltraNxCredentials revoked{"revoked_token", "APP-REVOKED"};
+    UltraNxProvider revokedProvider(revoked, transport, [&] {
+        ++authInvalidCalls;
+    });
+    assert(!revokedProvider.resolveDownloadUrl("0100BA4026E94000", info, 0,
+                                               info.files[0], url, err));
+    assert(authInvalidCalls == 1);
+    assert(err.find("invalid") != std::string::npos);
 }
 
 void testIndexCacheRoundTrip() {
@@ -236,7 +290,7 @@ void testIndexCacheRoundTrip() {
 
 int main() {
     testHelpersAndParsers();
-    testSilentReloginAndResolve();
+    testPairAndAuthInvalidClear();
     testIndexCacheRoundTrip();
     std::printf("test_ultranx_client: ok\n");
     return 0;

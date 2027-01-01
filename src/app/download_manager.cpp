@@ -1627,15 +1627,14 @@ void DownloadManager::setPremiumizeApiKey(const std::string& key) {
 }
 
 void DownloadManager::setUltraNxCredentials(
-    const std::string& username, const std::string& password,
-    const std::string& accessToken,
-    std::function<void(const std::string&)> onTokenUpdated) {
-    UltraNxCredentials creds{username, password, accessToken};
+    const std::string& deviceToken, const std::string& deviceSn,
+    std::function<void()> onAuthInvalid) {
+    UltraNxCredentials creds{deviceToken, deviceSn};
     const std::string encoded = encodeUltraNxCredential(creds);
     std::unique_lock<std::mutex> lock(mutex_);
     ultraNxCredential_ = encoded;
-    if (onTokenUpdated)
-        ultraNxTokenCallback_ = std::move(onTokenUpdated);
+    if (onAuthInvalid)
+        ultraNxAuthInvalidCallback_ = std::move(onAuthInvalid);
 }
 
 std::string DownloadManager::apiKeyFor(DebridProviderKind provider) const {
@@ -3529,24 +3528,20 @@ void DownloadManager::runDebridTask(const ClaimedTask& claim) {
 
     std::unique_ptr<DebridProvider> provider;
     if (claim.debridProvider == DebridProviderKind::UltraNx) {
-        std::function<void(const std::string&)> onToken;
+        std::function<void()> onAuthInvalid;
         {
             std::unique_lock<std::mutex> lock(mutex_);
-            onToken = ultraNxTokenCallback_;
+            onAuthInvalid = ultraNxAuthInvalidCallback_;
         }
         provider = std::make_unique<UltraNxProvider>(
             apiKey, UltraNxTransport{},
-            [this, onToken](const std::string& newToken) {
+            [this, onAuthInvalid] {
                 {
                     std::unique_lock<std::mutex> lock(mutex_);
-                    UltraNxCredentials c;
-                    if (decodeUltraNxCredential(ultraNxCredential_, c)) {
-                        c.accessToken = newToken;
-                        ultraNxCredential_ = encodeUltraNxCredential(c);
-                    }
+                    ultraNxCredential_.clear();
                 }
-                if (onToken)
-                    onToken(newToken);
+                if (onAuthInvalid)
+                    onAuthInvalid();
             });
     } else {
         provider = makeProvider(claim.debridProvider, apiKey);

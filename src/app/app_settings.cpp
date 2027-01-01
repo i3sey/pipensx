@@ -95,14 +95,22 @@ bool readUnsigned(const Json& root, const char* key, uint64_t& value,
 // Schema version written by this build. Bumped when a stored value has to be
 // reinterpreted rather than merely added: parseSettings migrates anything
 // older forward, so a bump is always paired with a rule below.
-constexpr int kSettingsVersion = 5;
+constexpr int kSettingsVersion = 6;
 
 const char* themeName(AppTheme theme) {
     return appThemeName(theme);
 }
 
+void trimAsciiInPlace(std::string& s) {
+    while (!s.empty() && std::isspace(static_cast<unsigned char>(s.front())))
+        s.erase(s.begin());
+    while (!s.empty() && std::isspace(static_cast<unsigned char>(s.back())))
+        s.pop_back();
+}
+
 bool parseSettings(const std::string& text, AppSettingsData& values,
-                   std::string& error) {
+                   bool& needsRewrite, std::string& error) {
+    needsRewrite = false;
     Json root = Json::parse(text, nullptr, false);
     if (root.is_discarded() || !root.is_object()) {
         error = "Settings file is not valid JSON.";
@@ -193,20 +201,38 @@ bool parseSettings(const std::string& text, AppSettingsData& values,
                      error) ||
         !readBool(root, "ultranx_enabled", values.ultraNxEnabled, error) ||
         !readBool(root, "catalog_ultranx_only", values.catalogUltraNxOnly, error) ||
-        !readString(root, "ultranx_username", values.ultraNxUsername, error) ||
-        !readString(root, "ultranx_password", values.ultraNxPassword, error) ||
-        !readString(root, "ultranx_access_token", values.ultraNxAccessToken,
-                    error)) {
+        !readString(root, "ultranx_device_token", values.ultraNxDeviceToken,
+                    error) ||
+        !readString(root, "ultranx_device_sn", values.ultraNxDeviceSn, error) ||
+        !readBool(root, "ultranx_legacy_migration_notice",
+                  values.ultraNxLegacyMigrationNotice, error)) {
         return false;
     }
-    while (!values.ultraNxUsername.empty() &&
-           std::isspace(static_cast<unsigned char>(
-               values.ultraNxUsername.front())))
-        values.ultraNxUsername.erase(values.ultraNxUsername.begin());
-    while (!values.ultraNxUsername.empty() &&
-           std::isspace(static_cast<unsigned char>(
-               values.ultraNxUsername.back())))
-        values.ultraNxUsername.pop_back();
+    trimAsciiInPlace(values.ultraNxDeviceToken);
+    trimAsciiInPlace(values.ultraNxDeviceSn);
+
+    // v5 -> v6: hard migration from legacy notUltraNX username/password/JWT
+    // auth to third-party app pairing codes (DeviceID device_token).
+    if (fileVersion < 6) {
+        bool hasLegacyKey = false;
+        bool hasLegacyValue = false;
+        for (const char* key :
+             {"ultranx_username", "ultranx_password", "ultranx_access_token"}) {
+            if (!root.contains(key))
+                continue;
+            hasLegacyKey = true;
+            if (root[key].is_string()) {
+                std::string val = root[key].get<std::string>();
+                trimAsciiInPlace(val);
+                if (!val.empty())
+                    hasLegacyValue = true;
+            }
+        }
+        if (hasLegacyKey)
+            needsRewrite = true;
+        if (hasLegacyValue && !values.hasUltraNxAuth())
+            values.ultraNxLegacyMigrationNotice = true;
+    }
     std::string ultraNxPref;
     if (!readString(root, "ultranx_preference", ultraNxPref, error))
         return false;
@@ -422,9 +448,9 @@ std::string serializeSettings(const AppSettingsData& values) {
             : values.ultraNxPreference == UltraNxSourcePreference::PreferTorrent
                   ? "torrent"
                   : "ask";
-    root["ultranx_username"] = values.ultraNxUsername;
-    root["ultranx_password"] = values.ultraNxPassword;
-    root["ultranx_access_token"] = values.ultraNxAccessToken;
+    root["ultranx_device_token"] = values.ultraNxDeviceToken;
+    root["ultranx_device_sn"] = values.ultraNxDeviceSn;
+    root["ultranx_legacy_migration_notice"] = values.ultraNxLegacyMigrationNotice;
     root["debrid_provider"] =
         values.debridProvider == DebridProviderKind::TorrServer
             ? "torrserver"
@@ -600,9 +626,9 @@ bool AppSettingsData::operator==(const AppSettingsData& other) const {
            ultraNxEnabled == other.ultraNxEnabled &&
            catalogUltraNxOnly == other.catalogUltraNxOnly &&
            ultraNxPreference == other.ultraNxPreference &&
-           ultraNxUsername == other.ultraNxUsername &&
-           ultraNxPassword == other.ultraNxPassword &&
-           ultraNxAccessToken == other.ultraNxAccessToken &&
+           ultraNxDeviceToken == other.ultraNxDeviceToken &&
+           ultraNxDeviceSn == other.ultraNxDeviceSn &&
+           ultraNxLegacyMigrationNotice == other.ultraNxLegacyMigrationNotice &&
            firstRunCompleted == other.firstRunCompleted &&
            onboardingVersionSeen == other.onboardingVersionSeen &&
            proxyUrl == other.proxyUrl;
@@ -687,15 +713,15 @@ bool AppSettings::load(std::string& error) {
         return false;
     }
     AppSettingsData parsed;
-    if (!parseSettings(buffer.str(), parsed, error))
+    bool needsRewrite = false;
+    if (!parseSettings(buffer.str(), parsed, needsRewrite, error))
         return false;
-    if (ensureWebPin(parsed)) {
-        // Persist the generated PIN when possible, but keep the parsed file
-        // in memory either way — a full/RO SD must not discard the rest of
-        // the settings the user already had.
+    if (ensureWebPin(parsed) || needsRewrite) {
+        // Persist the generated PIN or migrated v6 settings when possible,
+        // erasing legacy plaintext credentials from SD on first load.
         std::string writeError;
         if (!write(parsed, writeError)) {
-            diagnostic_error("settings", "web_pin", "error=%s",
+            diagnostic_error("settings", "migrate_or_pin", "error=%s",
                              writeError.c_str());
         }
     }

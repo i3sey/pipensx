@@ -2,6 +2,7 @@
 
 #include "debrid_provider.hpp"
 
+#include <cctype>
 #include <cstdint>
 #include <mutex>
 #include <string>
@@ -188,9 +189,17 @@ struct AppSettingsData {
     bool ultraNxEnabled = false;
     bool catalogUltraNxOnly = false;
     UltraNxSourcePreference ultraNxPreference = UltraNxSourcePreference::Ask;
-    std::string ultraNxUsername;
-    std::string ultraNxPassword;
-    std::string ultraNxAccessToken;
+    std::string ultraNxDeviceToken;
+    std::string ultraNxDeviceSn;
+    bool ultraNxLegacyMigrationNotice = false;
+
+    bool hasUltraNxAuth() const {
+        for (unsigned char c : ultraNxDeviceToken) {
+            if (!std::isspace(c))
+                return true;
+        }
+        return false;
+    }
     bool firstRunCompleted = false;
     // Onboarding/What's New version last dismissed by the user. 0 = never seen.
     // Bumped to 2 for the pipensx 2.0 guided intro screen so every user sees

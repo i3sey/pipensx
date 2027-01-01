@@ -16,7 +16,7 @@ const std::unordered_set<std::string> kAllowedKeys = {
     "debridProvider",     "torboxApiKey",      "realdebridApiKey",
     "alldebridApiKey",    "debridlinkApiKey",  "premiumizeApiKey",
     "torrserverUrl",      "proxyUrl",
-    "ultraNxEnabled",     "ultraNxUsername",   "ultraNxPassword",
+    "ultraNxEnabled",
     "catalogSourceUrl",
     "catalogFilter",      "refreshCatalogOnLaunch",
     "extendedTelemetry",
@@ -94,9 +94,8 @@ std::string companionSettingsJson(const AppSettingsData& values) {
     j["debridlinkConfigured"] = !values.debridlinkApiKey.empty();
     j["premiumizeConfigured"] = !values.premiumizeApiKey.empty();
     j["ultraNxEnabled"] = values.ultraNxEnabled;
-    j["ultraNxUsername"] = values.ultraNxUsername;
-    j["ultraNxConfigured"] = !values.ultraNxPassword.empty() ||
-                             !values.ultraNxAccessToken.empty();
+    j["ultraNxConfigured"] = values.hasUltraNxAuth();
+    j["ultraNxDeviceSn"] = values.ultraNxDeviceSn;
     j["torrserverUrl"] = values.torrserverUrl;
     j["proxyUrl"] = values.proxyUrl;
     j["catalogSourceUrl"] = values.catalogSourceUrl;
@@ -287,24 +286,6 @@ bool applyCompanionSettingsPatch(AppSettingsData& values,
             return false;
         }
         values.premiumizeApiKey = root["premiumizeApiKey"].get<std::string>();
-    }
-    if (root.contains("ultraNxUsername")) {
-        if (!root["ultraNxUsername"].is_string()) {
-            error = "ultraNxUsername must be a string";
-            return false;
-        }
-        const std::string nextUser = root["ultraNxUsername"].get<std::string>();
-        if (nextUser != values.ultraNxUsername)
-            values.ultraNxAccessToken.clear();
-        values.ultraNxUsername = nextUser;
-    }
-    if (root.contains("ultraNxPassword")) {
-        if (!root["ultraNxPassword"].is_string()) {
-            error = "ultraNxPassword must be a string";
-            return false;
-        }
-        values.ultraNxPassword = root["ultraNxPassword"].get<std::string>();
-        values.ultraNxAccessToken.clear();
     }
     if (root.contains("torrserverUrl")) {
         if (!root["torrserverUrl"].is_string()) {

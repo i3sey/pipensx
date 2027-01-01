@@ -418,8 +418,7 @@ public:
                             tabs->setNavTabVisible(NavIconType::Retro, show);
                         }
                         const bool needUltraNxLogin =
-                            vals.ultraNxEnabled &&
-                            vals.ultraNxAccessToken.empty();
+                            vals.ultraNxEnabled && !vals.hasUltraNxAuth();
                         const bool needDebridLink =
                             !torrenting &&
                             provider != pipensx::DebridProviderKind::UltraNx;
@@ -471,10 +470,7 @@ public:
             return;
         const pipensx::AppSettingsData vals = settings_->get();
         const std::string tsUrl = vals.torrserverUrl;
-        const bool unxReady =
-            vals.ultraNxEnabled &&
-            (!vals.ultraNxAccessToken.empty() ||
-             (!vals.ultraNxUsername.empty() && !vals.ultraNxPassword.empty()));
+        const bool unxReady = vals.ultraNxEnabled && vals.hasUltraNxAuth();
         auto alive = alive_;
         brls::async([this, alive, tsUrl, unxReady] {
             pipensx::NativeInstallService svc;
@@ -1295,16 +1291,19 @@ int main(int argc, char** argv) {
         manager.setDebridlinkApiKey(settings.get().debridlinkApiKey);
         manager.setPremiumizeApiKey(settings.get().premiumizeApiKey);
         manager.setUltraNxCredentials(
-            settings.get().ultraNxUsername, settings.get().ultraNxPassword,
-            settings.get().ultraNxAccessToken,
-            [&settings](const std::string& newToken) {
-                brls::sync([&settings, newToken] {
+            settings.get().ultraNxDeviceToken, settings.get().ultraNxDeviceSn,
+            [&settings] {
+                brls::sync([&settings] {
                     pipensx::AppSettingsData v = settings.get();
-                    if (v.ultraNxAccessToken == newToken)
-                        return;
-                    v.ultraNxAccessToken = newToken;
-                    std::string err;
-                    settings.update(v, err);
+                    if (!v.ultraNxDeviceToken.empty() ||
+                        !v.ultraNxDeviceSn.empty()) {
+                        v.ultraNxDeviceToken.clear();
+                        v.ultraNxDeviceSn.clear();
+                        std::string err;
+                        settings.update(v, err);
+                    }
+                    brls::Application::notify(
+                        tr("pipensx/ultranx/auth_invalid_toast"));
                 });
             });
         manager.setActiveDebridProvider(settings.get().debridProvider);
@@ -1469,6 +1468,61 @@ int main(int argc, char** argv) {
                                 &settings, &ultraNxIndex);
                         });
                     }
+                }
+                return ok;
+            });
+        webServer.setUltraNxHandlers(
+            [&settings, &manager, &ultraNxIndex](
+                const std::string& code, std::string& json, std::string& error) {
+                pipensx::UltraNxClient client;
+                pipensx::UltraNxPairResult result;
+                if (!client.pair(code, result, error))
+                    return false;
+                bool ok = false;
+                bool needRefresh = false;
+                if (!runOnUiThread([&] {
+                        pipensx::AppSettingsData next = settings.get();
+                        next.ultraNxEnabled = true;
+                        next.ultraNxDeviceToken = result.deviceToken;
+                        next.ultraNxDeviceSn = result.sn;
+                        next.ultraNxLegacyMigrationNotice = false;
+                        if (!settings.update(next, error))
+                            return;
+                        manager.setUltraNxCredentials(result.deviceToken,
+                                                      result.sn);
+                        needRefresh = (ultraNxIndex.count() == 0);
+                        json = pipensx::companionSettingsJson(settings.get());
+                        ok = true;
+                    })) {
+                    error = "timed out";
+                    return false;
+                }
+                if (ok && needRefresh) {
+                    runOnUiThread([&] {
+                        pipensx::ui::loadOrRefreshUltraNxIndexAsync(
+                            &settings, &ultraNxIndex, /*refreshOnMiss=*/true);
+                    });
+                }
+                return ok;
+            },
+            [&settings, &manager, &ultraNxIndex](std::string& json,
+                                                 std::string& error) {
+                bool ok = false;
+                if (!runOnUiThread([&] {
+                        pipensx::AppSettingsData next = settings.get();
+                        next.ultraNxEnabled = false;
+                        next.ultraNxDeviceToken.clear();
+                        next.ultraNxDeviceSn.clear();
+                        next.ultraNxLegacyMigrationNotice = false;
+                        if (!settings.update(next, error))
+                            return;
+                        manager.setUltraNxCredentials("", "");
+                        ultraNxIndex.clear();
+                        json = pipensx::companionSettingsJson(settings.get());
+                        ok = true;
+                    })) {
+                    error = "timed out";
+                    return false;
                 }
                 return ok;
             });
@@ -2001,8 +2055,7 @@ int main(int argc, char** argv) {
                                 pipensx::ui::NavIconType::Retro, show);
                         }
                         const bool needUltraNxLogin =
-                            vals.ultraNxEnabled &&
-                            vals.ultraNxAccessToken.empty();
+                            vals.ultraNxEnabled && !vals.hasUltraNxAuth();
                         const bool needDebridLink =
                             !torrenting &&
                             provider != pipensx::DebridProviderKind::UltraNx;
@@ -2049,8 +2102,7 @@ int main(int argc, char** argv) {
                                      promptNativeWizard, offered] {
                                         if (!offerNativeWizard || *offered)
                                             return;
-                                        if (!settings.get()
-                                                 .ultraNxAccessToken.empty()) {
+                                        if (settings.get().hasUltraNxAuth()) {
                                             *offered = true;
                                             promptNativeWizard();
                                         }
@@ -2236,7 +2288,32 @@ int main(int argc, char** argv) {
                 makeOnboardingCallbacks(/*chainDisclaimer=*/true));
         } else {
             startupStage("catalog disclaimer");
-            pipensx::ui::showCatalogDisclaimer(&settings, [] {});
+            pipensx::ui::showCatalogDisclaimer(&settings, [&settings, &manager,
+                                                           &ultraNxIndex] {
+                if (!settings.get().ultraNxLegacyMigrationNotice)
+                    return;
+                auto* dlg = new brls::Dialog(
+                    tr("pipensx/ultranx/migration_notice_body"));
+                dlg->addButton(tr("pipensx/common/later"), [&settings] {
+                    pipensx::AppSettingsData v = settings.get();
+                    v.ultraNxLegacyMigrationNotice = false;
+                    std::string err;
+                    settings.update(v, err);
+                });
+                dlg->addButton(
+                    tr("pipensx/ultranx/sign_in_button"),
+                    [&settings, &manager, &ultraNxIndex] {
+                        pipensx::AppSettingsData v = settings.get();
+                        v.ultraNxLegacyMigrationNotice = false;
+                        std::string err;
+                        settings.update(v, err);
+                        brls::Application::pushActivity(
+                            new pipensx::ui::UltraNxAccountActivity(
+                                &settings, &manager, &ultraNxIndex, {},
+                                /*closeOnSignIn=*/true));
+                    });
+                dlg->open();
+            });
         }
 
         if (!updatePendingFinish && settings.get().checkForUpdatesOnLaunch) {

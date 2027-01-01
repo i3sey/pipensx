@@ -23,7 +23,7 @@ static void testWhitespaceOnlyCredentialsIgnored() {
     NativeWizardState st;
     AppSettingsData s;
     s.ultraNxEnabled = true;
-    s.ultraNxAccessToken = "   \t\n ";
+    s.ultraNxDeviceToken = "   \t\n ";
     s.torrserverUrl = "   ";
     st.syncFromSettings(s);
     assert(!st.hasCompatibleSource());
@@ -34,7 +34,7 @@ static void testSourceOnlyIsPartialAndDoesNotEnableFlag() {
     NativeWizardState st;
     AppSettingsData s;
     s.ultraNxEnabled = true;
-    s.ultraNxAccessToken = "token-123";
+    s.ultraNxDeviceToken = "token-123";
     st.syncFromSettings(s);
     assert(st.hasCompatibleSource());
     assert(st.sourceLabel() == "notUltraNX");
@@ -68,7 +68,7 @@ static void testFullyConfiguredRunningAndCurrentIsReady() {
     NativeWizardState st;
     AppSettingsData s;
     s.ultraNxEnabled = true;
-    s.ultraNxAccessToken = "tok";
+    s.ultraNxDeviceToken = "tok";
     s.torrserverUrl = "http://192.168.1.5:8090";
     st.syncFromSettings(s);
     st.sysmoduleInstalled = true;
@@ -119,7 +119,7 @@ static void testUltraNxDisabledIgnoresSavedToken() {
     NativeWizardState st;
     AppSettingsData s;
     s.ultraNxEnabled = false;
-    s.ultraNxAccessToken = "stale-token";
+    s.ultraNxDeviceToken = "stale-token";
     st.syncFromSettings(s);
     assert(!st.hasCompatibleSource());
     assert(st.outcome() == NativeWizardOutcome::NotConfigured);

@@ -720,7 +720,7 @@ const settingsGroups = [
     ["debridProvider", "web.provider", "select", [["torbox", "TorBox", true], ["torrserver", "TorrServer", true], ["realdebrid", "Real-Debrid", true], ["alldebrid", "AllDebrid", true], ["debridlink", "Debrid-Link", true], ["premiumize", "Premiumize", true]]],
     ["torboxApiKey", "TorBox API key", "password"], ["realdebridApiKey", "Real-Debrid API token", "password"], ["alldebridApiKey", "AllDebrid API key", "password"], ["debridlinkApiKey", "Debrid-Link API key", "password"], ["premiumizeApiKey", "Premiumize API key", "password"],
     ["torrserverUrl", "TorrServer URL", "url"], ["keepUncachedDebrid", "web.keepUncached", "checkbox"],
-    ["ultraNxEnabled", "notUltraNX", "checkbox"], ["ultraNxUsername", "notUltraNX username", "text"], ["ultraNxPassword", "notUltraNX password", "password"]
+    ["ultraNxEnabled", "notUltraNX", "checkbox"]
   ]],
   ["settings.network", [["proxyUrl", "Proxy URL", "url"]]],
   ["settings.catalog", [["catalogSourceUrl", "settings.catalogUrl", "url"], ["refreshCatalogOnLaunch", "settings.refresh", "checkbox"]]],
@@ -744,8 +744,43 @@ function renderSettings() {
           '" type="checkbox"><span data-i18n="web.clearKey">' + esc(t("web.clearKey")) + "</span></label></div>";
       }
       return '<label><span' + labelAttr + ">" + esc(name) + "</span>" + control + "</label>";
-    }).join("") + "</div></section>").join("");
+    }).join("") + "</div>" + (group === "web.source" ? renderUltraNxPairing() : "") + "</section>").join("");
+  const pairBtn = $("ultranx-pair-btn");
+  if (pairBtn) pairBtn.onclick = event => busy(event.currentTarget, async () => {
+    const code = ($("ultranx-pair-code")?.value || "").trim();
+    if (!code) { toast(t("ultranx.codeRequired"), true); return; }
+    settings = await post("/api/ultranx/pair", { code });
+    renderSettings();
+    $("settings-status").textContent = t("ultranx.linked");
+    toast(t("ultranx.linked"));
+  }, $("settings-status"));
+  const unlinkBtn = $("ultranx-unlink-btn");
+  if (unlinkBtn) unlinkBtn.onclick = event => busy(event.currentTarget, async () => {
+    settings = await post("/api/ultranx/unlink", {});
+    renderSettings();
+    $("settings-status").textContent = t("ultranx.unlinked");
+    toast(t("ultranx.unlinked"));
+  }, $("settings-status"));
   $("settings-save").disabled = false;
+}
+function renderUltraNxPairing() {
+  const linked = Boolean(settings.ultraNxConfigured);
+  const sn = settings.ultraNxDeviceSn || "";
+  const status = linked
+    ? (sn ? esc(t("ultranx.linkedAs", sn)) : esc(t("ultranx.linked")))
+    : esc(t("ultranx.notLinked"));
+  const unlinkHtml = linked
+    ? '<button type="button" id="ultranx-unlink-btn" data-i18n="ultranx.unlink">' + esc(t("ultranx.unlink")) + "</button>"
+    : "";
+  return '<div class="ultranx-pairing">' +
+    '<h3>notUltraNX</h3>' +
+    '<p class="muted">' + status + "</p>" +
+    '<p class="muted" data-i18n="ultranx.pairHint">' + esc(t("ultranx.pairHint")) + "</p>" +
+    '<div class="ultranx-pair-row">' +
+      '<input id="ultranx-pair-code" type="text" maxlength="32" autocomplete="off" placeholder="' + esc(t("ultranx.codePlaceholder")) + '">' +
+      '<button type="button" id="ultranx-pair-btn" data-i18n="ultranx.link">' + esc(t("ultranx.link")) + "</button>" +
+      unlinkHtml +
+    "</div></div>";
 }
 async function loadSettings() {
   $("settings-status").textContent = t("web.loading");

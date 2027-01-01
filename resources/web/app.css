@@ -111,6 +111,11 @@ main > section > h1 { margin-bottom: 24px; }
 .fields label { justify-content: start; }
 .fields small { display: block; font-size: .8rem; }
 .secret-field { min-width: 0; }
+.ultranx-pairing { margin-top: 18px; padding-top: 16px; border-top: 1px solid var(--line); }
+.ultranx-pairing h3 { margin: 0 0 6px; font-size: 1rem; }
+.ultranx-pairing p { margin: 0 0 10px; }
+.ultranx-pair-row { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; }
+.ultranx-pair-row input { flex: 1 1 180px; min-width: 140px; text-transform: uppercase; }
 .storage-row { display: flex; justify-content: space-between; align-items: center; gap: 16px; padding: 12px 0; border-bottom: 1px solid var(--line); }
 .storage-row > div { min-width: 0; overflow-wrap: anywhere; }
 .storage-row button { flex-shrink: 0; }

@@ -52,9 +52,8 @@ inline void applyCompanionSettingsRuntime(const AppSettingsData& values,
     manager.setAlldebridApiKey(values.alldebridApiKey);
     manager.setDebridlinkApiKey(values.debridlinkApiKey);
     manager.setPremiumizeApiKey(values.premiumizeApiKey);
-    manager.setUltraNxCredentials(values.ultraNxUsername,
-                                  values.ultraNxPassword,
-                                  values.ultraNxAccessToken);
+    manager.setUltraNxCredentials(values.ultraNxDeviceToken,
+                                  values.ultraNxDeviceSn);
     manager.setActiveDebridProvider(values.debridProvider);
     manager.setKeepUncachedDebrid(values.keepUncachedDebrid);
     applyProxySetting(values.proxyUrl);

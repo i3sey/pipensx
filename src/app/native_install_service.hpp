@@ -154,7 +154,7 @@ struct NativeUltraNxHandoffRequest {
     bool updateOnly = false;
     InstallLocation installLocation = InstallLocation::SdCard;
     UltraNxTransport transport;
-    UltraNxTokenCallback onTokenUpdated;
+    UltraNxAuthInvalidCallback onAuthInvalid;
     bool ignoreHosWarning = false;
 };
 

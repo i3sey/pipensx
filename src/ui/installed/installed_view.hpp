@@ -978,9 +978,7 @@ private:
             ultraNxIndex_->find(titleId)->hasUpdate &&
             !ultraNxIndex_->find(titleId)->updateVersionDecimal().empty();
         const auto vals = settings_ ? settings_->get() : AppSettingsData{};
-        const bool unxAuthed =
-            !vals.ultraNxAccessToken.empty() ||
-            (!vals.ultraNxUsername.empty() && !vals.ultraNxPassword.empty());
+        const bool unxAuthed = vals.hasUltraNxAuth();
 
         InstallSourceContext ctx;
         ctx.settings = vals;
@@ -1183,9 +1181,8 @@ private:
         nativeUpdateInFlight_ = true;
         const AppSettingsData vals = settings_->get();
         NativeUltraNxHandoffRequest req;
-        req.creds.username = vals.ultraNxUsername;
-        req.creds.password = vals.ultraNxPassword;
-        req.creds.accessToken = vals.ultraNxAccessToken;
+        req.creds.deviceToken = vals.ultraNxDeviceToken;
+        req.creds.deviceSn = vals.ultraNxDeviceSn;
         req.game = game;
         req.baseTitleId = titleId;
         req.updateOnly = true;
@@ -1193,16 +1190,23 @@ private:
         req.ignoreHosWarning = ignoreHosWarning;
         auto alive = alive_;
         AppSettings* settingsPtr = settings_;
-        req.onTokenUpdated = [alive, settingsPtr](const std::string& newToken) {
-            brls::sync([alive, settingsPtr, newToken] {
-                if (!alive->load() || !settingsPtr || newToken.empty())
-                    return;
-                AppSettingsData d = settingsPtr->get();
-                if (d.ultraNxAccessToken != newToken) {
-                    d.ultraNxAccessToken = newToken;
-                    std::string saveErr;
-                    settingsPtr->update(d, saveErr);
+        DownloadManager* managerPtr = manager_;
+        req.onAuthInvalid = [alive, settingsPtr, managerPtr] {
+            brls::sync([alive, settingsPtr, managerPtr] {
+                if (settingsPtr) {
+                    AppSettingsData d = settingsPtr->get();
+                    if (!d.ultraNxDeviceToken.empty() ||
+                        !d.ultraNxDeviceSn.empty()) {
+                        d.ultraNxDeviceToken.clear();
+                        d.ultraNxDeviceSn.clear();
+                        std::string saveErr;
+                        settingsPtr->update(d, saveErr);
+                    }
                 }
+                if (managerPtr)
+                    managerPtr->setUltraNxCredentials("", "");
+                brls::Application::notify(
+                    tr("pipensx/ultranx/auth_invalid_toast"));
             });
         };
 
@@ -1381,10 +1385,7 @@ private:
         size_t queuedUltraNx = 0;
         const AppSettingsData vals =
             settings_ ? settings_->get() : AppSettingsData{};
-        const bool unxAuthed =
-            vals.ultraNxEnabled &&
-            (!vals.ultraNxAccessToken.empty() ||
-             (!vals.ultraNxUsername.empty() && !vals.ultraNxPassword.empty()));
+        const bool unxAuthed = vals.ultraNxEnabled && vals.hasUltraNxAuth();
 
         for (const InstalledTitle& title : dataSource_->updateTitles()) {
             if (updates_->isIgnored(title.titleId))

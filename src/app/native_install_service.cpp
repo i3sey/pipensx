@@ -3149,7 +3149,7 @@ NativeHandoffResult NativeInstallService::handoffUltraNx(
     if (progress)
         progress(NativeHandoffStage::FetchingFiles);
 
-    UltraNxClient client(req.creds, req.transport, req.onTokenUpdated);
+    UltraNxClient client(req.creds, req.transport, req.onAuthInvalid);
     auto isNszExt = [](const std::string& ext) {
         std::string lo = lowerAscii(ext);
         if (!lo.empty() && lo[0] == '.')

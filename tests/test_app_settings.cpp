@@ -934,6 +934,57 @@ int main() {
     testIsLocalToday();
     testSlowSkipHoursAndTracker();
     testLowBatteryPausePolicy();
+    {
+        // v5 -> v6 hard migration: clears legacy username/password/token from
+        // memory and rewrites the file on disk without them, preserves
+        // ultraNxEnabled, and sets ultraNxLegacyMigrationNotice.
+        cleanup();
+        std::ofstream out(SettingsPath, std::ios::binary | std::ios::trunc);
+        out << R"({
+            "version": 5,
+            "ultranx_enabled": true,
+            "catalog_ultranx_only": true,
+            "ultranx_preference": "ultranx",
+            "ultranx_username": "alice",
+            "ultranx_password": "secret",
+            "ultranx_access_token": "old.jwt.token"
+        })";
+        out.close();
+
+        AppSettings settings(SettingsPath, LegacyPath);
+        std::string error;
+        assert(settings.load(error));
+        const AppSettingsData& v = settings.get();
+        assert(v.ultraNxEnabled);
+        assert(v.catalogUltraNxOnly);
+        assert(v.ultraNxPreference == pipensx::UltraNxSourcePreference::PreferUltraNx);
+        assert(v.ultraNxDeviceToken.empty());
+        assert(v.ultraNxDeviceSn.empty());
+        assert(v.ultraNxLegacyMigrationNotice);
+        assert(!v.hasUltraNxAuth());
+
+        std::ifstream migratedIn(SettingsPath, std::ios::binary);
+        std::string migratedText((std::istreambuf_iterator<char>(migratedIn)),
+                                 std::istreambuf_iterator<char>());
+        assert(migratedText.find("\"version\": 6") != std::string::npos);
+        assert(migratedText.find("ultranx_username") == std::string::npos);
+        assert(migratedText.find("ultranx_password") == std::string::npos);
+        assert(migratedText.find("ultranx_access_token") == std::string::npos);
+        assert(migratedText.find("old.jwt.token") == std::string::npos);
+
+        // Companion JSON never exposes deviceToken and rejects legacy fields.
+        AppSettingsData paired;
+        paired.ultraNxEnabled = true;
+        paired.ultraNxDeviceToken = "secret-dev-token";
+        paired.ultraNxDeviceSn = "APP-1234567890AB";
+        const std::string cjson = companionSettingsJson(paired);
+        assert(cjson.find("secret-dev-token") == std::string::npos);
+        assert(cjson.find("ultraNxDeviceToken") == std::string::npos);
+        assert(cjson.find("\"ultraNxConfigured\":true") != std::string::npos);
+        assert(cjson.find("\"ultraNxDeviceSn\":\"APP-1234567890AB\"") != std::string::npos);
+        assert(!applyCompanionSettingsPatch(paired, "{\"ultraNxUsername\":\"bob\"}", error));
+        assert(!applyCompanionSettingsPatch(paired, "{\"ultraNxPassword\":\"pw\"}", error));
+    }
     cleanup();
     cleanup();
     {

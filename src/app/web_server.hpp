@@ -74,6 +74,12 @@ public:
     using SettingsPatcher = std::function<bool(
         const std::string& body, std::string& error, std::string& json)>;
     void setSettingsHandlers(SettingsGetter getter, SettingsPatcher patcher);
+    using UltraNxPairHandler = std::function<bool(
+        const std::string& code, std::string& json, std::string& error)>;
+    using UltraNxUnlinkHandler =
+        std::function<bool(std::string& json, std::string& error)>;
+    void setUltraNxHandlers(UltraNxPairHandler pairHandler,
+                            UltraNxUnlinkHandler unlinkHandler);
 
     using UpdateStatusGetter = std::function<bool(
         bool& stagedReady, uint64_t& stagedBytes, std::string& error)>;
@@ -208,6 +214,8 @@ private:
     LibraryGetter libraryGetter_;
     LibraryAction libraryAction_;
     LibraryRestoreHandler libraryRestoreHandler_;
+    UltraNxPairHandler ultraNxPair_;
+    UltraNxUnlinkHandler ultraNxUnlink_;
     PortHandler portHandler_;
     FavoritesHandler favoritesHandler_;
     MaintenanceHandler maintenanceHandler_;

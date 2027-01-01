@@ -43,25 +43,41 @@ struct UltraNxGameFiles {
 };
 
 struct UltraNxCredentials {
-    std::string username;
-    std::string password;
-    std::string accessToken;
+    std::string deviceToken;
+    std::string deviceSn;
 
-    bool hasLogin() const { return !username.empty() && !password.empty(); }
-    bool hasAuth() const { return !accessToken.empty() || hasLogin(); }
+    bool hasAuth() const { return !deviceToken.empty(); }
+
+    // Ready-to-send HTTP Authorization header value ("DeviceID <token>").
+    std::string authorizationHeader() const {
+        if (deviceToken.empty())
+            return {};
+        if (deviceToken.compare(0, 9, "DeviceID ") == 0)
+            return deviceToken;
+        return "DeviceID " + deviceToken;
+    }
+};
+
+struct UltraNxPairResult {
+    std::string sn;
+    std::string deviceId;
+    std::string deviceToken;
+    std::string authorization;
+    std::string appName;
 };
 
 // Serialize/deserialize credentials for DownloadManager's single-string
-// provider key slot. Never log the encoded string.
+// provider key slot. Never log the encoded string or device token.
 std::string encodeUltraNxCredential(const UltraNxCredentials& creds);
 bool decodeUltraNxCredential(const std::string& encoded,
                              UltraNxCredentials& out);
 
 struct UltraNxHttpRequest {
-    std::string method;       // "GET" or "POST"
+    std::string method;        // "GET" or "POST"
     std::string url;
-    std::string bearerToken;  // optional Authorization: Bearer
-    std::string formBody;     // application/x-www-form-urlencoded body
+    std::string authorization; // optional full Authorization header value
+    std::string contentType;   // optional Content-Type for POST
+    std::string body;          // optional POST body
     bool followRedirects = true;
 };
 
@@ -75,18 +91,19 @@ using UltraNxTransport = std::function<bool(const UltraNxHttpRequest&,
                                             UltraNxHttpResponse&,
                                             std::string&)>;
 
-using UltraNxTokenCallback = std::function<void(const std::string&)>;
+using UltraNxAuthInvalidCallback = std::function<void()>;
 
 class UltraNxClient {
 public:
     static constexpr const char* kBaseUrl = "https://api.ultranx.ru";
+    static constexpr const char* kClientId = "app_3faacafd7735edd79e06886c1f911ea2";
 
     explicit UltraNxClient(UltraNxCredentials creds = {},
                            UltraNxTransport transport = {},
-                           UltraNxTokenCallback onTokenUpdated = {});
+                           UltraNxAuthInvalidCallback onAuthInvalid = {});
 
-    bool login(const std::string& username, const std::string& password,
-               std::string& accessTokenOut, std::string& error);
+    bool pair(const std::string& code, UltraNxPairResult& out,
+              std::string& error);
     bool ensureAuthenticated(std::string& error);
 
     bool fetchAmount(uint64_t& amountOut, std::string& error);
@@ -111,8 +128,9 @@ public:
     static bool isValidTitleId(const std::string& titleId);
     static std::string parseUpdateVersionDecimal(const std::string& raw);
     static std::string urlEncodeForm(const std::string& value);
-    static bool parseLoginResponse(const std::string& json,
-                                   std::string& tokenOut, std::string& error);
+    static bool parsePairResponse(const std::string& json,
+                                  UltraNxPairResult& out, std::string& error);
+    static std::string parsePairError(const std::string& json, long status);
     static bool parseAmountResponse(const std::string& json,
                                     uint64_t& amountOut, std::string& error);
     static bool parseGameObject(const std::string& json,
@@ -129,7 +147,7 @@ private:
 
     UltraNxCredentials creds_;
     UltraNxTransport transport_;
-    UltraNxTokenCallback onTokenUpdated_;
+    UltraNxAuthInvalidCallback onAuthInvalid_;
 };
 
 // Persistent on-SD cache of notUltraNX direct-HTTP title_id -> files index.

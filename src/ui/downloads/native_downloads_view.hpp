@@ -362,9 +362,7 @@ private:
         }
 
         const auto vals = settings_ ? settings_->get() : AppSettingsData{};
-        const bool unxAuthed =
-            !vals.ultraNxAccessToken.empty() ||
-            (!vals.ultraNxUsername.empty() && !vals.ultraNxPassword.empty());
+        const bool unxAuthed = vals.hasUltraNxAuth();
         if (!vals.ultraNxEnabled) {
             unxPill_.label->setText("notUltraNX: " + tr("pipensx/diag/disabled"));
             unxPill_.label->setTextColor(theme::textSecondary());

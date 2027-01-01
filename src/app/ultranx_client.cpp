@@ -75,16 +75,19 @@ bool curlTransport(CurlHandlePool<2>& pool, const UltraNxHttpRequest& request,
 
     curl_slist* headers = nullptr;
     std::string auth;
-    if (!request.bearerToken.empty()) {
-        auth = "Authorization: Bearer " + request.bearerToken;
+    if (!request.authorization.empty()) {
+        auth = "Authorization: " + request.authorization;
         headers = curl_slist_append(headers, auth.c_str());
     }
     if (request.method == "POST") {
-        headers = curl_slist_append(
-            headers, "Content-Type: application/x-www-form-urlencoded");
-        curl_easy_setopt(curl, CURLOPT_POSTFIELDS, request.formBody.c_str());
+        const std::string ct =
+            "Content-Type: " +
+            (request.contentType.empty() ? std::string("application/json")
+                                         : request.contentType);
+        headers = curl_slist_append(headers, ct.c_str());
+        curl_easy_setopt(curl, CURLOPT_POSTFIELDS, request.body.c_str());
         curl_easy_setopt(curl, CURLOPT_POSTFIELDSIZE,
-                         static_cast<long>(request.formBody.size()));
+                         static_cast<long>(request.body.size()));
     }
 
     curl_easy_setopt(curl, CURLOPT_MAXCONNECTS, 2L);
@@ -239,9 +242,8 @@ std::string encodeUltraNxCredential(const UltraNxCredentials& creds) {
     if (!creds.hasAuth())
         return {};
     Json root;
-    root["u"] = creds.username;
-    root["p"] = creds.password;
-    root["t"] = creds.accessToken;
+    root["dt"] = creds.deviceToken;
+    root["sn"] = creds.deviceSn;
     return root.dump();
 }
 
@@ -253,21 +255,19 @@ bool decodeUltraNxCredential(const std::string& encoded,
     Json root = Json::parse(encoded, nullptr, false);
     if (root.is_discarded() || !root.is_object())
         return false;
-    if (root.contains("u") && root["u"].is_string())
-        out.username = root["u"].get<std::string>();
-    if (root.contains("p") && root["p"].is_string())
-        out.password = root["p"].get<std::string>();
-    if (root.contains("t") && root["t"].is_string())
-        out.accessToken = root["t"].get<std::string>();
+    if (root.contains("dt") && root["dt"].is_string())
+        out.deviceToken = root["dt"].get<std::string>();
+    if (root.contains("sn") && root["sn"].is_string())
+        out.deviceSn = root["sn"].get<std::string>();
     return out.hasAuth();
 }
 
 UltraNxClient::UltraNxClient(UltraNxCredentials creds,
                              UltraNxTransport transport,
-                             UltraNxTokenCallback onTokenUpdated)
+                             UltraNxAuthInvalidCallback onAuthInvalid)
     : creds_(std::move(creds)),
       transport_(transport ? std::move(transport) : makeCurlTransport()),
-      onTokenUpdated_(std::move(onTokenUpdated)) {}
+      onAuthInvalid_(std::move(onAuthInvalid)) {}
 
 std::string UltraNxClient::normalizeTitleId(const std::string& titleId) {
     std::string out;
@@ -343,20 +343,77 @@ std::string UltraNxClient::parseApiError(const std::string& json, long status) {
     return "notUltraNX request failed.";
 }
 
-bool UltraNxClient::parseLoginResponse(const std::string& json,
-                                       std::string& tokenOut,
-                                       std::string& error) {
+std::string UltraNxClient::parsePairError(const std::string& json,
+                                         long status) {
+    std::string detail;
+    Json root = Json::parse(json, nullptr, false);
+    if (!root.is_discarded() && root.is_object()) {
+        for (const char* key : {"detail", "error", "message"}) {
+            if (root.contains(key) && root[key].is_string() &&
+                !root[key].get<std::string>().empty()) {
+                detail = root[key].get<std::string>();
+                break;
+            }
+        }
+    }
+    std::string low = detail;
+    std::transform(low.begin(), low.end(), low.begin(),
+                   [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+
+    if (status == 400) {
+        if (low.find("maximum number of connected consoles") !=
+            std::string::npos) {
+            return "All notUltraNX console slots are full. Unlink a device in "
+                   "your profile on not.ultranx.ru and try again.";
+        }
+        return "Invalid, expired, or already used pairing code. Generate a "
+               "new code in your profile on not.ultranx.ru.";
+    }
+    if (status == 401) {
+        return "notUltraNX app client ID is invalid or revoked. Check for "
+               "pipensx updates.";
+    }
+    if (status == 429) {
+        return "Too many notUltraNX pairing requests (HTTP 429). Retry later.";
+    }
+    if (status == 503) {
+        return "notUltraNX pairing is temporarily unavailable. Retry later.";
+    }
+    if (!detail.empty())
+        return detail;
+    return parseApiError(json, status);
+}
+
+bool UltraNxClient::parsePairResponse(const std::string& json,
+                                      UltraNxPairResult& out,
+                                      std::string& error) {
+    out = UltraNxPairResult{};
     Json root = Json::parse(json, nullptr, false);
     if (root.is_discarded() || !root.is_object()) {
-        error = "notUltraNX returned an invalid login response.";
+        error = "notUltraNX returned an invalid pairing response.";
         return false;
     }
-    if (!root.contains("access_token") || !root["access_token"].is_string() ||
-        root["access_token"].get<std::string>().empty()) {
-        error = parseApiError(json, 0);
+    if (root.contains("sn") && root["sn"].is_string())
+        out.sn = root["sn"].get<std::string>();
+    if (root.contains("device_id") && root["device_id"].is_string())
+        out.deviceId = root["device_id"].get<std::string>();
+    if (root.contains("device_token") && root["device_token"].is_string())
+        out.deviceToken = root["device_token"].get<std::string>();
+    if (root.contains("authorization") && root["authorization"].is_string())
+        out.authorization = root["authorization"].get<std::string>();
+    if (root.contains("app_name") && root["app_name"].is_string())
+        out.appName = root["app_name"].get<std::string>();
+
+    if (out.deviceToken.empty() &&
+        out.authorization.compare(0, 9, "DeviceID ") == 0) {
+        out.deviceToken = out.authorization.substr(9);
+    }
+    if (out.deviceToken.empty()) {
+        error = parsePairError(json, 0);
         return false;
     }
-    tokenOut = root["access_token"].get<std::string>();
+    if (out.authorization.empty())
+        out.authorization = "DeviceID " + out.deviceToken;
     return true;
 }
 
@@ -417,50 +474,57 @@ bool UltraNxClient::send(const UltraNxHttpRequest& request,
     return transport_(request, response, error);
 }
 
-bool UltraNxClient::login(const std::string& username,
-                          const std::string& password,
-                          std::string& accessTokenOut, std::string& error) {
-    if (username.empty() || password.empty()) {
-        error = "notUltraNX username and password are required.";
+bool UltraNxClient::pair(const std::string& code, UltraNxPairResult& out,
+                         std::string& error) {
+    out = UltraNxPairResult{};
+    std::string trimmed = code;
+    while (!trimmed.empty() &&
+           std::isspace(static_cast<unsigned char>(trimmed.front())))
+        trimmed.erase(trimmed.begin());
+    while (!trimmed.empty() &&
+           std::isspace(static_cast<unsigned char>(trimmed.back())))
+        trimmed.pop_back();
+    if (trimmed.empty()) {
+        error = "Enter the 8-character pairing code from not.ultranx.ru.";
         return false;
     }
+    Json payload;
+    payload["client_id"] = kClientId;
+    payload["code"] = trimmed;
+
     UltraNxHttpRequest req;
     req.method = "POST";
-    req.url = std::string(kBaseUrl) + "/auth/login";
-    req.formBody = "username=" + urlEncodeForm(username) +
-                   "&password=" + urlEncodeForm(password);
+    req.url = std::string(kBaseUrl) + "/auth/apps/pair";
+    req.contentType = "application/json";
+    req.body = payload.dump();
+
     UltraNxHttpResponse resp;
     if (!send(req, resp, error))
         return false;
     if (resp.status != 200) {
-        error = parseApiError(resp.body, resp.status);
+        error = parsePairError(resp.body, resp.status);
         return false;
     }
-    if (!parseLoginResponse(resp.body, accessTokenOut, error))
+    if (!parsePairResponse(resp.body, out, error))
         return false;
-    creds_.username = username;
-    creds_.password = password;
-    creds_.accessToken = accessTokenOut;
-    if (onTokenUpdated_)
-        onTokenUpdated_(accessTokenOut);
+    creds_.deviceToken = out.deviceToken;
+    creds_.deviceSn = out.sn;
     return true;
 }
 
 bool UltraNxClient::ensureAuthenticated(std::string& error) {
-    if (!creds_.accessToken.empty())
+    if (creds_.hasAuth())
         return true;
-    if (!creds_.hasLogin()) {
-        error = "Sign in to notUltraNX in Settings -> Source first.";
-        return false;
-    }
-    std::string token;
-    return login(creds_.username, creds_.password, token, error);
+    error = "Link notUltraNX in Settings -> Source first.";
+    return false;
 }
 
 bool UltraNxClient::fetchAmount(uint64_t& amountOut, std::string& error) {
     UltraNxHttpRequest req;
     req.method = "GET";
     req.url = std::string(kBaseUrl) + "/games/amount";
+    if (creds_.hasAuth())
+        req.authorization = creds_.authorizationHeader();
     UltraNxHttpResponse resp;
     if (!send(req, resp, error))
         return false;
@@ -480,6 +544,8 @@ bool UltraNxClient::fetchIndexPage(
     req.url = std::string(kBaseUrl) +
               "/games/?fields=title_id,files&limit=" +
               std::to_string(limit) + "&offset=" + std::to_string(offset);
+    if (creds_.hasAuth())
+        req.authorization = creds_.authorizationHeader();
     UltraNxHttpResponse resp;
     if (!send(req, resp, error))
         return false;
@@ -539,6 +605,8 @@ bool UltraNxClient::fetchGame(const std::string& titleId,
     UltraNxHttpRequest req;
     req.method = "GET";
     req.url = std::string(kBaseUrl) + "/games/by_title_id/" + norm;
+    if (creds_.hasAuth())
+        req.authorization = creds_.authorizationHeader();
     UltraNxHttpResponse resp;
     if (!send(req, resp, error))
         return false;
@@ -561,33 +629,35 @@ bool UltraNxClient::resolveDownloadUrl(const std::string& titleId,
     if (!ensureAuthenticated(error))
         return false;
 
-    auto attempt = [&](UltraNxHttpResponse& resp) -> bool {
-        UltraNxHttpRequest req;
-        req.method = "GET";
-        req.url = std::string(kBaseUrl) + "/games/download/" + norm + "/" +
-                  urlEncodeForm(fileId);
-        req.bearerToken = creds_.accessToken;
-        req.followRedirects = false;
-        return send(req, resp, error);
-    };
+    UltraNxHttpRequest req;
+    req.method = "GET";
+    req.url = std::string(kBaseUrl) + "/games/download/" + norm + "/" +
+              urlEncodeForm(fileId);
+    req.authorization = creds_.authorizationHeader();
+    req.followRedirects = false;
 
     UltraNxHttpResponse resp;
-    if (!attempt(resp))
+    if (!send(req, resp, error))
         return false;
 
-    // Silent re-login once on HTTP 401 when credentials are saved.
-    if (resp.status == 401 && creds_.hasLogin()) {
-        log_msg("[ultranx] 401 on download resolve; refreshing JWT\n");
-        std::string newToken;
-        std::string loginErr;
-        if (login(creds_.username, creds_.password, newToken, loginErr)) {
-            resp = UltraNxHttpResponse{};
-            if (!attempt(resp))
-                return false;
-        } else {
-            error = loginErr;
-            return false;
-        }
+    if (resp.status == 401) {
+        log_msg("[ultranx] 401 on download resolve; clearing invalid pairing\n");
+        creds_.deviceToken.clear();
+        creds_.deviceSn.clear();
+        if (onAuthInvalid_)
+            onAuthInvalid_();
+        error = "notUltraNX pairing is invalid (device unlinked in profile or "
+                "app revoked). Link again in Settings -> Source.";
+        return false;
+    }
+    if (resp.status == 404) {
+        error = "File or game not found on notUltraNX. Refresh the notUltraNX "
+                "index.";
+        return false;
+    }
+    if (resp.status == 429) {
+        error = "notUltraNX rate limit exceeded (HTTP 429). Retry later.";
+        return false;
     }
 
     if (resp.status == 302 || resp.status == 301 || resp.status == 303 ||

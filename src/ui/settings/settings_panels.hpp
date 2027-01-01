@@ -1111,10 +1111,7 @@ public:
                     return;
                 }
                 const bool hasUltraNx =
-                    values.ultraNxEnabled &&
-                    (!values.ultraNxAccessToken.empty() ||
-                     (!values.ultraNxUsername.empty() &&
-                      !values.ultraNxPassword.empty()));
+                    values.ultraNxEnabled && values.hasUltraNxAuth();
                 if (enabled && values.torrserverUrl.empty() && !hasUltraNx) {
                     brls::Application::notify(
                         tr("pipensx/native_install/need_compatible_source"));
@@ -1208,7 +1205,7 @@ public:
                     }
                     if (!enabled) {
                         ultraNxIndex_->clear();
-                    } else if (values.ultraNxAccessToken.empty()) {
+                    } else if (!values.hasUltraNxAuth()) {
                         brls::Application::pushActivity(
                             new UltraNxAccountActivity(
                                 settings_, manager_, ultraNxIndex_,
@@ -1390,9 +1387,10 @@ public:
             : tr("pipensx/settings/off"));
         if (ultraNxAccount_) {
             ultraNxAccount_->setDetailText(
-                !values.ultraNxAccessToken.empty() &&
-                        !values.ultraNxUsername.empty()
-                    ? values.ultraNxUsername
+                values.hasUltraNxAuth()
+                    ? (values.ultraNxDeviceSn.empty()
+                           ? tr("pipensx/ultranx/linked_short")
+                           : values.ultraNxDeviceSn)
                     : tr("pipensx/ultranx/not_signed_in"));
         }
         if (ultraNxIndexCell_ && !ultraNxRefreshing_) {

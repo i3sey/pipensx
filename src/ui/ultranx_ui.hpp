@@ -96,9 +96,8 @@ inline void refreshUltraNxIndexAsync(
     UltraNxCredentials creds;
     if (settings) {
         const AppSettingsData v = settings->get();
-        creds.username = v.ultraNxUsername;
-        creds.password = v.ultraNxPassword;
-        creds.accessToken = v.ultraNxAccessToken;
+        creds.deviceToken = v.ultraNxDeviceToken;
+        creds.deviceSn = v.ultraNxDeviceSn;
     }
     brls::async([index, creds = std::move(creds), alive = std::move(alive),
                  onDone = std::move(onDone)]() mutable {
@@ -124,9 +123,8 @@ inline void loadOrRefreshUltraNxIndexAsync(
     UltraNxCredentials creds;
     if (settings) {
         const AppSettingsData v = settings->get();
-        creds.username = v.ultraNxUsername;
-        creds.password = v.ultraNxPassword;
-        creds.accessToken = v.ultraNxAccessToken;
+        creds.deviceToken = v.ultraNxDeviceToken;
+        creds.deviceSn = v.ultraNxDeviceSn;
     }
     brls::async([index, creds = std::move(creds), refreshOnMiss,
                  alive = std::move(alive),
@@ -429,8 +427,7 @@ inline void enqueueUltraNxDefaultInstall(
         return;
     }
     const AppSettingsData vals = settings->get();
-    if (vals.ultraNxAccessToken.empty() &&
-        (vals.ultraNxUsername.empty() || vals.ultraNxPassword.empty())) {
+    if (!vals.hasUltraNxAuth()) {
         brls::Application::notify(tr("pipensx/ultranx/sign_in_required"));
         return;
     }
@@ -465,8 +462,7 @@ inline void openUltraNxInstallSheet(
         return;
     }
     const AppSettingsData vals = settings->get();
-    if (vals.ultraNxAccessToken.empty() &&
-        (vals.ultraNxUsername.empty() || vals.ultraNxPassword.empty())) {
+    if (!vals.hasUltraNxAuth()) {
         brls::Application::notify(tr("pipensx/ultranx/sign_in_required"));
         return;
     }
@@ -557,7 +553,7 @@ inline void openUltraNxInstallSheet(
     brls::Application::pushActivity(new brls::Activity(dropdown));
 }
 
-// Account sign-in / status activity pushed from Settings -> Source.
+// Account pairing / status activity pushed from Settings -> Source.
 class UltraNxAccountActivity : public brls::Activity {
 public:
     UltraNxAccountActivity(AppSettings* settings, DownloadManager* manager,
@@ -569,13 +565,7 @@ public:
           index_(index),
           onChanged_(std::move(onChanged)),
           closeOnSignIn_(closeOnSignIn),
-          alive_(std::make_shared<std::atomic<bool>>(true)) {
-        if (settings_) {
-            const AppSettingsData v = settings_->get();
-            username_ = v.ultraNxUsername;
-            password_ = v.ultraNxPassword;
-        }
-    }
+          alive_(std::make_shared<std::atomic<bool>>(true)) {}
 
     ~UltraNxAccountActivity() override { alive_->store(false); }
 
@@ -624,9 +614,9 @@ public:
         }
         root->addView(guideCard);
 
-        userCell_ = new brls::DetailCell();
-        userCell_->setText(tr("pipensx/ultranx/username_label"));
-        userCell_->registerClickAction([this](brls::View*) {
+        codeCell_ = new brls::DetailCell();
+        codeCell_->setText(tr("pipensx/ultranx/code_label"));
+        codeCell_->registerClickAction([this](brls::View*) {
             brls::Application::getImeManager()->openForText(
                 [this, alive = alive_](std::string text) {
                     brls::sync([this, alive, text = std::move(text)]() mutable {
@@ -637,32 +627,18 @@ public:
                         while (!text.empty() &&
                                std::isspace(static_cast<unsigned char>(text.back())))
                             text.pop_back();
-                        username_ = std::move(text);
+                        for (char& c : text)
+                            c = static_cast<char>(
+                                std::toupper(static_cast<unsigned char>(c)));
+                        pairingCode_ = std::move(text);
                         refreshCells();
                     });
                 },
-                tr("pipensx/ultranx/username_label"), "", 128, username_,
+                tr("pipensx/ultranx/code_label"), "", 32, pairingCode_,
                 brls::KEYBOARD_DISABLE_NONE);
             return true;
         });
-        root->addView(userCell_);
-
-        passCell_ = new brls::DetailCell();
-        passCell_->setText(tr("pipensx/ultranx/password_label"));
-        passCell_->registerClickAction([this](brls::View*) {
-            brls::Application::getImeManager()->openForText(
-                [this, alive = alive_](std::string text) {
-                    brls::sync([this, alive, text = std::move(text)]() mutable {
-                        if (!alive->load()) return;
-                        password_ = std::move(text);
-                        refreshCells();
-                    });
-                },
-                tr("pipensx/ultranx/password_label"), "", 128, "",
-                brls::KEYBOARD_DISABLE_NONE);
-            return true;
-        });
-        root->addView(passCell_);
+        root->addView(codeCell_);
 
         statusLabel_ = new brls::Label();
         statusLabel_->setFontSize(theme::kFontSmall);
@@ -672,35 +648,44 @@ public:
         statusLabel_->setVisibility(brls::Visibility::GONE);
         root->addView(statusLabel_);
 
+        hintLabel_ = new brls::Label();
+        hintLabel_->setFontSize(theme::kFontCaption);
+        hintLabel_->setTextColor(theme::textTertiary());
+        hintLabel_->setSingleLine(false);
+        hintLabel_->setMarginTop(6);
+        hintLabel_->setText(tr("pipensx/ultranx/unlink_slot_hint"));
+        hintLabel_->setVisibility(brls::Visibility::GONE);
+        root->addView(hintLabel_);
+
         auto* actions = new brls::Box(brls::Axis::ROW);
         actions->setMarginTop(16);
         actions->setHeight(52);
         actions->setShrink(0);
 
-        signInBtn_ = new brls::Button();
-        signInBtn_->setStyle(&brls::BUTTONSTYLE_PRIMARY);
-        signInBtn_->setFontSize(theme::kFontBody);
-        signInBtn_->setGrow(1.0f);
-        signInBtn_->setHeight(52);
-        signInBtn_->setText(tr("pipensx/ultranx/sign_in_button"));
-        signInBtn_->registerClickAction([this](brls::View*) {
-            signIn();
+        linkBtn_ = new brls::Button();
+        linkBtn_->setStyle(&brls::BUTTONSTYLE_PRIMARY);
+        linkBtn_->setFontSize(theme::kFontBody);
+        linkBtn_->setGrow(1.0f);
+        linkBtn_->setHeight(52);
+        linkBtn_->setText(tr("pipensx/ultranx/sign_in_button"));
+        linkBtn_->registerClickAction([this](brls::View*) {
+            link();
             return true;
         });
-        actions->addView(signInBtn_);
+        actions->addView(linkBtn_);
 
-        signOutBtn_ = new brls::Button();
-        signOutBtn_->setStyle(&brls::BUTTONSTYLE_DEFAULT);
-        signOutBtn_->setFontSize(theme::kFontBody);
-        signOutBtn_->setGrow(1.0f);
-        signOutBtn_->setHeight(52);
-        signOutBtn_->setMarginLeft(14);
-        signOutBtn_->setText(tr("pipensx/ultranx/sign_out_button"));
-        signOutBtn_->registerClickAction([this](brls::View*) {
-            signOut();
+        unlinkBtn_ = new brls::Button();
+        unlinkBtn_->setStyle(&brls::BUTTONSTYLE_DEFAULT);
+        unlinkBtn_->setFontSize(theme::kFontBody);
+        unlinkBtn_->setGrow(1.0f);
+        unlinkBtn_->setHeight(52);
+        unlinkBtn_->setMarginLeft(14);
+        unlinkBtn_->setText(tr("pipensx/ultranx/sign_out_button"));
+        unlinkBtn_->registerClickAction([this](brls::View*) {
+            unlink();
             return true;
         });
-        actions->addView(signOutBtn_);
+        actions->addView(unlinkBtn_);
 
         root->addView(actions);
         outer->addView(root);
@@ -770,35 +755,35 @@ private:
     }
 
     void refreshCells() {
-        if (userCell_) {
-            userCell_->setDetailText(username_.empty()
+        if (codeCell_) {
+            codeCell_->setDetailText(pairingCode_.empty()
                                          ? tr("pipensx/ultranx/not_set")
-                                         : username_);
+                                         : pairingCode_);
         }
-        if (passCell_) {
-            passCell_->setDetailText(password_.empty()
-                                         ? tr("pipensx/ultranx/not_set")
-                                         : "••••••••");
+        const bool linked = settings_ && settings_->get().hasUltraNxAuth();
+        if (linkBtn_) {
+            linkBtn_->setText(
+                tr(linked ? "pipensx/ultranx/resign_in_button"
+                          : "pipensx/ultranx/sign_in_button"));
         }
-        const bool signedIn =
-            settings_ && !settings_->get().ultraNxAccessToken.empty();
-        if (signInBtn_) {
-            signInBtn_->setText(
-                tr(signedIn ? "pipensx/ultranx/resign_in_button"
-                            : "pipensx/ultranx/sign_in_button"));
-        }
-        if (signOutBtn_) {
-            if (!signedIn && brls::Application::getCurrentFocus() == signOutBtn_ &&
-                signInBtn_) {
-                brls::Application::giveFocus(signInBtn_);
+        if (unlinkBtn_) {
+            if (!linked && brls::Application::getCurrentFocus() == unlinkBtn_ &&
+                linkBtn_) {
+                brls::Application::giveFocus(linkBtn_);
             }
-            signOutBtn_->setVisibility(signedIn ? brls::Visibility::VISIBLE
-                                                : brls::Visibility::GONE);
+            unlinkBtn_->setVisibility(linked ? brls::Visibility::VISIBLE
+                                             : brls::Visibility::GONE);
+        }
+        if (hintLabel_) {
+            hintLabel_->setVisibility(linked ? brls::Visibility::VISIBLE
+                                             : brls::Visibility::GONE);
         }
         if (!busy_) {
-            if (signedIn) {
-                setStatus(tr("pipensx/ultranx/signed_in_as",
-                             settings_->get().ultraNxUsername),
+            if (linked) {
+                const std::string sn = settings_->get().ultraNxDeviceSn;
+                setStatus(sn.empty()
+                              ? tr("pipensx/ultranx/linked_generic")
+                              : tr("pipensx/ultranx/linked_as", sn),
                           theme::success());
             } else {
                 setStatus("", theme::textSecondary());
@@ -806,39 +791,38 @@ private:
         }
     }
 
-    void signIn() {
+    void link() {
         if (busy_)
             return;
-        while (!username_.empty() &&
-               std::isspace(static_cast<unsigned char>(username_.front())))
-            username_.erase(username_.begin());
-        while (!username_.empty() &&
-               std::isspace(static_cast<unsigned char>(username_.back())))
-            username_.pop_back();
-        if (username_.empty() || password_.empty()) {
+        while (!pairingCode_.empty() &&
+               std::isspace(static_cast<unsigned char>(pairingCode_.front())))
+            pairingCode_.erase(pairingCode_.begin());
+        while (!pairingCode_.empty() &&
+               std::isspace(static_cast<unsigned char>(pairingCode_.back())))
+            pairingCode_.pop_back();
+        if (pairingCode_.empty()) {
             setStatus(tr("pipensx/ultranx/credentials_required"),
                       theme::accent());
             return;
         }
         busy_ = true;
-        if (signInBtn_) signInBtn_->setState(brls::ButtonState::DISABLED);
+        if (linkBtn_) linkBtn_->setState(brls::ButtonState::DISABLED);
         setStatus(tr("pipensx/ultranx/signing_in"), theme::accent());
 
-        const std::string user = username_;
-        const std::string pass = password_;
+        const std::string code = pairingCode_;
         auto alive = alive_;
-        brls::async([this, alive, user, pass] {
+        brls::async([this, alive, code] {
             UltraNxClient client;
-            std::string token;
+            UltraNxPairResult result;
             std::string err;
-            const bool ok = client.login(user, pass, token, err);
-            brls::sync([this, alive, ok, user, pass, token = std::move(token),
-                        err = std::move(err)]() {
+            const bool ok = client.pair(code, result, err);
+            brls::sync([this, alive, ok, result = std::move(result),
+                        err = std::move(err)]() mutable {
                 if (!alive->load())
                     return;
                 busy_ = false;
-                if (signInBtn_)
-                    signInBtn_->setState(brls::ButtonState::ENABLED);
+                if (linkBtn_)
+                    linkBtn_->setState(brls::ButtonState::ENABLED);
                 if (!ok) {
                     setStatus(err.empty()
                                   ? tr("pipensx/ultranx/sign_in_failed")
@@ -846,23 +830,25 @@ private:
                               theme::accent());
                     return;
                 }
+                pairingCode_.clear();
                 if (settings_) {
                     AppSettingsData v = settings_->get();
                     v.ultraNxEnabled = true;
-                    v.ultraNxUsername = user;
-                    v.ultraNxPassword = pass;
-                    v.ultraNxAccessToken = token;
+                    v.ultraNxDeviceToken = result.deviceToken;
+                    v.ultraNxDeviceSn = result.sn;
+                    v.ultraNxLegacyMigrationNotice = false;
                     std::string saveErr;
                     settings_->update(v, saveErr);
                 }
                 if (manager_) {
-                    manager_->setUltraNxCredentials(user, pass, token);
+                    manager_->setUltraNxCredentials(result.deviceToken,
+                                                    result.sn);
                 }
                 auto onChanged = onChanged_;
                 const bool shouldClose = closeOnSignIn_;
                 if (index_) {
                     // Decouple from `this->alive_` so popping this activity
-                    // after sign-in never drops the background index refresh.
+                    // after pairing never drops the background index refresh.
                     refreshUltraNxIndexAsync(
                         settings_, index_, {},
                         [onChanged](bool idxOk, const std::string& idxErr) {
@@ -876,9 +862,12 @@ private:
                                 onChanged();
                         });
                 }
+                const std::string toastText =
+                    result.sn.empty()
+                        ? tr("pipensx/ultranx/linked_generic")
+                        : tr("pipensx/ultranx/linked_as", result.sn);
                 if (shouldClose) {
-                    brls::Application::notify(
-                        tr("pipensx/ultranx/signed_in_as", user));
+                    brls::Application::notify(toastText);
                     brls::Application::popActivity(
                         brls::TransitionAnimation::FADE,
                         [onChanged = std::move(onChanged)] {
@@ -887,8 +876,7 @@ private:
                         });
                     return;
                 }
-                setStatus(tr("pipensx/ultranx/signed_in_as", user),
-                          theme::success());
+                setStatus(toastText, theme::success());
                 refreshCells();
                 if (onChanged)
                     onChanged();
@@ -896,26 +884,25 @@ private:
         });
     }
 
-    void signOut() {
+    void unlink() {
         if (busy_)
             return;
-        username_.clear();
-        password_.clear();
+        pairingCode_.clear();
         if (settings_) {
             AppSettingsData v = settings_->get();
             v.ultraNxEnabled = false;
-            v.ultraNxUsername.clear();
-            v.ultraNxPassword.clear();
-            v.ultraNxAccessToken.clear();
+            v.ultraNxDeviceToken.clear();
+            v.ultraNxDeviceSn.clear();
+            v.ultraNxLegacyMigrationNotice = false;
             std::string saveErr;
             settings_->update(v, saveErr);
         }
         if (manager_)
-            manager_->setUltraNxCredentials("", "", "");
+            manager_->setUltraNxCredentials("", "");
         if (index_)
             index_->clear();
-        if (signInBtn_)
-            brls::Application::giveFocus(signInBtn_);
+        if (linkBtn_)
+            brls::Application::giveFocus(linkBtn_);
         refreshCells();
         brls::Application::notify(tr("pipensx/ultranx/signed_out"));
         if (onChanged_)
@@ -928,14 +915,13 @@ private:
     std::function<void()> onChanged_;
     bool closeOnSignIn_ = false;
     std::shared_ptr<std::atomic<bool>> alive_;
-    std::string username_;
-    std::string password_;
+    std::string pairingCode_;
     bool busy_ = false;
-    brls::DetailCell* userCell_ = nullptr;
-    brls::DetailCell* passCell_ = nullptr;
+    brls::DetailCell* codeCell_ = nullptr;
     brls::Label* statusLabel_ = nullptr;
-    brls::Button* signInBtn_ = nullptr;
-    brls::Button* signOutBtn_ = nullptr;
+    brls::Label* hintLabel_ = nullptr;
+    brls::Button* linkBtn_ = nullptr;
+    brls::Button* unlinkBtn_ = nullptr;
 };
 
 } // namespace pipensx::ui

@@ -409,7 +409,16 @@
     "col.note": "Note",
     "col.notePlaceholder": "Note (e.g. Highly recommended)",
     "col.showGames": "Games ({0})",
-    "col.gamesWithNotes": "Games ({0} · {1} notes)"
+    "col.gamesWithNotes": "Games ({0} · {1} notes)",
+    "ultranx.linked": "Console linked to notUltraNX.",
+    "ultranx.linkedAs": "Linked device: {0}",
+    "ultranx.notLinked": "Not linked",
+    "ultranx.unlinked": "Console unlinked from notUltraNX.",
+    "ultranx.pairHint": "Open not.ultranx.ru → Profile → Consoles → Get code, then paste the 8-character code here.",
+    "ultranx.codePlaceholder": "8-char code (e.g. 7K4M9X2P)",
+    "ultranx.codeRequired": "Enter the pairing code first.",
+    "ultranx.link": "Link console",
+    "ultranx.unlink": "Unlink"
   },
   "ru": {
     "control.pin": "Доступ к панели",
@@ -821,7 +830,16 @@
     "col.note": "Заметка",
     "col.notePlaceholder": "Заметка (напр. Очень рекомендую)",
     "col.showGames": "Игры ({0})",
-    "col.gamesWithNotes": "Игры ({0} · заметок: {1})"
+    "col.gamesWithNotes": "Игры ({0} · заметок: {1})",
+    "ultranx.linked": "Консоль привязана к notUltraNX.",
+    "ultranx.linkedAs": "Привязанное устройство: {0}",
+    "ultranx.notLinked": "Не привязана",
+    "ultranx.unlinked": "Консоль отвязана от notUltraNX.",
+    "ultranx.pairHint": "Откройте not.ultranx.ru → Профиль → Консоли → Получить код и вставьте 8-символьный код сюда.",
+    "ultranx.codePlaceholder": "8-симв. код (напр. 7K4M9X2P)",
+    "ultranx.codeRequired": "Сначала введите код привязки.",
+    "ultranx.link": "Привязать консоль",
+    "ultranx.unlink": "Отвязать"
   },
   "pt-BR": {
     "control.continue": "Continuar",
@@ -1233,7 +1251,16 @@
     "col.note": "Nota",
     "col.notePlaceholder": "Nota (ex.: Muito recomendado)",
     "col.showGames": "Jogos ({0})",
-    "col.gamesWithNotes": "Jogos ({0} · {1} notas)"
+    "col.gamesWithNotes": "Jogos ({0} · {1} notas)",
+    "ultranx.linked": "Console vinculado ao notUltraNX.",
+    "ultranx.linkedAs": "Dispositivo vinculado: {0}",
+    "ultranx.notLinked": "Não vinculado",
+    "ultranx.unlinked": "Console desvinculado do notUltraNX.",
+    "ultranx.pairHint": "Abra not.ultranx.ru → Perfil → Consoles → Obter código e cole o código de 8 caracteres aqui.",
+    "ultranx.codePlaceholder": "Código de 8 caract. (ex. 7K4M9X2P)",
+    "ultranx.codeRequired": "Digite o código de vinculação primeiro.",
+    "ultranx.link": "Vincular console",
+    "ultranx.unlink": "Desvincular"
   },
   "fr": {
     "control.continue": "Continuer",
@@ -1645,7 +1672,16 @@
     "col.note": "Note",
     "col.notePlaceholder": "Note (ex. Très recommandé)",
     "col.showGames": "Jeux ({0})",
-    "col.gamesWithNotes": "Jeux ({0} · {1} notes)"
+    "col.gamesWithNotes": "Jeux ({0} · {1} notes)",
+    "ultranx.linked": "Console liée à notUltraNX.",
+    "ultranx.linkedAs": "Appareil lié : {0}",
+    "ultranx.notLinked": "Non liée",
+    "ultranx.unlinked": "Console dissociée de notUltraNX.",
+    "ultranx.pairHint": "Ouvrez not.ultranx.ru → Profil → Consoles → Obtenir un code, puis collez le code à 8 caractères ici.",
+    "ultranx.codePlaceholder": "Code 8 car. (ex. 7K4M9X2P)",
+    "ultranx.codeRequired": "Saisissez d'abord le code de liaison.",
+    "ultranx.link": "Lier la console",
+    "ultranx.unlink": "Dissocier"
   },
   "es": {
     "control.continue": "Continuar",
@@ -2057,7 +2093,16 @@
     "col.note": "Nota",
     "col.notePlaceholder": "Nota (ej. Muy recomendado)",
     "col.showGames": "Juegos ({0})",
-    "col.gamesWithNotes": "Juegos ({0} · {1} notas)"
+    "col.gamesWithNotes": "Juegos ({0} · {1} notas)",
+    "ultranx.linked": "Consola vinculada a notUltraNX.",
+    "ultranx.linkedAs": "Dispositivo vinculado: {0}",
+    "ultranx.notLinked": "Sin vincular",
+    "ultranx.unlinked": "Consola desvinculada de notUltraNX.",
+    "ultranx.pairHint": "Abre not.ultranx.ru → Perfil → Consolas → Obtener código y pega aquí el código de 8 caracteres.",
+    "ultranx.codePlaceholder": "Código 8 car. (ej. 7K4M9X2P)",
+    "ultranx.codeRequired": "Introduce primero el código de vinculación.",
+    "ultranx.link": "Vincular consola",
+    "ultranx.unlink": "Desvincular"
   },
   "it": {
     "control.continue": "Continua",
@@ -2469,7 +2514,16 @@
     "col.note": "Nota",
     "col.notePlaceholder": "Nota (es. Consigliatissimo)",
     "col.showGames": "Giochi ({0})",
-    "col.gamesWithNotes": "Giochi ({0} · {1} note)"
+    "col.gamesWithNotes": "Giochi ({0} · {1} note)",
+    "ultranx.linked": "Console collegata a notUltraNX.",
+    "ultranx.linkedAs": "Dispositivo collegato: {0}",
+    "ultranx.notLinked": "Non collegata",
+    "ultranx.unlinked": "Console scollegata da notUltraNX.",
+    "ultranx.pairHint": "Apri not.ultranx.ru → Profilo → Console → Ottieni codice e incolla qui il codice di 8 caratteri.",
+    "ultranx.codePlaceholder": "Codice 8 car. (es. 7K4M9X2P)",
+    "ultranx.codeRequired": "Inserisci prima il codice di associazione.",
+    "ultranx.link": "Collega console",
+    "ultranx.unlink": "Scollega"
   },
   "zh-CN": {
     "control.continue": "继续",
@@ -2881,7 +2935,16 @@
     "col.note": "备注",
     "col.notePlaceholder": "备注（如：强烈推荐）",
     "col.showGames": "游戏 ({0})",
-    "col.gamesWithNotes": "游戏（{0} · {1} 条备注）"
+    "col.gamesWithNotes": "游戏（{0} · {1} 条备注）",
+    "ultranx.linked": "主机已绑定 notUltraNX。",
+    "ultranx.linkedAs": "已绑定设备：{0}",
+    "ultranx.notLinked": "未绑定",
+    "ultranx.unlinked": "已解除与 notUltraNX 的绑定。",
+    "ultranx.pairHint": "打开 not.ultranx.ru → 个人资料 → 主机 → 获取配对码，然后将 8 位配对码粘贴到此处。",
+    "ultranx.codePlaceholder": "8 位配对码（如 7K4M9X2P）",
+    "ultranx.codeRequired": "请先输入配对码。",
+    "ultranx.link": "绑定主机",
+    "ultranx.unlink": "解除绑定"
   },
   "ko": {
     "control.continue": "계속",
@@ -3293,6 +3356,15 @@
     "col.note": "메모",
     "col.notePlaceholder": "메모 (예: 강력 추천)",
     "col.showGames": "게임 ({0})",
-    "col.gamesWithNotes": "게임 ({0} · 메모 {1})"
+    "col.gamesWithNotes": "게임 ({0} · 메모 {1})",
+    "ultranx.linked": "콘솔이 notUltraNX에 연결되었습니다.",
+    "ultranx.linkedAs": "연결된 기기: {0}",
+    "ultranx.notLinked": "연결되지 않음",
+    "ultranx.unlinked": "notUltraNX 연결이 해제되었습니다.",
+    "ultranx.pairHint": "not.ultranx.ru → 프로필 → 콘솔 → 코드 받기를 열고 8자리 코드를 여기에 붙여 넣으세요.",
+    "ultranx.codePlaceholder": "8자리 코드 (예: 7K4M9X2P)",
+    "ultranx.codeRequired": "먼저 연결 코드를 입력하세요.",
+    "ultranx.link": "콘솔 연결",
+    "ultranx.unlink": "연결 해제"
   }
 }

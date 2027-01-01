@@ -1066,10 +1066,7 @@ private:
             brls::Application::notify(err.empty() ? tr("pipensx/common/error") : err);
             return;
         }
-        const bool hasUltraNx =
-            vals.ultraNxEnabled &&
-            (!vals.ultraNxAccessToken.empty() ||
-             (!vals.ultraNxUsername.empty() && !vals.ultraNxPassword.empty()));
+        const bool hasUltraNx = vals.ultraNxEnabled && vals.hasUltraNxAuth();
         if (vals.nativeBackgroundInstall && vals.torrserverUrl.empty() && !hasUltraNx)
             brls::Application::notify(tr("pipensx/native_install/need_compatible_source"));
         if (vals.nativeBackgroundInstall && info_.installed) {

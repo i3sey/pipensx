@@ -44,7 +44,7 @@ inline const std::string& debridKeyFor(const AppSettingsData& values,
     if (kind == DebridProviderKind::Premiumize)
         return values.premiumizeApiKey;
     if (kind == DebridProviderKind::UltraNx)
-        return values.ultraNxAccessToken;
+        return values.ultraNxDeviceToken;
     return values.torboxApiKey;
 }
 

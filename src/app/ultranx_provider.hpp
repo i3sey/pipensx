@@ -26,10 +26,10 @@ class UltraNxProvider final : public DebridProvider {
 public:
     explicit UltraNxProvider(UltraNxCredentials creds,
                              UltraNxTransport transport = {},
-                             UltraNxTokenCallback onTokenUpdated = {});
+                             UltraNxAuthInvalidCallback onAuthInvalid = {});
     explicit UltraNxProvider(const std::string& encodedCreds,
                              UltraNxTransport transport = {},
-                             UltraNxTokenCallback onTokenUpdated = {});
+                             UltraNxAuthInvalidCallback onAuthInvalid = {});
 
     bool validate(std::string& error) override;
     bool createFromMagnet(const std::string& magnet, std::string& id,

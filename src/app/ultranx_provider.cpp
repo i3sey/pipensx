@@ -108,15 +108,15 @@ std::vector<uint8_t> buildUltraNxDefaultActions(
 
 UltraNxProvider::UltraNxProvider(UltraNxCredentials creds,
                                  UltraNxTransport transport,
-                                 UltraNxTokenCallback onTokenUpdated)
+                                 UltraNxAuthInvalidCallback onAuthInvalid)
     : client_(std::move(creds), std::move(transport),
-              std::move(onTokenUpdated)) {}
+              std::move(onAuthInvalid)) {}
 
 UltraNxProvider::UltraNxProvider(const std::string& encodedCreds,
                                  UltraNxTransport transport,
-                                 UltraNxTokenCallback onTokenUpdated)
+                                 UltraNxAuthInvalidCallback onAuthInvalid)
     : client_(decodeOrEmpty(encodedCreds), std::move(transport),
-              std::move(onTokenUpdated)) {}
+              std::move(onAuthInvalid)) {}
 
 bool UltraNxProvider::validate(std::string& error) {
     return client_.ensureAuthenticated(error);

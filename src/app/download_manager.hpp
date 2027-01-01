@@ -482,9 +482,8 @@ public:
     void setDebridlinkApiKey(const std::string& key);
     void setPremiumizeApiKey(const std::string& key);
     void setUltraNxCredentials(
-        const std::string& username, const std::string& password,
-        const std::string& accessToken,
-        std::function<void(const std::string&)> onTokenUpdated = {});
+        const std::string& deviceToken, const std::string& deviceSn = {},
+        std::function<void()> onAuthInvalid = {});
     std::string torboxApiKey() const;
     void setTorrentingEnabled(bool enabled);
     bool torrentingEnabled() const;
@@ -792,7 +791,7 @@ private:
     std::string debridlinkApiKey_;
     std::string premiumizeApiKey_;
     std::string ultraNxCredential_;
-    std::function<void(const std::string&)> ultraNxTokenCallback_;
+    std::function<void()> ultraNxAuthInvalidCallback_;
     DebridProviderKind activeDebridProvider_ = DebridProviderKind::TorBox;
     std::atomic<bool> keepUncachedDebrid_{false};
     // Off until someone opts in. The constructor starts the worker before any

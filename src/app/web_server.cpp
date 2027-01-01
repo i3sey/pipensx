@@ -791,6 +791,13 @@ void WebServer::setSettingsHandlers(SettingsGetter getter,
     settingsPatcher_ = std::move(patcher);
 }
 
+void WebServer::setUltraNxHandlers(UltraNxPairHandler pairHandler,
+                                   UltraNxUnlinkHandler unlinkHandler) {
+    std::lock_guard<std::mutex> lock(configMutex_);
+    ultraNxPair_ = std::move(pairHandler);
+    ultraNxUnlink_ = std::move(unlinkHandler);
+}
+
 void WebServer::setUpdateHandlers(UpdateStatusGetter statusGetter,
                                   UpdateUploader uploader,
                                   UpdateApplier applier) {
@@ -1157,6 +1164,51 @@ HttpResponse WebServer::routeApi(const HttpRequest& req) {
     // PIN check (auth/check exists so the UI can validate a remembered PIN
     // explicitly).
     if (!authorized(req)) return jsonError(401, "pin");
+    if (req.method == "POST" && parts[0] == "ultranx" && parts.size() == 2 &&
+        parts[1] == "pair") {
+        UltraNxPairHandler pairHandler;
+        {
+            std::lock_guard<std::mutex> lock(configMutex_);
+            pairHandler = ultraNxPair_;
+        }
+        if (!pairHandler) return jsonError(501, "notUltraNX pairing unavailable");
+        const auto body = Json::parse(req.body, nullptr, false);
+        if (body.is_discarded() || !body.is_object() ||
+            !body.contains("code") || !body["code"].is_string()) {
+            return jsonError(400, "missing pairing code");
+        }
+        std::string code = body["code"].get<std::string>();
+        while (!code.empty() &&
+               std::isspace(static_cast<unsigned char>(code.front())))
+            code.erase(code.begin());
+        while (!code.empty() &&
+               std::isspace(static_cast<unsigned char>(code.back())))
+            code.pop_back();
+        if (code.empty()) return jsonError(400, "missing pairing code");
+        return HttpResponse::defer(
+            [code = std::move(code), pairHandler = std::move(pairHandler)](
+                std::string, std::atomic<bool>&) -> HttpResponse {
+                std::string json;
+                std::string error;
+                if (!pairHandler(code, json, error))
+                    return jsonError(400, error.empty() ? "pairing failed" : error);
+                return HttpResponse::text(200, json);
+            });
+    }
+    if (req.method == "POST" && parts[0] == "ultranx" && parts.size() == 2 &&
+        parts[1] == "unlink") {
+        UltraNxUnlinkHandler unlinkHandler;
+        {
+            std::lock_guard<std::mutex> lock(configMutex_);
+            unlinkHandler = ultraNxUnlink_;
+        }
+        if (!unlinkHandler) return jsonError(501, "notUltraNX unavailable");
+        std::string json;
+        std::string error;
+        if (!unlinkHandler(json, error))
+            return jsonError(500, error.empty() ? "unlink failed" : error);
+        return HttpResponse::text(200, json);
+    }
     if (parts[0] == "collections") {
         if (req.method == "POST") return handleCollectionsPost(req, parts);
         if (req.method == "PUT") return handleCollectionsPut(req, parts);

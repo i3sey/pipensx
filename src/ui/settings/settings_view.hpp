@@ -212,7 +212,7 @@ private:
                 applyValues();
                 const auto vals = settings_->get();
                 const bool needUltraNxLogin =
-                    vals.ultraNxEnabled && vals.ultraNxAccessToken.empty() &&
+                    vals.ultraNxEnabled && !vals.hasUltraNxAuth() &&
                     ultraNxIndex_ != nullptr;
                 const bool needDebridLink =
                     !torrenting &&
