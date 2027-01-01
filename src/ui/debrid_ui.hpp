@@ -144,9 +144,11 @@ class DebridLinkView : public brls::Box {
 public:
     DebridLinkView(AppSettings* settings, DownloadManager* manager,
                    DebridProviderKind provider,
-                   std::optional<DebridLinkFixture> fixture = std::nullopt)
+                   std::optional<DebridLinkFixture> fixture = std::nullopt,
+                   std::function<void()> onChanged = {})
         : brls::Box(brls::Axis::ROW), settings_(settings), manager_(manager),
-          provider_(provider), alive_(std::make_shared<std::atomic<bool>>(true)) {
+          provider_(provider), onChanged_(std::move(onChanged)),
+          alive_(std::make_shared<std::atomic<bool>>(true)) {
         setPadding(24, 40, 24, 40);
 
         auto* left = new brls::Box(brls::Axis::COLUMN);
@@ -154,15 +156,17 @@ public:
         left->setShrink(0);
         left->setMarginRight(24);
 
+        const bool isTorrServer = provider_ == DebridProviderKind::TorrServer;
+
         auto* explanation = new brls::Label();
-        explanation->setText(provider_ == DebridProviderKind::TorrServer
+        explanation->setText(isTorrServer
             ? tr("pipensx/debrid/link_hint_url")
             : tr("pipensx/debrid/link_hint", debridProviderName(provider_)));
         explanation->setFontSize(theme::kFontSmall);
         explanation->setTextColor(theme::textSecondary());
         explanation->setSingleLine(false);
-        explanation->setMarginBottom(16);
-        left->addView(explanation);
+        if (!isTorrServer)
+            explanation->setMarginBottom(16);
 
         const std::string ip = fixture
             ? fixture->summary.lanAddress
@@ -196,9 +200,9 @@ public:
                     error = result.second;
                     return result.first;
                 },
-                provider == DebridProviderKind::TorrServer
-                    ? "Paste the address of your TorrServer, for example "
-                      "http://192.168.1.10:8090."
+                isTorrServer
+                    ? "Enter your TorrServer address (e.g. http://192.168.1.10:8090) "
+                      "and optional username and password."
                     : provider == DebridProviderKind::RealDebrid
                     ? "Paste your Real-Debrid API token. Find it at "
                       "real-debrid.com/apitoken. A premium subscription "
@@ -215,7 +219,8 @@ public:
                     ? "Paste your Premiumize API key. Find it at "
                       "premiumize.me/account. A premium subscription "
                       "is required — free accounts cannot add torrents."
-                    : kTorboxPairingHint);
+                    : kTorboxPairingHint,
+                isTorrServer);
             std::string error;
             pairingAvailable = server_->start(error);
             if (pairingAvailable) {
@@ -224,36 +229,157 @@ public:
                 server_.reset();
             }
         }
-        if (pairingAvailable) {
-            auto* qr = new QrCodeView(pairingUrl);
-            qr->setMarginBottom(8);
-            left->addView(qr);
-            auto* url = new brls::Label();
-            url->setText(pairingUrl);
-            url->setFontSize(theme::kFontSmall);
-            url->setTextColor(theme::accent());
-            url->setMarginBottom(8);
-            left->addView(url);
+        if (isTorrServer) {
+            auto* headerRow = new brls::Box(brls::Axis::ROW);
+            headerRow->setFocusable(false);
+            headerRow->setAlignItems(brls::AlignItems::CENTER);
+            headerRow->setMarginBottom(14);
+            explanation->setGrow(1.0f);
+            explanation->setShrink(1.0f);
+            explanation->setMinWidth(0.0f);
+            headerRow->addView(explanation);
+            if (pairingAvailable) {
+                auto* qrBox = new brls::Box(brls::Axis::COLUMN);
+                qrBox->setFocusable(false);
+                qrBox->setAlignItems(brls::AlignItems::CENTER);
+                qrBox->setMarginLeft(12);
+                qrBox->setShrink(0.0f);
+                auto* qr = new QrCodeView(pairingUrl);
+                qr->setWidth(116);
+                qr->setHeight(116);
+                qrBox->addView(qr);
+                auto* url = new brls::Label();
+                url->setText(pairingUrl);
+                url->setFontSize(13.0f);
+                url->setTextColor(theme::accent());
+                url->setMarginTop(4);
+                qrBox->addView(url);
+                headerRow->addView(qrBox);
+            }
+            left->addView(headerRow);
+
+            const auto parts = TorrserverProvider::splitUrl(activeKey());
+            tsAddress_ = parts.address;
+            tsUsername_ = parts.username;
+            tsPassword_ = parts.password;
+
+            tsAddressCell_ = new brls::DetailCell();
+            tsAddressCell_->setText(tr("pipensx/debrid/torrserver_address"));
+            tsAddressCell_->registerClickAction([this](brls::View*) {
+                openDebridKeyboard(
+                    tr("pipensx/debrid/keyboard_prompt_url"), tsAddress_,
+                    alive_, [this](std::string text) {
+                        const std::string trimmed = trimDebridInput(text);
+                        if (urlHasUserinfo(trimmed)) {
+                            const auto split =
+                                TorrserverProvider::splitUrl(trimmed);
+                            tsAddress_ = split.address;
+                            tsUsername_ = split.username;
+                            tsPassword_ = split.password;
+                        } else {
+                            tsAddress_ = trimmed;
+                        }
+                        refreshTorrserverCells();
+                    });
+                return true;
+            });
+            left->addView(tsAddressCell_);
+
+            tsUserCell_ = new brls::DetailCell();
+            tsUserCell_->setText(tr("pipensx/debrid/torrserver_username"));
+            tsUserCell_->registerClickAction([this](brls::View*) {
+                openDebridKeyboard(
+                    tr("pipensx/debrid/keyboard_prompt_username"), tsUsername_,
+                    alive_, [this](std::string text) {
+                        tsUsername_ = trimDebridInput(text);
+                        refreshTorrserverCells();
+                    });
+                return true;
+            });
+            left->addView(tsUserCell_);
+
+            tsPassCell_ = new brls::DetailCell();
+            tsPassCell_->setText(tr("pipensx/debrid/torrserver_password"));
+            tsPassCell_->registerClickAction([this](brls::View*) {
+                openDebridKeyboard(
+                    tr("pipensx/debrid/keyboard_prompt_password"), tsPassword_,
+                    alive_, [this](std::string text) {
+                        tsPassword_ = std::move(text);
+                        refreshTorrserverCells();
+                    });
+                return true;
+            });
+            left->addView(tsPassCell_);
+
+            auto* actions = new brls::Box(brls::Axis::ROW);
+            actions->setMarginTop(14);
+            actions->setHeight(50);
+            actions->setShrink(0);
+
+            tsSaveBtn_ = new brls::Button();
+            tsSaveBtn_->setStyle(&brls::BUTTONSTYLE_PRIMARY);
+            tsSaveBtn_->setFontSize(theme::kFontBody);
+            tsSaveBtn_->setGrow(1.0f);
+            tsSaveBtn_->setHeight(50);
+            tsSaveBtn_->setText(tr("pipensx/debrid/torrserver_connect"));
+            tsSaveBtn_->registerClickAction([this](brls::View*) {
+                validate(TorrserverProvider::composeUrl(
+                    tsAddress_, tsUsername_, tsPassword_));
+                return true;
+            });
+            actions->addView(tsSaveBtn_);
+
+            tsClearBtn_ = new brls::Button();
+            tsClearBtn_->setStyle(&brls::BUTTONSTYLE_DEFAULT);
+            tsClearBtn_->setFontSize(theme::kFontBody);
+            tsClearBtn_->setGrow(1.0f);
+            tsClearBtn_->setHeight(50);
+            tsClearBtn_->setMarginLeft(12);
+            tsClearBtn_->setText(tr("pipensx/debrid/unlink"));
+            tsClearBtn_->registerClickAction([this](brls::View*) {
+                tsAddress_.clear();
+                tsUsername_.clear();
+                tsPassword_.clear();
+                if (saveKey({}))
+                    setCheckNeutral();
+                refreshTorrserverCells();
+                return true;
+            });
+            actions->addView(tsClearBtn_);
+            left->addView(actions);
+        } else {
+            left->addView(explanation);
+            if (pairingAvailable) {
+                auto* qr = new QrCodeView(pairingUrl);
+                qr->setMarginBottom(8);
+                left->addView(qr);
+                auto* url = new brls::Label();
+                url->setText(pairingUrl);
+                url->setFontSize(theme::kFontSmall);
+                url->setTextColor(theme::accent());
+                url->setMarginBottom(8);
+                left->addView(url);
+            }
+
+            enter_ = new brls::DetailCell();
+            enter_->setText(tr("pipensx/debrid/enter_key"));
+            enter_->setDetailText(tr("pipensx/debrid/enter_key_detail"));
+            enter_->registerClickAction([this](brls::View*) {
+                openKeyboard();
+                return true;
+            });
+            left->addView(enter_);
+
+            unlink_ = new brls::DetailCell();
+            unlink_->setText(tr("pipensx/debrid/unlink"));
+            unlink_->setDetailText(tr("pipensx/debrid/unlink_detail"));
+            unlink_->registerClickAction([this](brls::View*) {
+                if (saveKey({}))
+                    setCheckNeutral();
+                return true;
+            });
+            left->addView(unlink_);
         }
-
-        enter_ = new brls::DetailCell();
-        enter_->setText(tr("pipensx/debrid/enter_key"));
-        enter_->setDetailText(tr("pipensx/debrid/enter_key_detail"));
-        enter_->registerClickAction([this](brls::View*) {
-            openKeyboard();
-            return true;
-        });
-        left->addView(enter_);
-
-        unlink_ = new brls::DetailCell();
-        unlink_->setText(tr("pipensx/debrid/unlink"));
-        unlink_->setDetailText(tr("pipensx/debrid/unlink_detail"));
-        unlink_->registerClickAction([this](brls::View*) {
-            if (saveKey({}))
-                setCheckNeutral();
-            return true;
-        });
-        left->addView(unlink_);
         addView(left);
 
         summary_ = new SetupSummaryPanel();
@@ -316,9 +442,11 @@ public:
     }
 
     static void push(AppSettings* settings, DownloadManager* manager,
-                     DebridProviderKind provider) {
+                     DebridProviderKind provider,
+                     std::function<void()> onChanged = {}) {
         auto* frame = new brls::AppletFrame(
-            new DebridLinkView(settings, manager, provider));
+            new DebridLinkView(settings, manager, provider, std::nullopt,
+                               std::move(onChanged)));
         frame->setTitle(tr("pipensx/debrid/link_title",
                            debridProviderName(provider)));
         brls::Application::pushActivity(new brls::Activity(frame));
@@ -338,6 +466,13 @@ private:
             return;
         const std::string key = server_->acceptedKey();
         stopPairing();
+        if (provider_ == DebridProviderKind::TorrServer) {
+            const auto parts = TorrserverProvider::splitUrl(key);
+            tsAddress_ = parts.address;
+            tsUsername_ = parts.username;
+            tsPassword_ = parts.password;
+            refreshTorrserverCells();
+        }
         setCheckSuccess();
         saveKey(key);
     }
@@ -356,6 +491,24 @@ private:
         return settings_->get().torboxApiKey;
     }
 
+    void refreshTorrserverCells() {
+        if (tsAddressCell_) {
+            tsAddressCell_->setDetailText(
+                tsAddress_.empty() ? tr("pipensx/debrid/not_set")
+                                   : tsAddress_);
+        }
+        if (tsUserCell_) {
+            tsUserCell_->setDetailText(
+                tsUsername_.empty() ? tr("pipensx/debrid/optional")
+                                    : tsUsername_);
+        }
+        if (tsPassCell_) {
+            tsPassCell_->setDetailText(
+                tsPassword_.empty() ? tr("pipensx/debrid/optional")
+                                    : std::string("••••••••"));
+        }
+    }
+
     void refresh() {
         const bool saved = !activeKey().empty();
         summary_->setSelected(
@@ -364,6 +517,17 @@ private:
                   : tr("pipensx/setup_summary/provider_not_saved",
                        debridProviderName(provider_)),
             saved ? theme::success() : theme::accent());
+        if (provider_ == DebridProviderKind::TorrServer) {
+            refreshTorrserverCells();
+            if (tsClearBtn_) {
+                if (!saved && tsSaveBtn_ &&
+                    brls::Application::getCurrentFocus() == tsClearBtn_)
+                    brls::Application::giveFocus(tsSaveBtn_);
+                tsClearBtn_->setVisibility(saved ? brls::Visibility::VISIBLE
+                                                 : brls::Visibility::GONE);
+            }
+            return;
+        }
         if (!saved && enter_ && brls::Application::getCurrentFocus() == unlink_)
             brls::Application::giveFocus(enter_);
         unlink_->setVisibility(saved ? brls::Visibility::VISIBLE
@@ -489,12 +653,15 @@ private:
             ? tr("pipensx/debrid/unlinked_notify")
             : tr("pipensx/debrid/linked_notify"));
         refresh();
+        if (onChanged_)
+            onChanged_();
         return true;
     }
 
     AppSettings* settings_;
     DownloadManager* manager_;
     DebridProviderKind provider_;
+    std::function<void()> onChanged_;
     std::shared_ptr<std::atomic<bool>> alive_;
     std::shared_ptr<std::atomic<uint64_t>> validationGeneration_ =
         std::make_shared<std::atomic<uint64_t>>(0);
@@ -503,6 +670,14 @@ private:
     SetupSummaryPanel* summary_ = nullptr;
     brls::DetailCell* enter_ = nullptr;
     brls::DetailCell* unlink_ = nullptr;
+    std::string tsAddress_;
+    std::string tsUsername_;
+    std::string tsPassword_;
+    brls::DetailCell* tsAddressCell_ = nullptr;
+    brls::DetailCell* tsUserCell_ = nullptr;
+    brls::DetailCell* tsPassCell_ = nullptr;
+    brls::Button* tsSaveBtn_ = nullptr;
+    brls::Button* tsClearBtn_ = nullptr;
 };
 
 inline void removeDebridTransferAsync(DebridProviderKind provider,

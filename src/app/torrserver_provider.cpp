@@ -131,6 +131,105 @@ std::string TorrserverProvider::normalizeBaseUrl(const std::string& raw) {
     return url;
 }
 
+namespace {
+
+int hexValue(char c) {
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+    return -1;
+}
+
+std::string percentDecodeUserinfo(const std::string& in) {
+    std::string out;
+    out.reserve(in.size());
+    for (size_t i = 0; i < in.size(); ++i) {
+        if (in[i] == '%' && i + 2 < in.size()) {
+            const int hi = hexValue(in[i + 1]);
+            const int lo = hexValue(in[i + 2]);
+            if (hi >= 0 && lo >= 0) {
+                out.push_back(static_cast<char>((hi << 4) | lo));
+                i += 2;
+                continue;
+            }
+        }
+        out.push_back(in[i]);
+    }
+    return out;
+}
+
+std::string percentEncodeUserinfo(const std::string& in) {
+    static constexpr char kHex[] = "0123456789ABCDEF";
+    std::string out;
+    out.reserve(in.size());
+    for (unsigned char c : in) {
+        const bool unsafe = c <= 0x20 || c >= 0x7F || c == '@' || c == ':' ||
+                            c == '/' || c == '?' || c == '#' || c == '%' ||
+                            c == '[' || c == ']';
+        if (unsafe) {
+            out.push_back('%');
+            out.push_back(kHex[(c >> 4) & 0x0F]);
+            out.push_back(kHex[c & 0x0F]);
+        } else {
+            out.push_back(static_cast<char>(c));
+        }
+    }
+    return out;
+}
+
+} // namespace
+
+TorrserverProvider::UrlParts TorrserverProvider::splitUrl(
+    const std::string& raw) {
+    UrlParts parts;
+    const std::string url = normalizeBaseUrl(raw);
+    if (url.empty())
+        return parts;
+    const size_t schemePos = url.find("://");
+    const size_t schemeEnd = schemePos == std::string::npos ? 0 : schemePos + 3;
+    const size_t pathPos = url.find_first_of("/?#", schemeEnd);
+    const std::string authority = pathPos == std::string::npos
+                                      ? url.substr(schemeEnd)
+                                      : url.substr(schemeEnd, pathPos - schemeEnd);
+    const std::string suffix = pathPos == std::string::npos
+                                   ? std::string()
+                                   : url.substr(pathPos);
+    const size_t at = authority.rfind('@');
+    if (at == std::string::npos) {
+        parts.address = url;
+        return parts;
+    }
+    const std::string userinfo = authority.substr(0, at);
+    const std::string hostport = authority.substr(at + 1);
+    const size_t colon = userinfo.find(':');
+    if (colon == std::string::npos) {
+        parts.username = percentDecodeUserinfo(userinfo);
+    } else {
+        parts.username = percentDecodeUserinfo(userinfo.substr(0, colon));
+        parts.password = percentDecodeUserinfo(userinfo.substr(colon + 1));
+    }
+    parts.address = url.substr(0, schemeEnd) + hostport + suffix;
+    return parts;
+}
+
+std::string TorrserverProvider::composeUrl(const std::string& address,
+                                           const std::string& username,
+                                           const std::string& password) {
+    const std::string clean = splitUrl(address).address;
+    if (clean.empty())
+        return {};
+    if (username.empty() && password.empty())
+        return clean;
+    const size_t schemePos = clean.find("://");
+    const size_t schemeEnd = schemePos == std::string::npos ? 0 : schemePos + 3;
+    return clean.substr(0, schemeEnd) + percentEncodeUserinfo(username) + ":" +
+           percentEncodeUserinfo(password) + "@" + clean.substr(schemeEnd);
+}
+
+std::string TorrserverProvider::displayUrl(const std::string& raw) {
+    return splitUrl(raw).address;
+}
+
 bool TorrserverProvider::torrents(const std::string& body,
                                   TsHttpResponse& response,
                                   std::string& error) {

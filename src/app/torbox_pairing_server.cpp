@@ -1,4 +1,5 @@
 #include "torbox_pairing_server.hpp"
+#include "torrserver_provider.hpp"
 
 #include <string>
 #include <utility>
@@ -31,7 +32,27 @@ std::string htmlEscape(const std::string& text) {
     return escaped;
 }
 
-std::string formPage(const std::string& message, const std::string& hint) {
+std::string formPage(const std::string& message, const std::string& hint,
+                     bool withCredentials = false) {
+    std::string fields =
+        withCredentials
+            ? "<label style=\"display:block;font-size:.9em;margin-top:.6em\">"
+              "Server address</label>"
+              "<input name=\"key\" placeholder=\"http://192.168.1.10:8090\" "
+              "style=\"width:100%;padding:.6em;box-sizing:border-box\" "
+              "autocomplete=\"off\" autofocus>"
+              "<label style=\"display:block;font-size:.9em;margin-top:.8em\">"
+              "Username (optional)</label>"
+              "<input name=\"user\" "
+              "style=\"width:100%;padding:.6em;box-sizing:border-box\" "
+              "autocomplete=\"username\">"
+              "<label style=\"display:block;font-size:.9em;margin-top:.8em\">"
+              "Password (optional)</label>"
+              "<input name=\"pass\" type=\"password\" "
+              "style=\"width:100%;padding:.6em;box-sizing:border-box\" "
+              "autocomplete=\"current-password\">"
+            : "<input name=\"key\" style=\"width:100%;padding:.6em\" "
+              "autocomplete=\"off\" autofocus>";
     return "<!doctype html><html><head><meta name=\"viewport\" "
         "content=\"width=device-width,initial-scale=1\">"
         "<title>Link pipensx</title></head>"
@@ -41,9 +62,7 @@ std::string formPage(const std::string& message, const std::string& hint) {
         (message.empty() ? std::string()
                          : "<p style=\"color:#b00\">" + htmlEscape(message) +
                            "</p>") +
-        "<form method=\"post\" action=\"/key\">"
-        "<input name=\"key\" style=\"width:100%;padding:.6em\" "
-        "autocomplete=\"off\" autofocus>"
+        "<form method=\"post\" action=\"/key\">" + fields +
         "<button style=\"margin-top:1em;padding:.6em 2em\">Link</button>"
         "</form></body></html>";
 }
@@ -76,16 +95,18 @@ HttpServer::Options pairingOptions() {
 } // namespace
 
 TorboxPairingServer::TorboxPairingServer(uint16_t port, Validator validator,
-                                         std::string hint)
+                                         std::string hint, bool withCredentials)
     : port_(port), validator_(std::move(validator)), hint_(std::move(hint)),
-      server_(pairingOptions()) {}
+      withCredentials_(withCredentials), server_(pairingOptions()) {}
 
 TorboxPairingServer::~TorboxPairingServer() {
     stop();
 }
 
-bool TorboxPairingServer::parsePostKey(const std::string& body,
-                                       std::string& key) {
+bool TorboxPairingServer::parsePostField(const std::string& body,
+                                         const char* name, std::string& value,
+                                         bool trim) {
+    const size_t nameLen = std::char_traits<char>::length(name);
     size_t pos = 0;
     while (pos < body.size()) {
         size_t amp = body.find('&', pos);
@@ -93,13 +114,15 @@ bool TorboxPairingServer::parsePostKey(const std::string& body,
             amp = body.size();
         const std::string field = body.substr(pos, amp - pos);
         const size_t eq = field.find('=');
-        if (eq != std::string::npos && field.compare(0, eq, "key") == 0) {
-            key = httpUrlDecode(field.substr(eq + 1));
-            const size_t start = key.find_first_not_of(" \t\r\n");
-            const size_t end = key.find_last_not_of(" \t\r\n");
-            key = start == std::string::npos
-                      ? std::string()
-                      : key.substr(start, end - start + 1);
+        if (eq == nameLen && field.compare(0, eq, name) == 0) {
+            value = httpUrlDecode(field.substr(eq + 1));
+            if (trim) {
+                const size_t start = value.find_first_not_of(" \t\r\n");
+                const size_t end = value.find_last_not_of(" \t\r\n");
+                value = start == std::string::npos
+                            ? std::string()
+                            : value.substr(start, end - start + 1);
+            }
             return true;
         }
         pos = amp + 1;
@@ -107,21 +130,36 @@ bool TorboxPairingServer::parsePostKey(const std::string& body,
     return false;
 }
 
+bool TorboxPairingServer::parsePostKey(const std::string& body,
+                                       std::string& key) {
+    return parsePostField(body, "key", key, true);
+}
+
 HttpResponse TorboxPairingServer::handleRequest(const HttpRequest& request,
                                                 const Validator& validator,
                                                 bool& keyAccepted,
                                                 std::string& key,
-                                                const std::string& hint) {
+                                                const std::string& hint,
+                                                bool withCredentials) {
     keyAccepted = false;
     if (request.method == "GET" && request.path == "/")
-        return page(200, formPage("", hint));
+        return page(200, formPage("", hint, withCredentials));
     if (request.method == "POST" && request.path == "/key") {
         std::string posted;
         if (!parsePostKey(request.body, posted))
-            return page(200, formPage("Invalid request format.", hint));
+            return page(200, formPage("Invalid request format.", hint,
+                                      withCredentials));
+        if (withCredentials) {
+            std::string user;
+            std::string pass;
+            parsePostField(request.body, "user", user, true);
+            parsePostField(request.body, "pass", pass, false);
+            if (!user.empty() || !pass.empty())
+                posted = TorrserverProvider::composeUrl(posted, user, pass);
+        }
         std::string error;
         if (!validator(posted, error))
-            return page(200, formPage(error, hint));
+            return page(200, formPage(error, hint, withCredentials));
         keyAccepted = true;
         key = posted;
         return page(200, successPage());
@@ -138,8 +176,8 @@ bool TorboxPairingServer::start(std::string& error) {
                                  "console to link an account.");
             bool accepted = false;
             std::string key;
-            HttpResponse response =
-                handleRequest(request, validator_, accepted, key, hint_);
+            HttpResponse response = handleRequest(
+                request, validator_, accepted, key, hint_, withCredentials_);
             if (accepted) {
                 std::lock_guard<std::mutex> lock(mutex_);
                 key_ = key;

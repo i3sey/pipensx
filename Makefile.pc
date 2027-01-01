@@ -952,7 +952,8 @@ $(BUILD_DIR)/tests/test_torrent_metainfo_fetch: tests/test_torrent_metainfo_fetc
 	$(CXX) $(CXXFLAGS) -Isrc -o $@ $^ $(LDFLAGS) -pthread
 
 $(BUILD_DIR)/tests/test_torbox_pairing: tests/test_torbox_pairing.cpp \
-		$(BUILD_DIR)/src/app/torbox_pairing_server.o $(BUILD_DIR)/src/app/http_server.o \
+		$(BUILD_DIR)/src/app/torbox_pairing_server.o $(BUILD_DIR)/src/app/torrserver_provider.o \
+		$(BUILD_DIR)/src/app/http_server.o \
 		$(BUILD_DIR)/src/core/net.o $(BUILD_DIR)/src/core/util.o
 	@mkdir -p $(dir $@)
 	$(CXX) $(CXXFLAGS) -Isrc -o $@ $^ $(LDFLAGS) -pthread

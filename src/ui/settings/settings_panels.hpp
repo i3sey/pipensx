@@ -1302,8 +1302,6 @@ public:
     ~SourcePanel() override {
         if (alive_)
             alive_->store(false);
-        if (torrserverValidationGen_)
-            torrserverValidationGen_->fetch_add(1);
     }
 
     void onShown() override {
@@ -1350,11 +1348,13 @@ public:
                              brls::Application::getCurrentFocus()))
                 brls::Application::giveFocus(downloadSource_);
             torrserverUrl_->setVisibility(torrserverVis);
-            if (showTorrServer && !torrserverValidating_) {
+            if (showTorrServer) {
                 torrserverUrl_->setDetailText(
                     values.torrserverUrl.empty()
                         ? tr("pipensx/settings/torrserver_url_empty")
-                        : formatUrlDetail(values.torrserverUrl));
+                        : formatUrlDetail(
+                              TorrserverProvider::displayUrl(
+                                  values.torrserverUrl)));
             }
         }
         if (torrserverUrlHint_) {
@@ -1441,72 +1441,14 @@ private:
     }
 
     void editTorrserverUrl() {
-        openDebridKeyboard(
-            tr("pipensx/debrid/keyboard_prompt_url"),
-            settings_->get().torrserverUrl, alive_,
-            [this](std::string text) {
-                const std::string key = trimDebridInput(text);
-                if (key.empty()) {
-                    brls::Application::notify(tr("pipensx/debrid/no_key"));
-                    return;
-                }
-                torrserverValidating_ = true;
-                if (torrserverUrl_)
-                    torrserverUrl_->setDetailText(
-                        tr("pipensx/debrid/validating"));
-                auto alive = alive_;
-                auto generation = torrserverValidationGen_;
-                const uint64_t attempt = generation->fetch_add(1) + 1;
-                brls::async([this, alive, generation, attempt, key] {
-                    std::string error;
-                    bool ok = false;
-                    try {
-                        ok = makeDebridProvider(DebridProviderKind::TorrServer,
-                                                key)
-                                 ->validate(error);
-                    } catch (const std::exception& e) {
-                        error = e.what();
-                    } catch (...) {
-                        error = "Validation failed.";
-                    }
-                    if (!ok)
-                        error = formatDebridValidateError(error);
-                    brls::sync([this, alive, generation, attempt, ok, key,
-                                error = std::move(error)] {
-                        if (!alive->load() || generation->load() != attempt)
-                            return;
-                        torrserverValidating_ = false;
-                        if (!ok) {
-                            brls::Application::notify(error);
-                            refreshDetail();
-                            return;
-                        }
-                        const std::string normalized =
-                            TorrserverProvider::normalizeBaseUrl(key);
-                        AppSettingsData values = settings_->get();
-                        values.torrserverUrl = normalized;
-                        if (persistSettings(settings_, values,
-                                            "torrserver_url")) {
-                            if (manager_)
-                                manager_->setTorrserverUrl(normalized);
-                            brls::async([this, alive, normalized] {
-                                NativeInstallService svc;
-                                if (svc.inspectInstallStatus().exefsInstalled) {
-                                    std::string ignored;
-                                    svc.syncConfig(normalized, ignored);
-                                }
-                                brls::sync([this, alive] {
-                                    if (alive->load())
-                                        refreshNativeStatusAsync();
-                                });
-                            });
-                            brls::Application::notify(
-                                tr("pipensx/debrid/linked_notify"));
-                        }
-                        refreshDetail();
-                    });
-                });
-            });
+        DebridLinkView::push(settings_, manager_,
+                             DebridProviderKind::TorrServer,
+                             [this, alive = alive_] {
+                                 if (alive->load()) {
+                                     applyValues();
+                                     refreshNativeStatusAsync();
+                                 }
+                             });
     }
 
     void refreshNativeCells() {
@@ -2097,9 +2039,6 @@ private:
     std::function<void()> onOpenNativeWizard_;
     UltraNxIndexService* ultraNxIndex_ = nullptr;
     std::shared_ptr<std::atomic<bool>> alive_;
-    std::shared_ptr<std::atomic<uint64_t>> torrserverValidationGen_ =
-        std::make_shared<std::atomic<uint64_t>>(0);
-    bool torrserverValidating_ = false;
     bool ultraNxRefreshing_ = false;
     bool nativeProbeInFlight_ = false;
     bool nativeStatusLoaded_ = false;

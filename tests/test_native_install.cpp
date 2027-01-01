@@ -86,6 +86,19 @@ void testConfigMerge() {
         // base64("user:p@ss") == "dXNlcjpwQHNz"
         assert(std::string(cfg.auth_b64) == "dXNlcjpwQHNz");
 
+        // Percent-encoded credentials from TorrserverProvider::composeUrl.
+        ts_config_defaults(&cfg);
+        std::snprintf(
+            cfg.url, sizeof(cfg.url), "%s",
+            "https://alice:p%40ss%3A1@ts.example.com:8443/torrserver");
+        ts_config_parse_url(&cfg);
+        assert(cfg.is_https);
+        assert(cfg.port == 8443);
+        assert(std::string(cfg.host) == "ts.example.com");
+        assert(std::string(cfg.base_path) == "/torrserver");
+        // base64("alice:p@ss:1") == "YWxpY2U6cEBzczox"
+        assert(std::string(cfg.auth_b64) == "YWxpY2U6cEBzczox");
+
         ts_config_defaults(&cfg);
         std::snprintf(cfg.url, sizeof(cfg.url), "http://192.168.1.50:8090/");
         ts_config_parse_url(&cfg);

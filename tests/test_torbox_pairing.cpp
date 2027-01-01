@@ -96,12 +96,47 @@ void testValidatorErrorIsEscaped() {
     assert(rejected.body->find("&lt;script&gt;") != std::string::npos);
 }
 
+void testCredentialsForm() {
+    bool accepted = false;
+    std::string key;
+    auto validator = [](const std::string& candidate, std::string& error) {
+        if (!candidate.empty())
+            return true;
+        error = "empty";
+        return false;
+    };
+
+    HttpResponse form = TorboxPairingServer::handleRequest(
+        get("/"), validator, accepted, key, "hint", true);
+    assert(form.status == 200);
+    assert(form.body->find("name=\"key\"") != std::string::npos);
+    assert(form.body->find("name=\"user\"") != std::string::npos);
+    assert(form.body->find("name=\"pass\"") != std::string::npos);
+
+    HttpResponse composed = TorboxPairingServer::handleRequest(
+        post("key=http%3A%2F%2F192.168.1.10%3A8090&user=alice&pass=p%40ss+1"),
+        validator, accepted, key, "hint", true);
+    assert(composed.status == 200);
+    assert(accepted);
+    assert(key == "http://alice:p%40ss%201@192.168.1.10:8090");
+
+    // Empty user/pass keeps embedded credentials in key untouched.
+    accepted = false;
+    HttpResponse embedded = TorboxPairingServer::handleRequest(
+        post("key=http%3A%2F%2Fbob%3Asecret%40box%3A8090&user=&pass="),
+        validator, accepted, key, "hint", true);
+    assert(embedded.status == 200);
+    assert(accepted);
+    assert(key == "http://bob:secret@box:8090");
+}
+
 } // namespace
 
 int main() {
     testParsePostKey();
     testHandleRequestFlow();
     testValidatorErrorIsEscaped();
+    testCredentialsForm();
     std::printf("test_torbox_pairing ok\n");
     return 0;
 }

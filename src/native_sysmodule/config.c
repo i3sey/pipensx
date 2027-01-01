@@ -37,6 +37,31 @@ static void b64_encode(const char *in, char *out, size_t out_sz) {
     out[o] = '\0';
 }
 
+static int hex_val(char c) {
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+    return -1;
+}
+
+static void percent_decode_userinfo(const char *src, size_t len,
+                                    char *dst, size_t dst_sz) {
+    size_t o = 0;
+    for (size_t i = 0; i < len && o + 1 < dst_sz; i++) {
+        if (src[i] == '%' && i + 2 < len) {
+            int hi = hex_val(src[i + 1]);
+            int lo = hex_val(src[i + 2]);
+            if (hi >= 0 && lo >= 0) {
+                dst[o++] = (char)((hi << 4) | lo);
+                i += 2;
+                continue;
+            }
+        }
+        dst[o++] = src[i];
+    }
+    dst[o] = '\0';
+}
+
 void ts_config_parse_url(TsConfig *cfg) {
     cfg->is_https = false;
     cfg->host[0] = '\0';
@@ -76,9 +101,7 @@ void ts_config_parse_url(TsConfig *cfg) {
     }
     if (at) {
         char creds[192] = {0};
-        size_t clen = (size_t)(at - p);
-        if (clen >= sizeof(creds)) clen = sizeof(creds) - 1;
-        memcpy(creds, p, clen);
+        percent_decode_userinfo(p, (size_t)(at - p), creds, sizeof(creds));
         b64_encode(creds, cfg->auth_b64, sizeof(cfg->auth_b64));
         auth_host_len -= (size_t)(at - p) + 1;
         p = at + 1;

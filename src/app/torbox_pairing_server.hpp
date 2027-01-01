@@ -33,7 +33,8 @@ public:
                                          std::string& error)>;
 
     TorboxPairingServer(uint16_t port, Validator validator,
-                        std::string hint = kTorboxPairingHint);
+                        std::string hint = kTorboxPairingHint,
+                        bool withCredentials = false);
     ~TorboxPairingServer();
     bool start(std::string& error);   // binds 0.0.0.0:port, spawns thread
     void stop();                       // idempotent, joins thread
@@ -46,14 +47,18 @@ public:
                                       const Validator& validator,
                                       bool& keyAccepted, std::string& key,
                                       const std::string& hint =
-                                          kTorboxPairingHint);
+                                          kTorboxPairingHint,
+                                      bool withCredentials = false);
     // Reads the "key" field out of an application/x-www-form-urlencoded body.
     static bool parsePostKey(const std::string& body, std::string& key);
+    static bool parsePostField(const std::string& body, const char* name,
+                               std::string& value, bool trim = true);
 
 private:
     uint16_t port_;
     Validator validator_;
     std::string hint_;
+    bool withCredentials_ = false;
     HttpServer server_;
     uint64_t startedMs_ = 0;
     std::atomic<bool> accepted_{false};

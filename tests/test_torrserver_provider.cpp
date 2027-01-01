@@ -49,6 +49,44 @@ void testNormalizeBaseUrl() {
     assert(TorrserverProvider::normalizeBaseUrl("").empty());
 }
 
+void testSplitComposeDisplayUrl() {
+    const auto plain = TorrserverProvider::splitUrl("192.168.1.10:8090/");
+    assert(plain.address == "http://192.168.1.10:8090");
+    assert(plain.username.empty() && plain.password.empty());
+    assert(TorrserverProvider::displayUrl("192.168.1.10:8090/") ==
+           "http://192.168.1.10:8090");
+
+    const std::string composed = TorrserverProvider::composeUrl(
+        "https://ts.example.com:8443/torrserver/", "alice", "p@ss:1/2%");
+    assert(composed ==
+           "https://alice:p%40ss%3A1%2F2%25@ts.example.com:8443/torrserver");
+    const auto parts = TorrserverProvider::splitUrl(composed);
+    assert(parts.address == "https://ts.example.com:8443/torrserver");
+    assert(parts.username == "alice");
+    assert(parts.password == "p@ss:1/2%");
+    assert(TorrserverProvider::displayUrl(composed) ==
+           "https://ts.example.com:8443/torrserver");
+
+    // Raw '@' inside password still splits on the last '@'.
+    const auto rawAt = TorrserverProvider::splitUrl(
+        "https://user:p@ss@ts.example.com:8443/torrserver/");
+    assert(rawAt.address == "https://ts.example.com:8443/torrserver");
+    assert(rawAt.username == "user");
+    assert(rawAt.password == "p@ss");
+
+    // Clearing credentials strips existing userinfo.
+    assert(TorrserverProvider::composeUrl(composed, "", "") ==
+           "https://ts.example.com:8443/torrserver");
+    assert(TorrserverProvider::composeUrl("   ", "alice", "pass").empty());
+
+    // Empty password with username still composes cleanly.
+    const std::string userOnly =
+        TorrserverProvider::composeUrl("http://box:8090", "alice", "");
+    assert(userOnly == "http://alice:@box:8090");
+    const auto uoParts = TorrserverProvider::splitUrl(userOnly);
+    assert(uoParts.username == "alice" && uoParts.password.empty());
+}
+
 void testValidate() {
     Recorder rec;
     rec.replies = {{200, "MatriX.141\n"}, {200, "  "}, {401, ""}};
@@ -149,6 +187,7 @@ void testServerErrorsSurface() {
 
 int main() {
     testNormalizeBaseUrl();
+    testSplitComposeDisplayUrl();
     testValidate();
     testCreatePollResolveRemove();
     testCreateFromFileUploads();

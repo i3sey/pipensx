@@ -63,6 +63,16 @@ public:
 
     // "192.168.1.10:8090" -> "http://192.168.1.10:8090"; trailing '/' dropped.
     static std::string normalizeBaseUrl(const std::string& raw);
+    struct UrlParts {
+        std::string address;
+        std::string username;
+        std::string password;
+    };
+    static UrlParts splitUrl(const std::string& raw);
+    static std::string composeUrl(const std::string& address,
+                                  const std::string& username,
+                                  const std::string& password);
+    static std::string displayUrl(const std::string& raw);
     // Parses a state.TorrentStatus into the provider-neutral shape.
     static bool parseStatus(const std::string& json, DebridInfo& info,
                             std::string& hash, std::string& error);
