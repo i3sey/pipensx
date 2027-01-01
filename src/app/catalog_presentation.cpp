@@ -745,24 +745,172 @@ int entrySearchRank(const CatalogEntry& entry, const GameMetadata* metadata,
 
 using ReleaseFacts = std::array<std::string, 6>;
 
+enum CatalogLangBit : uint16_t {
+    kLangEn = 1u << 0,
+    kLangRu = 1u << 1,
+    kLangJa = 1u << 2,
+    kLangEs = 1u << 3,
+    kLangFr = 1u << 4,
+    kLangDe = 1u << 5,
+    kLangIt = 1u << 6,
+    kLangPt = 1u << 7,
+    kLangZh = 1u << 8,
+    kLangKo = 1u << 9,
+};
+
+struct CatalogLangMeta {
+    CatalogLangBit bit;
+    const char* code;
+};
+
+constexpr CatalogLangMeta kCanonicalLanguages[] = {
+    {kLangEn, "en"}, {kLangRu, "ru"}, {kLangJa, "ja"}, {kLangEs, "es"},
+    {kLangFr, "fr"}, {kLangDe, "de"}, {kLangIt, "it"}, {kLangPt, "pt"},
+    {kLangZh, "zh"}, {kLangKo, "ko"},
+};
+
+uint16_t canonicalLanguageBit(const std::string& rawCode) {
+    if (rawCode.empty())
+        return 0;
+    std::string folded = catalogFoldForSearch(rawCode);
+    const size_t sep = folded.find_first_of("-_");
+    const std::string base =
+        sep == std::string::npos ? folded : folded.substr(0, sep);
+    if (base == "en" || base == "eng" || base == "english") return kLangEn;
+    if (base == "ru" || base == "rus" || base == "russian") return kLangRu;
+    if (base == "ja" || base == "jp" || base == "jpn" || base == "jap" ||
+        base == "japanese") return kLangJa;
+    if (base == "es" || base == "spa" || base == "esp" || base == "spanish")
+        return kLangEs;
+    if (base == "fr" || base == "fra" || base == "fre" || base == "french")
+        return kLangFr;
+    if (base == "de" || base == "deu" || base == "ger" || base == "german")
+        return kLangDe;
+    if (base == "it" || base == "ita" || base == "italian") return kLangIt;
+    if (base == "pt" || base == "por" || base == "portuguese") return kLangPt;
+    if (base == "zh" || base == "chi" || base == "zho" || base == "chs" ||
+        base == "cht" || base == "chinese") return kLangZh;
+    if (base == "ko" || base == "kor" || base == "korean") return kLangKo;
+    return 0;
+}
+
+bool isLangAsciiDelim(unsigned char c) {
+    return c < 0x80 &&
+           !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+             (c >= '0' && c <= '9'));
+}
+
+uint16_t tokenToLangBit(const std::string& tok) {
+    if (tok.empty())
+        return 0;
+    // English
+    if (tok == "en" || tok == "eng" || tok == "english" ||
+        tok == "английский" || tok == "английская" ||
+        tok == "inglés" || tok == "ingles" || tok == "anglais" ||
+        tok == "englisch" || tok == "inglese" || tok == "inglês")
+        return kLangEn;
+    // Russian
+    if (tok == "ru" || tok == "rus" || tok == "russian" ||
+        tok == "русский" || tok == "русская" ||
+        tok == "ruso" || tok == "russe" || tok == "russisch" ||
+        tok == "russo")
+        return kLangRu;
+    // Japanese
+    if (tok == "ja" || tok == "jp" || tok == "jpn" || tok == "jap" ||
+        tok == "japanese" || tok == "японский" || tok == "японская" ||
+        tok == "japonés" || tok == "japones" || tok == "japonais" ||
+        tok == "japanisch" || tok == "giapponese" || tok == "japonês")
+        return kLangJa;
+    // Spanish
+    if (tok == "es" || tok == "esp" || tok == "spa" || tok == "spanish" ||
+        tok == "испанский" || tok == "испанская" ||
+        tok == "español" || tok == "espanol" || tok == "espagnol" ||
+        tok == "spanisch" || tok == "spagnolo" || tok == "espanhol")
+        return kLangEs;
+    // French
+    if (tok == "fr" || tok == "fra" || tok == "fre" || tok == "french" ||
+        tok == "французский" || tok == "французская" ||
+        tok == "francés" || tok == "frances" || tok == "français" ||
+        tok == "francais" || tok == "französisch" || tok == "francese" ||
+        tok == "francês")
+        return kLangFr;
+    // German
+    if (tok == "de" || tok == "deu" || tok == "ger" || tok == "german" ||
+        tok == "немецкий" || tok == "немецкая" ||
+        tok == "alemán" || tok == "aleman" || tok == "allemand" ||
+        tok == "deutsch" || tok == "tedesco" || tok == "alemão")
+        return kLangDe;
+    // Italian
+    if (tok == "it" || tok == "ita" || tok == "italian" ||
+        tok == "итальянский" || tok == "итальянская" ||
+        tok == "italiano" || tok == "italien" || tok == "italienisch")
+        return kLangIt;
+    // Portuguese
+    if (tok == "pt" || tok == "por" || tok == "portuguese" ||
+        tok == "португальский" || tok == "португальская" ||
+        tok == "portugués" || tok == "portugues" || tok == "portugais" ||
+        tok == "portugiesisch" || tok == "portoghese" || tok == "português")
+        return kLangPt;
+    // Chinese
+    if (tok == "zh" || tok == "chi" || tok == "zho" || tok == "chs" ||
+        tok == "cht" || tok == "chinese" ||
+        tok == "китайский" || tok == "китайская" ||
+        tok == "chino" || tok == "chinois" || tok == "chinesisch" ||
+        tok == "cinese" || tok == "chinês")
+        return kLangZh;
+    // Korean
+    if (tok == "ko" || tok == "kor" || tok == "korean" ||
+        tok == "корейский" || tok == "корейская" ||
+        tok == "coreano" || tok == "coréen" || tok == "koreanisch" ||
+        tok == "coreano")
+        return kLangKo;
+    return 0;
+}
+
+uint16_t extractLanguageMask(const std::vector<std::string>& languages,
+                             const std::string& legacy) {
+    uint16_t mask = 0;
+    if (!languages.empty()) {
+        for (const auto& lang : languages)
+            mask |= canonicalLanguageBit(lang);
+        return mask;
+    }
+    if (legacy.empty())
+        return 0;
+    const std::string folded = catalogFoldForSearch(legacy);
+    // Tokenize on ASCII delimiters, keeping UTF-8 accented/Cyrillic letters intact.
+    size_t start = 0;
+    for (size_t i = 0; i <= folded.size(); ++i) {
+        if (i == folded.size() ||
+            isLangAsciiDelim(static_cast<unsigned char>(folded[i]))) {
+            if (i > start) {
+                mask |= tokenToLangBit(folded.substr(start, i - start));
+            }
+            start = i + 1;
+        }
+    }
+    // Check CJK substrings used in ZH_Hans_catalog.json (no spaces between words).
+    if (folded.find("英语") != std::string::npos ||
+        folded.find("英文") != std::string::npos) mask |= kLangEn;
+    if (folded.find("俄语") != std::string::npos ||
+        folded.find("俄文") != std::string::npos) mask |= kLangRu;
+    if (folded.find("日语") != std::string::npos ||
+        folded.find("日文") != std::string::npos) mask |= kLangJa;
+    if (folded.find("西班牙语") != std::string::npos) mask |= kLangEs;
+    if (folded.find("法语") != std::string::npos) mask |= kLangFr;
+    if (folded.find("德语") != std::string::npos) mask |= kLangDe;
+    if (folded.find("意大利语") != std::string::npos) mask |= kLangIt;
+    if (folded.find("葡萄牙语") != std::string::npos) mask |= kLangPt;
+    if (folded.find("中文") != std::string::npos ||
+        folded.find("汉语") != std::string::npos) mask |= kLangZh;
+    if (folded.find("韩语") != std::string::npos ||
+        folded.find("朝鲜语") != std::string::npos) mask |= kLangKo;
+    return mask;
+}
+
 bool hasRussianLanguage(const std::vector<std::string>& languages,
                         const std::string& legacy) {
-    if (!languages.empty()) {
-        for (const auto& lang : languages) {
-            const std::string folded = catalogFoldForSearch(lang);
-            if (folded == "ru" || folded == "rus" || folded == "russian" ||
-                folded == "русский" || folded.rfind("ru-", 0) == 0 ||
-                folded.rfind("ru_", 0) == 0)
-                return true;
-        }
-        return false;
-    }
-    for (const auto& word : searchWords(catalogFoldForSearch(legacy))) {
-        if (word == U"ru" || word == U"rus" || word == U"russian" ||
-            word == U"русский")
-            return true;
-    }
-    return false;
+    return (extractLanguageMask(languages, legacy) & kLangRu) != 0;
 }
 
 int russianLocalizationTier(const CatalogEntry& entry) {
@@ -851,6 +999,22 @@ std::string releaseGroup(const CatalogEntry& entry, const GameMetadata* metadata
 
 } // namespace
 
+bool catalogEntryHasLanguageText(const CatalogEntry& entry,
+                                 const std::string& code) {
+    const uint16_t bit = canonicalLanguageBit(code);
+    if (bit == 0) return false;
+    return (extractLanguageMask(entry.languagesInterface,
+                                entry.interfaceLang) & bit) != 0;
+}
+
+bool catalogEntryHasLanguageVoice(const CatalogEntry& entry,
+                                  const std::string& code) {
+    const uint16_t bit = canonicalLanguageBit(code);
+    if (bit == 0) return false;
+    return (extractLanguageMask(entry.languagesVoice,
+                                entry.voiceLang) & bit) != 0;
+}
+
 bool catalogEntryHasRussianText(const CatalogEntry& entry) {
     return hasRussianLanguage(entry.languagesInterface, entry.interfaceLang);
 }
@@ -860,17 +1024,24 @@ bool catalogEntryHasRussianVoice(const CatalogEntry& entry) {
 }
 
 bool catalogEntryMatchesLanguageFilter(const CatalogEntry& entry,
-                                       LanguageFilter filter) {
-    switch (filter) {
-        case LanguageFilter::Any:
-            return true;
-        case LanguageFilter::RussianAny:
-            return catalogEntryHasRussianText(entry) ||
-                   catalogEntryHasRussianVoice(entry);
-        case LanguageFilter::RussianText:
-            return catalogEntryHasRussianText(entry);
-        case LanguageFilter::RussianVoice:
-            return catalogEntryHasRussianVoice(entry);
+                                       const CatalogLanguageFilter& filter) {
+    if (!filter.active())
+        return true;
+    const uint16_t bit = canonicalLanguageBit(filter.code);
+    if (bit == 0)
+        return true;
+    switch (filter.scope) {
+        case LanguageFilterScope::Any:
+            return ((extractLanguageMask(entry.languagesInterface,
+                                         entry.interfaceLang) |
+                     extractLanguageMask(entry.languagesVoice,
+                                         entry.voiceLang)) & bit) != 0;
+        case LanguageFilterScope::Text:
+            return (extractLanguageMask(entry.languagesInterface,
+                                        entry.interfaceLang) & bit) != 0;
+        case LanguageFilterScope::Voice:
+            return (extractLanguageMask(entry.languagesVoice,
+                                        entry.voiceLang) & bit) != 0;
     }
     return true;
 }
@@ -908,6 +1079,7 @@ bool buildCatalogBrowse(const CatalogBrowseRequest& request,
     result.indices.reserve(all.size());
 
     std::unordered_set<std::string> genres;
+    uint16_t seenLangMask = 0;
     std::unordered_set<std::string> collectionHashes;
     std::unordered_set<std::string> normalizedTitleFilter;
     if (request.titleIdsFilterActive && !request.titleIdsFilter.empty()) {
@@ -932,6 +1104,10 @@ bool buildCatalogBrowse(const CatalogBrowseRequest& request,
             entryGenres = catalogEntryGenres(entry, meta);
             for (const std::string& g : entryGenres)
                 genres.insert(g);
+            seenLangMask |= extractLanguageMask(entry.languagesInterface,
+                                                entry.interfaceLang) |
+                            extractLanguageMask(entry.languagesVoice,
+                                                entry.voiceLang);
         }
 
         const std::string hash = foldAscii(entry.infoHash);
@@ -992,6 +1168,10 @@ bool buildCatalogBrowse(const CatalogBrowseRequest& request,
     }
     result.genres.assign(genres.begin(), genres.end());
     std::sort(result.genres.begin(), result.genres.end());
+    for (const auto& lang : kCanonicalLanguages) {
+        if ((seenLangMask & lang.bit) != 0)
+            result.availableLanguages.push_back(lang.code);
+    }
     if (isCancelled())
         return false;
 

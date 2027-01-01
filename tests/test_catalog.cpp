@@ -4287,26 +4287,28 @@ void testRussianLanguageFilterAndSort() {
     req.sort = pipensx::CatalogSortMode::Popular;
 
     pipensx::CatalogBrowseResult res;
-    req.languageFilter = pipensx::LanguageFilter::Any;
+    req.languageFilter = {};
     assert(pipensx::buildCatalogBrowse(req, res));
     assert(res.indices.size() == 4);
+    assert((res.availableLanguages ==
+            std::vector<std::string>{"en", "ru", "ja"}));
 
-    req.languageFilter = pipensx::LanguageFilter::RussianAny;
+    req.languageFilter = {"ru", pipensx::LanguageFilterScope::Any};
     assert(pipensx::buildCatalogBrowse(req, res));
     assert(res.indices.size() == 3);
 
-    req.languageFilter = pipensx::LanguageFilter::RussianText;
+    req.languageFilter = {"ru", pipensx::LanguageFilterScope::Text};
     assert(pipensx::buildCatalogBrowse(req, res));
     assert(res.indices.size() == 2);
     assert(res.indices[0] == 1 && res.indices[1] == 3);
 
-    req.languageFilter = pipensx::LanguageFilter::RussianVoice;
+    req.languageFilter = {"ru", pipensx::LanguageFilterScope::Voice};
     assert(pipensx::buildCatalogBrowse(req, res));
     assert(res.indices.size() == 2);
     assert(res.indices[0] == 2 && res.indices[1] == 3);
 
     // RussianFirst sort: Voice+Text (3) > Voice (2) > Text (1) > None (0).
-    req.languageFilter = pipensx::LanguageFilter::Any;
+    req.languageFilter = {};
     req.sort = pipensx::CatalogSortMode::RussianFirst;
     assert(pipensx::buildCatalogBrowse(req, res));
     assert(res.indices.size() == 4);
@@ -4314,6 +4316,74 @@ void testRussianLanguageFilterAndSort() {
     assert(res.indices[1] == 2);
     assert(res.indices[2] == 1);
     assert(res.indices[3] == 0);
+
+    // Multilingual filter (#140): English must exclude Russian-only,
+    // Spanish-only, and Japanese-only entries, and never treat "Multi" as match.
+    auto multi = std::make_shared<std::vector<CatalogEntry>>();
+    auto addLegacy = [&](const char* hash, const char* tid, const char* iface,
+                         const char* voice) {
+        CatalogEntry e;
+        e.infoHash = hash;
+        e.title = "Game [NSP]";
+        e.titleId = tid;
+        e.interfaceLang = iface;
+        e.voiceLang = voice;
+        multi->push_back(e);
+    };
+    addLegacy("1000000000000000000000000000000000000001", "0100000000001000",
+              "English [ENG]", "No voiceover");
+    addLegacy("1000000000000000000000000000000000000002", "0100000000002000",
+              "Russian [RUS]", "Russian");
+    addLegacy("1000000000000000000000000000000000000003", "0100000000003000",
+              "Español [Multi 5]", "None");
+    addLegacy("1000000000000000000000000000000000000004", "0100000000004000",
+              "Inglés [ENG]", "Japanese, English");
+    addLegacy("1000000000000000000000000000000000000005", "0100000000005000",
+              "俄语, 英语 [RUS / ENG]", "Japanese");
+    addLegacy("1000000000000000000000000000000000000006", "0100000000006000",
+              "Français, Deutsch, Português", "No voiceover");
+    CatalogEntry bcp47;
+    bcp47.infoHash = "1000000000000000000000000000000000000007";
+    bcp47.title = "BCP47 [NSP]";
+    bcp47.titleId = "0100000000007000";
+    bcp47.languagesInterface = {"pt-BR", "zh-Hans", "ko"};
+    multi->push_back(bcp47);
+
+    pipensx::CatalogBrowseRequest mreq;
+    mreq.catalog = multi;
+    mreq.section = pipensx::CatalogSection::Games;
+    mreq.sort = pipensx::CatalogSortMode::Popular;
+
+    mreq.languageFilter = {"en", pipensx::LanguageFilterScope::Text};
+    assert(pipensx::buildCatalogBrowse(mreq, res));
+    assert(res.indices.size() == 3); // 0, 3, 4
+    assert((res.availableLanguages ==
+            std::vector<std::string>{"en", "ru", "ja", "es", "fr", "de",
+                                     "pt", "zh", "ko"}));
+
+    mreq.languageFilter = {"en", pipensx::LanguageFilterScope::Voice};
+    assert(pipensx::buildCatalogBrowse(mreq, res));
+    assert(res.indices.size() == 1 && res.indices[0] == 3);
+
+    mreq.languageFilter = {"es", pipensx::LanguageFilterScope::Any};
+    assert(pipensx::buildCatalogBrowse(mreq, res));
+    assert(res.indices.size() == 1 && res.indices[0] == 2);
+
+    mreq.languageFilter = {"ja", pipensx::LanguageFilterScope::Voice};
+    assert(pipensx::buildCatalogBrowse(mreq, res));
+    assert(res.indices.size() == 2);
+
+    mreq.languageFilter = {"zh", pipensx::LanguageFilterScope::Text};
+    assert(pipensx::buildCatalogBrowse(mreq, res));
+    assert(res.indices.size() == 1 && res.indices[0] == 6);
+
+    mreq.languageFilter = {"ko", pipensx::LanguageFilterScope::Any};
+    assert(pipensx::buildCatalogBrowse(mreq, res));
+    assert(res.indices.size() == 1 && res.indices[0] == 6);
+
+    mreq.languageFilter = {"pt", pipensx::LanguageFilterScope::Text};
+    assert(pipensx::buildCatalogBrowse(mreq, res));
+    assert(res.indices.size() == 2); // 5 ("Português") and 6 ("pt-BR")
 }
 
 static void testStorefrontTitles() {

@@ -124,32 +124,55 @@ inline std::string playerFilterLabel(PlayerFilter filter) {
     return {};
 }
 
-inline std::string languageFilterLabel(LanguageFilter filter) {
-    switch (filter) {
-        case LanguageFilter::Any:
-            return tr("pipensx/catalog/lang_any");
-        case LanguageFilter::RussianAny:
-            return tr("pipensx/catalog/lang_ru_any");
-        case LanguageFilter::RussianText:
-            return tr("pipensx/catalog/lang_ru_text");
-        case LanguageFilter::RussianVoice:
-            return tr("pipensx/catalog/lang_ru_voice");
+inline std::string languageCodeUpper(const std::string& code) {
+    std::string out = code;
+    for (char& c : out) {
+        if (c >= 'a' && c <= 'z')
+            c = static_cast<char>(c - ('a' - 'A'));
     }
-    return tr("pipensx/catalog/lang_any");
+    return out;
 }
 
-inline std::string languageFilterChipLabel(LanguageFilter filter) {
-    switch (filter) {
-        case LanguageFilter::RussianAny:
-            return tr("pipensx/catalog/lang_chip_ru");
-        case LanguageFilter::RussianText:
-            return tr("pipensx/catalog/lang_chip_ru_text");
-        case LanguageFilter::RussianVoice:
-            return tr("pipensx/catalog/lang_chip_ru_voice");
-        case LanguageFilter::Any:
+inline std::string languageCodeLabel(const std::string& code) {
+    if (code == "en") return tr("pipensx/catalog/lang_en");
+    if (code == "ru") return tr("pipensx/catalog/lang_ru");
+    if (code == "ja") return tr("pipensx/catalog/lang_ja");
+    if (code == "es") return tr("pipensx/catalog/lang_es");
+    if (code == "fr") return tr("pipensx/catalog/lang_fr");
+    if (code == "de") return tr("pipensx/catalog/lang_de");
+    if (code == "it") return tr("pipensx/catalog/lang_it");
+    if (code == "pt") return tr("pipensx/catalog/lang_pt");
+    if (code == "zh") return tr("pipensx/catalog/lang_zh");
+    if (code == "ko") return tr("pipensx/catalog/lang_ko");
+    return languageCodeUpper(code);
+}
+
+inline std::string languageScopeLabel(LanguageFilterScope scope) {
+    switch (scope) {
+        case LanguageFilterScope::Any:
+            return tr("pipensx/catalog/lang_scope_any");
+        case LanguageFilterScope::Text:
+            return tr("pipensx/catalog/lang_scope_text");
+        case LanguageFilterScope::Voice:
+            return tr("pipensx/catalog/lang_scope_voice");
+    }
+    return tr("pipensx/catalog/lang_scope_any");
+}
+
+inline std::string languageFilterChipLabel(
+    const CatalogLanguageFilter& filter) {
+    if (!filter.active())
+        return tr("pipensx/catalog/filter_language");
+    const std::string upper = languageCodeUpper(filter.code);
+    switch (filter.scope) {
+        case LanguageFilterScope::Text:
+            return tr("pipensx/catalog/lang_chip_text", upper);
+        case LanguageFilterScope::Voice:
+            return tr("pipensx/catalog/lang_chip_voice", upper);
+        case LanguageFilterScope::Any:
             break;
     }
-    return tr("pipensx/catalog/filter_language");
+    return upper;
 }
 
 inline std::string catalogGenreLabel(const std::string& genre) {

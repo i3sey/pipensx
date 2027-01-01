@@ -53,11 +53,23 @@ enum class PlayerFilter {
     Online,
 };
 
-enum class LanguageFilter {
-    Any,
-    RussianAny,
-    RussianText,
-    RussianVoice,
+enum class LanguageFilterScope {
+    Any,   // text or voice
+    Text,  // interface / subtitles
+    Voice, // audio / voiceover
+};
+
+struct CatalogLanguageFilter {
+    std::string code; // canonical 2-letter code ("en", "ru", ...), empty = all
+    LanguageFilterScope scope = LanguageFilterScope::Any;
+
+    bool active() const { return !code.empty(); }
+    bool operator==(const CatalogLanguageFilter& other) const {
+        return code == other.code && scope == other.scope;
+    }
+    bool operator!=(const CatalogLanguageFilter& other) const {
+        return !(*this == other);
+    }
 };
 
 // Which source wins for prose the catalogue and the metadata index both carry.
@@ -137,7 +149,7 @@ struct CatalogBrowseRequest {
     bool fitsOnly = false;
     bool ultraNxOnly = false;
     PlayerFilter playerFilter = PlayerFilter::Any;
-    LanguageFilter languageFilter = LanguageFilter::Any;
+    CatalogLanguageFilter languageFilter;
     std::unordered_set<std::string> genreFilters;
     // Lower-case info hash -> already localized task status label.
     std::unordered_map<std::string, std::string> taskBadges;
@@ -177,6 +189,7 @@ struct CatalogBrowseResult {
     std::vector<uint8_t> selected;
     std::vector<uint8_t> selectable;
     std::vector<std::string> genres;
+    std::vector<std::string> availableLanguages;
     std::unordered_map<std::string, size_t> rowByInfoHash;
     // A catalogue may contain more than one release for the same hash. The
     // fast live-state path must update every matching card without scanning
@@ -271,10 +284,14 @@ bool catalogEntryMatchesPlayerFilter(const GameMetadata* metadata,
                                      const CatalogEntry& entry,
                                      PlayerFilter filter);
 
+bool catalogEntryHasLanguageText(const CatalogEntry& entry,
+                                 const std::string& code);
+bool catalogEntryHasLanguageVoice(const CatalogEntry& entry,
+                                  const std::string& code);
 bool catalogEntryHasRussianText(const CatalogEntry& entry);
 bool catalogEntryHasRussianVoice(const CatalogEntry& entry);
 bool catalogEntryMatchesLanguageFilter(const CatalogEntry& entry,
-                                       LanguageFilter filter);
+                                       const CatalogLanguageFilter& filter);
 
 namespace catalog_genres {
 inline constexpr const char* kAction = "Action";

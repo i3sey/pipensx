@@ -1018,7 +1018,7 @@ private:
         styleChip(filterPlayers_, playerFilter_ != PlayerFilter::Any);
         filterGenres_->setText(genreFilterLabel());
         styleChip(filterGenres_, !genreFilters_.empty() ||
-                                     languageFilter_ != LanguageFilter::Any);
+                                     languageFilter_.active());
         updateUltraNxChipVisibility();
         if (filterUltraNx_)
             styleChip(filterUltraNx_, ultraNxOnly_);
@@ -1082,7 +1082,7 @@ private:
     bool filtersDirty() const {
         return !query_.empty() || favoritesOnly_ || fitsOnly_ ||
                ultraNxOnly_ || playerFilter_ != PlayerFilter::Any ||
-               languageFilter_ != LanguageFilter::Any ||
+               languageFilter_.active() ||
                !genreFilters_.empty();
     }
 
@@ -1092,7 +1092,7 @@ private:
         fitsOnly_ = false;
         ultraNxOnly_ = false;
         playerFilter_ = PlayerFilter::Any;
-        languageFilter_ = LanguageFilter::Any;
+        languageFilter_ = {};
         genreFilters_.clear();
         rebuildEntries();
     }
@@ -1137,33 +1137,66 @@ private:
 
     void openFilterSheet() {
         const std::string langItem =
-            languageFilter_ == LanguageFilter::Any
+            !languageFilter_.active()
                 ? tr("pipensx/catalog/filter_language")
                 : tr("pipensx/catalog/filter_language") + ": " +
                       ui::languageFilterChipLabel(languageFilter_);
         std::vector<std::string> labels = {tr("pipensx/catalog/filter_genres"),
                                            langItem};
+        if (languageFilter_.active()) {
+            labels.push_back(tr("pipensx/catalog/lang_match") + ": " +
+                             ui::languageScopeLabel(languageFilter_.scope));
+        }
         auto* menu = new brls::Dropdown(tr("pipensx/catalog/filter_title"), labels,
             [](int) {}, 0, [this](int index) {
                 if (index == 0) openGenreSheet();
                 else if (index == 1) openLanguageFilterMenu();
+                else if (index == 2 && languageFilter_.active())
+                    openLanguageScopeMenu();
             });
         brls::Application::pushActivity(new brls::Activity(menu));
     }
 
+    std::string preferredUiLanguageCode() const {
+        std::string loc = settings_ ? settings_->get().language : std::string();
+        if (loc.empty() || loc == "auto")
+            loc = brls::Application::getLocale();
+        const size_t sep = loc.find_first_of("-_");
+        std::string base = sep == std::string::npos ? loc : loc.substr(0, sep);
+        for (char& c : base) {
+            if (c >= 'A' && c <= 'Z')
+                c = static_cast<char>(c - ('A' - 'a'));
+        }
+        return base;
+    }
+
     void openLanguageFilterMenu() {
-        const std::vector<LanguageFilter> choices = {
-            LanguageFilter::Any,
-            LanguageFilter::RussianAny,
-            LanguageFilter::RussianText,
-            LanguageFilter::RussianVoice,
-        };
+        std::vector<std::string> available =
+            publishedBrowse_ && !publishedBrowse_->availableLanguages.empty()
+                ? publishedBrowse_->availableLanguages
+                : std::vector<std::string>{"en", "ru"};
+        const std::string preferred = preferredUiLanguageCode();
+        auto prefIt = std::find(available.begin(), available.end(), preferred);
+        if (prefIt != available.end() && prefIt != available.begin()) {
+            const std::string code = *prefIt;
+            available.erase(prefIt);
+            available.insert(available.begin(), code);
+        }
+
+        std::vector<std::string> choices;
+        choices.reserve(available.size() + 1);
+        choices.emplace_back("");
+        for (const auto& code : available)
+            choices.push_back(code);
+
         std::vector<std::string> labels;
         labels.reserve(choices.size());
         int selected = 0;
         for (size_t i = 0; i < choices.size(); ++i) {
-            labels.push_back(ui::languageFilterLabel(choices[i]));
-            if (choices[i] == languageFilter_)
+            labels.push_back(choices[i].empty()
+                                 ? tr("pipensx/catalog/lang_any")
+                                 : ui::languageCodeLabel(choices[i]));
+            if (choices[i] == languageFilter_.code)
                 selected = static_cast<int>(i);
         }
         auto* dropdown = new brls::Dropdown(
@@ -1171,12 +1204,42 @@ private:
             [this, choices](int index) {
                 if (index < 0 || index >= static_cast<int>(choices.size()))
                     return;
-                setLanguageFilter(choices[static_cast<size_t>(index)]);
+                CatalogLanguageFilter next;
+                next.code = choices[static_cast<size_t>(index)];
+                next.scope = next.code.empty() ? LanguageFilterScope::Any
+                                               : languageFilter_.scope;
+                setLanguageFilter(next);
             });
         brls::Application::pushActivity(new brls::Activity(dropdown));
     }
 
-    void setLanguageFilter(LanguageFilter filter) {
+    void openLanguageScopeMenu() {
+        const std::vector<LanguageFilterScope> scopes = {
+            LanguageFilterScope::Any,
+            LanguageFilterScope::Text,
+            LanguageFilterScope::Voice,
+        };
+        std::vector<std::string> labels;
+        labels.reserve(scopes.size());
+        int selected = 0;
+        for (size_t i = 0; i < scopes.size(); ++i) {
+            labels.push_back(ui::languageScopeLabel(scopes[i]));
+            if (scopes[i] == languageFilter_.scope)
+                selected = static_cast<int>(i);
+        }
+        auto* dropdown = new brls::Dropdown(
+            tr("pipensx/catalog/lang_match"), labels, [](int) {}, selected,
+            [this, scopes](int index) {
+                if (index < 0 || index >= static_cast<int>(scopes.size()))
+                    return;
+                CatalogLanguageFilter next = languageFilter_;
+                next.scope = scopes[static_cast<size_t>(index)];
+                setLanguageFilter(next);
+            });
+        brls::Application::pushActivity(new brls::Activity(dropdown));
+    }
+
+    void setLanguageFilter(const CatalogLanguageFilter& filter) {
         if (languageFilter_ == filter)
             return;
         languageFilter_ = filter;
@@ -1186,13 +1249,13 @@ private:
     std::string genreFilterLabel() const {
         const int activeKinds =
             (!genreFilters_.empty() ? 1 : 0) +
-            (languageFilter_ != LanguageFilter::Any ? 1 : 0);
+            (languageFilter_.active() ? 1 : 0);
         if (activeKinds == 0)
             return tr("pipensx/catalog/filter_title");
         if (activeKinds > 1)
             return tr("pipensx/catalog/filter_title") + " · " +
                    std::to_string(activeKinds);
-        if (languageFilter_ != LanguageFilter::Any)
+        if (languageFilter_.active())
             return ui::languageFilterChipLabel(languageFilter_);
         if (genreFilters_.size() == 1)
             return ui::catalogGenreLabel(*genreFilters_.begin());
@@ -2403,7 +2466,7 @@ private:
     bool ultraNxOnly_ = false;
     uint64_t observedUltraNxGeneration_ = 0;
     PlayerFilter playerFilter_ = PlayerFilter::Any;
-    LanguageFilter languageFilter_ = LanguageFilter::Any;
+    CatalogLanguageFilter languageFilter_;
     std::unordered_set<std::string> genreFilters_;
     void syncPendingDebridChanges() {
         if (!manager_ || !dataSource_ || !recycler_)
