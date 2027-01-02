@@ -852,9 +852,9 @@ int main() {
     testSleepDownloadsSystemSettings();
     // System RAM safety guard tests:
     {
-        assert(kNativeFootprintBytes == (23ULL << 20));
+        assert(kNativeFootprintBytes == (8ULL << 20));
         assert(kNativeReserveBytes == (8ULL << 20));
-        assert(kNativeSysmoduleMinFreeRamBytes == (31ULL << 20));
+        assert(kNativeSysmoduleMinFreeRamBytes == (16ULL << 20));
         assert(!supportsNativeBackground(0) && !supportsNativeBackground(22));
         assert(supportsNativeBackground(23) && supportsNativeBackground(24));
         for (bool same : {false, true}) {

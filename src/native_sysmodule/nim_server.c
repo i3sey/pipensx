@@ -147,6 +147,7 @@ typedef struct {
     uint64_t win_start_bytes;
     uint32_t win_slow_calls;
     uint32_t consec_slow;
+    bool is_solid_ncz;
     bool in_stream;
     bool log_errors;
     bool startup_grace;
@@ -229,7 +230,9 @@ static int timed_net_send(void *ctx, const unsigned char *buf, size_t len) {
     }
 
     // Rate-based rolling window (only abort near-dead links < 64 KB/s over >= 3s).
-    if (nb->in_stream && !nb->stalled && nb->win_start_tick != 0) {
+    // Skip for solid NCZ: HOS legitimately throttles background downloads (~38 KB/s)
+    // while a game is running, and resetting a solid NCZ forces a full rewind from byte 0.
+    if (nb->in_stream && !nb->stalled && !nb->is_solid_ncz && nb->win_start_tick != 0) {
         uint64_t win_dt_ms = armTicksToNs(now - nb->win_start_tick) / 1000000ULL;
         if (win_dt_ms >= 3000) {
             uint64_t win_bytes = nb->stream_bytes - nb->win_start_bytes;
@@ -644,13 +647,16 @@ static void send_pipensx_status(const HttpConn *conn, const TsConfig *cfg, bool 
              "\"active_streams\":%d,\"active_tid\":\"%s\","
              "\"active_bytes\":%llu,\"active_total\":%llu,"
              "\"active_phase\":\"%s\",\"active_speed_bps\":%llu,"
-             "\"ff_done\":%llu,\"ff_target\":%llu,\"retry_count\":%u}",
+             "\"ff_done\":%llu,\"ff_target\":%llu,\"retry_count\":%u,"
+             "\"ncz_arena_bytes\":%llu,\"ncz_max_window_bytes\":%llu}",
              PIPENSX_VERSION, url_esc, ts_ok ? "true" : "false", ver_esc,
              idx_cnt, pin_cnt, active_streams, active_tid,
              (unsigned long long)active_bytes, (unsigned long long)active_total,
              phase_str, (unsigned long long)prog.speed_bps,
              (unsigned long long)prog.ff_done, (unsigned long long)prog.ff_target,
-             prog.retry_count);
+             prog.retry_count,
+             (unsigned long long)ncz_arena_bytes(),
+             (unsigned long long)PKG_MAX_NCZ_WINDOW);
     conn_send_json(conn, 200, out, is_head);
 }
 
@@ -781,6 +787,10 @@ static bool handle_pipensx_request(const HttpConn *conn, const TsConfig *cfg,
         }
         bool cleared = ts_clear_pinned_family(btid);
         invalidate_sessions(btid, true);
+        if (mutexTryLock(&g_ncz_mutex)) {
+            pkg_stream_invalidate_park();
+            mutexUnlock(&g_ncz_mutex);
+        }
         conn_send_json(conn, 200, cleared ? "{\"ok\":true,\"removed\":true}"
                                           : "{\"ok\":true,\"removed\":false}", is_head);
         return true;
@@ -1160,6 +1170,7 @@ static void serve_nca_stream(mbedtls_ssl_context *ssl, NetBioCtx *nb,
         nb->win_start_bytes = 0;
         nb->win_slow_calls = 0;
         nb->consec_slow = 0;
+        nb->is_solid_ncz = (meta.is_ncz && !meta.is_block);
         nb->in_stream = !is_control;
         nb->log_errors = true;
         nb->startup_grace = false;
@@ -1212,6 +1223,7 @@ static void serve_nca_stream(mbedtls_ssl_context *ssl, NetBioCtx *nb,
             }
             free(wctx);
         }
+        nb->is_solid_ncz = false;
         nb->in_stream = false;
         nb->log_errors = false;
         nb->startup_grace = false;
@@ -2101,6 +2113,10 @@ bool nim_server_run(volatile bool *running) {
             last_wake_tick = now_tick;
             refresh_network_after_wake(wake_edge ? "wake-dns-only" : "tick-jump-dns-only");
         }
+        if (mutexTryLock(&g_ncz_mutex)) {
+            pkg_stream_maybe_reap_park();
+            mutexUnlock(&g_ncz_mutex);
+        }
         if (pr <= 0 || !(pfd.revents & POLLIN)) {
             sys_log_maybe_flush();
             continue;
@@ -2170,6 +2186,9 @@ bool nim_server_run(volatile bool *running) {
             g_sessions[i].valid = false;
         }
     }
+    mutexLock(&g_ncz_mutex);
+    pkg_stream_invalidate_park();
+    mutexUnlock(&g_ncz_mutex);
     mbedtls_net_free(&listen_fd);
     mbedtls_x509_crt_free(&srvcert);
     mbedtls_pk_free(&pkey);

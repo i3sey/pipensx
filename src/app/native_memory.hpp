@@ -7,10 +7,10 @@ inline constexpr bool supportsNativeBackground(unsigned hosMajor) {
     return hosMajor >= 23;
 }
 
-// Measured static exefs footprint for 16 MiB NCZ window (22.86 MiB rounded up).
+// Measured static exefs footprint with on-demand dual-memlet NCZ arena (6.42 MiB rounded up).
 // Reserve covers the measured ~3.04 MiB System Pool vs ResourceLimit offset on
 // HOS 23.6.0 plus ~5 MiB real ResourceLimit headroom (~70x observed runtime delta).
-inline constexpr uint64_t kNativeFootprintBytes = 23ULL << 20;
+inline constexpr uint64_t kNativeFootprintBytes = 8ULL << 20;
 inline constexpr uint64_t kNativeReserveBytes = 8ULL << 20;
 inline constexpr uint64_t kNativeSysmoduleMinFreeRamBytes =
     kNativeFootprintBytes + kNativeReserveBytes;

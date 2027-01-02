@@ -106,7 +106,8 @@ static bool prepare_nca_checked(const PkgSession *s, const TsConfig *cfg,
             meta->block_count > 131072) goto invalid;
         size_t bytes = (size_t)meta->block_count * 4;
         if (remaining - sizeof header < bytes) goto invalid;
-        if (meta->block_size > NCZ_MAX_BLOCK) {
+        if (meta->block_size > NCZ_MAX_BLOCK ||
+            !ncz_check_capacity(ncz_required_arena_block(meta->block_size))) {
             if (err_out) *err_out = NCZ_TOO_LARGE;
             goto invalid;
         }
@@ -125,11 +126,34 @@ static bool prepare_nca_checked(const PkgSession *s, const TsConfig *cfg,
             plain -= plain < meta->block_size ? plain : meta->block_size;
         }
         if (remaining) goto invalid;
+    } else {
+        uint8_t header[ZSTD_FRAMEHEADERSIZE_MAX];
+        uint64_t left = entry->abs_offset + entry->size - meta->stream_abs_offset;
+        size_t len = left < sizeof header ? (size_t)left : sizeof header, got = 0;
+        if (!ts_http_range_fetch(cfg, s->play_path, meta->stream_abs_offset,
+                                 len, header, &got) || got != len) {
+            if (err_out) *err_out = NCZ_INVALID;
+            goto invalid;
+        }
+        NczResult result = ncz_check_frame(header, len);
+        ZSTD_frameHeader fh;
+        memset(&fh, 0, sizeof(fh));
+        bool have_fh = (ZSTD_getFrameHeader(&fh, header, len) == 0);
+        if (result != NCZ_OK) {
+            sys_log("[pkg] NCZ %s frame rejected result=%d window=%llu B\n",
+                    entry->cid, (int)result,
+                    have_fh ? (unsigned long long)fh.windowSize : 0ULL);
+            if (err_out) *err_out = result;
+            goto invalid;
+        }
+        if (have_fh)
+            meta->window_size = fh.windowSize;
     }
 
-    sys_log("[pkg] prepared NCZ %s: total=%llu sections=%u block=%d\n",
+    sys_log("[pkg] prepared NCZ %s: total=%llu sections=%u block=%d win=%llu\n",
             entry->cid, (unsigned long long)meta->total_size,
-            meta->section_count, (int)meta->is_block);
+            meta->section_count, (int)meta->is_block,
+            (unsigned long long)meta->window_size);
     if (err_out) *err_out = NCZ_OK;
     return true;
 invalid:
@@ -156,27 +180,7 @@ NczResult pkg_check_ncz(const PkgSession *s, const TsConfig *cfg) {
         PkgNcaMeta meta;
         NczResult prep_err = NCZ_INVALID;
         if (!prepare_nca_checked(s, cfg, e, &meta, &prep_err)) return prep_err;
-        NczResult result = NCZ_OK;
-        if (!meta.is_block) {
-            uint8_t header[ZSTD_FRAMEHEADERSIZE_MAX];
-            uint64_t left = e->abs_offset + e->size - meta.stream_abs_offset;
-            size_t len = left < sizeof header ? left : sizeof header, got = 0;
-            if (!ts_http_range_fetch(cfg, s->play_path, meta.stream_abs_offset,
-                                     len, header, &got) || got != len)
-                result = NCZ_INVALID;
-            else {
-                result = ncz_check_frame(header, len);
-                if (result != NCZ_OK) {
-                    ZSTD_frameHeader fh;
-                    unsigned long long win =
-                        ZSTD_getFrameHeader(&fh, header, len) == 0 ? (unsigned long long)fh.windowSize : 0ULL;
-                    sys_log("[pkg] NCZ %s frame rejected result=%d window=%llu B\n",
-                            e->cid, (int)result, win);
-                }
-            }
-        }
         pkg_free_nca_meta(&meta);
-        if (result != NCZ_OK) return result;
     }
     return NCZ_OK;
 }

@@ -19,8 +19,13 @@
 #define PIPE_IN_CAP   (128U * 1024U)
 #define PIPE_OUT_CAP  (128U * 1024U)
 #define PIPE_STACK_SZ (0x8000U)
-// > [bgtc] minimum_interval_normal (20 min) so half-awake sleep wakes reuse parked state.
-#define PARK_IDLE_NS  (1800000000000ULL)
+#define PARK_IDLE_NS             (60000000000ULL)  // 60s for <=16 MiB arenas
+#define PARK_LARGE_ARENA_IDLE_NS (10000000000ULL)  // 10s for >16 MiB memlet arenas
+#define PARK_LARGE_ARENA_THRESH  (16u * 1024u * 1024u)
+
+static uint64_t park_idle_limit_ns(void) {
+    return (ncz_arena_bytes() > PARK_LARGE_ARENA_THRESH) ? PARK_LARGE_ARENA_IDLE_NS : PARK_IDLE_NS;
+}
 
 typedef struct {
     bool valid;
@@ -1256,13 +1261,15 @@ bool pkg_stream_nca(const PkgSession *s, const TsConfig *cfg,
             g_park.version == s->title.version &&
             !strcmp(g_park.path, s->play_path) &&
             g_park.stream_start == meta->stream_abs_offset && g_park.stream_end == entry_end &&
-            armTicksToNs(t0 - g_park.last_tick) < PARK_IDLE_NS &&
+            armTicksToNs(t0 - g_park.last_tick) < park_idle_limit_ns() &&
             body_ra >= g_park.nca_off && g_park.http_pos <= entry_end;
         g_park.valid = false;
         if (reused_park) {
             resume_http_pos = g_park.http_pos;
             start_nca_off = g_park.nca_off;
-        } else if (!ncz_begin(meta->total_size - 0x4000)) {
+        } else if (!ncz_begin(meta->total_size - 0x4000, meta->window_size)) {
+            ncz_release();
+            pkg_prog_reset();
             return false;
         }
         sc.cur_nca_off = start_nca_off;
@@ -1354,8 +1361,14 @@ bool pkg_stream_nca(const PkgSession *s, const TsConfig *cfg,
                               resume_http_pos + total_consumed > entry_end);
         // Park decoder across Range retries when interrupted by either downstream
         // socket/lo-watchdog disconnect (sc.tx_err) OR upstream HTTP/TLS drop (!rx_args.http_ok).
-        if (cfg->use_park && (sc.tx_err || !rx_args.http_ok) && !sc.zstd_err &&
-            !completed_eof && (resume_http_pos + total_consumed) <= entry_end) {
+        // Never park a >16 MiB memlet arena on downstream cancel/disconnect so Pool_Applet
+        // returns immediately for Album and other HOS applets.
+        bool large_arena = ncz_arena_bytes() > PARK_LARGE_ARENA_THRESH;
+        bool allow_park = cfg->use_park && !sc.zstd_err && !completed_eof &&
+                          (resume_http_pos + total_consumed) <= entry_end &&
+                          (large_arena ? (!sc.tx_err && !rx_args.http_ok)
+                                       : (sc.tx_err || !rx_args.http_ok));
+        if (allow_park) {
             g_park.valid = true;
             snprintf(g_park.title_id, sizeof(g_park.title_id), "%s", s->title.title_id);
             snprintf(g_park.cid, sizeof(g_park.cid), "%s", meta->entry->cid);
@@ -1370,6 +1383,8 @@ bool pkg_stream_nca(const PkgSession *s, const TsConfig *cfg,
                     g_park.cid, (unsigned long long)g_park.nca_off,
                     (unsigned long long)g_park.http_pos,
                     (int)sc.tx_err, (int)rx_args.http_ok);
+        } else {
+            ncz_release();
         }
         pkg_prog_reset();
         return sc.finished && !sc.zstd_err && !sc.tx_err;
@@ -1379,6 +1394,10 @@ bool pkg_stream_nca(const PkgSession *s, const TsConfig *cfg,
     uint64_t blk_abs = meta->stream_abs_offset;
     uint64_t nca_off = 0x4000;
     g_park.valid = false;
+    if (!ncz_begin_blocks((size_t)meta->block_size)) {
+        ncz_release();
+        return false;
+    }
     bool ok = true;
     for (uint32_t i = 0; i < meta->block_count; i++) {
         uint32_t csz = meta->block_sizes[i];
@@ -1406,5 +1425,21 @@ bool pkg_stream_nca(const PkgSession *s, const TsConfig *cfg,
         nca_off += usz;
         if (nca_off > range_end) break;
     }
+    ncz_release();
     return ok;
+}
+
+void pkg_stream_maybe_reap_park(void) {
+    if (g_park.valid && armTicksToNs(armGetSystemTick() - g_park.last_tick) >= park_idle_limit_ns()) {
+        sys_log("[pkg-park] expired cid=%s\n", g_park.cid);
+        g_park.valid = false;
+        ncz_release();
+    } else if (!g_park.valid && ncz_arena_bytes() > 0) {
+        ncz_release();
+    }
+}
+
+void pkg_stream_invalidate_park(void) {
+    g_park.valid = false;
+    ncz_release();
 }

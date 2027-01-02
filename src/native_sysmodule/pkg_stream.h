@@ -67,6 +67,7 @@ typedef struct {
     uint64_t block_size;
     uint32_t block_count;
     uint32_t *block_sizes;
+    uint64_t window_size;
 } PkgNcaMeta;
 
 typedef bool (*PkgWriteFn)(const uint8_t *data, size_t len, void *ctx);
@@ -87,6 +88,8 @@ typedef struct {
 } PkgStreamProgress;
 
 void pkg_stream_get_progress(PkgStreamProgress *out);
+void pkg_stream_maybe_reap_park(void);
+void pkg_stream_invalidate_park(void);
 
 bool pkg_session_open(PkgSession *s, const TsConfig *cfg, const TsTitleEntry *entry);
 void pkg_session_close(PkgSession *s);
