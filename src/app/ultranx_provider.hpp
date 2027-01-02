@@ -1,12 +1,24 @@
 #pragma once
 
 #include "debrid_provider.hpp"
+#include "download_manager.hpp"
 #include "ultranx_client.hpp"
 
 #include <string>
 #include <vector>
 
 namespace pipensx {
+
+enum class UltraNxFileRole {
+    Base,
+    Update,
+    Dlc,
+    ModMsp,
+    ModPatchPackage,
+    ModPlainDownload,
+};
+
+UltraNxFileRole classifyUltraNxFile(const DebridFile& file);
 
 // Build the deterministic DebridFile list for a notUltraNX game.
 // Exposed so UI file pickers and UltraNxProvider share identical file ordering
@@ -21,6 +33,26 @@ std::vector<DebridFile> buildUltraNxFiles(const UltraNxGameFiles& game,
 std::vector<uint8_t> buildUltraNxDefaultActions(
     const std::vector<DebridFile>& files, uint8_t selectedAction,
     uint8_t skipAction = 0);
+
+// Initial selection for UltraNxFilePickerActivity:
+// - gameInstalled == true: all OFF (focus stays on picking mods/DLC).
+// - gameInstalled == false: Base + Update ON; DLC and Mods OFF.
+std::vector<bool> buildUltraNxPickerInitialSelection(
+    const std::vector<DebridFile>& files, bool gameInstalled);
+
+// Toggle a row in UltraNxFilePickerActivity with mutual exclusion between
+// the main Update package and alternate mod patch packages (e.g. Skyrim
+// `[FOR FIXES MOD][v262144].nsz` vs main `v327680` update).
+void toggleUltraNxPickerRow(const std::vector<DebridFile>& files,
+                            std::vector<bool>& selected, size_t row);
+
+// Convert picker booleans into per-file FileAction flags and effective
+// TransferMode. Non-package, non-.msp files inside mods (e.g. .zip, .txt, .pdf)
+// always receive FileAction::Download rather than FileAction::Install.
+std::vector<uint8_t> buildUltraNxSelectionActions(
+    const std::vector<DebridFile>& files, const std::vector<bool>& selected,
+    TransferMode requestedMode, TransferMode& effectiveModeOut,
+    uint32_t& packageCountOut);
 
 class UltraNxProvider final : public DebridProvider {
 public:

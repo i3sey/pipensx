@@ -4565,6 +4565,82 @@ int main() {
     testEtagHeaderParsing();
     testJsDelivrAuxiliaryFallback();
     testTrackerCancellation();
+    {
+        // Synthetic UltraNX entries & torrent modpack exclusion.
+        CatalogEntry skyrimGame;
+        skyrimGame.infoHash = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        skyrimGame.title = "The Elder Scrolls V: Skyrim [NSZ]";
+        skyrimGame.titleId = "01000A10041EA000";
+        skyrimGame.packageType = "nsz";
+
+        CatalogEntry skyrimModpack;
+        skyrimModpack.infoHash = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+        skyrimModpack.title = "Моды для The Elder Scrolls V: Skyrim [RUS/ENG]";
+        skyrimModpack.titleId = "01000A10041EA000";
+        skyrimModpack.packageType = "nsz";
+
+        pipensx::UltraNxGameFiles unxSkyrim;
+        unxSkyrim.titleId = "01000A10041EA000";
+        unxSkyrim.name = "The Elder Scrolls V: Skyrim";
+        unxSkyrim.hasBase = true;
+        unxSkyrim.baseSize = 1000;
+        unxSkyrim.baseExtension = "nsz";
+
+        pipensx::UltraNxGameFiles unxOnly;
+        unxOnly.titleId = "0100F98025BC0000";
+        unxOnly.name = "UltraNX Exclusive Title";
+        unxOnly.hasBase = true;
+        unxOnly.baseSize = 2000;
+        unxOnly.baseExtension = "nsz";
+        unxOnly.releaseDate = 20261015u;
+
+        CatalogBrowseRequest req;
+        req.catalog = std::make_shared<std::vector<CatalogEntry>>(
+            std::vector<CatalogEntry>{skyrimGame, skyrimModpack});
+        req.section = CatalogSection::Games;
+        req.ultraNxTitleIds = {"01000A10041EA000", "0100F98025BC0000"};
+        req.ultraNxGames = {unxSkyrim, unxOnly};
+        req.ultraNxBadge = "notUltraNX";
+        req.ultraNxOnly = false;
+
+        CatalogBrowseResult res;
+        assert(buildCatalogBrowse(req, res));
+        assert(res.sourceCatalog == req.catalog);
+        assert(res.catalog != req.catalog);
+        assert(res.count == 3);
+        bool sawGame = false, sawModpack = false, sawSynthetic = false;
+        for (size_t i = 0; i < res.count; ++i) {
+            const CatalogEntry& e = (*res.catalog)[static_cast<size_t>(res.indices[i])];
+            if (e.infoHash == skyrimGame.infoHash) {
+                sawGame = true;
+                assert(res.ultraNx[i] == 1);
+                assert(res.badges[i] == "notUltraNX");
+            } else if (e.infoHash == skyrimModpack.infoHash) {
+                sawModpack = true;
+                assert(res.ultraNx[i] == 0);
+                assert(res.badges[i].empty());
+            } else if (e.isUltraNxSynthetic()) {
+                sawSynthetic = true;
+                assert(e.titleId == "0100F98025BC0000");
+                assert(e.infoHash == pipensx::ultraNxSyntheticInfoHash("0100F98025BC0000"));
+                assert(e.year == "2026-10-15");
+                assert(res.ultraNx[i] == 1);
+                assert(res.badges[i] == "notUltraNX");
+            }
+        }
+        assert(sawGame && sawModpack && sawSynthetic);
+
+        // With ultraNxOnly == true: modpack excluded, game + synthetic kept with badge.
+        req.ultraNxOnly = true;
+        CatalogBrowseResult filtered;
+        assert(buildCatalogBrowse(req, filtered));
+        assert(filtered.sourceCatalog == req.catalog);
+        assert(filtered.count == 2);
+        for (size_t i = 0; i < filtered.count; ++i) {
+            assert(filtered.ultraNx[i] == 1);
+            assert(filtered.badges[i] == "notUltraNX");
+        }
+    }
     runLiveResolutionIfRequested();
     dht_engine_shutdown();
     std::puts("catalog tests passed");

@@ -1462,7 +1462,8 @@ int main(int argc, char** argv) {
                 }
                 if (ok && needUltraNxLoad) {
                     std::string loadErr;
-                    if (!ultraNxIndex.load(loadErr)) {
+                    if (!ultraNxIndex.load(loadErr) ||
+                        ultraNxIndex.needsRefresh()) {
                         runOnUiThread([&] {
                             pipensx::ui::refreshUltraNxIndexAsync(
                                 &settings, &ultraNxIndex);

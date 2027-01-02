@@ -38,6 +38,7 @@ extern "C" {
 #include <sys/stat.h>
 #include <thread>
 #include <unistd.h>
+#include <unordered_map>
 
 namespace pipensx {
 
@@ -1192,6 +1193,7 @@ struct RunContext {
     bool filesSelected = false;
     bool selectionReplacementCreated = false;
     bool groupedDownload = false;
+    std::unordered_map<std::string, std::string> mspWrittenPaths;
     std::string resolvedSourceUrl;
     bool retryableFetchFailure = false;
     bool localSource = false;
@@ -3087,6 +3089,28 @@ Step installMspPackage(RunContext& ctx, size_t kthSelected,
     p.packagesInstalled = ctx.packagesInstalled;
     ctx.emit(p);
 
+    MspInspectResult inspected;
+    if (inspectMspFile(localPath, inspected)) {
+        for (const auto& entry : inspected.entries) {
+            auto prev = ctx.mspWrittenPaths.find(entry.destinationRelative);
+            if (prev != ctx.mspWrittenPaths.end()) {
+                log_msg("[msp] conflict: '%s' overwrites '%s' (previously installed by '%s')\n",
+                        file.path.c_str(), entry.destinationRelative.c_str(),
+                        prev->second.c_str());
+            } else {
+                std::string destPath = sdRoot;
+                while (!destPath.empty() && destPath.back() == '/')
+                    destPath.pop_back();
+                destPath += "/" + entry.destinationRelative;
+                struct stat st{};
+                if (stat(destPath.c_str(), &st) == 0) {
+                    log_msg("[msp] overwrite: '%s' replaces existing '%s'\n",
+                            file.path.c_str(), destPath.c_str());
+                }
+            }
+        }
+    }
+
     MspInstallResult res;
     uint64_t extracted = 0;
     const bool ok = installMspFile(
@@ -3101,6 +3125,11 @@ Step installMspPackage(RunContext& ctx, size_t kthSelected,
             return Step::Stopped;
         ctx.error = res.error.empty() ? "Failed to install .msp mod." : res.error;
         return Step::Failed;
+    }
+
+    if (inspected.ok) {
+        for (const auto& entry : inspected.entries)
+            ctx.mspWrittenPaths[entry.destinationRelative] = file.path;
     }
 
     unlink(localPath.c_str());

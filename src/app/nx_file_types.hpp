@@ -696,6 +696,8 @@ inline SwitchDetailedPathKind classifySwitchPathDetailed(const std::string& path
 }
 
 inline int packageInstallRank(const std::string& path) {
+    if (isMspModName(path))
+        return 3;
     if (!isPackageName(path))
         return 2;
     return pathLooksLikeUpdatePackage(path) ? 1 : 0;

@@ -106,21 +106,39 @@ std::vector<DebridFile> buildUltraNxFiles(const UltraNxGameFiles& game,
     return files;
 }
 
+UltraNxFileRole classifyUltraNxFile(const DebridFile& file) {
+    if (file.id == "base")
+        return UltraNxFileRole::Base;
+    if (file.id == "update")
+        return UltraNxFileRole::Update;
+    if (file.id.compare(0, 4, "mod-") == 0 || isMspModName(file.path)) {
+        if (isMspModName(file.path))
+            return UltraNxFileRole::ModMsp;
+        if (isPackageName(file.path))
+            return UltraNxFileRole::ModPatchPackage;
+        return UltraNxFileRole::ModPlainDownload;
+    }
+    return UltraNxFileRole::Dlc;
+}
+
 std::vector<uint8_t> buildUltraNxDefaultActions(
     const std::vector<DebridFile>& files, uint8_t selectedAction,
     uint8_t skipAction) {
     std::vector<uint8_t> actions(files.size(), skipAction);
     bool anySelected = false;
     for (size_t i = 0; i < files.size(); ++i) {
-        if (files[i].id == "base" || files[i].id == "update") {
+        const UltraNxFileRole role = classifyUltraNxFile(files[i]);
+        if (role == UltraNxFileRole::Base || role == UltraNxFileRole::Update) {
             actions[i] = selectedAction;
             anySelected = true;
         }
     }
     if (!anySelected) {
         for (size_t i = 0; i < files.size(); ++i) {
-            if (!isMspModName(files[i].path) &&
-                files[i].id.compare(0, 4, "mod-") != 0) {
+            const UltraNxFileRole role = classifyUltraNxFile(files[i]);
+            if (role != UltraNxFileRole::ModMsp &&
+                role != UltraNxFileRole::ModPatchPackage &&
+                role != UltraNxFileRole::ModPlainDownload) {
                 actions[i] = selectedAction;
                 anySelected = true;
             }
@@ -129,6 +147,79 @@ std::vector<uint8_t> buildUltraNxDefaultActions(
     if (!anySelected) {
         std::fill(actions.begin(), actions.end(), selectedAction);
     }
+    return actions;
+}
+
+std::vector<bool> buildUltraNxPickerInitialSelection(
+    const std::vector<DebridFile>& files, bool gameInstalled) {
+    std::vector<bool> selected(files.size(), false);
+    if (gameInstalled || files.empty())
+        return selected;
+    const std::vector<uint8_t> defaults =
+        buildUltraNxDefaultActions(files, 1, 0);
+    for (size_t i = 0; i < files.size(); ++i)
+        selected[i] = defaults[i] != 0;
+    return selected;
+}
+
+void toggleUltraNxPickerRow(const std::vector<DebridFile>& files,
+                            std::vector<bool>& selected, size_t row) {
+    if (row >= files.size() || row >= selected.size())
+        return;
+    const bool next = !selected[row];
+    selected[row] = next;
+    if (!next)
+        return;
+    const UltraNxFileRole role = classifyUltraNxFile(files[row]);
+    if (role == UltraNxFileRole::ModPatchPackage) {
+        for (size_t i = 0; i < files.size(); ++i) {
+            if (i == row)
+                continue;
+            const UltraNxFileRole other = classifyUltraNxFile(files[i]);
+            if (other == UltraNxFileRole::Update ||
+                other == UltraNxFileRole::ModPatchPackage) {
+                selected[i] = false;
+            }
+        }
+    } else if (role == UltraNxFileRole::Update) {
+        for (size_t i = 0; i < files.size(); ++i) {
+            if (i == row)
+                continue;
+            if (classifyUltraNxFile(files[i]) == UltraNxFileRole::ModPatchPackage)
+                selected[i] = false;
+        }
+    }
+}
+
+std::vector<uint8_t> buildUltraNxSelectionActions(
+    const std::vector<DebridFile>& files, const std::vector<bool>& selected,
+    TransferMode requestedMode, TransferMode& effectiveModeOut,
+    uint32_t& packageCountOut) {
+    std::vector<uint8_t> actions(
+        files.size(), static_cast<uint8_t>(FileAction::Skip));
+    packageCountOut = 0;
+    const size_t n = std::min(files.size(), selected.size());
+    if (requestedMode == TransferMode::DownloadOnly) {
+        for (size_t i = 0; i < n; ++i) {
+            if (selected[i])
+                actions[i] = static_cast<uint8_t>(FileAction::Download);
+        }
+        effectiveModeOut = TransferMode::DownloadOnly;
+        return actions;
+    }
+    for (size_t i = 0; i < n; ++i) {
+        if (!selected[i])
+            continue;
+        const UltraNxFileRole role = classifyUltraNxFile(files[i]);
+        if (role == UltraNxFileRole::ModPlainDownload) {
+            actions[i] = static_cast<uint8_t>(FileAction::Download);
+        } else {
+            actions[i] = static_cast<uint8_t>(FileAction::Install);
+            ++packageCountOut;
+        }
+    }
+    effectiveModeOut = packageCountOut > 0 ? TransferMode::StreamInstall
+                                           : TransferMode::DownloadOnly;
     return actions;
 }
 

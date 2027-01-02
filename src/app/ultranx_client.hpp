@@ -42,6 +42,8 @@ struct UltraNxGameFiles {
     bool hasMods = false;
     uint64_t modsSize = 0;
     std::vector<UltraNxModFile> mods;
+    uint64_t fullSize = 0;
+    uint32_t releaseDate = 0; // YYYYMMDD when provided by API
     std::string updatedAt;
 
     bool hasAnyDownloadable() const {
@@ -165,6 +167,8 @@ private:
 // refresh workers.
 class UltraNxIndexService {
 public:
+    static constexpr int kCacheVersion = 2;
+
     explicit UltraNxIndexService(std::string rootPath);
 
     bool load(std::string& error);
@@ -177,9 +181,11 @@ public:
     std::optional<UltraNxGameFiles> find(const std::string& titleId) const;
     std::string updateVersionDecimal(const std::string& titleId) const;
     std::unordered_set<std::string> titleIds() const;
+    std::vector<UltraNxGameFiles> snapshot() const;
 
     size_t count() const;
     uint64_t generation() const { return generation_.load(); }
+    bool needsRefresh() const { return needsRefresh_.load(); }
     int64_t lastUpdatedEpochSec() const;
     std::string cachePath() const;
 
@@ -188,7 +194,8 @@ public:
     static bool parseCache(
         const std::string& json,
         std::unordered_map<std::string, UltraNxGameFiles>& out,
-        std::string& error);
+        std::string& error,
+        int* cacheVersionOut = nullptr);
 
 private:
     bool saveCache(const std::string& json, std::string& error) const;
@@ -198,6 +205,7 @@ private:
     std::unordered_map<std::string, UltraNxGameFiles> index_;
     int64_t lastUpdatedEpochSec_ = 0;
     std::atomic<uint64_t> generation_{0};
+    std::atomic<bool> needsRefresh_{false};
 };
 
 } // namespace pipensx

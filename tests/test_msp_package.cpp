@@ -288,12 +288,99 @@ void testDebridTransferMspInstallAndDownloadOnly() {
     }
 }
 
+void testMspConflictAndRank() {
+    assert(packageInstallRank("Base [01000A10041EA000][v0].nsz") <
+           packageInstallRank("Update [01000A10041EA800][v327680].nsz"));
+    assert(packageInstallRank("Update [01000A10041EA800][v327680].nsz") <
+           packageInstallRank("Skyrim Fixes Part 1.msp"));
+
+    char tmpl[] = "/tmp/pipensx_msp_conflict_XXXXXX";
+    char* dir = mkdtemp(tmpl);
+    assert(dir != nullptr);
+    const std::string root(dir);
+    const std::vector<uint8_t> modA = buildSyntheticPfs0({
+        {"manifest", "titleid=01000A10041EA000\n"},
+        {"romfs.bin", "MOD_A"},
+    });
+    const std::vector<uint8_t> modB = buildSyntheticPfs0({
+        {"manifest", "titleid=01000A10041EA000\n"},
+        {"romfs.bin", "MOD_B"},
+    });
+
+    UltraNxTransport unxTransport = [&](const UltraNxHttpRequest& req,
+                                        UltraNxHttpResponse& resp,
+                                        std::string& /*err*/) {
+        if (req.url.find("/games/by_title_id/01000A10041EA000") !=
+            std::string::npos) {
+            resp.status = 200;
+            resp.body =
+                std::string(R"({"title_id":"01000A10041EA000","name":{"en":"Skyrim"},)") +
+                R"("files":{"has_base":false,"has_update":false,"dlcs":[])" +
+                R"(,"mods":[{"name":"ModA.msp","size":)" + std::to_string(modA.size()) +
+                R"(,"resource_id":"mod-1:a","extension":"msp"},)" +
+                R"({"name":"ModB.msp","size":)" + std::to_string(modB.size()) +
+                R"(,"resource_id":"mod-2:b","extension":"msp"}]}})";
+            return true;
+        }
+        if (req.url.find("mod-1%3Aa") != std::string::npos) {
+            resp.status = 302;
+            resp.location = "https://cdn.ultranx.ru/tmp/a.msp";
+            return true;
+        }
+        if (req.url.find("mod-2%3Ab") != std::string::npos) {
+            resp.status = 302;
+            resp.location = "https://cdn.ultranx.ru/tmp/b.msp";
+            return true;
+        }
+        resp.status = 404;
+        return true;
+    };
+
+    RangeFetcher fetcher = [&](const std::string& url, uint64_t offset,
+                               uint64_t end,
+                               const std::function<bool(const uint8_t*, size_t)>& sink,
+                               const std::function<bool()>&, std::string&) {
+        const auto& blob = url.find("a.msp") != std::string::npos ? modA : modB;
+        const uint64_t clampedEnd =
+            end == 0 ? blob.size() : std::min<uint64_t>(end, blob.size());
+        if (offset >= clampedEnd)
+            return true;
+        return sink(blob.data() + offset, static_cast<size_t>(clampedEnd - offset));
+    };
+
+    UltraNxProvider provider(UltraNxCredentials{"tok", "APP-1"}, unxTransport);
+    DebridTransfer transfer(provider, fetcher);
+    DebridTaskSpec spec;
+    spec.taskId = "task-msp-conflict";
+    spec.debridId = "01000A10041EA000";
+    spec.dataPath = root + "/dl";
+    spec.workingRoot = root + "/work";
+    spec.sdRoot = root + "/sd";
+    spec.mode = TransferMode::StreamInstall;
+    spec.fileSelection = {
+        static_cast<uint8_t>(FileAction::Install),
+        static_cast<uint8_t>(FileAction::Install),
+    };
+    std::string debridIdOut, err;
+    uint32_t committed = 0;
+    const DebridRunResult res = transfer.run(
+        spec, [] { return false; },
+        [&](const DebridProgress& p) { committed = p.packagesInstalled; },
+        debridIdOut, err);
+    assert(res == DebridRunResult::Finished);
+    assert(committed == 2);
+    assert(readTextFile(spec.sdRoot +
+                        "/atmosphere/contents/01000A10041EA000/romfs.bin") ==
+           "MOD_B");
+}
+
 } // namespace
 
 int main() {
     testManifestAndMapping();
     testInspectAndInstall();
     testDebridTransferMspInstallAndDownloadOnly();
+    testMspConflictAndRank();
     std::printf("test_msp_package: ok\n");
     return 0;
 }

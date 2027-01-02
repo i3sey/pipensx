@@ -3,6 +3,7 @@
 #include "catalog_service.hpp"
 #include "catalog_section.hpp"
 #include "game_metadata_service.hpp"
+#include "ultranx_client.hpp"
 
 #include <cstddef>
 #include <functional>
@@ -158,6 +159,7 @@ struct CatalogBrowseRequest {
     std::unordered_set<std::string> installedTitleIds;
     std::string installedBadge;
     std::unordered_set<std::string> ultraNxTitleIds;
+    std::vector<UltraNxGameFiles> ultraNxGames;
     std::string ultraNxBadge;
     std::string diffUpdateLabel = "+Update";
     std::string diffTextLabel = "Text";
@@ -168,6 +170,10 @@ struct CatalogBrowseRequest {
 
 struct CatalogBrowseResult {
     uint64_t generation = 0;
+    // Original source catalog snapshot from CatalogBrowseRequest::catalog
+    // (preserved even when synthetic notUltraNX entries are merged into
+    // `catalog`, so callers can match against CatalogService::sharedEntries()).
+    std::shared_ptr<const std::vector<CatalogEntry>> sourceCatalog;
     std::shared_ptr<const std::vector<CatalogEntry>> catalog;
     std::shared_ptr<const GameMetadataIndexSnapshot> metadata;
     std::vector<int> indices;
@@ -215,6 +221,11 @@ std::vector<size_t> patchCatalogInstalledBadge(
     CatalogBrowseResult& result, const std::string& infoHash,
     const std::unordered_set<std::string>& installedTitleIds,
     const std::string& badge);
+
+// Deterministic 40-hex lowercase task ID / synthetic catalog info_hash for a
+// notUltraNX Title ID. Prefixed with a fixed 24-hex namespace so it never
+// collides with SHA-1 torrent info-hashes.
+std::string ultraNxSyntheticInfoHash(const std::string& titleId);
 
 // Returns false when cancelled. The predicate is sampled throughout joins,
 // filtering, cancellable merge-sort passes, presentation and comparison.

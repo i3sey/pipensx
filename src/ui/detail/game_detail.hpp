@@ -150,6 +150,8 @@ public:
         (void)portInstall;
         const GameMetadata* found =
             metadata_->findByInfoHash(entry_.infoHash, entry_.titleId);
+        if (!found && entry_.isUltraNxSynthetic() && !entry_.titleId.empty())
+            found = metadata_->findArtworkByTitleId(entry_.titleId);
         presentation_ = resolveCatalogPresentation(entry_, found,
             catalogTextPreference(), brls::Application::getLocale());
         titleId_ = presentation_.titleId;
@@ -407,24 +409,53 @@ private:
         }
         left->addView(actions);
 
-        // BUG-090: Group collection action with the rest of the game actions
-        // under the poster, full width of the left action stack, above the SD
-        // storage meter.
+        // BUG-090 / BUG-118: Adaptive horizontal row under Select files | ★
+        // for Collections and notUltraNX Mods. When both are visible they split
+        // 127 + 6 + 127 with compact labels; when only one is visible it spans
+        // the full 260px; when neither is visible the entire row is GONE.
+        secondaryActionsRow_ = new brls::Box(brls::Axis::ROW);
+        secondaryActionsRow_->setWidth(kLeftColumnWidth);
+        secondaryActionsRow_->setHeight(38);
+        secondaryActionsRow_->setMarginTop(6);
+        secondaryActionsRow_->setShrink(0.0f);
+
         if (userCollections_ && !primaryCatalogTitleId(entry_).empty()) {
             collectionBtn_ = new brls::Button();
             collectionBtn_->setStyle(&brls::BUTTONSTYLE_DEFAULT);
             collectionBtn_->setFontSize(theme::kFontSmall);
+            collectionBtn_->setWidth(0);
+            collectionBtn_->setMinWidth(0);
+            collectionBtn_->setGrow(1.0f);
+            collectionBtn_->setShrink(1.0f);
             collectionBtn_->setHeight(38);
-            collectionBtn_->setMarginTop(6);
             collectionBtn_->setPadding(0, 12, 0, 12);
-            collectionBtn_->setShrink(0.0f);
             collectionBtn_->setText(tr("pipensx/collections/add_to_title"));
             collectionBtn_->registerClickAction([this](brls::View*) {
                 onAddToCollection();
                 return true;
             });
-            left->addView(collectionBtn_);
+            secondaryActionsRow_->addView(collectionBtn_);
         }
+
+        ultraNxModsBtn_ = new brls::Button();
+        ultraNxModsBtn_->setStyle(&brls::BUTTONSTYLE_DEFAULT);
+        ultraNxModsBtn_->setFontSize(theme::kFontSmall);
+        ultraNxModsBtn_->setWidth(0);
+        ultraNxModsBtn_->setMinWidth(0);
+        ultraNxModsBtn_->setGrow(1.0f);
+        ultraNxModsBtn_->setShrink(1.0f);
+        ultraNxModsBtn_->setHeight(38);
+        ultraNxModsBtn_->setPadding(0, 6, 0, 6);
+        ultraNxModsBtn_->setVisibility(brls::Visibility::GONE);
+        ultraNxModsBtn_->registerClickAction([this](brls::View*) {
+            onUltraNxMods();
+            return true;
+        });
+        secondaryActionsRow_->addView(ultraNxModsBtn_);
+
+        if (!collectionBtn_)
+            secondaryActionsRow_->setVisibility(brls::Visibility::GONE);
+        left->addView(secondaryActionsRow_);
 
         // The release size cannot predict the selected update or NSZ footprint.
         sizeMeter_ = new StorageMeter(true);
@@ -498,8 +529,10 @@ private:
                 // left to the normal walk, which reaches "show more" when the
                 // description has one; a dead end at a column's bottom is what
                 // anyone expects anyway.
-                image->setCustomNavigationRoute(
-                    brls::FocusDirection::UP, primary_);
+                image->setCustomNavigationRoute(brls::FocusDirection::UP,
+                                                primary_);
+                if (i == 0)
+                    firstScreenshot_ = image;
                 // O6: A opens the fullscreen pager at this shot.
                 image->registerClickAction(
                     [this, i](brls::View*) {
@@ -564,6 +597,7 @@ private:
         scroll->setMinWidth(0);
         scroll->setContentView(right);
         content->addView(scroll);
+        updateActionNavigationRoutes();
     }
 
     void showTopicQr() {
@@ -637,6 +671,7 @@ private:
         sourceBadgesRow_->addView(sourceChip_);
 
         right->addView(sourceBadgesRow_);
+
         refreshSourceBadges();
         if (installed_ && installed_->contains(titleId_) &&
             hasModsForTitle() && !titleId_.empty()) {
@@ -810,6 +845,7 @@ private:
                 }
                 return true;
             });
+            descriptionMoreBtn_ = more;
             right->addView(more);
         }
     }
@@ -1062,16 +1098,178 @@ private:
             return;
         const auto memberIds =
             userCollections_->collectionsContainingTitle(primaryId);
+        const bool compact =
+            ultraNxModsBtn_ &&
+            ultraNxModsBtn_->getVisibility() == brls::Visibility::VISIBLE;
         if (memberIds.empty()) {
             setTextIfChanged(collectionBtn_,
-                             tr("pipensx/collections/add_to_title"));
+                             tr(compact ? "pipensx/collections/add_to_short"
+                                        : "pipensx/collections/add_to_title"));
             collectionBtn_->setStyle(&brls::BUTTONSTYLE_DEFAULT);
         } else {
-            setTextIfChanged(
-                collectionBtn_,
-                tr("pipensx/collections/in_collections_count",
-                   memberIds.size()));
+            const std::string label =
+                compact
+                    ? (tr("pipensx/collections/add_to_short") + " (" +
+                       std::to_string(memberIds.size()) + ")")
+                    : tr("pipensx/collections/in_collections_count",
+                         memberIds.size());
+            setTextIfChanged(collectionBtn_, label);
             collectionBtn_->setStyle(&brls::BUTTONSTYLE_PRIMARY);
+        }
+    }
+
+    void refreshSecondaryActionRow() {
+        if (!secondaryActionsRow_)
+            return;
+        const bool showCollection = collectionBtn_ != nullptr;
+        const size_t modCount = ultraNxModCount();
+        const bool showMods = ultraNxModsBtn_ != nullptr && modCount > 0;
+        if (ultraNxModsBtn_) {
+            if (showMods) {
+                const std::string countStr =
+                    modCount > 99 ? "99+" : std::to_string(modCount);
+                setTextIfChanged(
+                    ultraNxModsBtn_,
+                    tr("pipensx/ultranx/mods_button_short", countStr));
+                setVisibilityIfChanged(ultraNxModsBtn_,
+                                       brls::Visibility::VISIBLE);
+            } else {
+                if (brls::Application::getCurrentFocus() == ultraNxModsBtn_) {
+                    brls::View* fallback =
+                        showCollection
+                            ? static_cast<brls::View*>(collectionBtn_)
+                            : static_cast<brls::View*>(primary_);
+                    if (fallback)
+                        brls::Application::giveFocus(fallback);
+                }
+                setVisibilityIfChanged(ultraNxModsBtn_,
+                                       brls::Visibility::GONE);
+            }
+        }
+        const int mode = (showCollection ? 1 : 0) | (showMods ? 2 : 0);
+        if (mode != lastSecondaryRowMode_) {
+            lastSecondaryRowMode_ = mode;
+            setVisibilityIfChanged(secondaryActionsRow_,
+                                   mode != 0 ? brls::Visibility::VISIBLE
+                                             : brls::Visibility::GONE);
+            const bool both = showCollection && showMods;
+            if (collectionBtn_)
+                collectionBtn_->setPadding(0, both ? 6 : 12, 0, both ? 6 : 12);
+            if (ultraNxModsBtn_) {
+                ultraNxModsBtn_->setPadding(0, both ? 6 : 12, 0, both ? 6 : 12);
+                ultraNxModsBtn_->setMarginLeft(both ? 6 : 0);
+            }
+            if (showCollection)
+                refreshCollectionButton();
+        }
+        updateActionNavigationRoutes();
+    }
+
+    void updateActionNavigationRoutes() {
+        if (!primary_ || !secondary_)
+            return;
+        const bool hasUninstall =
+            uninstallBtn_ &&
+            uninstallBtn_->getVisibility() == brls::Visibility::VISIBLE;
+        const bool hasFavorite = favorite_ != nullptr;
+        const bool hasCollection =
+            collectionBtn_ &&
+            collectionBtn_->getVisibility() == brls::Visibility::VISIBLE;
+        const bool hasMods =
+            ultraNxModsBtn_ &&
+            ultraNxModsBtn_->getVisibility() == brls::Visibility::VISIBLE;
+        brls::View* rightTarget =
+            firstScreenshot_
+                ? static_cast<brls::View*>(firstScreenshot_)
+                : static_cast<brls::View*>(descriptionMoreBtn_);
+
+        const int state = (hasUninstall ? 1 : 0) |
+                          (hasFavorite ? 2 : 0) |
+                          (hasCollection ? 4 : 0) |
+                          (hasMods ? 8 : 0) |
+                          (firstScreenshot_ ? 16 : 0) |
+                          (descriptionMoreBtn_ ? 32 : 0);
+        if (state == lastNavRouteState_)
+            return;
+        lastNavRouteState_ = state;
+
+        primary_->setCustomNavigationRoute(brls::FocusDirection::DOWN,
+                                           secondary_);
+        primary_->setCustomNavigationRoute(
+            brls::FocusDirection::RIGHT,
+            rightTarget ? rightTarget : static_cast<brls::View*>(primary_));
+
+        secondary_->setCustomNavigationRoute(
+            brls::FocusDirection::DOWN,
+            hasCollection
+                ? static_cast<brls::View*>(collectionBtn_)
+                : (hasMods ? static_cast<brls::View*>(ultraNxModsBtn_)
+                           : static_cast<brls::View*>(secondary_)));
+
+        if (favorite_) {
+            favorite_->setCustomNavigationRoute(
+                brls::FocusDirection::DOWN,
+                hasMods
+                    ? static_cast<brls::View*>(ultraNxModsBtn_)
+                    : (hasCollection
+                           ? static_cast<brls::View*>(collectionBtn_)
+                           : static_cast<brls::View*>(favorite_)));
+        }
+
+        if (uninstallBtn_) {
+            uninstallBtn_->setCustomNavigationRoute(
+                brls::FocusDirection::DOWN,
+                hasMods
+                    ? static_cast<brls::View*>(ultraNxModsBtn_)
+                    : (hasCollection
+                           ? static_cast<brls::View*>(collectionBtn_)
+                           : static_cast<brls::View*>(uninstallBtn_)));
+        }
+
+        if (collectionBtn_) {
+            collectionBtn_->setCustomNavigationRoute(
+                brls::FocusDirection::UP, secondary_);
+            collectionBtn_->setCustomNavigationRoute(
+                brls::FocusDirection::RIGHT,
+                hasMods
+                    ? static_cast<brls::View*>(ultraNxModsBtn_)
+                    : (rightTarget
+                           ? rightTarget
+                           : static_cast<brls::View*>(collectionBtn_)));
+        }
+
+        if (ultraNxModsBtn_) {
+            ultraNxModsBtn_->setCustomNavigationRoute(
+                brls::FocusDirection::LEFT,
+                hasCollection
+                    ? static_cast<brls::View*>(collectionBtn_)
+                    : static_cast<brls::View*>(ultraNxModsBtn_));
+            ultraNxModsBtn_->setCustomNavigationRoute(
+                brls::FocusDirection::UP,
+                hasFavorite
+                    ? static_cast<brls::View*>(favorite_)
+                    : (hasUninstall
+                           ? static_cast<brls::View*>(uninstallBtn_)
+                           : static_cast<brls::View*>(secondary_)));
+            ultraNxModsBtn_->setCustomNavigationRoute(
+                brls::FocusDirection::RIGHT,
+                rightTarget ? rightTarget
+                            : static_cast<brls::View*>(ultraNxModsBtn_));
+        }
+
+        if (firstScreenshot_) {
+            brls::View* leftTarget =
+                hasMods
+                    ? static_cast<brls::View*>(ultraNxModsBtn_)
+                    : (hasCollection
+                           ? static_cast<brls::View*>(collectionBtn_)
+                           : (hasFavorite
+                                  ? static_cast<brls::View*>(favorite_)
+                                  : (hasUninstall
+                                         ? static_cast<brls::View*>(uninstallBtn_)
+                                         : static_cast<brls::View*>(secondary_))));
+            firstScreenshot_->setCustomNavigationRoute(
+                brls::FocusDirection::LEFT, leftTarget);
         }
     }
 
@@ -1120,7 +1318,11 @@ private:
             receiptCacheValid_ = false;
         wasDeploying_ = deploying;
         if (task) {
+            if (uninstallBtn_ &&
+                brls::Application::getCurrentFocus() == uninstallBtn_)
+                brls::Application::giveFocus(primary_);
             setVisibilityIfChanged(uninstallBtn_, brls::Visibility::GONE);
+            updateActionNavigationRoutes();
             operationMessage_.clear();
             // O5: the button is the status surface — it stays vivid (enabled)
             // and shows a progress fill instead of greying out. Paused/Error
@@ -1166,7 +1368,11 @@ private:
                                  tr("pipensx/downloads/status_completed_saved"));
         } else {
             if (auto pending = currentPendingDebrid()) {
+                if (uninstallBtn_ &&
+                    brls::Application::getCurrentFocus() == uninstallBtn_)
+                    brls::Application::giveFocus(primary_);
                 setVisibilityIfChanged(uninstallBtn_, brls::Visibility::GONE);
+                updateActionNavigationRoutes();
                 const char* providerName =
                     debridProviderName(pending->provider);
                 if (pending->ready) {
@@ -1212,6 +1418,7 @@ private:
                 setVisibilityIfChanged(uninstallBtn_,
                                        showRemove ? brls::Visibility::VISIBLE
                                                   : brls::Visibility::GONE);
+                updateActionNavigationRoutes();
                 setButtonStateIfChanged(
                     uninstallBtn_,
                     uninstallInFlight_ ? brls::ButtonState::DISABLED
@@ -1299,6 +1506,7 @@ private:
                                (showUnx || showChip)
                                    ? brls::Visibility::VISIBLE
                                    : brls::Visibility::GONE);
+        refreshSecondaryActionRow();
     }
 
     std::string activeSourceSummaryHint() const {
@@ -1311,7 +1519,7 @@ private:
         ctx.forcePicker = false;
         ctx.hasTitleId = !titleId_.empty();
         ctx.isAutorun = entry_.isAutorun();
-        ctx.hasCatalogTorrent = !entry_.infoHash.empty();
+        ctx.hasCatalogTorrent = !entry_.infoHash.empty() && !entry_.isUltraNxSynthetic();
         ctx.ultraNxAvailableForTitle = ultraNxAvailable();
         ctx.ultraNxAuthenticated = ultraNxAuthenticated();
         const InstallSourcePlan plan = planInstallSources(ctx);
@@ -1488,6 +1696,51 @@ private:
         return settings_ && settings_->get().hasUltraNxAuth();
     }
 
+    size_t ultraNxModCount() const {
+        if (!ultraNxAvailable() || !ultraNxIndex_)
+            return 0;
+        auto found = ultraNxIndex_->find(titleId_);
+        return found ? found->mods.size() : 0;
+    }
+
+    bool nativeUltraNxBgAvailable() const {
+        return settings_ && nativeHosAvailable() &&
+               settings_->get().nativeBackgroundInstall &&
+               ultraNxAvailable() && ultraNxAuthenticated() &&
+               !entry_.isAutorun() && !titleId_.empty();
+    }
+
+    void onUltraNxMods() {
+        if (busy_ || !ultraNxAvailable() || !ultraNxIndex_)
+            return;
+        if (!ultraNxAuthenticated()) {
+            promptUltraNxSignIn();
+            return;
+        }
+        auto found = ultraNxIndex_->find(titleId_);
+        if (!found)
+            return;
+        ensureInstalledCache();
+        const bool isInstalled = cachedTitleHasBase_ && !cachedTitleArchived_;
+        const bool bgAvail = nativeUltraNxBgAvailable();
+        auto alive = alive_;
+        auto onQueued = [this, alive] {
+            if (!alive->load())
+                return;
+            refreshButtons();
+            if (onChange_)
+                onChange_();
+        };
+        auto onStartBg = [this, alive] {
+            if (alive->load())
+                startNativeUltraNxInstall();
+        };
+        brls::Application::pushActivity(new UltraNxFilePickerActivity(
+            titleId_, presentation_.title, *found, manager_,
+            std::move(onQueued), isInstalled, UltraNxPickerMode::ModsOnly,
+            bgAvail, std::move(onStartBg)));
+    }
+
     void startNativeUltraNxInstall(bool ignoreHosWarning = false) {
         if (busy_ || !settings_ || !ultraNxIndex_)
             return;
@@ -1633,9 +1886,18 @@ private:
                 brls::Application::notify(tr("pipensx/ultranx/sign_in_required"));
                 return;
             }
+            ensureInstalledCache();
+            const bool isInstalled = cachedTitleHasBase_ && !cachedTitleArchived_;
+            const bool bgAvail = nativeUltraNxBgAvailable();
+            auto alive = alive_;
+            auto onStartBg = [this, alive] {
+                if (alive->load())
+                    startNativeUltraNxInstall();
+            };
             brls::Application::pushActivity(new UltraNxFilePickerActivity(
                 titleId_, presentation_.title, *found, manager_,
-                std::move(onQueued)));
+                std::move(onQueued), isInstalled, UltraNxPickerMode::AllFiles,
+                bgAvail, std::move(onStartBg)));
         } else {
             enqueueUltraNxDefaultInstall(
                 titleId_, presentation_.title, *found, manager_, settings_,
@@ -1650,7 +1912,8 @@ private:
                !settings_->get().torrserverUrl.empty() &&
                !titleId_.empty() &&
                !entry_.isAutorun() &&
-               !entry_.infoHash.empty();
+               !entry_.infoHash.empty() &&
+               !entry_.isUltraNxSynthetic();
     }
 
     void startNativeBackgroundInstall(bool ignoreHosWarning = false) {
@@ -1812,7 +2075,7 @@ private:
         ctx.forcePicker = forcePicker;
         ctx.hasTitleId = !titleId_.empty();
         ctx.isAutorun = entry_.isAutorun();
-        ctx.hasCatalogTorrent = !entry_.infoHash.empty();
+        ctx.hasCatalogTorrent = !entry_.infoHash.empty() && !entry_.isUltraNxSynthetic();
         ctx.ultraNxAvailableForTitle = ultraNxAvailable();
         ctx.ultraNxAuthenticated = ultraNxAuthenticated();
 
@@ -3111,14 +3374,18 @@ private:
     brls::Button* secondary_ = nullptr;
     brls::Button* uninstallBtn_ = nullptr;
     brls::Button* favorite_ = nullptr;
+    brls::Box* secondaryActionsRow_ = nullptr;
     brls::Button* collectionBtn_ = nullptr;
     StorageMeter* sizeMeter_ = nullptr;
     brls::Label* statusLabel_ = nullptr;
     brls::Box* sourceBadgesRow_ = nullptr;
     brls::Box* ultraNxPill_ = nullptr;
     brls::Label* ultraNxPillLabel_ = nullptr;
+    brls::Button* ultraNxModsBtn_ = nullptr;
     brls::Box* sourceChip_ = nullptr;
     brls::Label* sourceChipLabel_ = nullptr;
+    AsyncRgbaImage* firstScreenshot_ = nullptr;
+    brls::Button* descriptionMoreBtn_ = nullptr;
     int storageTick_ = 0;
     bool storageQueryInFlight_ = false;
     bool storageRefreshPending_ = false;
@@ -3143,6 +3410,8 @@ private:
     int lastPrimaryState_ = -1;
     int lastSecondaryState_ = -1;
     int lastUninstallState_ = -1;
+    int lastSecondaryRowMode_ = -1;
+    int lastNavRouteState_ = -1;
     mutable uint64_t cachedInstalledGeneration_ = UINT64_MAX;
     mutable bool cachedTitleInstalled_ = false;
     mutable bool cachedTitleArchived_ = false;

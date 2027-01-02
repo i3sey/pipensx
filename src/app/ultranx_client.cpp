@@ -162,10 +162,17 @@ bool parseFilesObject(const Json& obj, const std::string& fallbackTitleId,
     if (!UltraNxClient::isValidTitleId(out.titleId))
         return false;
     out.name = pickLocalizedName(obj);
+    if (obj.contains("release_date") && obj["release_date"].is_number_unsigned()) {
+        const uint64_t rd = obj["release_date"].get<uint64_t>();
+        if (rd <= 99999999ull)
+            out.releaseDate = static_cast<uint32_t>(rd);
+    }
 
     if (!obj.contains("files") || !obj["files"].is_object())
         return true;
     const Json& f = obj["files"];
+    if (f.contains("full_size") && f["full_size"].is_number_unsigned())
+        out.fullSize = f["full_size"].get<uint64_t>();
     if (f.contains("has_base") && f["has_base"].is_boolean())
         out.hasBase = f["has_base"].get<bool>();
     if (f.contains("base_size") && f["base_size"].is_number_unsigned())
@@ -563,7 +570,7 @@ bool UltraNxClient::fetchIndexPage(
     UltraNxHttpRequest req;
     req.method = "GET";
     req.url = std::string(kBaseUrl) +
-              "/games/?fields=title_id,files&limit=" +
+              "/games/?fields=title_id,name,release_date,files&limit=" +
               std::to_string(limit) + "&offset=" + std::to_string(offset);
     if (creds_.hasAuth())
         req.authorization = creds_.authorizationHeader();
@@ -713,7 +720,7 @@ std::string UltraNxIndexService::cachePath() const {
 std::string UltraNxIndexService::serializeCache(
     const std::unordered_map<std::string, UltraNxGameFiles>& items) {
     Json root = Json::object();
-    root["version"] = 1;
+    root["version"] = kCacheVersion;
     Json games = Json::object();
     for (const auto& kv : items) {
         const UltraNxGameFiles& g = kv.second;
@@ -762,10 +769,16 @@ std::string UltraNxIndexService::serializeCache(
             }
             f["mods"] = std::move(mods);
         }
+        if (g.fullSize > 0)
+            f["full_size"] = g.fullSize;
         if (!g.updatedAt.empty())
             f["updated_at"] = g.updatedAt;
         Json entry = Json::object();
         entry["title_id"] = g.titleId;
+        if (!g.name.empty())
+            entry["name"] = g.name;
+        if (g.releaseDate > 0)
+            entry["release_date"] = g.releaseDate;
         entry["files"] = std::move(f);
         games[g.titleId] = std::move(entry);
     }
@@ -776,13 +789,20 @@ std::string UltraNxIndexService::serializeCache(
 bool UltraNxIndexService::parseCache(
     const std::string& json,
     std::unordered_map<std::string, UltraNxGameFiles>& out,
-    std::string& error) {
+    std::string& error,
+    int* cacheVersionOut) {
     out.clear();
+    if (cacheVersionOut)
+        *cacheVersionOut = 1;
     Json root = Json::parse(json, nullptr, false);
     if (root.is_discarded() || !root.is_object() ||
         !root.contains("games") || !root["games"].is_object()) {
         error = "Invalid notUltraNX index cache.";
         return false;
+    }
+    if (cacheVersionOut && root.contains("version") &&
+        root["version"].is_number_integer()) {
+        *cacheVersionOut = root["version"].get<int>();
     }
     const Json& games = root["games"];
     for (auto it = games.begin(); it != games.end(); ++it) {
@@ -842,13 +862,15 @@ bool UltraNxIndexService::load(std::string& error) {
     std::ostringstream ss;
     ss << ifs.rdbuf();
     std::unordered_map<std::string, UltraNxGameFiles> parsed;
-    if (!parseCache(ss.str(), parsed, error))
+    int cacheVersion = 1;
+    if (!parseCache(ss.str(), parsed, error, &cacheVersion))
         return false;
     {
         std::lock_guard<std::mutex> lock(mutex_);
         index_ = std::move(parsed);
         lastUpdatedEpochSec_ = static_cast<int64_t>(st.st_mtime);
     }
+    needsRefresh_.store(cacheVersion < kCacheVersion);
     generation_.fetch_add(1);
     return true;
 }
@@ -870,6 +892,7 @@ bool UltraNxIndexService::refresh(UltraNxClient& client, std::string& error,
         index_ = std::move(fetched);
         lastUpdatedEpochSec_ = nowSec;
     }
+    needsRefresh_.store(false);
     generation_.fetch_add(1);
     log_msg("[ultranx] index refreshed: %zu games\n", count());
     return true;
@@ -881,6 +904,7 @@ void UltraNxIndexService::clear() {
         index_.clear();
         lastUpdatedEpochSec_ = 0;
     }
+    needsRefresh_.store(false);
     generation_.fetch_add(1);
 }
 
@@ -918,6 +942,15 @@ std::unordered_set<std::string> UltraNxIndexService::titleIds() const {
     out.reserve(index_.size());
     for (const auto& kv : index_)
         out.insert(kv.first);
+    return out;
+}
+
+std::vector<UltraNxGameFiles> UltraNxIndexService::snapshot() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    std::vector<UltraNxGameFiles> out;
+    out.reserve(index_.size());
+    for (const auto& kv : index_)
+        out.push_back(kv.second);
     return out;
 }
 

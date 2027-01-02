@@ -161,7 +161,6 @@ private:
         info.installed = row < result_->installed.size() && result_->installed[row] != 0;
         info.ultraNx = settings_ &&
                        settings_->get().ultraNxEnabled &&
-                       !settings_->get().catalogUltraNxOnly &&
                        row < result_->ultraNx.size() && result_->ultraNx[row] != 0;
         return info;
     }
@@ -696,14 +695,36 @@ private:
             brls::async([this, alive, index] {
                 std::string loadErr;
                 const bool loaded = index->load(loadErr) && index->count() > 0;
-                brls::sync([this, alive, loaded] {
+                const bool needUpgrade = loaded && index->needsRefresh();
+                brls::sync([this, alive, loaded, needUpgrade] {
                     if (!alive->load())
                         return;
                     ultraNxLoadInFlight_ = false;
                     if (loaded)
                         rebuildEntries(true);
+                    if (needUpgrade && !ultraNxUpgradeRefreshStarted_) {
+                        ultraNxUpgradeRefreshStarted_ = true;
+                        refreshUltraNxIndexAsync(
+                            settings_, ultraNxIndex_, alive_,
+                            [this, alive](bool ok, const std::string&) {
+                                if (alive->load() && ok)
+                                    rebuildEntries(true);
+                            });
+                    }
                 });
             });
+        } else if (settingsUltraNxEnabled && ultraNxIndex_ &&
+                   ultraNxIndex_->count() > 0 &&
+                   ultraNxIndex_->needsRefresh() &&
+                   !ultraNxUpgradeRefreshStarted_) {
+            ultraNxUpgradeRefreshStarted_ = true;
+            auto alive = alive_;
+            refreshUltraNxIndexAsync(
+                settings_, ultraNxIndex_, alive_,
+                [this, alive](bool ok, const std::string&) {
+                    if (alive->load() && ok)
+                        rebuildEntries(true);
+                });
         }
         const bool unxActive = settingsUltraNxEnabled &&
                                ultraNxIndex_ && ultraNxIndex_->count() > 0 &&
@@ -713,8 +734,9 @@ private:
             (unxActive && ultraNxOnly_);
         if (unxActive) {
             job.request.ultraNxTitleIds = ultraNxIndex_->titleIds();
-            job.request.ultraNxBadge = settingsUltraNxOnly
-                ? std::string() : tr("pipensx/ultranx/badge");
+            if (job.request.catalog && !job.request.catalog->empty())
+                job.request.ultraNxGames = ultraNxIndex_->snapshot();
+            job.request.ultraNxBadge = tr("pipensx/ultranx/badge");
             observedUltraNxGeneration_ = ultraNxIndex_->generation();
         } else {
             observedUltraNxGeneration_ =
@@ -976,7 +998,9 @@ private:
             recycler_->setContentOffsetY(restoredOffset, false);
         }
 
-        if (applyingCatalog_ && result->catalog == catalog_->sharedEntries()) {
+        if (applyingCatalog_ &&
+            (result->sourceCatalog == catalog_->sharedEntries() ||
+             result->catalog == catalog_->sharedEntries())) {
             applyingCatalog_ = false;
             setRefreshInFlight(refreshInFlight_);
         }
@@ -2518,6 +2542,7 @@ private:
     bool observedUltraNxEnabled_ = false;
     bool observedCatalogUltraNxOnly_ = false;
     bool ultraNxLoadInFlight_ = false;
+    bool ultraNxUpgradeRefreshStarted_ = false;
     uint64_t observedPendingDebridGeneration_ = 0;
     std::shared_ptr<const std::vector<CatalogEntry>> observedCatalog_;
     uint64_t observedMetadataGeneration_ = 0;

@@ -33,6 +33,16 @@ inline bool isPortTitle(const std::string& titleLower) {
     return false;
 }
 
+inline bool catalogTitleIsTorrentModpack(const std::string& titleFolded) {
+    if (titleFolded.rfind("моды для ", 0) == 0 ||
+        titleFolded.rfind("мод для ", 0) == 0 ||
+        titleFolded.rfind("mods for ", 0) == 0)
+        return true;
+    return titleFolded.find("модпак") != std::string::npos ||
+           titleFolded.find("modpack") != std::string::npos ||
+           titleFolded.find("[mod]") != std::string::npos;
+}
+
 // Shared by the native catalog and the remote companion.
 inline bool catalogTitleIsGame(std::string title, const std::string& titleId,
                                const std::string& metadataTitleId = {},

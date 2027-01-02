@@ -4,6 +4,7 @@
 #include <cassert>
 #include <cstdio>
 #include <cstdlib>
+#include <fstream>
 #include <string>
 #include <unistd.h>
 #include <vector>
@@ -271,11 +272,13 @@ void testIndexCacheRoundTrip() {
             resp.body = R"({"amount":1})";
             return true;
         }
-        if (req.url.find("/games/?fields=title_id,files") != std::string::npos) {
+        if (req.url.find("/games/?fields=title_id,name,release_date,files") != std::string::npos) {
             resp.status = 200;
             resp.body = R"({
                 "0100F98025BC0000": {
                     "title_id": "0100F98025BC0000",
+                    "name": {"en": "Test UltraNX Game"},
+                    "release_date": 20261015,
                     "files": {
                         "has_base": true,
                         "base_size": 1000,
@@ -284,6 +287,7 @@ void testIndexCacheRoundTrip() {
                         "update_size": 200,
                         "update_version": "v262144",
                         "update_extension": "nsz",
+                        "full_size": 1200,
                         "dlcs": []
                     }
                 }
@@ -298,17 +302,107 @@ void testIndexCacheRoundTrip() {
     UltraNxIndexService idx(root);
     std::string err;
     assert(idx.refresh(client, err));
+    assert(!idx.needsRefresh());
     assert(idx.count() == 1);
     assert(idx.hasTitle("0100f98025bc0000"));
     assert(idx.updateVersionDecimal("0100F98025BC0000") == "262144");
+    auto snap = idx.snapshot();
+    assert(snap.size() == 1);
+    assert(snap[0].name == "Test UltraNX Game");
+    assert(snap[0].releaseDate == 20261015u);
+    assert(snap[0].fullSize == 1200u);
 
     UltraNxIndexService reloaded(root);
     assert(reloaded.load(err));
+    assert(!reloaded.needsRefresh());
     assert(reloaded.count() == 1);
     assert(reloaded.updateVersionDecimal("0100F98025BC0000") == "262144");
+    auto reloadedGame = reloaded.find("0100F98025BC0000");
+    assert(reloadedGame.has_value());
+    assert(reloadedGame->name == "Test UltraNX Game");
+    assert(reloadedGame->releaseDate == 20261015u);
+    assert(reloadedGame->fullSize == 1200u);
+
+    // Loading a v1 cache must succeed and flag needsRefresh() == true.
+    {
+        std::ofstream ofs(reloaded.cachePath(), std::ios::binary | std::ios::trunc);
+        ofs << R"({"version":1,"games":{"0100F98025BC0000":{"title_id":"0100F98025BC0000","files":{"has_base":true,"base_size":1000,"base_extension":"nsz"}}}})";
+    }
+    UltraNxIndexService legacy(root);
+    assert(legacy.load(err));
+    assert(legacy.needsRefresh());
+    assert(legacy.count() == 1);
 
     reloaded.clear();
     assert(reloaded.count() == 0);
+    assert(!reloaded.needsRefresh());
+}
+
+void testModClassificationAndPatchMutualExclusion() {
+    UltraNxGameFiles skyrim;
+    skyrim.titleId = "01000A10041EA000";
+    skyrim.name = "The Elder Scrolls V: Skyrim";
+    skyrim.hasBase = true;
+    skyrim.baseSize = 9000;
+    skyrim.baseExtension = "nsz";
+    skyrim.hasUpdate = true;
+    skyrim.updateSize = 6000;
+    skyrim.updateVersion = "v327680";
+    skyrim.updateExtension = "nsz";
+    skyrim.dlcs.push_back({"Skyrim [DLC][01000A10041EB009][v65536].nsz", 100, "dlc-1", "nsz"});
+    skyrim.mods.push_back({"Better Graphics.msp", 50, "mod-1", "msp"});
+    skyrim.mods.push_back({"Skyrim Fixes Part 1.msp", 400, "mod-2", "msp"});
+    skyrim.mods.push_back({"The Elder Scrolls V Skyrim [FOR FIXES MOD][01000A10041EA800][v262144].nsz", 5000, "mod-3", "nsz"});
+    skyrim.mods.push_back({"readme_notes.zip", 10, "mod-4", "zip"});
+
+    const auto files = buildUltraNxFiles(skyrim);
+    assert(files.size() == 7);
+    assert(classifyUltraNxFile(files[0]) == UltraNxFileRole::Base);
+    assert(classifyUltraNxFile(files[1]) == UltraNxFileRole::Update);
+    assert(classifyUltraNxFile(files[2]) == UltraNxFileRole::Dlc);
+    assert(classifyUltraNxFile(files[3]) == UltraNxFileRole::ModMsp);
+    assert(classifyUltraNxFile(files[4]) == UltraNxFileRole::ModMsp);
+    assert(classifyUltraNxFile(files[5]) == UltraNxFileRole::ModPatchPackage);
+    assert(classifyUltraNxFile(files[6]) == UltraNxFileRole::ModPlainDownload);
+
+    // Not installed: base + update ON, DLC + mods OFF.
+    auto sel = buildUltraNxPickerInitialSelection(files, /*gameInstalled=*/false);
+    assert(sel.size() == 7);
+    assert(sel[0] && sel[1] && !sel[2] && !sel[3] && !sel[4] && !sel[5] && !sel[6]);
+
+    // Turning ON Skyrim mod patch .nsz turns OFF main update v327680.
+    toggleUltraNxPickerRow(files, sel, 5);
+    assert(sel[5]);
+    assert(!sel[1]);
+
+    // Turning ON main update turns OFF mod patch .nsz.
+    toggleUltraNxPickerRow(files, sel, 1);
+    assert(sel[1]);
+    assert(!sel[5]);
+
+    // Installed: all OFF initially.
+    auto instSel = buildUltraNxPickerInitialSelection(files, /*gameInstalled=*/true);
+    for (bool b : instSel)
+        assert(!b);
+
+    // Plain download (.zip) alone yields DownloadOnly with 0 packages.
+    instSel[6] = true;
+    TransferMode effective = TransferMode::StreamInstall;
+    uint32_t pkgCount = 99;
+    auto actions = buildUltraNxSelectionActions(
+        files, instSel, TransferMode::StreamInstall, effective, pkgCount);
+    assert(effective == TransferMode::DownloadOnly);
+    assert(pkgCount == 0);
+    assert(actions[6] == static_cast<uint8_t>(FileAction::Download));
+
+    // Selecting .msp + .zip gives Install for .msp and Download for .zip.
+    instSel[3] = true;
+    actions = buildUltraNxSelectionActions(
+        files, instSel, TransferMode::StreamInstall, effective, pkgCount);
+    assert(effective == TransferMode::StreamInstall);
+    assert(pkgCount == 1);
+    assert(actions[3] == static_cast<uint8_t>(FileAction::Install));
+    assert(actions[6] == static_cast<uint8_t>(FileAction::Download));
 }
 
 } // namespace
@@ -317,6 +411,7 @@ int main() {
     testHelpersAndParsers();
     testPairAndAuthInvalidClear();
     testIndexCacheRoundTrip();
+    testModClassificationAndPatchMutualExclusion();
     std::printf("test_ultranx_client: ok\n");
     return 0;
 }

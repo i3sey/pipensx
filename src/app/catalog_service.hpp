@@ -111,6 +111,10 @@ struct CatalogEntry {
         return type == "autorun" || autorun.has_value();
     }
 
+    bool isUltraNxSynthetic() const {
+        return type == "ultranx";
+    }
+
     bool isHiddenByDefault() const {
         return health == CatalogHealth::Dead ||
                health == CatalogHealth::Replaced ||

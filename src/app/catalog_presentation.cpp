@@ -1059,12 +1059,27 @@ bool catalogEntryMatchesSearch(const CatalogEntry& entry,
     return catalogEntrySearchRank(entry, metadata, needleFolded) >= 0;
 }
 
+std::string ultraNxSyntheticInfoHash(const std::string& titleId) {
+    std::string norm;
+    norm.reserve(16);
+    for (unsigned char c : titleId) {
+        if (std::isxdigit(c))
+            norm.push_back(static_cast<char>(std::tolower(c)));
+    }
+    if (norm.size() < 16)
+        norm.insert(0, 16 - norm.size(), '0');
+    else if (norm.size() > 16)
+        norm.resize(16);
+    return "000000000000000000000001" + norm;
+}
+
 bool buildCatalogBrowse(const CatalogBrowseRequest& request,
                         CatalogBrowseResult& result,
                         const std::function<bool()>& cancelled) {
     auto isCancelled = [&] { return cancelled && cancelled(); };
     result = {};
     result.generation = request.generation;
+    result.sourceCatalog = request.catalog;
     result.catalog = request.catalog
         ? request.catalog
         : std::make_shared<const std::vector<CatalogEntry>>();
@@ -1072,6 +1087,93 @@ bool buildCatalogBrowse(const CatalogBrowseRequest& request,
         ? request.metadata
         : std::make_shared<const GameMetadataIndexSnapshot>();
     result.selectedHashes = request.selectedHashes;
+    auto lookupMeta = [&](const CatalogEntry& e) -> const GameMetadata* {
+        if (const GameMetadata* m =
+                result.metadata->findByInfoHash(e.infoHash, e.titleId))
+            return m;
+        if (e.isUltraNxSynthetic() && !e.titleId.empty())
+            return result.metadata->findArtworkByTitleId(e.titleId);
+        return nullptr;
+    };
+    if (request.section == CatalogSection::Games &&
+        !request.ultraNxGames.empty()) {
+        std::unordered_set<std::string> coveredTitleIds;
+        coveredTitleIds.reserve(result.catalog->size());
+        for (size_t i = 0; i < result.catalog->size(); ++i) {
+            if ((i & 127u) == 0 && isCancelled())
+                return false;
+            const CatalogEntry& e = (*result.catalog)[i];
+            if (e.isHiddenByDefault() || e.isAutorun())
+                continue;
+            if (!e.isUltraNxSynthetic() &&
+                catalogTitleIsTorrentModpack(catalogFoldForSearch(e.title)))
+                continue;
+            const GameMetadata* m = lookupMeta(e);
+            const std::string tid = upperAscii(
+                !e.titleId.empty() ? e.titleId
+                                   : (m ? m->titleId : std::string()));
+            if (!tid.empty())
+                coveredTitleIds.insert(tid);
+            for (const CatalogTitle& t : e.titles) {
+                const std::string ct = upperAscii(t.titleId);
+                if (!ct.empty())
+                    coveredTitleIds.insert(ct);
+            }
+        }
+        std::vector<CatalogEntry> synthetic;
+        for (const UltraNxGameFiles& g : request.ultraNxGames) {
+            if (!g.hasAnyDownloadable())
+                continue;
+            const std::string tid = upperAscii(g.titleId);
+            if (tid.size() != 16 || coveredTitleIds.count(tid) != 0)
+                continue;
+            coveredTitleIds.insert(tid);
+            CatalogEntry e;
+            e.type = "ultranx";
+            e.titleId = tid;
+            e.infoHash = ultraNxSyntheticInfoHash(tid);
+            e.title = !g.name.empty() ? g.name : tid;
+            e.size = (g.baseSize + g.updateSize) > 0
+                         ? (g.baseSize + g.updateSize)
+                         : g.fullSize;
+            e.packageType = !g.baseExtension.empty() ? g.baseExtension
+                                                     : g.updateExtension;
+            e.version = g.updateVersion;
+            if (g.hasUpdate && !g.updateVersion.empty()) {
+                size_t start = (g.updateVersion[0] == 'v' || g.updateVersion[0] == 'V') ? 1 : 0;
+                bool digitsOnly = start < g.updateVersion.size();
+                for (size_t k = start; k < g.updateVersion.size(); ++k) {
+                    if (g.updateVersion[k] < '0' || g.updateVersion[k] > '9') {
+                        digitsOnly = false;
+                        break;
+                    }
+                }
+                if (digitsOnly)
+                    e.updateVersion = g.updateVersion.substr(start);
+            }
+            if (g.releaseDate >= 19000000u) {
+                const uint32_t y = g.releaseDate / 10000u;
+                const uint32_t m = (g.releaseDate / 100u) % 100u;
+                const uint32_t d = g.releaseDate % 100u;
+                char buf[16];
+                if (m >= 1u && m <= 12u && d >= 1u && d <= 31u)
+                    std::snprintf(buf, sizeof(buf), "%04u-%02u-%02u", y, m, d);
+                else
+                    std::snprintf(buf, sizeof(buf), "%04u", y);
+                e.year = buf;
+            }
+            synthetic.push_back(std::move(e));
+        }
+        if (!synthetic.empty()) {
+            auto merged = std::make_shared<std::vector<CatalogEntry>>();
+            merged->reserve(result.catalog->size() + synthetic.size());
+            merged->insert(merged->end(), result.catalog->begin(),
+                           result.catalog->end());
+            for (CatalogEntry& e : synthetic)
+                merged->push_back(std::move(e));
+            result.catalog = merged;
+        }
+    }
     const auto& all = *result.catalog;
     const std::string needle = catalogFoldForSearch(request.query);
     const auto queryWords = searchWords(needle);
@@ -1095,8 +1197,7 @@ bool buildCatalogBrowse(const CatalogBrowseRequest& request,
         if (entry.isHiddenByDefault())
             continue;
         result.hasRegularEntries = true;
-        const GameMetadata* meta =
-            result.metadata->findByInfoHash(entry.infoHash);
+        const GameMetadata* meta = lookupMeta(entry);
         const bool inSection =
             catalogEntryInSection(entry, meta, request.section);
         std::vector<std::string> entryGenres;
@@ -1118,10 +1219,16 @@ bool buildCatalogBrowse(const CatalogBrowseRequest& request,
             entry.size > request.freeBytes)
             continue;
         if (request.ultraNxOnly) {
+            const bool isModpack =
+                !entry.isUltraNxSynthetic() &&
+                catalogTitleIsTorrentModpack(catalogFoldForSearch(entry.title));
+            if (isModpack)
+                continue;
             const std::string tid = upperAscii(
                 !entry.titleId.empty() ? entry.titleId
                                        : (meta ? meta->titleId : std::string()));
             const bool matched =
+                entry.isUltraNxSynthetic() ||
                 (!tid.empty() && request.ultraNxTitleIds.count(tid) != 0) ||
                 std::any_of(entry.titles.begin(), entry.titles.end(),
                             [&](const CatalogTitle& title) {
@@ -1366,8 +1473,7 @@ bool buildCatalogBrowse(const CatalogBrowseRequest& request,
         const bool selectable = task == request.taskBadges.end();
         if (!selectable)
             result.selectedHashes.erase(hash);
-        const GameMetadata* meta =
-            result.metadata->findByInfoHash(entry.infoHash);
+        const GameMetadata* meta = lookupMeta(entry);
         CatalogRowPresentation presentation = resolveCatalogRow(entry, meta);
         const bool isInstalled =
             (!presentation.titleId.empty() &&
@@ -1375,16 +1481,21 @@ bool buildCatalogBrowse(const CatalogBrowseRequest& request,
             std::any_of(entry.titles.begin(), entry.titles.end(), [&](const CatalogTitle& title) {
                 return request.installedTitleIds.count(upperAscii(title.titleId)) != 0;
             });
+        const bool isModpack =
+            !entry.isUltraNxSynthetic() &&
+            catalogTitleIsTorrentModpack(catalogFoldForSearch(entry.title));
         const bool inUltraNx =
-            !request.ultraNxTitleIds.empty() &&
-            ((!presentation.titleId.empty() &&
-              request.ultraNxTitleIds.count(
-                  upperAscii(presentation.titleId)) != 0) ||
-             std::any_of(entry.titles.begin(), entry.titles.end(),
-                         [&](const CatalogTitle& title) {
-                             return request.ultraNxTitleIds.count(
-                                        upperAscii(title.titleId)) != 0;
-                         }));
+            !isModpack &&
+            (entry.isUltraNxSynthetic() ||
+             (!request.ultraNxTitleIds.empty() &&
+              ((!presentation.titleId.empty() &&
+                request.ultraNxTitleIds.count(
+                    upperAscii(presentation.titleId)) != 0) ||
+               std::any_of(entry.titles.begin(), entry.titles.end(),
+                           [&](const CatalogTitle& title) {
+                               return request.ultraNxTitleIds.count(
+                                          upperAscii(title.titleId)) != 0;
+                           }))));
         std::string baseBadge;
         if (isInstalled)
             baseBadge = request.installedBadge;
@@ -1486,8 +1597,12 @@ std::vector<size_t> patchCatalogInstalledBadge(
             continue;
         const CatalogEntry& entry =
             (*result.catalog)[static_cast<size_t>(entryIndex)];
-        const GameMetadata* meta = result.metadata
-            ? result.metadata->findByInfoHash(entry.infoHash) : nullptr;
+        const GameMetadata* meta = nullptr;
+        if (result.metadata) {
+            meta = result.metadata->findByInfoHash(entry.infoHash, entry.titleId);
+            if (!meta && entry.isUltraNxSynthetic() && !entry.titleId.empty())
+                meta = result.metadata->findArtworkByTitleId(entry.titleId);
+        }
         const std::string titleId = resolveCatalogRow(entry, meta).titleId;
         const bool installed = (!titleId.empty() &&
             installedTitleIds.count(upperAscii(titleId)) != 0) ||

@@ -620,6 +620,28 @@ private:
             add(tr("pipensx/installed/open_in_catalog"), [this, title] {
                 openInCatalog(title.titleId, title.version, title.name);
             });
+            if (settings_ && settings_->get().ultraNxEnabled && ultraNxIndex_) {
+                if (auto unx = ultraNxIndex_->find(title.titleId);
+                    unx && !unx->mods.empty()) {
+                    add(tr("pipensx/ultranx/mods_button", unx->mods.size()),
+                        [this, title, game = *unx] {
+                            if (!settings_->get().hasUltraNxAuth()) {
+                                brls::Application::notify(
+                                    tr("pipensx/ultranx/sign_in_required"));
+                                return;
+                            }
+                            brls::Application::pushActivity(
+                                new UltraNxFilePickerActivity(
+                                    title.titleId, title.name, game, manager_,
+                                    [this, alive = alive_] {
+                                        if (alive->load())
+                                            reload();
+                                    },
+                                    /*gameInstalled=*/true,
+                                    UltraNxPickerMode::ModsOnly));
+                        });
+                }
+            }
             if (title.hasLayeredFsMods) {
                 add(tr("pipensx/installed/mods_info_action"), [] {
                     auto* dialog = new brls::Dialog(
