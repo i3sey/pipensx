@@ -131,7 +131,7 @@ void testNativeStart(const fs::path& dir) {
     auto root = dir / "guard";
     auto installed = root / "atmosphere/contents" / kNativeSysmoduleTitleId;
     auto bundled = root / "romfs/native-install/exefs.nsp";
-    const auto binary = buildFakeExefsNsp(0x1000, 0x1000, 0, 16 << 20, 0x20000);
+    const auto binary = buildFakeExefsNsp(0x1000, 0x1000, 0, 6 << 20, 0x20000);
     writeTextFile(bundled, binary);
     writeTextFile(installed / "exefs.nsp", binary);
     bool started = false;
@@ -154,7 +154,7 @@ void testNativeStart(const fs::path& dir) {
     assert(mgr.setBootEnabled(kNativeSysmoduleTitleId, true, err));
     assert(mgr.startRunning(kNativeSysmoduleTitleId, nullptr, err) && started);
     // An oversized binary (> kNativeFootprintBytes) must be rejected.
-    const auto oversized = buildFakeExefsNsp(0x1000, 0x1000, 0, 32 << 20, 0x20000);
+    const auto oversized = buildFakeExefsNsp(0x1000, 0x1000, 0, 9 << 20, 0x20000);
     writeTextFile(bundled, oversized);
     writeTextFile(installed / "exefs.nsp", oversized);
     assert(mgr.setBootEnabled(kNativeSysmoduleTitleId, false, err));
